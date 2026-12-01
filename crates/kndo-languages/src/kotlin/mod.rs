@@ -1,4 +1,4 @@
-use crate::manifests::jvm::{is_jvm_stdlib, resolve_jvm_import};
+use crate::manifests::jvm::resolve_jvm_import;
 use kndo_model::{
     FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming, Marker,
     ProjectPath, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr, TypeExprKind, Visibility,
@@ -114,7 +114,7 @@ impl Language for KotlinLanguage {
     }
 
     fn is_universal_member(&self, name: &str) -> bool {
-        matches!(name, "toString" | "equals" | "hashCode" | "javaClass")
+        crate::builtins::kotlin().has_universal_member(name)
     }
 
     fn is_non_ref_node(&self, node: Node<'_>, source: &[u8]) -> bool {
@@ -188,86 +188,15 @@ impl Language for KotlinLanguage {
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
-        matches!(
-            name,
-            "Any"
-                | "Unit"
-                | "Nothing"
-                | "Boolean"
-                | "Byte"
-                | "Short"
-                | "Int"
-                | "Long"
-                | "Float"
-                | "Double"
-                | "Char"
-                | "String"
-                | "CharSequence"
-                | "Number"
-                | "Array"
-                | "List"
-                | "MutableList"
-                | "Set"
-                | "MutableSet"
-                | "Map"
-                | "MutableMap"
-                | "Collection"
-                | "MutableCollection"
-                | "Iterable"
-                | "Sequence"
-                | "Pair"
-                | "Triple"
-                | "Result"
-                | "Comparable"
-                | "Throwable"
-                | "Exception"
-                | "RuntimeException"
-                | "Error"
-                | "IllegalArgumentException"
-                | "IllegalStateException"
-                | "Regex"
-        )
+        crate::builtins::kotlin().has_type(name)
     }
 
     fn is_builtin_value(&self, name: &str) -> bool {
-        matches!(
-            name,
-            "true"
-                | "false"
-                | "null"
-                | "it"
-                | "println"
-                | "print"
-                | "require"
-                | "check"
-                | "error"
-                | "TODO"
-                | "listOf"
-                | "mutableListOf"
-                | "emptyList"
-                | "setOf"
-                | "mutableSetOf"
-                | "emptySet"
-                | "mapOf"
-                | "mutableMapOf"
-                | "emptyMap"
-                | "arrayOf"
-                | "pairOf"
-                | "to"
-                | "also"
-                | "apply"
-                | "let"
-                | "run"
-                | "with"
-                | "takeIf"
-                | "takeUnless"
-                | "repeat"
-                | "lazy"
-        )
+        crate::builtins::kotlin().has_value(name)
     }
 
     fn is_stdlib(&self, specifier: &str) -> bool {
-        is_jvm_stdlib(specifier)
+        crate::builtins::kotlin().has_stdlib(specifier)
     }
 
     fn namespace_for(&self, _path: &ProjectPath, source: &[u8], root: Node<'_>) -> Vec<SmolStr> {
@@ -377,7 +306,7 @@ impl Language for KotlinLanguage {
         from_file: &ProjectPath,
         ctx: &ResolveContext<'_>,
     ) -> ImportResolution {
-        resolve_jvm_import(specifier, from_file, ctx)
+        resolve_jvm_import(specifier, from_file, ctx, |s| self.is_stdlib(s))
     }
 
     fn built_in_rules(&self) -> Vec<Rule> {

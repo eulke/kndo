@@ -78,10 +78,11 @@ jobs:
             echo "::endgroup::"
           done
 
-      - name: scripts and Homebrew formula generator hold together
+      - name: scripts, builtin catalogs, and Homebrew formula generator hold together
         run: |
           sh -n install.sh
           bash -n scripts/render-homebrew-formula.sh
+          python3 scripts/sync-builtins.py --check
           tmp_sums="$(mktemp)"
           trap 'rm -f "$tmp_sums" /tmp/kndo.rb' EXIT
           zero="0000000000000000000000000000000000000000000000000000000000000000"

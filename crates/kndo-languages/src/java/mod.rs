@@ -1,4 +1,4 @@
-use crate::manifests::jvm::{is_jvm_stdlib, resolve_jvm_import};
+use crate::manifests::jvm::resolve_jvm_import;
 use kndo_model::{
     FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming, Marker,
     ProjectPath, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr, TypeExprKind, Visibility,
@@ -105,10 +105,7 @@ impl Language for JavaLanguage {
     }
 
     fn is_universal_member(&self, name: &str) -> bool {
-        matches!(
-            name,
-            "toString" | "equals" | "hashCode" | "getClass" | "notify" | "notifyAll" | "wait"
-        )
+        crate::builtins::java().has_universal_member(name)
     }
 
     fn extractor_version(&self) -> u32 {
@@ -155,97 +152,15 @@ impl Language for JavaLanguage {
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
-        matches!(
-            name,
-            "boolean"
-                | "byte"
-                | "char"
-                | "double"
-                | "float"
-                | "int"
-                | "long"
-                | "short"
-                | "void"
-                | "var"
-                | "Object"
-                | "String"
-                | "Boolean"
-                | "Byte"
-                | "Character"
-                | "Double"
-                | "Float"
-                | "Integer"
-                | "Long"
-                | "Short"
-                | "Number"
-                | "Class"
-                | "Enum"
-                | "Void"
-                | "Comparable"
-                | "Iterable"
-                | "AutoCloseable"
-                | "Runnable"
-                | "Thread"
-                | "Throwable"
-                | "Exception"
-                | "RuntimeException"
-                | "Error"
-                | "AssertionError"
-                | "OutOfMemoryError"
-                | "StackOverflowError"
-                | "IllegalArgumentException"
-                | "IllegalStateException"
-                | "NullPointerException"
-                | "UnsupportedOperationException"
-                | "IndexOutOfBoundsException"
-                | "ArithmeticException"
-                | "ClassCastException"
-                | "NumberFormatException"
-                | "SecurityException"
-                | "Cloneable"
-                | "Process"
-                | "Runtime"
-                | "ClassLoader"
-                | "ThreadLocal"
-                | "InheritableThreadLocal"
-                | "StrictMath"
-                | "StackTraceElement"
-                | "CharSequence"
-                | "StringBuilder"
-                | "StringBuffer"
-                | "System"
-                | "Math"
-                | "Override"
-                | "Deprecated"
-                | "SuppressWarnings"
-                | "FunctionalInterface"
-                | "SafeVarargs"
-        )
+        crate::builtins::java().has_type(name)
     }
 
     fn is_builtin_value(&self, name: &str) -> bool {
-        matches!(
-            name,
-            "true"
-                | "false"
-                | "null"
-                | "System"
-                | "Math"
-                | "String"
-                | "Object"
-                | "Integer"
-                | "Long"
-                | "Double"
-                | "Boolean"
-                | "Class"
-                | "Thread"
-                | "Runtime"
-                | "Objects"
-        )
+        crate::builtins::java().has_value(name)
     }
 
     fn is_stdlib(&self, specifier: &str) -> bool {
-        is_jvm_stdlib(specifier)
+        crate::builtins::java().has_stdlib(specifier)
     }
 
     fn namespace_for(&self, _path: &ProjectPath, source: &[u8], root: Node<'_>) -> Vec<SmolStr> {
@@ -366,7 +281,7 @@ impl Language for JavaLanguage {
         from_file: &ProjectPath,
         ctx: &ResolveContext<'_>,
     ) -> ImportResolution {
-        resolve_jvm_import(specifier, from_file, ctx)
+        resolve_jvm_import(specifier, from_file, ctx, |s| self.is_stdlib(s))
     }
 
     fn built_in_rules(&self) -> Vec<Rule> {

@@ -58,22 +58,16 @@ impl Language for HtmlLanguage {
         false
     }
 
-    fn is_builtin_type(&self, _name: &str) -> bool {
-        false
+    fn is_builtin_type(&self, name: &str) -> bool {
+        crate::builtins::html().has_type(name)
     }
 
-    fn is_builtin_value(&self, _name: &str) -> bool {
-        false
+    fn is_builtin_value(&self, name: &str) -> bool {
+        crate::builtins::html().has_value(name)
     }
 
     fn is_stdlib(&self, specifier: &str) -> bool {
-        specifier.starts_with("http://")
-            || specifier.starts_with("https://")
-            || specifier.starts_with("//")
-            || specifier.starts_with("data:")
-            || specifier.starts_with("mailto:")
-            || specifier.starts_with("javascript:")
-            || specifier.starts_with('#')
+        crate::builtins::html().has_stdlib(specifier)
     }
 
     fn namespace_for(&self, path: &ProjectPath, _source: &[u8], _root: Node<'_>) -> Vec<SmolStr> {

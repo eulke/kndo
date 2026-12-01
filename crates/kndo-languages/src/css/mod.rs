@@ -85,41 +85,16 @@ impl Language for CssLanguage {
         false
     }
 
-    fn is_builtin_type(&self, _name: &str) -> bool {
-        false
+    fn is_builtin_type(&self, name: &str) -> bool {
+        crate::builtins::css().has_type(name)
     }
 
     fn is_builtin_value(&self, name: &str) -> bool {
-        matches!(
-            name,
-            "none"
-                | "auto"
-                | "inherit"
-                | "initial"
-                | "unset"
-                | "revert"
-                | "linear"
-                | "ease"
-                | "ease-in"
-                | "ease-out"
-                | "ease-in-out"
-                | "infinite"
-                | "forwards"
-                | "backwards"
-                | "both"
-                | "alternate"
-                | "alternate-reverse"
-                | "reverse"
-                | "normal"
-                | "running"
-                | "paused"
-        )
+        crate::builtins::css().has_value(name)
     }
 
     fn is_stdlib(&self, specifier: &str) -> bool {
-        specifier.starts_with("http://")
-            || specifier.starts_with("https://")
-            || specifier.starts_with("data:")
+        crate::builtins::css().has_stdlib(specifier)
     }
 
     fn namespace_for(&self, path: &ProjectPath, _source: &[u8], _root: Node<'_>) -> Vec<SmolStr> {

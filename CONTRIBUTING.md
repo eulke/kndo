@@ -56,6 +56,7 @@ cargo run --release --bin kndo -- fix . --dry-run
 
 - Use [Conventional Commits](https://www.conventionalcommits.org/): `<type>(<scope>): <subject>` (e.g. `feat(rust): ...`, `fix(analyze): ...`, `docs(cli): ...`).
 - Keep PRs focused and include targeted tests in `crates/kndo/tests/` (`end_to_end.rs`, `autofix.rs`, `hardening.rs`) or `crates/kndo-languages/tests/queries.rs`.
+- Built-in types, values, stdlib modules, and universal members for all 9 languages live in `crates/kndo-languages/data/builtins/<lang>.toml` (loaded via `BuiltinCatalog`). Refresh them with `python3 scripts/sync-builtins.py` and verify canonical sorting with `python3 scripts/sync-builtins.py --check` (also automated monthly by `.github/workflows/sync-builtins.yml`).
 - When changing a language's extraction hooks (outside `.scm` files), bump `Language::extractor_version()` so cached `.kndo/cache/ir-v1.bin` entries invalidate automatically.
 
 ---

@@ -1,0 +1,87 @@
+name: Sync Builtins
+
+# Refreshes `crates/kndo-languages/data/builtins/*.toml` once a month directly
+# from the official language toolchains (Python, Node+TypeScript, Go, Rust
+# rust-src, JDK, Kotlin, and macOS Swift SDK) and opens a pull request whenever
+# a language release introduces new built-in types, values, or stdlib modules.
+on:
+  schedule:
+    # 1st of every month at 07:00 UTC.
+    - cron: "0 7 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-builtins
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sync:
+    name: Refresh language builtin catalogs
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: true
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          components: rust-src
+          build-warnings: ""
+          rustflags: ""
+
+      - name: ensure TypeScript, Go, Java, and Kotlin toolchains are installed
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          npm install -g typescript
+          command -v go >/dev/null 2>&1 || brew install go
+          command -v kotlinc >/dev/null 2>&1 || brew install kotlin
+          if ! command -v javac >/dev/null 2>&1; then
+            brew install openjdk
+            echo "$(brew --prefix openjdk)/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: sync builtin catalogs from official toolchains
+        run: |
+          python3 scripts/sync-builtins.py --strict
+          python3 scripts/sync-builtins.py --check
+
+      - name: verify workspace tests still pass with updated catalogs
+        run: cargo test --workspace --locked
+
+      - name: open or update pull request if any catalog changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet crates/kndo-languages/data/builtins/; then
+            echo "All builtin catalogs are already up to date." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          branch="chore/sync-builtins"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add crates/kndo-languages/data/builtins/
+          git commit -m "chore(builtins): sync language builtins and stdlib catalogs"
+          git push --force origin "$branch"
+
+          if gh pr view "$branch" --json number >/dev/null 2>&1; then
+            echo "Updated existing PR for $branch." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            gh pr create \
+              --base main \
+              --head "$branch" \
+              --title "chore(builtins): sync language builtins and stdlib catalogs" \
+              --body "Automated monthly refresh of \`crates/kndo-languages/data/builtins/*.toml\` from official language toolchains via \`scripts/sync-builtins.py\`."
+          fi
