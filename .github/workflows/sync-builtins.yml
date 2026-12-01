@@ -1,9 +1,10 @@
 name: Sync Builtins
 
-# Refreshes `crates/kndo-languages/data/builtins/*.toml` once a month directly
-# from the official language toolchains (Python, Node+TypeScript, Go, Rust
-# rust-src, JDK, Kotlin, and macOS Swift SDK) and opens a pull request whenever
-# a language release introduces new built-in types, values, or stdlib modules.
+# Refreshes `crates/kndo-languages/data/builtins/*.toml` once a month using a
+# reproducible OCI container (`scripts/sync-builtins.Containerfile`) run under
+# open-source rootless Podman on Ubuntu (for all 9 official language toolchains),
+# followed by a 5-second macOS step that refreshes Apple SDK framework names via
+# `xcrun`. Opens or updates a pull request whenever any catalog changes.
 on:
   schedule:
     # 1st of every month at 07:00 UTC.
@@ -11,8 +12,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: sync-builtins
@@ -23,40 +23,83 @@ defaults:
     shell: bash
 
 jobs:
-  sync:
-    name: Refresh language builtin catalogs
+  sync-container:
+    name: Sync toolchains via Podman container
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: ensure Podman is installed
+        run: |
+          if ! command -v podman >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y podman
+          fi
+          podman --version
+
+      - name: refresh all 9 builtin catalogs inside Podman container
+        run: python3 scripts/sync-builtins.py --container --runtime podman --no-cache
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: synced-builtins-linux
+          path: crates/kndo-languages/data/builtins/*.toml
+          retention-days: 1
+
+  sync-apple-sdk:
+    name: Refresh Apple SDK frameworks for Swift
+    needs: sync-container
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: synced-builtins-linux
+          path: crates/kndo-languages/data/builtins
+
+      - name: refresh Apple SDK framework names via xcrun
+        run: python3 scripts/sync-builtins.py --apple-sdk-only
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: synced-builtins-final
+          path: crates/kndo-languages/data/builtins/*.toml
+          retention-days: 1
+
+  verify-and-pr:
+    name: Verify catalogs and open PR if changed
+    needs: sync-apple-sdk
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: true
 
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: synced-builtins-final
+          path: crates/kndo-languages/data/builtins
+
+      - name: verify canonical format and completeness
+        run: python3 scripts/sync-builtins.py --check
+
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
-          components: rust-src
           build-warnings: ""
           rustflags: ""
 
-      - name: ensure TypeScript, Go, Java, and Kotlin toolchains are installed
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: |
-          npm install -g typescript
-          command -v go >/dev/null 2>&1 || brew install go
-          command -v kotlinc >/dev/null 2>&1 || brew install kotlin
-          if ! command -v javac >/dev/null 2>&1; then
-            brew install openjdk
-            echo "$(brew --prefix openjdk)/bin" >> "$GITHUB_PATH"
-          fi
-
-      - name: sync builtin catalogs from official toolchains
-        run: |
-          python3 scripts/sync-builtins.py --strict
-          python3 scripts/sync-builtins.py --check
-
-      - name: verify workspace tests still pass with updated catalogs
+      - name: verify workspace tests pass with updated catalogs
         run: cargo test --workspace --locked
 
       - name: open or update pull request if any catalog changed
@@ -83,5 +126,5 @@ jobs:
               --base main \
               --head "$branch" \
               --title "chore(builtins): sync language builtins and stdlib catalogs" \
-              --body "Automated monthly refresh of \`crates/kndo-languages/data/builtins/*.toml\` from official language toolchains via \`scripts/sync-builtins.py\`."
+              --body "Automated monthly refresh of \`crates/kndo-languages/data/builtins/*.toml\` from official language toolchains via \`scripts/sync-builtins.py --container\` (Podman) + macOS Apple SDK frameworks."
           fi
