@@ -110,6 +110,10 @@ impl Language for SwiftLanguage {
         true
     }
 
+    fn transparent_member_wrappers(&self) -> &'static [&'static str] {
+        &["first", "last", "get"]
+    }
+
     fn is_test_file(&self, path: &ProjectPath) -> bool {
         let name = path.file_name();
         let s = path.as_str();

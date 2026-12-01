@@ -224,6 +224,12 @@ pub trait Language: Send + Sync {
         false
     }
 
+    /// Member/method names that transparently return either their receiver type or its first
+    /// generic element type (`args[0]`), e.g. wrapper unwrapping or iterator adapters.
+    fn transparent_member_wrappers(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Whether a file path is a test file by language convention (e.g. `*_test.go`, `*.test.ts`).
     fn is_test_file(&self, path: &ProjectPath) -> bool;
 

@@ -23,8 +23,10 @@ fn main() {
                     Receiver::SuperType(_) => "SuperType",
                     Receiver::Type(_) => "Type(expr)",
                     Receiver::ValueOf(_) => "ValueOf(chain)",
+                    Receiver::ElementOf(_) => "ElementOf(iter)",
                     Receiver::Namespace(_) => "Namespace",
                     Receiver::Unbound(_) => "Unbound(qual)",
+                    Receiver::UntypedLocal(_) => "UntypedLocal",
                     Receiver::Unknown => "Unknown(recv)",
                 };
                 *by_recv_kind.entry(rk).or_insert(0) += 1;

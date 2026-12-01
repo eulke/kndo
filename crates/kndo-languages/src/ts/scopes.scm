@@ -39,6 +39,11 @@
 (array_pattern
   (identifier) @bind.name)
 
+; For-of / for-in loop variable: `for (const item of items)`
+(for_in_statement
+  left: (identifier) @bind.name
+  right: (_) @bind.iter)
+
 ; Catch clause error variable
 (catch_clause
   parameter: (identifier) @bind.name)

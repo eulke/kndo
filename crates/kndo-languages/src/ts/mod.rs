@@ -91,6 +91,7 @@ impl Language for TypeScriptLanguage {
                 "parenthesized_expression",
                 "as_expression",
                 "non_null_expression",
+                "await_expression",
             ],
             type_receiver_kinds: &[],
             pruned_ref_kinds: &[],

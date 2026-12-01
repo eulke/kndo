@@ -66,7 +66,12 @@ impl Language for RustLanguage {
     fn syntax_profile(&self) -> SyntaxProfile {
         SyntaxProfile {
             ident_kinds: &["identifier", "type_identifier", "field_identifier"],
-            unwrap_expr_kinds: &["parenthesized_expression"],
+            unwrap_expr_kinds: &[
+                "parenthesized_expression",
+                "reference_expression",
+                "try_expression",
+                "await_expression",
+            ],
             type_receiver_kinds: &["scoped_type_identifier", "generic_type"],
             pruned_ref_kinds: &["attribute_item", "inner_attribute_item", "lifetime"],
             self_keywords: &["self"],
@@ -90,6 +95,30 @@ impl Language for RustLanguage {
             || s.contains("/tests/")
             || s.starts_with("benches/")
             || s.contains("/benches/")
+    }
+
+    fn transparent_member_wrappers(&self) -> &'static [&'static str] {
+        &[
+            "unwrap",
+            "expect",
+            "unwrap_or",
+            "unwrap_or_else",
+            "unwrap_or_default",
+            "clone",
+            "as_ref",
+            "as_deref",
+            "as_mut",
+            "borrow",
+            "iter",
+            "into_iter",
+            "iter_mut",
+            "ok",
+            "copied",
+            "cloned",
+            "first",
+            "last",
+            "next",
+        ]
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {

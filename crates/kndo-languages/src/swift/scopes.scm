@@ -30,7 +30,8 @@
 
 ; `for item in collection`
 (for_statement
-  item: (pattern bound_identifier: (simple_identifier) @bind.name))
+  item: (pattern bound_identifier: (simple_identifier) @bind.name)
+  collection: (_) @bind.iter)
 
 ; Optional bindings (`if let x = expr`, `guard let x = expr`, `while let x = expr`)
 (if_statement

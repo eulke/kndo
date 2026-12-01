@@ -89,6 +89,10 @@ impl Language for JavaLanguage {
         true
     }
 
+    fn transparent_member_wrappers(&self) -> &'static [&'static str] {
+        &["orElse", "orElseThrow", "orElseGet", "get", "iterator", "stream"]
+    }
+
     fn is_test_file(&self, path: &ProjectPath) -> bool {
         let s = path.as_str();
         s.contains("/src/test/")

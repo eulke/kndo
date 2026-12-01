@@ -35,10 +35,10 @@
   value: (_) @bind.init)
 
 ; For loops & comprehensions (`for x in seq:`, `for a, b in seq:`)
-(for_statement left: (identifier) @bind.name)
+(for_statement left: (identifier) @bind.name right: (_) @bind.iter)
 (for_statement left: (pattern_list (identifier) @bind.name))
 (for_statement left: (tuple_pattern (identifier) @bind.name))
-(for_in_clause left: (identifier) @bind.name)
+(for_in_clause left: (identifier) @bind.name right: (_) @bind.iter)
 (for_in_clause left: (pattern_list (identifier) @bind.name))
 (for_in_clause left: (tuple_pattern (identifier) @bind.name))
 

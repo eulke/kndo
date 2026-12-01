@@ -18,10 +18,13 @@ struct Scope {
 
 #[derive(Debug, Clone)]
 struct LocalBinding {
+    local_id: u32,
     name: SmolStr,
     name_span: Span,
     declared_type: Option<TypeExpr>,
     init_span: Option<Span>,
+    iter_span: Option<Span>,
+    iter_ident: Option<SmolStr>,
     /// Span of the innermost scope where this binding is visible.
     decl_start: u32,
 }
@@ -420,17 +423,35 @@ fn extract_scopes(
                 .cap_bind_type
                 .and_then(|c| find_cap(m, c))
                 .and_then(|t| lang.parse_type_expr(t, source));
-            let init_node = queries.cap_bind_init.and_then(|c| find_cap(m, c));
+            let init_node = queries
+                .cap_bind_init
+                .and_then(|c| find_cap(m, c))
+                .map(|n| unwrap_parens(n, profile.unwrap_expr_kinds));
+            let iter_node = queries
+                .cap_bind_iter
+                .and_then(|c| find_cap(m, c))
+                .map(|n| unwrap_parens(n, profile.unwrap_expr_kinds));
             if declared_type.is_none()
                 && let Some(init) = init_node
             {
                 declared_type = lang.expr_type_hint(init, source);
             }
+            let iter_ident = iter_node.and_then(|n| {
+                if profile.ident_kinds.contains(&n.kind()) {
+                    let t = node_text(n, source);
+                    (!t.is_empty()).then(|| SmolStr::new(t))
+                } else {
+                    None
+                }
+            });
             raw_bindings.push(LocalBinding {
+                local_id: 0,
                 name: SmolStr::new(name),
                 name_span,
                 declared_type,
                 init_span: init_node.map(node_span),
+                iter_span: iter_node.map(node_span),
+                iter_ident,
                 decl_start: name_span.start,
             });
         }
@@ -456,18 +477,20 @@ fn extract_scopes(
         });
     }
 
-    // Deduplicate bindings by name_span, preferring matches that carry a type or initializer.
+    // Deduplicate bindings by name_span, preferring matches that carry a type, initializer, or iterable.
     raw_bindings.sort_by_key(|b| {
         (
             b.name_span.start,
             b.name_span.end,
             b.declared_type.is_none(),
             b.init_span.is_none(),
+            b.iter_span.is_none(),
         )
     });
     raw_bindings.dedup_by_key(|b| b.name_span);
 
-    for binding in raw_bindings {
+    for (idx, mut binding) in raw_bindings.into_iter().enumerate() {
+        binding.local_id = idx as u32;
         if let Some(scope_idx) = innermost_scope(&scopes, binding.name_span) {
             scopes[scope_idx].bindings.push(binding);
         }
@@ -986,7 +1009,19 @@ fn classify_receiver(
             {
                 return Receiver::ValueOf(init_ref);
             }
-            return Receiver::Unknown;
+            if let Some(iter_sp) = binding.iter_span {
+                if let Some(&coll_ref) = expr_ref_by_span.get(&iter_sp) {
+                    return Receiver::ElementOf(coll_ref);
+                }
+                if let Some(ref coll_name) = binding.iter_ident
+                    && let Some(coll_bind) = resolve_local(scopes, coll_name.as_str(), iter_sp)
+                    && let Some(coll_ty) = &coll_bind.declared_type
+                    && let Some(elem_ty) = coll_ty.args.last()
+                {
+                    return Receiver::Type(elem_ty.clone());
+                }
+            }
+            return Receiver::UntypedLocal(binding.local_id);
         }
         // Check enclosing owner's fields/members (implicit `this.field.foo()`).
         if let Some(owner_decl) = enclosing.and_then(|enc| ir.symbols[enc.index()].owner.or(Some(enc)))

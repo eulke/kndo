@@ -120,11 +120,14 @@ pub fn assemble_and_resolve(
     let mut ns_symbols: HashMap<Vec<SmolStr>, HashMap<SmolStr, SmallVec<[SymbolId; 1]>>> =
         HashMap::new();
     let mut file_exports: Vec<HashMap<SmolStr, SmallVec<[SymbolId; 1]>>> = Vec::with_capacity(n);
+    let mut file_member_exports: Vec<HashMap<SmolStr, SmallVec<[SymbolId; 1]>>> =
+        Vec::with_capacity(n);
     let mut file_top_symbols: Vec<HashMap<SmolStr, SymbolId>> = Vec::with_capacity(n);
     let mut file_has_reexports: Vec<bool> = Vec::with_capacity(n);
 
     for ef in &extracted {
         let mut exports: HashMap<SmolStr, SmallVec<[SymbolId; 1]>> = HashMap::new();
+        let mut member_exports: HashMap<SmolStr, SmallVec<[SymbolId; 1]>> = HashMap::new();
         let mut top_syms: HashMap<SmolStr, SymbolId> = HashMap::new();
         let has_ns = !ef.ir.namespace.is_empty();
         let ns_entry = if has_ns {
@@ -134,8 +137,8 @@ pub fn assemble_and_resolve(
         };
         let mut ns_map = ns_entry;
         for (i, sym) in ef.ir.symbols.iter().enumerate() {
+            let sid = SymbolId::new(ef.id, DeclIdx(i as u32));
             if sym.owner.is_none() && sym.owner_type.is_none() {
-                let sid = SymbolId::new(ef.id, DeclIdx(i as u32));
                 top_syms.entry(sym.name.clone()).or_insert(sid);
                 if sym.visibility >= Visibility::Namespace {
                     let export_name = sym.exported_as.as_ref().unwrap_or(&sym.name).clone();
@@ -144,6 +147,11 @@ pub fn assemble_and_resolve(
                 if let Some(ref mut nmap) = ns_map {
                     nmap.entry(sym.name.clone()).or_default().push(sid);
                 }
+            } else if sym.visibility >= Visibility::Namespace {
+                member_exports
+                    .entry(sym.name.clone())
+                    .or_default()
+                    .push(sid);
             }
         }
         let has_reexport = ef.ir.imports.iter().any(|imp| {
@@ -153,6 +161,7 @@ pub fn assemble_and_resolve(
             )
         });
         file_exports.push(exports);
+        file_member_exports.push(member_exports);
         file_top_symbols.push(top_syms);
         file_has_reexports.push(has_reexport);
     }
@@ -163,6 +172,7 @@ pub fn assemble_and_resolve(
         import_resolutions: &import_resolutions,
         ns_symbols: &ns_symbols,
         file_exports: &file_exports,
+        file_member_exports: &file_member_exports,
         file_top_symbols: &file_top_symbols,
         file_has_reexports: &file_has_reexports,
         type_members: HashMap::new(),
@@ -171,13 +181,15 @@ pub fn assemble_and_resolve(
         supertypes: HashMap::new(),
         subtypes: HashMap::new(),
         external_supertypes: HashMap::new(),
+        inferred_local_types: HashMap::new(),
         ref_cache: HashMap::new(),
         in_progress_refs: HashSet::new(),
         in_progress_types: HashSet::new(),
     };
 
-    // --- Step 3: Wire member ownership (in-body AND out-of-body Go methods) & type hierarchy ---
+    // --- Step 3: Wire member ownership, type hierarchy, and duck-type untyped locals ---
     resolver.build_type_tables();
+    resolver.infer_untyped_locals();
 
     // --- Step 4: Resolve every reference across the project (memoized + cycle-safe) ---
     let mut all_ref_resolutions: Vec<Vec<Resolution>> = Vec::with_capacity(n);
@@ -281,6 +293,7 @@ struct Resolver<'a> {
     import_resolutions: &'a [Vec<ImportResolution>],
     ns_symbols: &'a HashMap<Vec<SmolStr>, HashMap<SmolStr, SmallVec<[SymbolId; 1]>>>,
     file_exports: &'a [HashMap<SmolStr, SmallVec<[SymbolId; 1]>>],
+    file_member_exports: &'a [HashMap<SmolStr, SmallVec<[SymbolId; 1]>>],
     file_top_symbols: &'a [HashMap<SmolStr, SymbolId>],
     file_has_reexports: &'a [bool],
     type_members: HashMap<SymbolId, Vec<SymbolId>>,
@@ -289,6 +302,7 @@ struct Resolver<'a> {
     supertypes: HashMap<SymbolId, Vec<SymbolId>>,
     subtypes: HashMap<SymbolId, Vec<SymbolId>>,
     external_supertypes: HashMap<SymbolId, Vec<SmolStr>>,
+    inferred_local_types: HashMap<(FileId, u32), SymbolId>,
     ref_cache: HashMap<(FileId, RefIdx), Resolution>,
     in_progress_refs: HashSet<(FileId, RefIdx)>,
     in_progress_types: HashSet<SymbolId>,
@@ -421,6 +435,129 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Structural duck-typing for untyped local variables/parameters (`Receiver::UntypedLocal`):
+    /// groups every member accessed on the same `(file_id, local_id)` and intersects the project
+    /// types declaring those members. Infers a type ONLY when the intersection yields a unique
+    /// declaring type (zero fuzzy guessing when multiple distinct types share a generic method name).
+    fn infer_untyped_locals(&mut self) {
+        // 1. Index `(lang_idx, member_name) -> declaring type SymbolIds`.
+        let mut member_to_types: HashMap<(usize, SmolStr), Vec<SymbolId>> = HashMap::new();
+        for (&tid, members) in &self.type_member_index {
+            let lang_idx = self.files[tid.file.index()].lang_idx;
+            for member_name in members.keys() {
+                member_to_types
+                    .entry((lang_idx, member_name.clone()))
+                    .or_default()
+                    .push(tid);
+            }
+        }
+        for v in member_to_types.values_mut() {
+            v.sort();
+            v.dedup();
+        }
+
+        // 2. Collect unique member names accessed on each `(file_id, local_id)`.
+        let mut local_members: HashMap<(FileId, u32), Vec<SmolStr>> = HashMap::new();
+        for ef in self.files {
+            for r in &ef.ir.references {
+                if let Receiver::UntypedLocal(local_id) = r.receiver {
+                    let list = local_members.entry((ef.id, local_id)).or_default();
+                    if !list.contains(&r.name) {
+                        list.push(r.name.clone());
+                    }
+                }
+            }
+        }
+
+        // 3. Intersect candidate types per local (including inherited members via `lookup_direct_member`
+        //    and `supertypes` so a subtype like `Flask` calling both `Flask` and `Scaffold` methods matches!).
+        for ((file_id, local_id), names) in local_members {
+            let lang_idx = self.files[file_id.index()].lang_idx;
+            if names.is_empty() {
+                continue;
+            }
+            // Start with the smallest declaring-type bucket (plus all its subtypes!).
+            let mut best_seed: Option<&Vec<SymbolId>> = None;
+            for m in &names {
+                if let Some(types) = member_to_types.get(&(lang_idx, m.clone()))
+                    && best_seed.is_none_or(|b| types.len() < b.len())
+                {
+                    best_seed = Some(types);
+                }
+            }
+            let Some(seed_declaring) = best_seed else {
+                continue;
+            };
+
+            // For a single member access, require a unique project-wide declarer and a non-trivial
+            // identifier length (`>= 4`) to avoid matching generic names like `id`, `get`, `ok`.
+            if names.len() == 1 {
+                if seed_declaring.len() == 1 && names[0].len() >= 4 {
+                    self.inferred_local_types
+                        .insert((file_id, local_id), seed_declaring[0]);
+                }
+                continue;
+            }
+
+            // Expand seed declarers to include their subtypes (so a class inheriting some members
+            // and declaring others is found), then keep only candidates supporting ALL accessed members.
+            let mut candidates: Vec<SymbolId> = Vec::new();
+            let mut seen_cand: HashSet<SymbolId> = HashSet::new();
+            let mut queue: Vec<SymbolId> = seed_declaring.clone();
+            while let Some(tid) = queue.pop() {
+                if !seen_cand.insert(tid) {
+                    continue;
+                }
+                if names
+                    .iter()
+                    .all(|m| !self.lookup_member_on_type(tid, m.as_str(), None).is_empty())
+                {
+                    candidates.push(tid);
+                }
+                if let Some(subs) = self.subtypes.get(&tid) {
+                    queue.extend(subs.iter().copied());
+                }
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+            candidates.sort();
+            candidates.dedup();
+
+            // Collapse inheritance chains: keep the most general (root-most) type(s) in `candidates`
+            // that already satisfy all accessed members (e.g. if both `Scaffold` and `Flask` satisfy
+            // `{route, register_blueprint}`, collapse to `[Scaffold]`).
+            let cand_set: HashSet<SymbolId> = candidates.iter().copied().collect();
+            let roots: Vec<SymbolId> = candidates
+                .iter()
+                .copied()
+                .filter(|&cid| !self.has_ancestor_in_set(cid, &cand_set))
+                .collect();
+
+            if roots.len() == 1 {
+                self.inferred_local_types
+                    .insert((file_id, local_id), roots[0]);
+            }
+        }
+    }
+
+    fn has_ancestor_in_set(&self, tid: SymbolId, set: &HashSet<SymbolId>) -> bool {
+        let mut stack: Vec<SymbolId> = self.supertypes.get(&tid).cloned().unwrap_or_default();
+        let mut seen = HashSet::new();
+        while let Some(sup) = stack.pop() {
+            if !seen.insert(sup) {
+                continue;
+            }
+            if set.contains(&sup) {
+                return true;
+            }
+            if let Some(next) = self.supertypes.get(&sup) {
+                stack.extend(next.iter().copied());
+            }
+        }
+        false
+    }
+
     fn resolve_ref(&mut self, file_id: FileId, ref_idx: RefIdx) -> Resolution {
         let key = (file_id, ref_idx);
         if let Some(cached) = self.ref_cache.get(&key) {
@@ -459,7 +596,23 @@ impl<'a> Resolver<'a> {
 
         // Dispatch on structured receiver!
         match &r.receiver {
-            Receiver::None => self.resolve_bare_cross_file(file_id, lang, r.name.as_str()),
+            Receiver::None => {
+                let res = self.resolve_bare_cross_file(file_id, lang, r.name.as_str());
+                if !res.is_ambiguous() {
+                    return res;
+                }
+                // Fallback: implicit `this.`/`self.` member inherited from a supertype.
+                if let Some(owner_id) = self.enclosing_owner_type(file_id, r.enclosing) {
+                    let members = self.lookup_member_on_type(owner_id, r.name.as_str(), r.arity);
+                    if !members.is_empty() {
+                        return Resolution::Project(members);
+                    }
+                    if self.has_external_supertype(owner_id) {
+                        return Resolution::External;
+                    }
+                }
+                res
+            }
 
             Receiver::Namespace(imp_idx) => {
                 self.resolve_namespace_member(file_id, *imp_idx, r.name.as_str())
@@ -468,7 +621,7 @@ impl<'a> Resolver<'a> {
             Receiver::SelfType(owner_opt) => {
                 if let Some(owner_decl) = owner_opt {
                     let owner_sym = SymbolId::new(file_id, *owner_decl);
-                    // For out-of-body methods (Go), redirect to the resolved owner type.
+                    // For out-of-body methods (Go/Rust/Swift), redirect to the resolved owner type.
                     let type_id = self.resolved_owner.get(&owner_sym).copied().unwrap_or(owner_sym);
                     let members = self.lookup_member_on_type(type_id, r.name.as_str(), r.arity);
                     if !members.is_empty() {
@@ -512,52 +665,34 @@ impl<'a> Resolver<'a> {
                 let ty_expr = ty_expr.clone();
                 let name = r.name.clone();
                 let arity = r.arity;
-                self.resolve_member_on_type_expr(file_id, &ty_expr, name.as_str(), arity)
+                let res = self.resolve_member_on_type_expr(file_id, &ty_expr, name.as_str(), arity);
+                if res.is_ambiguous()
+                    && lang.transparent_member_wrappers().contains(&name.as_str())
+                {
+                    return Resolution::External;
+                }
+                res
             }
 
             Receiver::ValueOf(prev_ref) => {
                 let prev_ref = *prev_ref;
                 let name = r.name.clone();
                 let arity = r.arity;
-                match self.resolve_ref(file_id, prev_ref) {
-                    Resolution::Project(targets) => {
-                        let mut hits = SmallVec::new();
-                        let mut saw_external = false;
-                        for target in targets {
-                            match self.type_of_symbol(target) {
-                                ResolvedType::Project(type_ids) => {
-                                    for tid in type_ids {
-                                        let m = self.lookup_member_on_type(tid, name.as_str(), arity);
-                                        if !m.is_empty() {
-                                            hits.extend(m);
-                                        } else if self.has_external_supertype(tid) {
-                                            saw_external = true;
-                                        }
-                                    }
-                                }
-                                ResolvedType::External => saw_external = true,
-                                ResolvedType::Unknown => {}
-                            }
-                        }
-                        if !hits.is_empty() {
-                            hits.sort();
-                            hits.dedup();
-                            Resolution::Project(hits)
-                        } else if saw_external {
-                            Resolution::External
-                        } else {
-                            Resolution::Ambiguous {
-                                reason: AmbiguityReason::UntypedReceiver,
-                                candidates: SmallVec::new(),
-                            }
-                        }
-                    }
-                    Resolution::External => Resolution::External,
-                    Resolution::Ambiguous { .. } => Resolution::Ambiguous {
-                        reason: AmbiguityReason::UntypedReceiver,
-                        candidates: SmallVec::new(),
-                    },
+                let is_wrapper = lang.transparent_member_wrappers().contains(&name.as_str());
+                let prev_ty = self.type_of_ref(file_id, prev_ref);
+                let res = self.resolve_member_on_resolved_type(prev_ty, name.as_str(), arity);
+                if res.is_ambiguous() && is_wrapper {
+                    return Resolution::External;
                 }
+                res
+            }
+
+            Receiver::ElementOf(coll_ref) => {
+                let coll_ref = *coll_ref;
+                let name = r.name.clone();
+                let arity = r.arity;
+                let elem_ty = self.element_type_of_ref(file_id, coll_ref);
+                self.resolve_member_on_resolved_type(elem_ty, name.as_str(), arity)
             }
 
             Receiver::Unbound(qual) => {
@@ -599,13 +734,65 @@ impl<'a> Resolver<'a> {
                         return Resolution::External;
                     }
                 }
-                // 3. Languages where external imports can introduce qualifiers not derivable
+                // 3. Implicit `this.`/`self.` property inherited from a supertype
+                //    (e.g. `eventMonitor.request(...)` inside a subclass).
+                if let Some(owner_id) = self.enclosing_owner_type(file_id, r.enclosing) {
+                    let inherited_props =
+                        self.lookup_member_on_type(owner_id, qual.as_str(), None);
+                    if !inherited_props.is_empty() {
+                        let mut hits = SmallVec::new();
+                        let mut saw_external = false;
+                        for prop_id in inherited_props {
+                            match self.type_of_symbol(prop_id) {
+                                ResolvedType::Project(tids) => {
+                                    for tid in tids {
+                                        let m = self.lookup_member_on_type(tid, name.as_str(), arity);
+                                        if !m.is_empty() {
+                                            hits.extend(m);
+                                        } else if self.has_external_supertype(tid) {
+                                            saw_external = true;
+                                        }
+                                    }
+                                }
+                                ResolvedType::External => saw_external = true,
+                                ResolvedType::Unknown => {}
+                            }
+                        }
+                        if !hits.is_empty() {
+                            hits.sort();
+                            hits.dedup();
+                            return Resolution::Project(hits);
+                        }
+                        if saw_external {
+                            return Resolution::External;
+                        }
+                    } else if self.has_external_supertype(owner_id) {
+                        return Resolution::External;
+                    }
+                }
+                // 4. Languages where external imports can introduce qualifiers not derivable
                 //    from the import path spelling (declared via `implicit_external_qualifiers`).
                 if lang.implicit_external_qualifiers() {
                     let has_external_imp = self.import_resolutions[file_id.index()]
                         .iter()
                         .any(|ir| matches!(ir, ImportResolution::ExternalPackage(_)));
                     if has_external_imp {
+                        return Resolution::External;
+                    }
+                }
+                Resolution::Ambiguous {
+                    reason: AmbiguityReason::UntypedReceiver,
+                    candidates: SmallVec::new(),
+                }
+            }
+
+            Receiver::UntypedLocal(local_id) => {
+                if let Some(&tid) = self.inferred_local_types.get(&(file_id, *local_id)) {
+                    let hits = self.lookup_member_on_type(tid, r.name.as_str(), r.arity);
+                    if !hits.is_empty() {
+                        return Resolution::Project(hits);
+                    }
+                    if self.has_external_supertype(tid) {
                         return Resolution::External;
                     }
                 }
@@ -758,14 +945,222 @@ impl<'a> Resolver<'a> {
 
     /// O(1) direct export lookup; allocates a cycle-guard set only when the file actually
     /// declares barrel re-exports (`export { x } from` / `export * from`).
+    /// Falls back to visible type members in `file_id` (covering static/nested member imports).
     fn resolve_export_fast(&self, file_id: FileId, name: &str) -> SmallVec<[SymbolId; 1]> {
         if let Some(hits) = self.file_exports[file_id.index()].get(name) {
             return hits.clone();
         }
-        if !self.file_has_reexports[file_id.index()] {
-            return SmallVec::new();
+        if self.file_has_reexports[file_id.index()] {
+            let reexp = self.resolve_export(file_id, name, &mut HashSet::new());
+            if !reexp.is_empty() {
+                return reexp;
+            }
         }
-        self.resolve_export(file_id, name, &mut HashSet::new())
+        if let Some(member_hits) = self.file_member_exports[file_id.index()].get(name) {
+            return member_hits.clone();
+        }
+        SmallVec::new()
+    }
+
+    fn enclosing_owner_type(&self, file_id: FileId, enclosing: Option<DeclIdx>) -> Option<SymbolId> {
+        let enc_decl = enclosing?;
+        let enc_sid = SymbolId::new(file_id, enc_decl);
+        if let Some(&ext_owner) = self.resolved_owner.get(&enc_sid) {
+            return Some(ext_owner);
+        }
+        let sym = &self.files[file_id.index()].ir.symbols[enc_decl.index()];
+        if let Some(owner_decl) = sym.owner {
+            return Some(SymbolId::new(file_id, owner_decl));
+        }
+        if sym.kind.is_type_like() {
+            return Some(enc_sid);
+        }
+        None
+    }
+
+    fn resolve_member_on_resolved_type(
+        &self,
+        resolved_ty: ResolvedType,
+        member_name: &str,
+        arity: Option<u16>,
+    ) -> Resolution {
+        match resolved_ty {
+            ResolvedType::Project(type_ids) => {
+                let mut hits = SmallVec::new();
+                let mut saw_external = false;
+                for tid in type_ids {
+                    let m = self.lookup_member_on_type(tid, member_name, arity);
+                    if !m.is_empty() {
+                        hits.extend(m);
+                    } else if self.has_external_supertype(tid) {
+                        saw_external = true;
+                    }
+                }
+                if !hits.is_empty() {
+                    hits.sort();
+                    hits.dedup();
+                    Resolution::Project(hits)
+                } else if saw_external {
+                    Resolution::External
+                } else {
+                    Resolution::Ambiguous {
+                        reason: AmbiguityReason::UntypedReceiver,
+                        candidates: SmallVec::new(),
+                    }
+                }
+            }
+            ResolvedType::External => Resolution::External,
+            ResolvedType::Unknown => Resolution::Ambiguous {
+                reason: AmbiguityReason::UntypedReceiver,
+                candidates: SmallVec::new(),
+            },
+        }
+    }
+
+    /// Resolve the resulting value type of an expression reference, transparently unwrapping
+    /// language-declared wrapper methods (e.g. `.unwrap()`, `.clone()`, `.iter()`, `.orElse()`).
+    fn type_of_ref(&mut self, file_id: FileId, ref_idx: RefIdx) -> ResolvedType {
+        let ef = &self.files[file_id.index()];
+        let lang = self.languages[ef.lang_idx].as_ref();
+        let r = &ef.ir.references[ref_idx.index()];
+        let is_wrapper = lang.transparent_member_wrappers().contains(&r.name.as_str());
+
+        if is_wrapper {
+            let recv = r.receiver.clone();
+            // First try extracting an inner generic element type (e.g. `Option<Client>.unwrap()` -> `Client`),
+            // then fall back to preserving the receiver's own type (e.g. `client.clone()` -> `Client`).
+            let unwrapped = self.element_type_of_receiver(file_id, &recv);
+            if !matches!(unwrapped, ResolvedType::Unknown) {
+                return unwrapped;
+            }
+            let same = self.type_of_receiver(file_id, &recv);
+            if !matches!(same, ResolvedType::Unknown) {
+                return same;
+            }
+        }
+
+        match self.resolve_ref(file_id, ref_idx) {
+            Resolution::Project(targets) => {
+                let mut tids = SmallVec::new();
+                let mut saw_ext = false;
+                for t in targets {
+                    match self.type_of_symbol(t) {
+                        ResolvedType::Project(ts) => tids.extend(ts),
+                        ResolvedType::External => saw_ext = true,
+                        ResolvedType::Unknown => {}
+                    }
+                }
+                if !tids.is_empty() {
+                    tids.sort();
+                    tids.dedup();
+                    ResolvedType::Project(tids)
+                } else if saw_ext {
+                    ResolvedType::External
+                } else {
+                    ResolvedType::Unknown
+                }
+            }
+            Resolution::External => ResolvedType::External,
+            Resolution::Ambiguous { .. } => ResolvedType::Unknown,
+        }
+    }
+
+    fn type_of_receiver(&mut self, file_id: FileId, recv: &Receiver) -> ResolvedType {
+        match recv {
+            Receiver::Type(ty) => self.resolve_type_expr(file_id, ty),
+            Receiver::ValueOf(inner) => self.type_of_ref(file_id, *inner),
+            Receiver::ElementOf(inner) => self.element_type_of_ref(file_id, *inner),
+            Receiver::SelfType(Some(owner_decl)) => {
+                let sym = SymbolId::new(file_id, *owner_decl);
+                let tid = self.resolved_owner.get(&sym).copied().unwrap_or(sym);
+                let mut v = SmallVec::new();
+                v.push(tid);
+                ResolvedType::Project(v)
+            }
+            Receiver::UntypedLocal(local_id) => {
+                if let Some(&tid) = self.inferred_local_types.get(&(file_id, *local_id)) {
+                    let mut v = SmallVec::new();
+                    v.push(tid);
+                    ResolvedType::Project(v)
+                } else {
+                    ResolvedType::Unknown
+                }
+            }
+            _ => ResolvedType::Unknown,
+        }
+    }
+
+    fn element_type_of_receiver(&mut self, file_id: FileId, recv: &Receiver) -> ResolvedType {
+        match recv {
+            Receiver::Type(ty) => self.resolve_element_of_type_expr(file_id, ty),
+            Receiver::ValueOf(inner) => self.element_type_of_ref(file_id, *inner),
+            Receiver::ElementOf(inner) => self.element_type_of_ref(file_id, *inner),
+            _ => ResolvedType::Unknown,
+        }
+    }
+
+    /// Resolve the element type yielded when iterating or unwrapping `coll_ref`
+    /// (e.g. `Vec<GraphFile>` -> `GraphFile`, `Option<Client>` -> `Client`, `HashMap<K, V>` -> `V`).
+    fn element_type_of_ref(&mut self, file_id: FileId, coll_ref: RefIdx) -> ResolvedType {
+        let ef = &self.files[file_id.index()];
+        let lang = self.languages[ef.lang_idx].as_ref();
+        let r = &ef.ir.references[coll_ref.index()];
+        if lang.transparent_member_wrappers().contains(&r.name.as_str()) {
+            let recv = r.receiver.clone();
+            let elem = self.element_type_of_receiver(file_id, &recv);
+            if !matches!(elem, ResolvedType::Unknown) {
+                return elem;
+            }
+        }
+        match self.resolve_ref(file_id, coll_ref) {
+            Resolution::Project(targets) => {
+                let mut tids = SmallVec::new();
+                let mut saw_ext = false;
+                for t in targets {
+                    match self.element_type_of_symbol(t) {
+                        ResolvedType::Project(ts) => tids.extend(ts),
+                        ResolvedType::External => saw_ext = true,
+                        ResolvedType::Unknown => {}
+                    }
+                }
+                if !tids.is_empty() {
+                    tids.sort();
+                    tids.dedup();
+                    ResolvedType::Project(tids)
+                } else if saw_ext {
+                    ResolvedType::External
+                } else {
+                    ResolvedType::Unknown
+                }
+            }
+            Resolution::External => ResolvedType::External,
+            Resolution::Ambiguous { .. } => ResolvedType::Unknown,
+        }
+    }
+
+    fn element_type_of_symbol(&self, sid: SymbolId) -> ResolvedType {
+        let sym = &self.files[sid.file.index()].ir.symbols[sid.index.index()];
+        let ty_opt = if sym.kind.is_callable() {
+            sym.return_type.as_ref()
+        } else {
+            sym.declared_type.as_ref()
+        };
+        let Some(ty) = ty_opt else {
+            return ResolvedType::Unknown;
+        };
+        self.resolve_element_of_type_expr(sid.file, ty)
+    }
+
+    fn resolve_element_of_type_expr(&self, file_id: FileId, ty: &TypeExpr) -> ResolvedType {
+        let elem = if ty.kind == TypeExprKind::Map {
+            ty.args.last()
+        } else {
+            ty.args.first()
+        };
+        let Some(inner) = elem else {
+            return ResolvedType::Unknown;
+        };
+        self.resolve_type_expr(file_id, inner)
     }
 
     /// Look up an exported symbol in `file_id`, following `export { x } from` and `export * from`

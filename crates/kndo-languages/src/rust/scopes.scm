@@ -54,14 +54,18 @@
   (field_pattern
     (shorthand_field_identifier) @bind.name))
 
-; For-loop binders (carry iterable as init so element types can propagate)
+; For-loop binders (carry iterable so element types propagate via ElementOf)
 (for_expression
   pattern: (identifier) @bind.name
-  value: (_) @bind.init)
+  value: (_) @bind.iter)
 
 (for_expression
   pattern: (mut_pattern (identifier) @bind.name)
-  value: (_) @bind.init)
+  value: (_) @bind.iter)
+
+(for_expression
+  pattern: (reference_pattern (identifier) @bind.name)
+  value: (_) @bind.iter)
 
 ; Closure parameters
 (closure_parameters

@@ -87,6 +87,10 @@ impl Language for KotlinLanguage {
         true
     }
 
+    fn transparent_member_wrappers(&self) -> &'static [&'static str] {
+        &["first", "last", "single", "iterator", "asSequence"]
+    }
+
     fn is_test_file(&self, path: &ProjectPath) -> bool {
         let s = path.as_str();
         s.contains("/src/test/")

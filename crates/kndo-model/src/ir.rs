@@ -321,10 +321,15 @@ pub enum Receiver {
     Type(TypeExpr),
     /// Receiver is the value of another reference in this file (`a.b().c` -> receiver of `c` is `ValueOf(b)`).
     ValueOf(RefIdx),
+    /// Receiver is an element yielded by iterating a collection reference (`for item in xs { item.foo() }`).
+    ElementOf(RefIdx),
     /// Receiver is a namespace import alias (`pkg.Foo` -> `Namespace(import_idx)`).
     Namespace(ImportIdx),
     /// Receiver is a bare name not bound in this file (e.g. a package-level var/type in another Go file).
     Unbound(SmolStr),
+    /// Receiver is an untyped local variable/parameter identified by a file-local binding ID,
+    /// enabling structural duck-type intersection across all member accesses on that same local.
+    UntypedLocal(u32),
     /// Receiver is an expression whose type was not written in the file (untyped param, dynamic expr).
     Unknown,
 }

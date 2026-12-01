@@ -60,7 +60,7 @@ impl Language for PythonLanguage {
     fn syntax_profile(&self) -> SyntaxProfile {
         SyntaxProfile {
             ident_kinds: &["identifier"],
-            unwrap_expr_kinds: &["parenthesized_expression"],
+            unwrap_expr_kinds: &["parenthesized_expression", "await"],
             type_receiver_kinds: &[],
             pruned_ref_kinds: &[
                 "comment",

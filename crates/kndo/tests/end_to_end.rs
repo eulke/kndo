@@ -1113,3 +1113,86 @@ def _orphan() -> None:
         "_orphan must remain unused; got {unused:?}"
     );
 }
+
+#[test]
+fn untyped_duck_typing_iterator_elements_wrappers_and_inherited_fields_resolve() {
+    // 1. Untyped Python parameter resolved via multi-member duck-type intersection!
+    let py_ws = Kndo::from_memory([
+        ("pyproject.toml", b"[project]\nname = \"web\"\n".as_slice()),
+        (
+            "src/web/app.py",
+            br#"class Router:
+    def route(self, path: str) -> None:
+        pass
+    def register_blueprint(self, bp: str) -> None:
+        pass
+
+class OtherThing:
+    def route(self, path: str) -> None:
+        pass
+"#.as_slice(),
+        ),
+        (
+            "src/web/views.py",
+            br#"def setup(app):
+    app.route("/home")
+    app.register_blueprint("admin")
+"#.as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // `app` has zero type annotations, `route` exists on both `Router` and `OtherThing`,
+    // yet intersecting `{route, register_blueprint}` uniquely identifies `Router`!
+    let route_callers = py_ws.used_by("src/web/app.py#Router.route").expect("Router.route");
+    assert_eq!(route_callers.len(), 1, "expected duck-typed caller of Router.route, got {route_callers:?}");
+    assert_eq!(route_callers[0].from, "src/web/views.py#setup");
+
+    let bp_callers = py_ws
+        .used_by("src/web/app.py#Router.register_blueprint")
+        .expect("Router.register_blueprint");
+    assert_eq!(bp_callers.len(), 1);
+    assert_eq!(bp_callers[0].from, "src/web/views.py#setup");
+
+    // 2. Rust `for item in &holder.items` (ElementOf) and `.unwrap()` transparent wrapper!
+    let rs_ws = Kndo::from_memory([
+        (
+            "Cargo.toml",
+            b"[package]\nname = \"iterdemo\"\npublish = false\n".as_slice(),
+        ),
+        (
+            "src/main.rs",
+            br#"struct Item;
+impl Item {
+    fn render(&self) {}
+}
+
+struct Holder {
+    items: Vec<Item>,
+}
+
+fn find_item() -> Option<Item> {
+    Some(Item)
+}
+
+fn main() {
+    let h = Holder { items: Vec::new() };
+    for it in &h.items {
+        it.render();
+    }
+    let one = find_item().unwrap();
+    one.render();
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let render_callers = rs_ws.used_by("src/main.rs#Item.render").expect("Item.render");
+    assert_eq!(
+        render_callers.len(),
+        2,
+        "expected both `for it in &h.items` and `find_item().unwrap()` to resolve to Item.render, got {render_callers:?}"
+    );
+}

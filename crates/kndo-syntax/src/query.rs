@@ -38,6 +38,7 @@ pub struct CompiledQueries {
     pub cap_bind_name: Option<u32>,
     pub cap_bind_type: Option<u32>,
     pub cap_bind_init: Option<u32>,
+    pub cap_bind_iter: Option<u32>,
 
     // Pre-resolved capture indices for symbols.scm
     pub cap_sym_node: Option<u32>,
@@ -90,6 +91,7 @@ impl CompiledQueries {
             cap_bind_name: scopes.capture_index_for_name("bind.name"),
             cap_bind_type: scopes.capture_index_for_name("bind.type"),
             cap_bind_init: scopes.capture_index_for_name("bind.init"),
+            cap_bind_iter: scopes.capture_index_for_name("bind.iter"),
 
             cap_sym_node: symbols.capture_index_for_name("symbol.node"),
             cap_sym_name: symbols.capture_index_for_name("symbol.name"),
