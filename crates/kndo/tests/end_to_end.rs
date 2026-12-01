@@ -1,0 +1,1465 @@
+use kndo::analyze::{self, CheckOptions};
+use kndo::{Check, Kndo, Subject};
+
+#[test]
+fn go_cross_file_type_resolution_and_dead_code() {
+    let ws = Kndo::from_memory([
+        (
+            "go.mod",
+            b"module github.com/acme/demo\n\nrequire (\n\tgithub.com/unused/pkg v1.0.0\n)\n"
+                .as_slice(),
+        ),
+        (
+            "cmd/main.go",
+            br#"package main
+
+import (
+    "fmt"
+    "github.com/acme/demo/user"
+)
+
+func deadHelper() {}
+
+func main() {
+    deadHelper := 42
+    fmt.Println(deadHelper)
+    u := user.New("ana")
+    fmt.Println(u.Greet())
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "user/user.go",
+            br#"package user
+
+type User struct {
+    Name string
+}
+
+func New(name string) *User {
+    return &User{Name: name}
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "user/methods.go",
+            br#"package user
+
+func (u *User) Greet() string {
+    return u.Name
+}
+
+func (u *User) unusedSecret() string {
+    return "never called"
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // 1. Cross-file resolution: `u.Greet()` in cmd/main.go resolves to `user/methods.go#User.Greet`!
+    let callers = ws
+        .used_by("user/methods.go#User.Greet")
+        .expect("User.Greet symbol");
+    assert_eq!(
+        callers.len(),
+        1,
+        "expected exactly 1 caller for User.Greet, got {callers:?}"
+    );
+    assert_eq!(callers[0].from, "cmd/main.go#main");
+
+    // 2. Impact analysis over real symbol edges: changing `User.Name` affects `User.Greet` and `main`!
+    let impact = ws
+        .impact("user/user.go#User.Name")
+        .expect("User.Name impact");
+    assert!(
+        impact
+            .affected_symbols
+            .iter()
+            .any(|s| s == "user/methods.go#User.Greet"),
+        "expected User.Greet in impact, got {:?}",
+        impact.affected_symbols
+    );
+    assert!(
+        impact
+            .affected_symbols
+            .iter()
+            .any(|s| s == "cmd/main.go#main"),
+        "expected cmd/main.go#main in transitive impact, got {:?}",
+        impact.affected_symbols
+    );
+
+    // 3. Dead-code precision:
+    //    - `deadHelper` MUST be reported `unused` despite `deadHelper := 42` in `main()`!
+    //    - `unusedSecret` MUST be reported `unused`!
+    //    - `User.Greet` MUST NOT be reported `unused`!
+    //    - `github.com/unused/pkg` MUST be reported `unused-dependency`!
+    let report = ws.check(CheckOptions::default());
+    let unused_syms: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        unused_syms.iter().any(|s| s == "cmd/main.go#deadHelper"),
+        "deadHelper shadowed by local MUST be unused; got {unused_syms:?}"
+    );
+    assert!(
+        unused_syms
+            .iter()
+            .any(|s| s == "user/methods.go#User.unusedSecret"),
+        "unusedSecret MUST be unused; got {unused_syms:?}"
+    );
+    assert!(
+        !unused_syms.iter().any(|s| s.contains("Greet")),
+        "Greet is live and must not be unused; got {unused_syms:?}"
+    );
+
+    let unused_deps: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::UnusedDependency)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        unused_deps
+            .iter()
+            .any(|s| s.contains("github.com/unused/pkg")),
+        "expected unused-dependency for github.com/unused/pkg; got {unused_deps:?}"
+    );
+}
+
+#[test]
+fn ts_barrels_aliases_cycles_internal_only_and_standalone_analysis_api() {
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{
+  "name": "acme-app",
+  "private": true,
+  "main": "src/index.ts",
+  "dependencies": {
+    "zod": "^3.0.0",
+    "lodash": "^4.17.21"
+  }
+}"#
+            .as_slice(),
+        ),
+        (
+            "tsconfig.json",
+            br#"{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["src/*"]
+    }
+  }
+}"#
+            .as_slice(),
+        ),
+        (
+            "src/index.ts",
+            br#"import { z } from 'zod';
+import { Client } from '@/api';
+import { a } from './cycleA';
+
+export function start() {
+    const c = new Client();
+    c.send();
+    z.string();
+    a();
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/api/index.ts",
+            b"export * from './client';\n".as_slice(),
+        ),
+        (
+            "src/api/client.ts",
+            br#"export class Client {
+    send(): void {
+        localOnlyHelper();
+    }
+    deadMethod(): void {}
+}
+
+export function localOnlyHelper(): void {}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/cycleA.ts",
+            b"import { b } from './cycleB';\nexport function a() { b(); }\n".as_slice(),
+        ),
+        (
+            "src/cycleB.ts",
+            b"import { a } from './cycleA';\nexport function b() { if (false) a(); }\n".as_slice(),
+        ),
+        (
+            "src/orphan.ts",
+            b"export function nobodyCallsMe() {}\n".as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // 1. Barrel + tsconfig `@/api` alias resolution!
+    let send_callers = ws
+        .used_by("src/api/client.ts#Client.send")
+        .expect("Client.send");
+    assert_eq!(send_callers.len(), 1);
+    assert_eq!(send_callers[0].from, "src/index.ts#start");
+
+    // 2. Full check report:
+    let report = ws.check(CheckOptions::default());
+
+    // Orphan file detected:
+    assert!(report.findings.iter().any(|f| {
+        f.check == Check::Unused
+            && matches!(&f.subject, Subject::File { path } if path.as_str() == "src/orphan.ts")
+    }));
+
+    // Dead method detected (and live `send` NOT flagged):
+    assert!(
+        report.findings.iter().any(|f| f.check == Check::Unused
+            && f.subject.render() == "src/api/client.ts#Client.deadMethod")
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.check == Check::Unused
+                && f.subject.render() == "src/api/client.ts#Client.send")
+    );
+
+    // `localOnlyHelper` is exported in a private package and only used in `client.ts` -> `internal-only`!
+    assert!(report.findings.iter().any(|f| {
+        f.check == Check::InternalOnly && f.subject.render() == "src/api/client.ts#localOnlyHelper"
+    }));
+
+    // Runtime import cycle between cycleA.ts and cycleB.ts detected:
+    assert!(report.findings.iter().any(|f| f.check == Check::Cyclic));
+
+    // Unused dependency `lodash` detected, used `zod` NOT flagged:
+    assert!(
+        report.findings.iter().any(|f| {
+            f.check == Check::UnusedDependency && f.subject.render().contains("lodash")
+        })
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| { f.check == Check::UnusedDependency && f.subject.render().contains("zod") })
+    );
+
+    // 3. Embedded client calling standalone pure analysis functions directly on `&CodeGraph`!
+    let graph = ws.graph();
+    let cycles_only = analyze::cyclic(graph);
+    assert_eq!(cycles_only.len(), 1);
+
+    let selective = ws.check(CheckOptions::only([Check::Cyclic, Check::UnusedDependency]));
+    assert!(
+        selective
+            .findings
+            .iter()
+            .all(|f| matches!(f.check, Check::Cyclic | Check::UnusedDependency))
+    );
+}
+
+#[test]
+fn inline_suppression_and_config_work_through_file_source() {
+    let ws = Kndo::from_memory([
+        (
+            "kndo.toml",
+            b"[checks]\ndisabled = [\"internal-only\"]\n".as_slice(),
+        ),
+        (
+            "package.json",
+            br#"{"name":"cfg-test","private":true,"main":"src/index.ts"}"#.as_slice(),
+        ),
+        (
+            "src/index.ts",
+            br#"export function main() { helper(); }
+export function helper() {}
+// kndo-ignore: unused
+function suppressedDead() {}
+function realDead() {}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::default());
+    assert_eq!(report.suppressed, 1);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.check == Check::InternalOnly)
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.subject.render().contains("suppressedDead"))
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.subject.render().contains("realDead"))
+    );
+}
+
+#[test]
+fn rust_cross_file_mounts_impl_methods_and_dead_code() {
+    let ws = Kndo::from_memory([
+        (
+            "Cargo.toml",
+            br#"[package]
+name = "demo-app"
+publish = false
+
+[dependencies]
+unused_crate = "1.0"
+"#
+            .as_slice(),
+        ),
+        (
+            "src/main.rs",
+            br#"mod client;
+use crate::client::Client;
+
+fn dead_helper() {}
+
+fn main() {
+    let dead_helper = 42;
+    let _ = dead_helper;
+    let c = Client::new();
+    c.send();
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/client.rs",
+            br#"pub struct Client {
+    pub url: String,
+}
+
+impl Client {
+    pub fn new() -> Client {
+        Client { url: String::new() }
+    }
+
+    pub fn send(&self) {
+        let _ = &self.url;
+    }
+
+    pub fn dead_method(&self) {}
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // `c.send()` in src/main.rs resolves through `Client::new() -> Client` to `src/client.rs#Client.send`!
+    let callers = ws
+        .used_by("src/client.rs#Client.send")
+        .expect("Client.send");
+    assert_eq!(
+        callers.len(),
+        1,
+        "expected 1 caller for Client.send, got {callers:?}"
+    );
+    assert_eq!(callers[0].from, "src/main.rs#main");
+
+    let report = ws.check(CheckOptions::default());
+    let unused: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+
+    assert!(
+        unused.iter().any(|s| s == "src/main.rs#dead_helper"),
+        "dead_helper shadowed by local must be unused; got {unused:?}"
+    );
+    assert!(
+        unused
+            .iter()
+            .any(|s| s == "src/client.rs#Client.dead_method"),
+        "Client.dead_method must be unused; got {unused:?}"
+    );
+    assert!(
+        !unused.iter().any(|s| s.contains("send")),
+        "Client.send is live; got {unused:?}"
+    );
+    assert!(report.findings.iter().any(|f| {
+        f.check == Check::UnusedDependency && f.subject.render().contains("unused_crate")
+    }));
+}
+
+#[test]
+fn jvm_java_and_kotlin_cross_language_resolution_and_dead_code() {
+    let ws = Kndo::from_memory([
+        (
+            "build.gradle.kts",
+            b"dependencies {\n  implementation(\"org.unused:ghost:1.0.0\")\n}\n".as_slice(),
+        ),
+        (
+            "src/main/java/com/acme/Client.java",
+            br#"package com.acme;
+
+public class Client {
+    public String send() {
+        return "ok";
+    }
+    private void deadPrivate() {}
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/main/kotlin/com/acme/App.kt",
+            br#"package com.acme
+
+class App(private val client: Client) {
+    fun run() {
+        val deadPrivate = 1
+        println(deadPrivate)
+        client.send()
+    }
+    private fun deadKotlin() {}
+}
+
+fun main() {
+    val app = App(Client())
+    app.run()
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // Kotlin `client.send()` resolves across languages straight to Java `Client.send`!
+    let callers = ws
+        .used_by("src/main/java/com/acme/Client.java#Client.send")
+        .expect("Client.send");
+    assert_eq!(
+        callers.len(),
+        1,
+        "expected Kotlin caller of Java Client.send, got {callers:?}"
+    );
+    assert_eq!(callers[0].from, "src/main/kotlin/com/acme/App.kt#App.run");
+
+    let report = ws.check(CheckOptions::default());
+    let unused: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+
+    assert!(
+        unused
+            .iter()
+            .any(|s| s == "src/main/java/com/acme/Client.java#Client.deadPrivate"),
+        "Java deadPrivate must be unused; got {unused:?}"
+    );
+    assert!(
+        unused
+            .iter()
+            .any(|s| s == "src/main/kotlin/com/acme/App.kt#App.deadKotlin"),
+        "Kotlin deadKotlin must be unused; got {unused:?}"
+    );
+    assert!(!unused.iter().any(|s| s.contains("send")));
+    assert!(report.findings.iter().any(|f| {
+        f.check == Check::UnusedDependency && f.subject.render().contains("org.unused:ghost")
+    }));
+}
+
+#[test]
+fn disk_cache_warm_matches_no_cache_and_recovers_from_corruption() {
+    use kndo::{CacheConfig, DiskSource};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"cache-demo","private":true,"main":"src/index.ts"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/index.ts"),
+        "import { live } from './util';\nexport function main() { live(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/util.ts"),
+        "export function live() {}\nexport function dead() {}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/extra.ts"), "export const ANSWER = 42;\n").unwrap();
+
+    // 1. Cold run populates `.kndo/cache/ir-v1.bin`.
+    let cold = Kndo::open(root).unwrap();
+    assert_eq!(cold.graph().cache_stats.hits, 0);
+    assert_eq!(cold.graph().cache_stats.misses, 3);
+    let cold_json = serde_json::to_string(&cold.check(CheckOptions::default())).unwrap();
+    assert!(root.join(".kndo/cache/ir-v1.bin").exists());
+
+    // 2. Warm run gets 100% hits and produces byte-identical JSON to cold AND `--no-cache`.
+    let warm = Kndo::open(root).unwrap();
+    assert_eq!(warm.graph().cache_stats.hits, 3);
+    assert_eq!(warm.graph().cache_stats.misses, 0);
+    let warm_json = serde_json::to_string(&warm.check(CheckOptions::default())).unwrap();
+
+    let no_cache = Kndo::builder()
+        .source(DiskSource::new(root).unwrap())
+        .no_cache()
+        .build()
+        .unwrap();
+    assert_eq!(no_cache.graph().cache_stats.hits, 0);
+    assert_eq!(no_cache.graph().cache_stats.misses, 3);
+    let no_cache_json = serde_json::to_string(&no_cache.check(CheckOptions::default())).unwrap();
+
+    assert_eq!(cold_json, warm_json);
+    assert_eq!(warm_json, no_cache_json);
+
+    // 3. Edit 1 file -> 2 hits, 1 miss, updated findings match `--no-cache` byte-for-byte.
+    std::fs::write(
+        root.join("src/index.ts"),
+        "import { live, dead } from './util';\nexport function main() { live(); dead(); }\n",
+    )
+    .unwrap();
+
+    let edited = Kndo::open(root).unwrap();
+    assert_eq!(edited.graph().cache_stats.hits, 2);
+    assert_eq!(edited.graph().cache_stats.misses, 1);
+    let edited_report = edited.check(CheckOptions::default());
+    assert!(
+        !edited_report
+            .findings
+            .iter()
+            .any(|f| f.subject.render() == "src/util.ts#dead"),
+        "dead() should now be live after edit"
+    );
+
+    let edited_no_cache = Kndo::builder()
+        .source(DiskSource::new(root).unwrap())
+        .cache(CacheConfig::Disabled)
+        .build()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_string(&edited_report).unwrap(),
+        serde_json::to_string(&edited_no_cache.check(CheckOptions::default())).unwrap()
+    );
+
+    // 4. Corrupt cache file -> falls back cleanly, matches `--no-cache`, and self-heals on disk.
+    std::fs::write(
+        root.join(".kndo/cache/ir-v1.bin"),
+        b"KNDOIR01corrupted-bytes",
+    )
+    .unwrap();
+    let recovered = Kndo::open(root).unwrap();
+    assert_eq!(recovered.graph().cache_stats.hits, 0);
+    assert_eq!(recovered.graph().cache_stats.misses, 3);
+    assert_eq!(
+        serde_json::to_string(&recovered.check(CheckOptions::default())).unwrap(),
+        serde_json::to_string(&edited_no_cache.check(CheckOptions::default())).unwrap()
+    );
+
+    let healed = Kndo::open(root).unwrap();
+    assert_eq!(healed.graph().cache_stats.hits, 3);
+    assert_eq!(healed.graph().cache_stats.misses, 0);
+}
+
+#[test]
+fn memory_cache_reuses_unchanged_files_for_embedded_clients() {
+    use kndo::{CacheConfig, MemoryIrCache, MemorySource};
+    use std::sync::Arc;
+
+    let mem_cache = Arc::new(MemoryIrCache::new());
+
+    let src1 = MemorySource::new()
+        .with_file(
+            "package.json",
+            r#"{"name":"mem","private":true,"main":"src/a.ts"}"#,
+        )
+        .with_file(
+            "src/a.ts",
+            "import { b } from './b'; export function main() { b(); }",
+        )
+        .with_file(
+            "src/b.ts",
+            "export function b() {} export function unusedB() {}",
+        );
+
+    let ws1 = Kndo::builder()
+        .source(src1)
+        .cache(CacheConfig::Custom(mem_cache.clone()))
+        .build()
+        .unwrap();
+    assert_eq!(ws1.graph().cache_stats.hits, 0);
+    assert_eq!(ws1.graph().cache_stats.misses, 2);
+
+    // Change only `src/a.ts` -> `src/b.ts` must hit the in-memory cache!
+    let src2 = MemorySource::new()
+        .with_file(
+            "package.json",
+            r#"{"name":"mem","private":true,"main":"src/a.ts"}"#,
+        )
+        .with_file(
+            "src/a.ts",
+            "import { b, unusedB } from './b'; export function main() { b(); unusedB(); }",
+        )
+        .with_file(
+            "src/b.ts",
+            "export function b() {} export function unusedB() {}",
+        );
+
+    let ws2 = Kndo::builder()
+        .source(src2)
+        .cache(CacheConfig::Custom(mem_cache.clone()))
+        .build()
+        .unwrap();
+    assert_eq!(ws2.graph().cache_stats.hits, 1);
+    assert_eq!(ws2.graph().cache_stats.misses, 1);
+    assert!(
+        ws2.check(CheckOptions::default())
+            .findings
+            .iter()
+            .all(|f| !f.subject.render().contains("unusedB"))
+    );
+}
+
+#[test]
+fn python_barrels_types_shadowing_and_dead_code() {
+    let ws = Kndo::from_memory([
+        (
+            "pyproject.toml",
+            br#"[project]
+name = "myapp"
+dependencies = ["requests>=2.31", "PyYAML>=6.0"]
+
+[project.scripts]
+myapp = "myapp.cli:main"
+"#
+            .as_slice(),
+        ),
+        (
+            "src/myapp/__init__.py",
+            b"from .client import Client\n__all__ = ['Client']\n".as_slice(),
+        ),
+        (
+            "src/myapp/client.py",
+            br#"import requests
+
+class Client:
+    def __init__(self) -> None:
+        pass
+
+    def send(self) -> None:
+        requests.get("https://example.com")
+
+    def _unused_private(self) -> None:
+        pass
+"#
+            .as_slice(),
+        ),
+        (
+            "src/myapp/cli.py",
+            br#"from myapp import Client
+
+def _dead_helper() -> None:
+    pass
+
+def main() -> None:
+    _dead_helper = 1
+    print(_dead_helper)
+    c: Client = Client()
+    c.send()
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // `c.send()` in cli.py must resolve through `src/myapp/__init__.py` barrel straight to `client.py#Client.send`!
+    let callers = ws
+        .used_by("src/myapp/client.py#Client.send")
+        .expect("Client.send");
+    assert_eq!(
+        callers.len(),
+        1,
+        "expected caller of Client.send, got {callers:?}"
+    );
+    assert_eq!(callers[0].from, "src/myapp/cli.py#main");
+
+    let report = ws.check(CheckOptions::default());
+    let unused: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+
+    assert!(
+        unused.iter().any(|s| s == "src/myapp/cli.py#_dead_helper"),
+        "_dead_helper must be unused (local shadowed it); got {unused:?}"
+    );
+    assert!(
+        unused
+            .iter()
+            .any(|s| s == "src/myapp/client.py#Client._unused_private"),
+        "_unused_private must be unused; got {unused:?}"
+    );
+    assert!(!unused.iter().any(|s| s.contains("send")));
+    assert!(!unused.iter().any(|s| s.contains("__init__")));
+
+    // Unused dependency `PyYAML` flagged, used `requests` NOT flagged!
+    assert!(
+        report.findings.iter().any(|f| {
+            f.check == Check::UnusedDependency && f.subject.render().contains("PyYAML")
+        })
+    );
+    assert!(!report.findings.iter().any(|f| {
+        f.check == Check::UnusedDependency && f.subject.render().contains("requests")
+    }));
+}
+
+#[test]
+fn swift_co_compilation_extensions_and_dead_code() {
+    let ws = Kndo::from_memory([
+        (
+            "Package.swift",
+            br#"// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "Demo",
+    dependencies: [.package(url: "https://github.com/org/UnusedKit.git", from: "1.0.0")],
+    targets: [
+        .executableTarget(name: "App")
+    ]
+)
+"#
+            .as_slice(),
+        ),
+        (
+            "Sources/App/Client.swift",
+            br#"public struct Client {
+    public init() {}
+    public func send() {}
+    private func deadPrivate() {}
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "Sources/App/Client+Ping.swift",
+            br#"extension Client {
+    public func ping() {
+        self.send()
+    }
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "Sources/App/Main.swift",
+            br#"@main
+struct AppMain {
+    static func main() {
+        let deadHelper = 1
+        print(deadHelper)
+        let client: Client = Client()
+        client.ping()
+    }
+}
+
+private func deadHelper() {}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // `client.ping()` in Main.swift resolves across files to out-of-body extension `Client.ping`,
+    // and `self.send()` inside the extension resolves to `Client.send` in `Client.swift`!
+    let ping_callers = ws
+        .used_by("Sources/App/Client+Ping.swift#Client.ping")
+        .expect("Client.ping");
+    assert_eq!(
+        ping_callers.len(),
+        1,
+        "expected caller of Client.ping, got {ping_callers:?}"
+    );
+    assert_eq!(ping_callers[0].from, "Sources/App/Main.swift#AppMain.main");
+
+    let send_callers = ws
+        .used_by("Sources/App/Client.swift#Client.send")
+        .expect("Client.send");
+    assert_eq!(
+        send_callers.len(),
+        1,
+        "expected caller of Client.send, got {send_callers:?}"
+    );
+    assert_eq!(
+        send_callers[0].from,
+        "Sources/App/Client+Ping.swift#Client.ping"
+    );
+
+    let report = ws.check(CheckOptions::default());
+    let unused: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+
+    assert!(
+        unused
+            .iter()
+            .any(|s| s == "Sources/App/Client.swift#Client.deadPrivate"),
+        "deadPrivate must be unused; got {unused:?}"
+    );
+    assert!(
+        unused
+            .iter()
+            .any(|s| s == "Sources/App/Main.swift#deadHelper"),
+        "deadHelper must be unused; got {unused:?}"
+    );
+    assert!(
+        !unused
+            .iter()
+            .any(|s| s.contains("send") || s.contains("ping"))
+    );
+    assert!(report.findings.iter().any(|f| {
+        f.check == Check::UnusedDependency && f.subject.render().contains("UnusedKit")
+    }));
+}
+
+#[test]
+fn html_css_and_ts_cross_language_graph_and_dead_styles() {
+    let ws = Kndo::from_memory([
+        (
+            "index.html",
+            br#"<!doctype html>
+<html>
+  <head><link rel="stylesheet" href="./styles/app.css"></head>
+  <body>
+    <button class="btn">Click</button>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
+"#
+            .as_slice(),
+        ),
+        (
+            "styles/tokens.css",
+            br#":root {
+  --brand: #0055ff;
+  --dead-token: #999;
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "styles/app.css",
+            br#"@import "./tokens.css";
+@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+@keyframes deadSpin { from { opacity: 0; } to { opacity: 1; } }
+
+.btn {
+  color: var(--brand);
+  animation: fadeIn 200ms linear;
+}
+.unused-card {
+  display: block;
+}
+"#
+            .as_slice(),
+        ),
+        ("styles/orphan.css", b".orphan { color: red; }\n".as_slice()),
+        (
+            "src/main.ts",
+            b"export function boot() { console.log('hi'); }\nboot();\n".as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // `index.html` links directly to `styles/app.css#btn`, and `styles/app.css` uses `styles/tokens.css#--brand`!
+    let btn_users = ws.used_by("styles/app.css#btn").expect("btn symbol");
+    assert_eq!(
+        btn_users.len(),
+        1,
+        "expected index.html using .btn, got {btn_users:?}"
+    );
+    assert_eq!(btn_users[0].from, "index.html");
+
+    let token_users = ws
+        .used_by("styles/tokens.css#--brand")
+        .expect("--brand token");
+    assert_eq!(
+        token_users.len(),
+        1,
+        "expected app.css using --brand, got {token_users:?}"
+    );
+    assert_eq!(token_users[0].from, "styles/app.css");
+
+    let report = ws.check(CheckOptions::default());
+    let unused: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+
+    assert!(
+        unused.iter().any(|s| s == "styles/orphan.css"),
+        "orphan.css must be unused; got {unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "styles/tokens.css#--dead-token"),
+        "--dead-token must be unused; got {unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "styles/app.css#deadSpin"),
+        "deadSpin keyframe must be unused; got {unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "styles/app.css#unused-card"),
+        ".unused-card must be unused; got {unused:?}"
+    );
+    assert!(!unused.iter().any(|s| s.ends_with("#btn")
+        || s.ends_with("#--brand")
+        || s.ends_with("#fadeIn")
+        || s == "src/main.ts"));
+}
+
+#[test]
+fn duplicate_check_detects_alpha_renamed_type2_clones() {
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{"name":"dup-demo","private":true,"main":"src/index.ts"}"#.as_slice(),
+        ),
+        (
+            "src/index.ts",
+            br#"export function calcPriceA(items: number[], tax: number): number {
+    let total = 0;
+    for (let i = 0; i < items.length; i++) {
+        if (items[i] > 0) {
+            total += items[i] * (1 + tax);
+        }
+    }
+    return total;
+}
+
+export function calcPriceB(values: number[], rate: number): number {
+    let sum = 0;
+    for (let j = 0; j < values.length; j++) {
+        if (values[j] > 0) {
+            sum += values[j] * (1 + rate);
+        }
+    }
+    return sum;
+}
+
+export function differentLogic(items: number[]): number {
+    let total = 1;
+    for (let i = 0; i < items.length; i++) {
+        if (items[i] > 10) {
+            total *= items[i];
+        }
+    }
+    return total;
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let dups = analyze::duplicate(ws.graph());
+    assert_eq!(
+        dups.len(),
+        1,
+        "expected exactly 1 duplicate finding, got {dups:?}"
+    );
+    assert_eq!(dups[0].check, Check::Duplicate);
+    assert_eq!(dups[0].subject.render(), "src/index.ts#calcPriceB");
+}
+
+#[test]
+fn coverage_ingestion_and_untested_crap_checks_work_across_formats() {
+    use kndo::ProjectPath;
+    use kndo::analyze::CoverageMap;
+
+    // 1. Verify all 4 coverage parsers (LCOV, GoCover, Cobertura XML, JaCoCo XML) via auto-detect.
+    let lcov = "SF:/ci/build/src/app.ts\nDA:1,1\nDA:2,0\nend_of_record\n";
+    let gocov = "mode: set\ngithub.com/acme/repo/pkg/calc.go:10.1,12.2 2 0\n";
+    let cobertura = r#"<?xml version="1.0"?><coverage><packages><package><classes>
+<class filename="src/app.py"><lines><line number="5" hits="0"/><line number="6" hits="3"/></lines></class>
+</classes></package></packages></coverage>"#;
+    let jacoco = r#"<?xml version="1.0"?><report name="demo"><package name="com/acme">
+<sourcefile name="Svc.java"><line nr="12" mi="4" ci="0"/><line nr="13" mi="0" ci="5"/></sourcefile>
+</package></report>"#;
+
+    let mut merged = CoverageMap::new();
+    for raw in [lcov, gocov, cobertura, jacoco] {
+        merged.merge(CoverageMap::from_auto(raw));
+    }
+    assert_eq!(
+        merged.span_coverage(&ProjectPath::new("src/app.ts"), 1, 2),
+        (1, 2)
+    );
+    assert_eq!(
+        merged.span_coverage(&ProjectPath::new("pkg/calc.go"), 10, 12),
+        (0, 3)
+    );
+    assert_eq!(
+        merged.span_coverage(&ProjectPath::new("src/app.py"), 5, 6),
+        (1, 2)
+    );
+    assert_eq!(
+        merged.span_coverage(&ProjectPath::new("src/main/java/com/acme/Svc.java"), 12, 13),
+        (1, 2)
+    );
+
+    // 2. End-to-end Untested + CRAP check on a TS module with one complex uncovered function
+    //    and one fully covered function.
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{"name":"cov-demo","private":true,"main":"src/app.ts"}"#.as_slice(),
+        ),
+        (
+            "src/app.ts",
+            br#"export function riskyUncovered(a: number, b: number, c: number): number {
+    if (a > 0 && b > 0) {
+        if (c > 0 || a > 10) {
+            for (let i = 0; i < a; i++) {
+                if (i % 2 === 0) return i + b;
+            }
+        }
+    }
+    return a + b + c;
+}
+
+export function wellTested(a: number): number {
+    if (a > 0) {
+        return a * 2;
+    }
+    return 0;
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // `riskyUncovered` (lines 1..=10): 0 hits; `wellTested` (lines 12..=17): covered!
+    let lcov_report = "\
+SF:src/app.ts
+DA:2,0
+DA:3,0
+DA:4,0
+DA:5,0
+DA:9,0
+DA:13,5
+DA:14,5
+DA:16,5
+end_of_record
+";
+    let cov = CoverageMap::from_auto(lcov_report);
+    let report = ws.check(CheckOptions::only([Check::Untested, Check::Crap]).with_coverage(cov));
+
+    assert!(
+        report.findings.iter().any(
+            |f| f.check == Check::Untested && f.subject.render() == "src/app.ts#riskyUncovered"
+        ),
+        "riskyUncovered must be flagged Untested; got {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.check == Check::Crap && f.subject.render() == "src/app.ts#riskyUncovered"),
+        "riskyUncovered must be flagged Crap (cyclomatic >= 6, cov=0%); got {:?}",
+        report.findings
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.subject.render() == "src/app.ts#wellTested"),
+        "wellTested must not be flagged Untested or Crap"
+    );
+}
+
+#[test]
+fn framework_rule_packs_work_via_kndo_toml_presets_and_rust_api() {
+    let ws = Kndo::from_memory([
+        ("kndo.toml", b"presets = [\"fastapi\"]\n".as_slice()),
+        ("pyproject.toml", b"[project]\nname = \"api\"\n".as_slice()),
+        (
+            "src/api/routes.py",
+            br#"@app.get("/health")
+def health_endpoint() -> str:
+    return _helper()
+
+def _helper() -> str:
+    return "ok"
+
+def _truly_dead() -> None:
+    pass
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::only([Check::Unused]));
+    let unused: Vec<_> = report.findings.iter().map(|f| f.subject.render()).collect();
+
+    assert!(
+        !unused
+            .iter()
+            .any(|s| s.contains("health_endpoint") || s.contains("_helper")),
+        "FastAPI preset must keep @app.get handler and its callee alive; got {unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "src/api/routes.py#_truly_dead"),
+        "_truly_dead must still be reported unused; got {unused:?}"
+    );
+
+    // Also verify programmatic lookup of built-in packs works cleanly.
+    assert!(kndo::rule_packs::by_name("spring").is_some());
+    assert!(kndo::rule_packs::by_name("swiftui").is_some());
+}
+
+#[test]
+fn external_rule_packs_load_from_toml_and_json_files() {
+    let toml_pack = br#"name = "acme-jobs"
+
+[[rules]]
+id = "acme:cron-job"
+effect = "production-root"
+[rules.trigger]
+marker = "*CronJob*"
+
+[[rules]]
+id = "acme:handler-name"
+effect = "production-root"
+[rules.trigger.name]
+pattern = "handle_*"
+test_files_only = false
+"#;
+
+    let json_pack = r#"{
+  "name": "acme-json",
+  "rules": [
+    {
+      "id": "acme:json-root",
+      "trigger": { "marker": "*Webhook*" },
+      "effect": "production-root"
+    }
+  ]
+}"#;
+    let parsed_json = kndo::parse_rule_pack(json_pack, "acme.json").unwrap();
+    assert_eq!(parsed_json.name, "acme-json");
+    assert_eq!(parsed_json.rules.len(), 1);
+
+    let ws = Kndo::from_memory([
+        (
+            "kndo.toml",
+            b"pack_files = [\"./packs/acme-jobs.toml\"]\n".as_slice(),
+        ),
+        ("packs/acme-jobs.toml", toml_pack.as_slice()),
+        ("pyproject.toml", b"[project]\nname = \"jobs\"\n".as_slice()),
+        (
+            "src/jobs/worker.py",
+            br#"@CronJob("0 * * * *")
+def sync_billing() -> None:
+    _run_sync()
+
+def _run_sync() -> None:
+    pass
+
+def handle_event() -> None:
+    pass
+
+def _orphan() -> None:
+    pass
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::only([Check::Unused]));
+    let unused: Vec<_> = report.findings.iter().map(|f| f.subject.render()).collect();
+
+    assert!(
+        !unused.iter().any(|s| s.contains("sync_billing")
+            || s.contains("_run_sync")
+            || s.contains("handle_event")),
+        "external TOML RulePack must keep decorated and name-matched roots alive; got {unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "src/jobs/worker.py#_orphan"),
+        "_orphan must remain unused; got {unused:?}"
+    );
+}
+
+#[test]
+fn untyped_duck_typing_iterator_elements_wrappers_and_inherited_fields_resolve() {
+    // 1. Untyped Python parameter resolved via multi-member duck-type intersection!
+    let py_ws = Kndo::from_memory([
+        ("pyproject.toml", b"[project]\nname = \"web\"\n".as_slice()),
+        (
+            "src/web/app.py",
+            br#"class Router:
+    def route(self, path: str) -> None:
+        pass
+    def register_blueprint(self, bp: str) -> None:
+        pass
+
+class OtherThing:
+    def route(self, path: str) -> None:
+        pass
+"#
+            .as_slice(),
+        ),
+        (
+            "src/web/views.py",
+            br#"def setup(app):
+    app.route("/home")
+    app.register_blueprint("admin")
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // `app` has zero type annotations, `route` exists on both `Router` and `OtherThing`,
+    // yet intersecting `{route, register_blueprint}` uniquely identifies `Router`!
+    let route_callers = py_ws
+        .used_by("src/web/app.py#Router.route")
+        .expect("Router.route");
+    assert_eq!(
+        route_callers.len(),
+        1,
+        "expected duck-typed caller of Router.route, got {route_callers:?}"
+    );
+    assert_eq!(route_callers[0].from, "src/web/views.py#setup");
+
+    let bp_callers = py_ws
+        .used_by("src/web/app.py#Router.register_blueprint")
+        .expect("Router.register_blueprint");
+    assert_eq!(bp_callers.len(), 1);
+    assert_eq!(bp_callers[0].from, "src/web/views.py#setup");
+
+    // 2. Rust `for item in &holder.items` (ElementOf) and `.unwrap()` transparent wrapper!
+    let rs_ws = Kndo::from_memory([
+        (
+            "Cargo.toml",
+            b"[package]\nname = \"iterdemo\"\npublish = false\n".as_slice(),
+        ),
+        (
+            "src/main.rs",
+            br#"struct Item;
+impl Item {
+    fn render(&self) {}
+}
+
+struct Holder {
+    items: Vec<Item>,
+}
+
+fn find_item() -> Option<Item> {
+    Some(Item)
+}
+
+fn main() {
+    let h = Holder { items: Vec::new() };
+    for it in &h.items {
+        it.render();
+    }
+    let one = find_item().unwrap();
+    one.render();
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let render_callers = rs_ws
+        .used_by("src/main.rs#Item.render")
+        .expect("Item.render");
+    assert_eq!(
+        render_callers.len(),
+        2,
+        "expected both `for it in &h.items` and `find_item().unwrap()` to resolve to Item.render, got {render_callers:?}"
+    );
+}
+
+#[test]
+fn rust_custom_bin_root_macro_fragments_generic_bounds_and_direct_deps() {
+    let ws = Kndo::from_memory([
+        (
+            "Cargo.toml",
+            br#"[package]
+name = "custom-rg"
+publish = false
+
+[[bin]]
+name = "crg"
+path = "crates/core/main.rs"
+
+[dependencies]
+log = "0.4"
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/core/macros.rs",
+            br#"macro_rules! harness {
+    ($name:ident, $body:expr) => { $body };
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/core/flags/mod.rs",
+            br#"pub mod defs;
+
+enum Category {
+    Search,
+}
+
+pub trait Worker {
+    type Output;
+    fn run(&self) -> Self::Output;
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/core/flags/defs.rs",
+            br#"use crate::flags::{Category, Worker};
+
+pub fn helper_in_macro() -> i32 {
+    let _ = Category::Search;
+    42
+}
+
+pub fn execute<W: Worker>(w: W) -> W::Output {
+    log::debug!("running worker");
+    assert_eq!(helper_in_macro(), 42);
+    w.run()
+}
+
+pub fn unused_dead_fn() {}
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/core/main.rs",
+            br#"#[macro_use]
+mod macros;
+mod flags;
+
+use crate::flags::defs::execute;
+
+struct Runner;
+impl flags::Worker for Runner {
+    type Output = i32;
+    fn run(&self) -> i32 { 1 }
+}
+
+harness!(smoke_test, |r: Runner| {
+    let _ = execute(r);
+});
+
+fn main() {
+    let _ = execute(Runner);
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // 1. Function called ONLY inside `assert_eq!(...)` is traced cleanly via EmbeddedFragment!
+    let helper_callers = ws
+        .used_by("crates/core/flags/defs.rs#helper_in_macro")
+        .expect("helper_in_macro");
+    assert_eq!(helper_callers.len(), 1);
+    assert_eq!(helper_callers[0].from, "crates/core/flags/defs.rs#execute");
+
+    // 2. Generic bound `<W: Worker>` resolves `w.run()` and `W::Output` to the trait!
+    let run_callers = ws
+        .used_by("crates/core/flags/mod.rs#Worker.run")
+        .expect("Worker.run");
+    assert_eq!(run_callers.len(), 1);
+    assert_eq!(run_callers[0].from, "crates/core/flags/defs.rs#execute");
+
+    // 3. `harness!` resolves to `crates/core/macros.rs#harness` and its closure body traces `execute`!
+    let harness_callers = ws
+        .used_by("crates/core/macros.rs#harness")
+        .expect("harness macro");
+    assert_eq!(harness_callers.len(), 1);
+
+    // 4. Private parent-module `enum Category` resolves from child `flags/defs.rs`, and
+    //    `log::debug!` resolves via `implicit_dependency_roots` -> ZERO ambiguous refs!
+    let ambig: Vec<String> = ws
+        .graph()
+        .files
+        .iter()
+        .flat_map(|f| {
+            f.ref_resolutions
+                .iter()
+                .enumerate()
+                .filter_map(move |(i, res)| {
+                    if res.is_ambiguous() {
+                        let r = &f.ir.references[i];
+                        Some(format!(
+                            "{}:{} {} ({:?})",
+                            f.path,
+                            f.line_of(r.span.start),
+                            r.name,
+                            r.receiver
+                        ))
+                    } else {
+                        None
+                    }
+                })
+        })
+        .collect();
+    assert!(
+        ambig.is_empty(),
+        "expected 0 ambiguous refs, got: {ambig:?}"
+    );
+
+    // 5. Real unused function is still flagged while macro-called helper is alive.
+    let report = ws.check(CheckOptions::only([Check::Unused]));
+    let names: Vec<String> = report.findings.iter().map(|f| f.subject.render()).collect();
+    assert!(names.iter().any(|n| n.ends_with("#unused_dead_fn")));
+    assert!(!names.iter().any(|n| n.ends_with("#helper_in_macro")));
+}

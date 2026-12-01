@@ -1,0 +1,1673 @@
+use crate::unread::{collect_suppressions, collect_unread, is_generated_header};
+use crate::{Language, SyntaxError, SyntaxProfile};
+use kndo_model::{
+    DeclIdx, FileIR, Import, ImportIdx, ImportShape, Marker, Param, ProjectPath, Receiver, RefIdx,
+    RefKind, Reference, Relation, RelationKind, Span, Symbol, SymbolKind, TypeExpr,
+};
+use smol_str::SmolStr;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use streaming_iterator::StreamingIterator;
+use tree_sitter::{Node, Parser, QueryCursor};
+
+#[derive(Debug, Clone)]
+struct Scope {
+    span: Span,
+    parent: Option<usize>,
+    bindings: Vec<LocalBinding>,
+}
+
+#[derive(Debug, Clone)]
+struct LocalBinding {
+    local_id: u32,
+    name: SmolStr,
+    name_span: Span,
+    declared_type: Option<TypeExpr>,
+    init_span: Option<Span>,
+    iter_span: Option<Span>,
+    iter_ident: Option<SmolStr>,
+    /// Span of the innermost scope where this binding is visible.
+    decl_start: u32,
+}
+
+#[derive(Debug, Clone)]
+struct ImportLocal {
+    import_idx: ImportIdx,
+    is_namespace: bool,
+}
+
+/// Maps byte spans inside a parsed buffer back to byte spans in the original host file.
+#[derive(Debug, Clone, Copy)]
+struct SpanMap {
+    buf_start: u32,
+    buf_end: u32,
+    host_start: u32,
+}
+
+impl SpanMap {
+    const IDENTITY: Self = Self {
+        buf_start: 0,
+        buf_end: u32::MAX,
+        host_start: 0,
+    };
+
+    fn map(self, sp: Span) -> Option<Span> {
+        if sp.start < self.buf_start || sp.end > self.buf_end {
+            return None;
+        }
+        Some(Span::new(
+            self.host_start + (sp.start - self.buf_start),
+            self.host_start + (sp.end - self.buf_start),
+        ))
+    }
+}
+
+/// Parse `source` and run the generic 4-pass `.scm` extractor to build a self-contained `FileIR`.
+pub fn extract_file(
+    lang: &dyn Language,
+    path: &ProjectPath,
+    source: &[u8],
+) -> Result<FileIR, SyntaxError> {
+    if let Some(custom) = lang.extract_custom(path, source) {
+        return custom;
+    }
+    let grammar = lang.grammar_for(path);
+    let mut parser = Parser::new();
+    parser.set_language(&grammar)?;
+    let tree = parser
+        .parse(source, None)
+        .ok_or_else(|| SyntaxError::ParseFailed { path: path.clone() })?;
+    let root = tree.root_node();
+    let queries = lang.queries_for(path);
+
+    let mut ir = FileIR::empty(lang.id());
+    ir.namespace = lang.namespace_for(path, source, root);
+    ir.is_test_file = lang.is_test_file(path);
+    ir.is_generated = is_generated_header(source);
+    ir.suppressions = collect_suppressions(source);
+    ir.unread = collect_unread(root, source);
+    ir.line_count = source.iter().filter(|&&b| b == b'\n').count() as u32 + 1;
+
+    // Track byte spans that are declaration/binder/import names so they are never emitted as uses.
+    let mut binder_spans: BTreeSet<Span> = BTreeSet::new();
+
+    // --- PASS 1: Symbols & Relations (symbols.scm) ---
+    let mut sym_init_spans: HashMap<DeclIdx, Span> = HashMap::new();
+    extract_symbols_and_relations(
+        lang,
+        path,
+        source,
+        root,
+        queries,
+        &mut ir,
+        &mut binder_spans,
+        &mut sym_init_spans,
+    );
+
+    // --- PASS 2: Imports ---
+    ir.imports = lang.extract_imports(root, source);
+    let import_locals = index_import_locals(&ir.imports, &mut binder_spans);
+
+    // --- PASS 3: Lexical Scopes & Local Bindings (scopes.scm) ---
+    let mut next_local_id: u32 = 0;
+    let scopes = extract_scopes(
+        lang,
+        source,
+        root,
+        queries,
+        &ir,
+        &mut binder_spans,
+        &mut next_local_id,
+    );
+
+    // --- PASS 4: References & Structured Receivers (refs.scm) ---
+    let mut expr_ref_by_span: HashMap<Span, RefIdx> = HashMap::new();
+    let mut emitted_name_spans: BTreeSet<Span> = BTreeSet::new();
+    let top_symbols = index_top_symbols(&ir);
+    extract_references_into(
+        lang,
+        source,
+        root,
+        queries,
+        &scopes,
+        &import_locals,
+        &top_symbols,
+        &binder_spans,
+        SpanMap::IDENTITY,
+        &mut expr_ref_by_span,
+        &mut emitted_name_spans,
+        &mut ir,
+    );
+
+    // --- PASS 4b: Optional embedded fragments (e.g. re-parsing opaque macro token trees) ---
+    extract_embedded_fragments(
+        lang,
+        &mut parser,
+        source,
+        root,
+        queries,
+        &scopes,
+        &import_locals,
+        &top_symbols,
+        SpanMap::IDENTITY,
+        &mut next_local_id,
+        &mut expr_ref_by_span,
+        &mut emitted_name_spans,
+        &mut ir,
+        0,
+    );
+
+    // Link symbol initializers (`const api = createApi()` -> `init_ref`)
+    for (decl_idx, init_span) in sym_init_spans {
+        if let Some(&ref_idx) = expr_ref_by_span.get(&init_span) {
+            ir.symbols[decl_idx.index()].init_ref = Some(ref_idx);
+        }
+    }
+
+    // Language-specific finishing touches (e.g. Go `//go:build`, TS `export { a as b }`).
+    lang.post_extract(path, source, root, &mut ir);
+
+    Ok(ir)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_symbols_and_relations(
+    lang: &dyn Language,
+    path: &ProjectPath,
+    source: &[u8],
+    root: Node<'_>,
+    queries: &crate::CompiledQueries,
+    ir: &mut FileIR,
+    binder_spans: &mut BTreeSet<Span>,
+    sym_init_spans: &mut HashMap<DeclIdx, Span>,
+) {
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&queries.symbols, root, source);
+
+    // Deduplicate symbol captures by name_span (keeping the first/more-specific pattern,
+    // e.g. `interface` before generic `type_spec`).
+    let mut seen_symbols: BTreeMap<Span, usize> = BTreeMap::new();
+    let mut pending_relations: Vec<(Span, RelationKind, TypeExpr, Span)> = Vec::new();
+    // Attach parameters/type_params/markers matched in separate patterns by enclosing decl span.
+    let mut extra_params: HashMap<Span, Vec<Param>> = HashMap::new();
+    let mut extra_type_params: HashMap<Span, Vec<SmolStr>> = HashMap::new();
+    let mut extra_markers: HashMap<Span, Vec<Marker>> = HashMap::new();
+
+    while let Some(m) = matches.next() {
+        let props = queries.symbols.property_settings(m.pattern_index);
+        let prop_str = |key: &str| -> Option<&str> {
+            props
+                .iter()
+                .find(|p| p.key.as_ref() == key)
+                .and_then(|p| p.value.as_deref())
+        };
+
+        // Check if this match is a relation pattern.
+        if let (Some(rel_cap), Some(tgt_cap)) = (queries.cap_rel_node, queries.cap_rel_target) {
+            let rel_node = find_cap(m, rel_cap);
+            let tgt_node = find_cap(m, tgt_cap);
+            if let (Some(rn), Some(tn)) = (rel_node, tgt_node) {
+                if let Some(ty) = lang.parse_type_expr(tn, source) {
+                    let kind = match prop_str("relation") {
+                        Some("implements") => RelationKind::Implements,
+                        Some("embeds") => RelationKind::Embeds,
+                        _ => RelationKind::Extends,
+                    };
+                    pending_relations.push((node_span(rn), kind, ty, node_span(tn)));
+                }
+                continue;
+            }
+        }
+
+        // Check if this match attaches params / type_params / markers to a symbol node.
+        if let Some(sym_node_cap) = queries.cap_sym_node
+            && let Some(sn) = find_cap(m, sym_node_cap)
+            && queries.cap_sym_name.and_then(|c| find_cap(m, c)).is_none()
+        {
+            let decl_span = node_span(sn);
+            if let Some(pn_cap) = queries.cap_sym_param_name
+                && let Some(pn) = find_cap(m, pn_cap)
+            {
+                let p_name = node_text(pn, source);
+                let p_ty = queries
+                    .cap_sym_param_type
+                    .and_then(|c| find_cap(m, c))
+                    .and_then(|t| lang.parse_type_expr(t, source));
+                binder_spans.insert(node_span(pn));
+                extra_params.entry(decl_span).or_default().push(Param {
+                    name: SmolStr::new(p_name),
+                    ty: p_ty,
+                });
+            }
+            if let Some(tp_cap) = queries.cap_sym_type_param
+                && let Some(tp) = find_cap(m, tp_cap)
+            {
+                binder_spans.insert(node_span(tp));
+                extra_type_params
+                    .entry(decl_span)
+                    .or_default()
+                    .push(SmolStr::new(node_text(tp, source)));
+            }
+            if let Some(mk_cap) = queries.cap_sym_marker
+                && let Some(mk) = find_cap(m, mk_cap)
+            {
+                extra_markers.entry(decl_span).or_default().push(Marker {
+                    name: SmolStr::new(node_text(mk, source)),
+                    args: None,
+                    span: node_span(mk),
+                });
+            }
+            continue;
+        }
+
+        // Main symbol declaration pattern.
+        let Some(name_node) = queries.cap_sym_name.and_then(|c| find_cap(m, c)) else {
+            continue;
+        };
+        let decl_node = queries
+            .cap_sym_node
+            .and_then(|c| find_cap(m, c))
+            .unwrap_or(name_node);
+
+        let name = node_text(name_node, source);
+        let profile = lang.syntax_profile();
+        if name.is_empty() || profile.blank_idents.contains(&name) {
+            continue;
+        }
+        let kind = parse_symbol_kind(prop_str("kind").unwrap_or("function"));
+        let name_span = node_span(name_node);
+        let decl_span = node_span(decl_node);
+
+        if seen_symbols.contains_key(&name_span) {
+            continue;
+        }
+
+        binder_spans.insert(name_span);
+
+        let declared_type = queries
+            .cap_sym_type
+            .and_then(|c| find_cap(m, c))
+            .and_then(|t| lang.parse_type_expr(t, source));
+        let return_type = queries
+            .cap_sym_return_type
+            .and_then(|c| find_cap(m, c))
+            .and_then(|t| lang.parse_type_expr(t, source));
+        let owner_type = queries
+            .cap_sym_owner_type
+            .and_then(|c| find_cap(m, c))
+            .and_then(|t| lang.parse_type_expr(t, source));
+        let init_node = queries.cap_sym_init.and_then(|c| find_cap(m, c));
+
+        // If declared_type is missing, see if initializer gives an immediate syntactic hint
+        // (e.g. `const svc = new UserService()` or `var c = &Config{}`).
+        let declared_type =
+            declared_type.or_else(|| init_node.and_then(|init| lang.expr_type_hint(init, source)));
+
+        let visibility = lang.symbol_visibility(path, decl_node, name, source);
+        let body_lines = (decl_node
+            .end_position()
+            .row
+            .saturating_sub(decl_node.start_position().row)
+            + 1) as u32;
+
+        let idx = ir.symbols.len();
+        seen_symbols.insert(name_span, idx);
+        if let Some(init) = init_node {
+            sym_init_spans.insert(DeclIdx(idx as u32), node_span(init));
+        }
+
+        let (body_fingerprint, cyclomatic) = if kind.is_callable() {
+            let profile = lang.syntax_profile();
+            compute_callable_metrics(decl_node, name_span, body_lines, source, &profile)
+        } else {
+            (None, 0)
+        };
+
+        ir.symbols.push(Symbol {
+            name: SmolStr::new(name),
+            kind,
+            visibility,
+            owner: None,
+            owner_type,
+            exported_as: None,
+            span: decl_span,
+            name_span,
+            declared_type,
+            params: Vec::new(),
+            return_type,
+            type_params: Vec::new(),
+            init_ref: None,
+            markers: Vec::new(),
+            body_lines,
+            body_fingerprint,
+            cyclomatic,
+        });
+    }
+
+    // Sort symbols deterministically by (span.start, name_span.start, kind) and remap init_spans.
+    let mut order: Vec<usize> = (0..ir.symbols.len()).collect();
+    order.sort_by_key(|&i| {
+        (
+            ir.symbols[i].span.start,
+            ir.symbols[i].name_span.start,
+            ir.symbols[i].kind,
+        )
+    });
+
+    let mut old_to_new = vec![0usize; ir.symbols.len()];
+    for (new_idx, &old_idx) in order.iter().enumerate() {
+        old_to_new[old_idx] = new_idx;
+    }
+    let old_symbols = std::mem::take(&mut ir.symbols);
+    ir.symbols = order.iter().map(|&i| old_symbols[i].clone()).collect();
+
+    let remapped_inits: HashMap<DeclIdx, Span> = sym_init_spans
+        .drain()
+        .map(|(old, sp)| (DeclIdx(old_to_new[old.index()] as u32), sp))
+        .collect();
+    *sym_init_spans = remapped_inits;
+
+    // Attach extra params, type_params, markers by exact decl span.
+    for sym in &mut ir.symbols {
+        if let Some(ps) = extra_params.remove(&sym.span) {
+            sym.params = ps;
+        }
+        if let Some(tps) = extra_type_params.remove(&sym.span) {
+            sym.type_params = tps;
+        }
+        if let Some(mks) = extra_markers.remove(&sym.span) {
+            sym.markers = mks;
+        }
+    }
+
+    // Assign enclosing `owner` by innermost enclosing type/interface/module symbol span.
+    let spans: Vec<(Span, SymbolKind)> = ir.symbols.iter().map(|s| (s.span, s.kind)).collect();
+    for i in 0..ir.symbols.len() {
+        let my_span = spans[i].0;
+        let mut best_owner: Option<(usize, u32)> = None;
+        for (j, &(other_span, other_kind)) in spans.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            if (other_kind.is_type_like() || other_kind == SymbolKind::Module)
+                && other_span.encloses(my_span)
+                && other_span != my_span
+            {
+                let len = other_span.end - other_span.start;
+                if best_owner.is_none_or(|(_, best_len)| len < best_len) {
+                    best_owner = Some((j, len));
+                }
+            }
+        }
+        if let Some((owner_idx, _)) = best_owner {
+            ir.symbols[i].owner = Some(DeclIdx(owner_idx as u32));
+        }
+    }
+
+    // Attach relations to their declaring type symbol.
+    for (rel_span, kind, target, target_span) in pending_relations {
+        if let Some(owner_idx) = find_enclosing_type_symbol(&ir.symbols, rel_span) {
+            ir.relations.push(Relation {
+                from: owner_idx,
+                kind,
+                target,
+                span: target_span,
+            });
+        }
+    }
+}
+
+fn index_import_locals(
+    imports: &[Import],
+    binder_spans: &mut BTreeSet<Span>,
+) -> HashMap<SmolStr, ImportLocal> {
+    let mut map = HashMap::new();
+    for (i, imp) in imports.iter().enumerate() {
+        let idx = ImportIdx(i as u32);
+        match &imp.shape {
+            ImportShape::Bindings(bs) => {
+                for b in bs {
+                    binder_spans.insert(b.span);
+                    map.insert(
+                        b.local.clone(),
+                        ImportLocal {
+                            import_idx: idx,
+                            is_namespace: false,
+                        },
+                    );
+                }
+            }
+            ImportShape::Namespace { local } => {
+                binder_spans.insert(imp.span);
+                map.insert(
+                    local.clone(),
+                    ImportLocal {
+                        import_idx: idx,
+                        is_namespace: true,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+fn extract_scopes(
+    lang: &dyn Language,
+    source: &[u8],
+    root: Node<'_>,
+    queries: &crate::CompiledQueries,
+    ir: &FileIR,
+    binder_spans: &mut BTreeSet<Span>,
+    next_local_id: &mut u32,
+) -> Vec<Scope> {
+    let mut raw_scopes: BTreeSet<Span> = BTreeSet::new();
+    raw_scopes.insert(node_span(root));
+
+    let mut raw_bindings: Vec<LocalBinding> = Vec::new();
+    collect_scopes_and_bindings(
+        lang,
+        source,
+        root,
+        queries,
+        ir,
+        SpanMap::IDENTITY,
+        binder_spans,
+        &mut raw_scopes,
+        &mut raw_bindings,
+    );
+
+    // Build scope tree sorted widest-first so parent is always an earlier index.
+    let mut scope_spans: Vec<Span> = raw_scopes.into_iter().collect();
+    scope_spans.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
+
+    let mut scopes: Vec<Scope> = Vec::with_capacity(scope_spans.len());
+    for sp in scope_spans {
+        let mut parent = None;
+        for (i, existing) in scopes.iter().enumerate().rev() {
+            if existing.span.encloses(sp) && existing.span != sp {
+                parent = Some(i);
+                break;
+            }
+        }
+        scopes.push(Scope {
+            span: sp,
+            parent,
+            bindings: Vec::new(),
+        });
+    }
+
+    attach_bindings_to_scopes(raw_bindings, &mut scopes, next_local_id);
+    scopes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_scopes_and_bindings(
+    lang: &dyn Language,
+    source: &[u8],
+    root: Node<'_>,
+    queries: &crate::CompiledQueries,
+    ir: &FileIR,
+    span_map: SpanMap,
+    binder_spans: &mut BTreeSet<Span>,
+    raw_scopes: &mut BTreeSet<Span>,
+    raw_bindings: &mut Vec<LocalBinding>,
+) {
+    let profile = lang.syntax_profile();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&queries.scopes, root, source);
+    while let Some(m) = matches.next() {
+        if let Some(sc_cap) = queries.cap_scope
+            && let Some(sc) = find_cap(m, sc_cap)
+            && let Some(mapped) = span_map.map(node_span(sc))
+        {
+            raw_scopes.insert(mapped);
+        }
+        if let Some(bn_cap) = queries.cap_bind_name
+            && let Some(bn) = find_cap(m, bn_cap)
+        {
+            let name = node_text(bn, source);
+            if name.is_empty() || profile.blank_idents.contains(&name) {
+                continue;
+            }
+            let Some(name_span) = span_map.map(node_span(bn)) else {
+                continue;
+            };
+            // Don't treat a file-level / type-level declared Symbol as a local binding!
+            if ir.symbols.iter().any(|s| s.name_span == name_span) {
+                continue;
+            }
+            binder_spans.insert(name_span);
+
+            let mut declared_type = queries
+                .cap_bind_type
+                .and_then(|c| find_cap(m, c))
+                .and_then(|t| lang.parse_type_expr(t, source));
+            let init_node = queries
+                .cap_bind_init
+                .and_then(|c| find_cap(m, c))
+                .map(|n| unwrap_parens(n, profile.unwrap_expr_kinds));
+            let iter_node = queries
+                .cap_bind_iter
+                .and_then(|c| find_cap(m, c))
+                .map(|n| unwrap_parens(n, profile.unwrap_expr_kinds));
+            if declared_type.is_none()
+                && let Some(init) = init_node
+            {
+                declared_type = lang.expr_type_hint(init, source);
+            }
+            let iter_ident = iter_node.and_then(|n| {
+                if profile.ident_kinds.contains(&n.kind()) {
+                    let t = node_text(n, source);
+                    (!t.is_empty()).then(|| SmolStr::new(t))
+                } else {
+                    None
+                }
+            });
+            raw_bindings.push(LocalBinding {
+                local_id: 0,
+                name: SmolStr::new(name),
+                name_span,
+                declared_type,
+                init_span: init_node.and_then(|n| span_map.map(node_span(n))),
+                iter_span: iter_node.and_then(|n| span_map.map(node_span(n))),
+                iter_ident,
+                decl_start: name_span.start,
+            });
+        }
+    }
+}
+
+fn attach_bindings_to_scopes(
+    mut raw_bindings: Vec<LocalBinding>,
+    scopes: &mut [Scope],
+    next_local_id: &mut u32,
+) {
+    // Deduplicate bindings by name_span, preferring matches that carry a type, initializer, or iterable.
+    raw_bindings.sort_by_key(|b| {
+        (
+            b.name_span.start,
+            b.name_span.end,
+            b.declared_type.is_none(),
+            b.init_span.is_none(),
+            b.iter_span.is_none(),
+        )
+    });
+    raw_bindings.dedup_by_key(|b| b.name_span);
+
+    for mut binding in raw_bindings {
+        binding.local_id = *next_local_id;
+        *next_local_id += 1;
+        if let Some(scope_idx) = innermost_scope(scopes, binding.name_span) {
+            // If a later constraint in the same scope (e.g. a `where` bound) attaches a type
+            // to an earlier untyped binding with the same name, backfill it so earlier uses
+            // in the signature (such as return types) see the bound too!
+            if let Some(ty) = &binding.declared_type {
+                for prev in &mut scopes[scope_idx].bindings {
+                    if prev.name == binding.name && prev.declared_type.is_none() {
+                        prev.declared_type = Some(ty.clone());
+                    }
+                }
+            }
+            scopes[scope_idx].bindings.push(binding);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum RawRef<'t> {
+    Member {
+        expr_span: Span,
+        object: Node<'t>,
+        name_node: Node<'t>,
+        is_call: bool,
+        arity: Option<u16>,
+    },
+    Construct {
+        expr_span: Span,
+        type_node: Node<'t>,
+        arity: Option<u16>,
+    },
+    Call {
+        expr_span: Span,
+        callee_node: Node<'t>,
+        arity: Option<u16>,
+    },
+    Type {
+        name_node: Node<'t>,
+    },
+    Bare {
+        name_node: Node<'t>,
+    },
+}
+
+impl<'t> RawRef<'t> {
+    fn sort_key(&self) -> (u32, u32, u8) {
+        // Process smaller/inner expressions BEFORE outer enclosing chains (`a` -> `a.b` -> `a.b().c`).
+        match self {
+            Self::Bare { name_node } => (
+                name_node.end_byte() as u32,
+                name_node.start_byte() as u32,
+                0,
+            ),
+            Self::Type { name_node } => (
+                name_node.end_byte() as u32,
+                name_node.start_byte() as u32,
+                1,
+            ),
+            Self::Construct { expr_span, .. } => (expr_span.end, expr_span.start, 2),
+            Self::Call { expr_span, .. } => (expr_span.end, expr_span.start, 3),
+            Self::Member { expr_span, .. } => (expr_span.end, expr_span.start, 4),
+        }
+    }
+}
+
+fn index_top_symbols(ir: &FileIR) -> HashMap<SmolStr, DeclIdx> {
+    let mut top_symbols: HashMap<SmolStr, DeclIdx> = HashMap::new();
+    for (i, sym) in ir.symbols.iter().enumerate() {
+        if sym.owner.is_none() && sym.owner_type.is_none() {
+            top_symbols
+                .entry(sym.name.clone())
+                .or_insert(DeclIdx(i as u32));
+        }
+    }
+    top_symbols
+}
+
+const MAX_FRAGMENT_DEPTH: u8 = 3;
+
+#[allow(clippy::too_many_arguments)]
+fn extract_embedded_fragments(
+    lang: &dyn Language,
+    parser: &mut Parser,
+    source: &[u8],
+    root: Node<'_>,
+    queries: &crate::CompiledQueries,
+    outer_scopes: &[Scope],
+    import_locals: &HashMap<SmolStr, ImportLocal>,
+    top_symbols: &HashMap<SmolStr, DeclIdx>,
+    parent_map: SpanMap,
+    next_local_id: &mut u32,
+    expr_ref_by_span: &mut HashMap<Span, RefIdx>,
+    emitted_name_spans: &mut BTreeSet<Span>,
+    ir: &mut FileIR,
+    depth: u8,
+) {
+    if depth >= MAX_FRAGMENT_DEPTH {
+        return;
+    }
+    let fragments = lang.embedded_fragments(root, source);
+    if fragments.is_empty() {
+        return;
+    }
+    for frag in fragments {
+        let s = frag.inner_span.start as usize;
+        let e = frag.inner_span.end as usize;
+        if s >= e || e > source.len() {
+            continue;
+        }
+        let Some(host_inner) = parent_map.map(frag.inner_span) else {
+            continue;
+        };
+        let inner_bytes = &source[s..e];
+        let mut buf = Vec::with_capacity(frag.prefix.len() + inner_bytes.len() + frag.suffix.len());
+        buf.extend_from_slice(frag.prefix.as_bytes());
+        buf.extend_from_slice(inner_bytes);
+        buf.extend_from_slice(frag.suffix.as_bytes());
+
+        let Some(tree) = parser.parse(&buf, None) else {
+            continue;
+        };
+        let frag_root = tree.root_node();
+        if frag_root.has_error() {
+            // DSL fragment (e.g. JSON or custom macro grammar) didn't parse as host syntax:
+            // conservatively record exact hits against known same-file or imported symbols so
+            // constants/functions used only inside DSL macros aren't flagged as dead code,
+            // without ever emitting unresolved/ambiguous tokens.
+            emit_dsl_known_symbol_hits(
+                inner_bytes,
+                host_inner.start,
+                top_symbols,
+                import_locals,
+                emitted_name_spans,
+                ir,
+            );
+            continue;
+        }
+
+        let child_map = SpanMap {
+            buf_start: frag.prefix.len() as u32,
+            buf_end: (frag.prefix.len() + inner_bytes.len()) as u32,
+            host_start: host_inner.start,
+        };
+
+        let mut frag_binders: BTreeSet<Span> = BTreeSet::new();
+        let mut raw_scopes: BTreeSet<Span> = BTreeSet::new();
+        let mut raw_bindings: Vec<LocalBinding> = Vec::new();
+        collect_scopes_and_bindings(
+            lang,
+            &buf,
+            frag_root,
+            queries,
+            ir,
+            child_map,
+            &mut frag_binders,
+            &mut raw_scopes,
+            &mut raw_bindings,
+        );
+
+        // Extend outer scopes with fragment-local scopes anchored under their enclosing outer scope.
+        let mut combined_scopes = outer_scopes.to_vec();
+        let mut frag_scope_spans: Vec<Span> = raw_scopes.into_iter().collect();
+        frag_scope_spans.sort_by_key(|sp| (sp.start, std::cmp::Reverse(sp.end)));
+        for sp in frag_scope_spans {
+            if combined_scopes.iter().any(|existing| existing.span == sp) {
+                continue;
+            }
+            let parent = innermost_scope(&combined_scopes, sp);
+            combined_scopes.push(Scope {
+                span: sp,
+                parent,
+                bindings: Vec::new(),
+            });
+        }
+        attach_bindings_to_scopes(raw_bindings, &mut combined_scopes, next_local_id);
+
+        extract_references_into(
+            lang,
+            &buf,
+            frag_root,
+            queries,
+            &combined_scopes,
+            import_locals,
+            top_symbols,
+            &frag_binders,
+            child_map,
+            expr_ref_by_span,
+            emitted_name_spans,
+            ir,
+        );
+
+        extract_embedded_fragments(
+            lang,
+            parser,
+            &buf,
+            frag_root,
+            queries,
+            &combined_scopes,
+            import_locals,
+            top_symbols,
+            child_map,
+            next_local_id,
+            expr_ref_by_span,
+            emitted_name_spans,
+            ir,
+            depth + 1,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_references_into(
+    lang: &dyn Language,
+    source: &[u8],
+    root: Node<'_>,
+    queries: &crate::CompiledQueries,
+    scopes: &[Scope],
+    import_locals: &HashMap<SmolStr, ImportLocal>,
+    top_symbols: &HashMap<SmolStr, DeclIdx>,
+    binder_spans: &BTreeSet<Span>,
+    span_map: SpanMap,
+    expr_ref_by_span: &mut HashMap<Span, RefIdx>,
+    emitted_name_spans: &mut BTreeSet<Span>,
+    ir: &mut FileIR,
+) {
+    let profile = lang.syntax_profile();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&queries.refs, root, source);
+
+    // Map call expression spans -> argument counts & callee spans so member calls merge cleanly.
+    let mut call_by_callee_span: HashMap<Span, (Span, u16)> = HashMap::new();
+    let mut raw_members: Vec<(Span, Node<'_>, Node<'_>)> = Vec::new();
+    let mut raw_calls: Vec<(Span, Node<'_>, u16)> = Vec::new();
+    let mut raw_constructs: Vec<(Span, Node<'_>, u16)> = Vec::new();
+    let mut raw_types: Vec<Node<'_>> = Vec::new();
+    let mut raw_bares: Vec<Node<'_>> = Vec::new();
+
+    // Member names and type-use spans are claimed so the fallback `@ref.bare` doesn't duplicate them.
+    let mut claimed_name_spans: BTreeSet<Span> = BTreeSet::new();
+
+    while let Some(m) = matches.next() {
+        if let (Some(mn_cap), Some(obj_cap), Some(name_cap)) = (
+            queries.cap_ref_member_node,
+            queries.cap_ref_member_object,
+            queries.cap_ref_member_name,
+        ) && let (Some(mn), Some(obj), Some(nm)) = (
+            find_cap(m, mn_cap),
+            find_cap(m, obj_cap),
+            find_cap(m, name_cap),
+        ) {
+            claimed_name_spans.insert(node_span(nm));
+            // If the receiver object is a namespace import alias, claim its span so it isn't
+            // ALSO emitted as a spurious bare reference to a symbol inside that namespace.
+            if profile.ident_kinds.contains(&obj.kind()) {
+                let obj_txt = node_text(obj, source);
+                if import_locals.get(obj_txt).is_some_and(|il| il.is_namespace) {
+                    claimed_name_spans.insert(node_span(obj));
+                }
+            }
+            raw_members.push((node_span(mn), obj, nm));
+            continue;
+        }
+
+        if let (Some(cn_cap), Some(ty_cap)) = (
+            queries.cap_ref_construct_node,
+            queries.cap_ref_construct_type,
+        ) && let (Some(cn), Some(tn)) = (find_cap(m, cn_cap), find_cap(m, ty_cap))
+        {
+            let arity = queries
+                .cap_ref_construct_args
+                .and_then(|c| find_cap(m, c))
+                .map(count_named_children)
+                .unwrap_or(0);
+            claimed_name_spans.insert(node_span(tn));
+            raw_constructs.push((node_span(cn), tn, arity));
+            continue;
+        }
+
+        if let (Some(cn_cap), Some(callee_cap)) =
+            (queries.cap_ref_call_node, queries.cap_ref_call_callee)
+            && let (Some(cn), Some(callee)) = (find_cap(m, cn_cap), find_cap(m, callee_cap))
+        {
+            let arity = queries
+                .cap_ref_call_args
+                .and_then(|c| find_cap(m, c))
+                .map(count_named_children)
+                .unwrap_or(0);
+            let call_span = node_span(cn);
+            let callee_span = node_span(callee);
+            call_by_callee_span.insert(callee_span, (call_span, arity));
+            raw_calls.push((call_span, callee, arity));
+            continue;
+        }
+
+        if let Some(ty_cap) = queries.cap_ref_type
+            && let Some(tn) = find_cap(m, ty_cap)
+        {
+            raw_types.push(tn);
+            continue;
+        }
+
+        if let Some(bare_cap) = queries.cap_ref_bare
+            && let Some(bn) = find_cap(m, bare_cap)
+        {
+            raw_bares.push(bn);
+        }
+    }
+
+    // Also skip any identifier sitting strictly inside an import statement or pruned subtree
+    // declared by the language's `SyntaxProfile`.
+    let mut skip_spans: Vec<Span> = if span_map.buf_start == 0 && span_map.buf_end == u32::MAX {
+        ir.imports.iter().map(|i| i.span).collect()
+    } else {
+        Vec::new()
+    };
+    if !profile.pruned_ref_kinds.is_empty() {
+        collect_node_spans_of_kinds(root, profile.pruned_ref_kinds, &mut skip_spans);
+    }
+    let in_import = |sp: Span| skip_spans.iter().any(|isp| isp.encloses(sp));
+
+    // Combine into a unified bottom-up list (inner expressions before outer chains!).
+    let mut items: Vec<RawRef<'_>> = Vec::new();
+    let mut member_expr_spans: BTreeSet<Span> = BTreeSet::new();
+
+    for (m_span, obj, nm) in raw_members {
+        if in_import(node_span(nm)) || lang.is_non_ref_node(nm, source) {
+            continue;
+        }
+        member_expr_spans.insert(m_span);
+        if let Some(&(call_span, arity)) = call_by_callee_span.get(&m_span) {
+            items.push(RawRef::Member {
+                expr_span: call_span,
+                object: obj,
+                name_node: nm,
+                is_call: true,
+                arity: Some(arity),
+            });
+            // Also keep the member node span mapped later.
+        } else {
+            items.push(RawRef::Member {
+                expr_span: m_span,
+                object: obj,
+                name_node: nm,
+                is_call: false,
+                arity: None,
+            });
+        }
+    }
+
+    let mut bare_call_callee_spans: BTreeSet<Span> = BTreeSet::new();
+    for (call_span, callee, arity) in raw_calls {
+        let callee_span = node_span(callee);
+        // If the callee is a member expression, it was already merged into `RawRef::Member`.
+        if member_expr_spans.contains(&callee_span) || in_import(callee_span) {
+            continue;
+        }
+        if profile.ident_kinds.contains(&callee.kind()) {
+            bare_call_callee_spans.insert(callee_span);
+            claimed_name_spans.insert(callee_span);
+            items.push(RawRef::Call {
+                expr_span: call_span,
+                callee_node: callee,
+                arity: Some(arity),
+            });
+        }
+    }
+
+    for (c_span, ty_node, arity) in raw_constructs {
+        if !in_import(node_span(ty_node)) {
+            items.push(RawRef::Construct {
+                expr_span: c_span,
+                type_node: ty_node,
+                arity: Some(arity),
+            });
+        }
+    }
+
+    for tn in raw_types {
+        let sp = node_span(tn);
+        let mapped = span_map.map(sp);
+        if !in_import(sp)
+            && mapped.is_some_and(|m| !binder_spans.contains(&m))
+            && !claimed_name_spans.contains(&sp)
+        {
+            claimed_name_spans.insert(sp);
+            items.push(RawRef::Type { name_node: tn });
+        }
+    }
+
+    for bn in raw_bares {
+        let sp = node_span(bn);
+        let mapped = span_map.map(sp);
+        if !in_import(sp)
+            && mapped.is_some_and(|m| !binder_spans.contains(&m))
+            && !claimed_name_spans.contains(&sp)
+            && !bare_call_callee_spans.contains(&sp)
+            && !is_non_ref_field(bn, &profile)
+            && !lang.is_non_ref_node(bn, source)
+        {
+            items.push(RawRef::Bare { name_node: bn });
+        }
+    }
+
+    items.sort_by_key(RawRef::sort_key);
+
+    for item in items {
+        match item {
+            RawRef::Bare { name_node } => {
+                let Some(sp) = span_map.map(node_span(name_node)) else {
+                    continue;
+                };
+                if !emitted_name_spans.insert(sp) {
+                    continue;
+                }
+                let name = node_text(name_node, source);
+                if name.is_empty()
+                    || profile.blank_idents.contains(&name)
+                    || profile.self_keywords.contains(&name)
+                    || profile.super_keywords.contains(&name)
+                {
+                    continue;
+                }
+                if resolve_local(scopes, name, sp).is_some() {
+                    ir.locals_discarded += 1;
+                    continue;
+                }
+                let ref_idx = emit_bare_or_call(
+                    ir,
+                    top_symbols,
+                    import_locals,
+                    name,
+                    RefKind::Bare,
+                    sp,
+                    None,
+                );
+                expr_ref_by_span.insert(sp, ref_idx);
+            }
+            RawRef::Type { name_node } => {
+                let Some(sp) = span_map.map(node_span(name_node)) else {
+                    continue;
+                };
+                if !emitted_name_spans.insert(sp) {
+                    continue;
+                }
+                let name = node_text(name_node, source);
+                if name.is_empty() || profile.blank_idents.contains(&name) {
+                    continue;
+                }
+                // Check enclosing symbol's generic type parameters (`<T>`).
+                if is_enclosing_type_param(&ir.symbols, name, sp)
+                    || resolve_local(scopes, name, sp).is_some()
+                {
+                    ir.locals_discarded += 1;
+                    continue;
+                }
+                let ref_idx = emit_bare_or_call(
+                    ir,
+                    top_symbols,
+                    import_locals,
+                    name,
+                    RefKind::Type,
+                    sp,
+                    None,
+                );
+                expr_ref_by_span.insert(sp, ref_idx);
+            }
+            RawRef::Call {
+                expr_span,
+                callee_node,
+                arity,
+            } => {
+                let Some(sp) = span_map.map(node_span(callee_node)) else {
+                    continue;
+                };
+                if !emitted_name_spans.insert(sp) {
+                    continue;
+                }
+                let name = node_text(callee_node, source);
+                if name.is_empty()
+                    || profile.blank_idents.contains(&name)
+                    || profile.self_keywords.contains(&name)
+                    || profile.super_keywords.contains(&name)
+                {
+                    continue;
+                }
+                if resolve_local(scopes, name, sp).is_some() {
+                    ir.locals_discarded += 1;
+                    continue;
+                }
+                let ref_idx = emit_bare_or_call(
+                    ir,
+                    top_symbols,
+                    import_locals,
+                    name,
+                    RefKind::Call,
+                    sp,
+                    arity,
+                );
+                expr_ref_by_span.insert(sp, ref_idx);
+                if let Some(mapped_expr) = span_map.map(expr_span) {
+                    expr_ref_by_span.insert(mapped_expr, ref_idx);
+                }
+            }
+            RawRef::Construct {
+                expr_span,
+                type_node,
+                arity,
+            } => {
+                let Some(sp) = span_map.map(node_span(type_node)) else {
+                    continue;
+                };
+                if !emitted_name_spans.insert(sp) {
+                    continue;
+                }
+                if let Some(ty) = lang.parse_type_expr(type_node, source) {
+                    if let Some(qual) = &ty.qualifier {
+                        // Qualified construct like `pkg.Client{}` or `new ns.Client()`.
+                        let receiver = if let Some(imp) = import_locals.get(qual) {
+                            Receiver::Namespace(imp.import_idx)
+                        } else {
+                            Receiver::Unbound(qual.clone())
+                        };
+                        let enclosing = find_enclosing_symbol(&ir.symbols, sp);
+                        let ref_idx = RefIdx(ir.references.len() as u32);
+                        ir.references.push(Reference {
+                            name: ty.name,
+                            kind: RefKind::Construct,
+                            enclosing,
+                            receiver,
+                            arity,
+                            local_target: None,
+                            via_import: None,
+                            span: sp,
+                        });
+                        if let Some(mapped_expr) = span_map.map(expr_span) {
+                            expr_ref_by_span.insert(mapped_expr, ref_idx);
+                        }
+                    } else if !ty.name.is_empty() {
+                        let ref_idx = emit_bare_or_call(
+                            ir,
+                            top_symbols,
+                            import_locals,
+                            ty.name.as_str(),
+                            RefKind::Construct,
+                            sp,
+                            arity,
+                        );
+                        expr_ref_by_span.insert(sp, ref_idx);
+                        if let Some(mapped_expr) = span_map.map(expr_span) {
+                            expr_ref_by_span.insert(mapped_expr, ref_idx);
+                        }
+                    }
+                }
+            }
+            RawRef::Member {
+                expr_span,
+                object,
+                name_node,
+                is_call,
+                arity,
+            } => {
+                let Some(name_span) = span_map.map(node_span(name_node)) else {
+                    continue;
+                };
+                if !emitted_name_spans.insert(name_span) {
+                    continue;
+                }
+                let name = node_text(name_node, source);
+                if name.is_empty() || profile.blank_idents.contains(&name) {
+                    continue;
+                }
+                let enclosing = find_enclosing_symbol(&ir.symbols, name_span);
+                let receiver = classify_receiver(
+                    lang,
+                    &profile,
+                    source,
+                    object,
+                    enclosing,
+                    scopes,
+                    import_locals,
+                    top_symbols,
+                    expr_ref_by_span,
+                    span_map,
+                    ir,
+                );
+                let ref_idx = RefIdx(ir.references.len() as u32);
+                ir.references.push(Reference {
+                    name: SmolStr::new(name),
+                    kind: if is_call {
+                        RefKind::Call
+                    } else {
+                        RefKind::Member
+                    },
+                    enclosing,
+                    receiver,
+                    arity,
+                    local_target: None,
+                    via_import: None,
+                    span: name_span,
+                });
+                // Map both the member node span and the outer call span (if called) so chains link!
+                if let Some(parent) = name_node.parent()
+                    && let Some(mapped_parent) = span_map.map(node_span(parent))
+                {
+                    expr_ref_by_span.insert(mapped_parent, ref_idx);
+                }
+                if let Some(mapped_expr) = span_map.map(expr_span) {
+                    expr_ref_by_span.insert(mapped_expr, ref_idx);
+                }
+            }
+        }
+    }
+}
+
+fn emit_bare_or_call(
+    ir: &mut FileIR,
+    top_symbols: &HashMap<SmolStr, DeclIdx>,
+    import_locals: &HashMap<SmolStr, ImportLocal>,
+    name: &str,
+    kind: RefKind,
+    span: Span,
+    arity: Option<u16>,
+) -> RefIdx {
+    let enclosing = find_enclosing_symbol(&ir.symbols, span);
+    // Check enclosing owner's members first (implicit `this.field` / `this.method()` in OOP languages),
+    // then top-level file symbols, then explicit import bindings.
+    let owner_member = enclosing
+        .and_then(|enc| ir.symbols[enc.index()].owner.or(Some(enc)))
+        .and_then(|owner_decl| {
+            ir.symbols
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.owner == Some(owner_decl) && s.name == name)
+                .map(|(i, _)| DeclIdx(i as u32))
+        });
+    // Also match local symbols (e.g. helper functions or type aliases) declared inside the
+    // enclosing callable/block span.
+    let nested_local_sym = if owner_member.is_none() {
+        enclosing.and_then(|enc| {
+            let enc_span = ir.symbols[enc.index()].span;
+            ir.symbols
+                .iter()
+                .enumerate()
+                .find(|(i, s)| {
+                    *i != enc.index()
+                        && s.name == name
+                        && enc_span.encloses(s.span)
+                        && s.span != enc_span
+                })
+                .map(|(i, _)| DeclIdx(i as u32))
+        })
+    } else {
+        None
+    };
+    let local_target = owner_member
+        .or(nested_local_sym)
+        .or_else(|| top_symbols.get(name).copied());
+    let via_import = if local_target.is_none() {
+        import_locals.get(name).map(|il| il.import_idx)
+    } else {
+        None
+    };
+    let ref_idx = RefIdx(ir.references.len() as u32);
+    ir.references.push(Reference {
+        name: SmolStr::new(name),
+        kind,
+        enclosing,
+        receiver: Receiver::None,
+        arity,
+        local_target,
+        via_import,
+        span,
+    });
+    ref_idx
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_receiver(
+    lang: &dyn Language,
+    profile: &SyntaxProfile,
+    source: &[u8],
+    object: Node<'_>,
+    enclosing: Option<DeclIdx>,
+    scopes: &[Scope],
+    import_locals: &HashMap<SmolStr, ImportLocal>,
+    top_symbols: &HashMap<SmolStr, DeclIdx>,
+    expr_ref_by_span: &HashMap<Span, RefIdx>,
+    span_map: SpanMap,
+    ir: &FileIR,
+) -> Receiver {
+    // Unwrap transparent wrapper expressions declared by the language's SyntaxProfile.
+    let obj = unwrap_parens(object, profile.unwrap_expr_kinds);
+    let obj_span = span_map.map(node_span(obj));
+    let obj_text = node_text(obj, source);
+
+    // 1. Self / super keywords declared by the language.
+    if profile.self_keywords.contains(&obj_text) {
+        let owner = enclosing.and_then(|d| ir.symbols[d.index()].owner.or(Some(d)));
+        return Receiver::SelfType(owner);
+    }
+    if profile.super_keywords.contains(&obj_text) {
+        let owner = enclosing.and_then(|d| ir.symbols[d.index()].owner.or(Some(d)));
+        return Receiver::SuperType(owner);
+    }
+
+    // 2. Direct syntactic type hint (constructors, literals, casts).
+    if let Some(ty) = lang.expr_type_hint(obj, source) {
+        return Receiver::Type(ty);
+    }
+
+    // 2b. Type node kinds that can appear directly as a member receiver.
+    if profile.type_receiver_kinds.contains(&obj.kind())
+        && let Some(ty) = lang.parse_type_expr(obj, source)
+    {
+        return Receiver::Type(ty);
+    }
+
+    // 3. Simple identifier receiver: check local scope -> import -> same-file symbol -> unbound.
+    if profile.ident_kinds.contains(&obj.kind()) {
+        if let Some(sp) = obj_span
+            && let Some(binding) = resolve_local(scopes, obj_text, sp)
+        {
+            if let Some(ty) = &binding.declared_type {
+                // One-hop generic type parameter substitution: if `x: T` and `T: SomeTrait`
+                // is bound in an enclosing scope, resolve members against `SomeTrait`.
+                if ty.qualifier.is_none()
+                    && let Some(tp_bind) = resolve_local(scopes, ty.name.as_str(), sp)
+                    && let Some(bound_ty) = &tp_bind.declared_type
+                {
+                    return Receiver::Type(bound_ty.clone());
+                }
+                return Receiver::Type(ty.clone());
+            }
+            if let Some(init_sp) = binding.init_span
+                && let Some(&init_ref) = expr_ref_by_span.get(&init_sp)
+            {
+                return Receiver::ValueOf(init_ref);
+            }
+            if let Some(iter_sp) = binding.iter_span {
+                if let Some(&coll_ref) = expr_ref_by_span.get(&iter_sp) {
+                    return Receiver::ElementOf(coll_ref);
+                }
+                if let Some(ref coll_name) = binding.iter_ident
+                    && let Some(coll_bind) = resolve_local(scopes, coll_name.as_str(), iter_sp)
+                    && let Some(coll_ty) = &coll_bind.declared_type
+                    && let Some(elem_ty) = coll_ty.args.last()
+                {
+                    return Receiver::Type(elem_ty.clone());
+                }
+            }
+            return Receiver::UntypedLocal(binding.local_id);
+        }
+        // Check enclosing owner's fields/members (implicit `this.field.foo()`).
+        if let Some(owner_decl) =
+            enclosing.and_then(|enc| ir.symbols[enc.index()].owner.or(Some(enc)))
+            && let Some(member) = ir
+                .symbols
+                .iter()
+                .find(|s| s.owner == Some(owner_decl) && s.name == obj_text)
+        {
+            if let Some(ty) = &member.declared_type {
+                return Receiver::Type(ty.clone());
+            }
+            if let Some(sp) = obj_span
+                && let Some(&prev_ref) = expr_ref_by_span.get(&sp)
+            {
+                return Receiver::ValueOf(prev_ref);
+            }
+        }
+        if let Some(imp) = import_locals.get(obj_text) {
+            if imp.is_namespace {
+                return Receiver::Namespace(imp.import_idx);
+            }
+            if let Some(sp) = obj_span
+                && let Some(&prev_ref) = expr_ref_by_span.get(&sp)
+            {
+                return Receiver::ValueOf(prev_ref);
+            }
+            return Receiver::Namespace(imp.import_idx);
+        }
+        if let Some(&decl_idx) = top_symbols.get(obj_text) {
+            let sym = &ir.symbols[decl_idx.index()];
+            if sym.kind.is_type_like() {
+                return Receiver::Type(TypeExpr::named(sym.name.clone()));
+            }
+            if let Some(ty) = &sym.declared_type {
+                return Receiver::Type(ty.clone());
+            }
+            if let Some(sp) = obj_span
+                && let Some(&prev_ref) = expr_ref_by_span.get(&sp)
+            {
+                return Receiver::ValueOf(prev_ref);
+            }
+        }
+        return Receiver::Unbound(SmolStr::new(obj_text));
+    }
+
+    // 4. Chained expression (`a.b().c` or `getUser().name`): receiver is the previous reference!
+    if let Some(sp) = obj_span
+        && let Some(&prev_ref) = expr_ref_by_span.get(&sp)
+    {
+        return Receiver::ValueOf(prev_ref);
+    }
+
+    Receiver::Unknown
+}
+
+fn unwrap_parens<'t>(mut node: Node<'t>, unwrap_kinds: &[&str]) -> Node<'t> {
+    while unwrap_kinds.contains(&node.kind())
+        && let Some(inner) = node.named_child(0)
+    {
+        node = inner;
+    }
+    node
+}
+
+fn innermost_scope(scopes: &[Scope], span: Span) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (i, s) in scopes.iter().enumerate() {
+        if s.span.encloses(span) {
+            best = Some(i);
+        }
+    }
+    best
+}
+
+fn resolve_local<'a>(scopes: &'a [Scope], name: &str, use_span: Span) -> Option<&'a LocalBinding> {
+    let mut cur = innermost_scope(scopes, use_span);
+    while let Some(idx) = cur {
+        let scope = &scopes[idx];
+        // Pick the latest binding of `name` declared before (or at) the use site in this scope.
+        if let Some(b) = scope
+            .bindings
+            .iter()
+            .rev()
+            .find(|b| b.name == name && b.decl_start <= use_span.start)
+        {
+            return Some(b);
+        }
+        cur = scope.parent;
+    }
+    None
+}
+
+fn find_enclosing_symbol(symbols: &[Symbol], span: Span) -> Option<DeclIdx> {
+    let mut best: Option<(usize, u32)> = None;
+    for (i, s) in symbols.iter().enumerate() {
+        if s.span.encloses(span) {
+            let len = s.span.end - s.span.start;
+            if best.is_none_or(|(_, bl)| len < bl) {
+                best = Some((i, len));
+            }
+        }
+    }
+    best.map(|(i, _)| DeclIdx(i as u32))
+}
+
+fn find_enclosing_type_symbol(symbols: &[Symbol], span: Span) -> Option<DeclIdx> {
+    let mut best: Option<(usize, u32)> = None;
+    for (i, s) in symbols.iter().enumerate() {
+        if s.kind.is_type_like() && s.span.encloses(span) {
+            let len = s.span.end - s.span.start;
+            if best.is_none_or(|(_, bl)| len < bl) {
+                best = Some((i, len));
+            }
+        }
+    }
+    best.map(|(i, _)| DeclIdx(i as u32))
+}
+
+fn is_enclosing_type_param(symbols: &[Symbol], name: &str, span: Span) -> bool {
+    symbols
+        .iter()
+        .any(|s| s.span.encloses(span) && s.type_params.iter().any(|tp| tp == name))
+}
+
+fn parse_symbol_kind(s: &str) -> SymbolKind {
+    match s {
+        "function" => SymbolKind::Function,
+        "method" => SymbolKind::Method,
+        "constructor" => SymbolKind::Constructor,
+        "type" => SymbolKind::Type,
+        "interface" => SymbolKind::Interface,
+        "field" => SymbolKind::Field,
+        "constant" => SymbolKind::Constant,
+        "variable" => SymbolKind::Variable,
+        "enum-variant" => SymbolKind::EnumVariant,
+        "module" => SymbolKind::Module,
+        _ => SymbolKind::Function,
+    }
+}
+
+fn find_cap<'t>(m: &tree_sitter::QueryMatch<'_, 't>, idx: u32) -> Option<Node<'t>> {
+    m.captures.iter().find(|c| c.index == idx).map(|c| c.node)
+}
+
+fn collect_node_spans_of_kinds(root: Node<'_>, kinds: &[&str], out: &mut Vec<Span>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if kinds.contains(&node.kind()) {
+            out.push(node_span(node));
+            continue;
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            stack.push(ch);
+        }
+    }
+}
+
+fn count_named_children(node: Node<'_>) -> u16 {
+    node.named_child_count() as u16
+}
+
+const MIN_DUPLICATE_LINES: u32 = 8;
+const MIN_DUPLICATE_NODES: u32 = 38;
+
+/// Scan a DSL fragment that could not be parsed as normal host syntax and record references
+/// ONLY for identifier tokens that match a known same-file symbol or explicit import binding.
+fn emit_dsl_known_symbol_hits(
+    inner: &[u8],
+    host_base: u32,
+    top_symbols: &HashMap<SmolStr, DeclIdx>,
+    import_locals: &HashMap<SmolStr, ImportLocal>,
+    emitted_name_spans: &mut BTreeSet<Span>,
+    ir: &mut FileIR,
+) {
+    let mut i = 0usize;
+    while i < inner.len() {
+        let b = inner[i];
+        // Skip string literals so quoted JSON keys don't falsely match symbol names.
+        if b == b'"' {
+            i += 1;
+            while i < inner.len() {
+                if inner[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if inner[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < inner.len() && (inner[i].is_ascii_alphanumeric() || inner[i] == b'_') {
+                i += 1;
+            }
+            if let Ok(ident) = std::str::from_utf8(&inner[start..i])
+                && (top_symbols.contains_key(ident) || import_locals.contains_key(ident))
+            {
+                let sp = Span::new(host_base + start as u32, host_base + i as u32);
+                if emitted_name_spans.insert(sp) {
+                    emit_bare_or_call(
+                        ir,
+                        top_symbols,
+                        import_locals,
+                        ident,
+                        RefKind::Bare,
+                        sp,
+                        None,
+                    );
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Single-pass walk over a callable AST node computing both:
+/// - an alpha-normalized structural fingerprint (Type-1 + Type-2 clone detection), and
+/// - McCabe cyclomatic complexity (`1 + branch_count`) driven purely by `SyntaxProfile`.
+fn compute_callable_metrics(
+    decl_node: Node<'_>,
+    name_span: Span,
+    body_lines: u32,
+    source: &[u8],
+    profile: &SyntaxProfile,
+) -> (Option<u64>, u16) {
+    let mut hasher = blake3::Hasher::new();
+    let mut alpha_ids: HashMap<&str, u32> = HashMap::new();
+    let mut next_alpha: u32 = 0;
+    let mut node_count: u32 = 0;
+    let mut branches: u32 = 0;
+
+    let mut stack: Vec<Node<'_>> = vec![decl_node];
+    while let Some(node) = stack.pop() {
+        if node.is_extra() {
+            continue;
+        }
+        let sp = node_span(node);
+        // Skip the declaration's own name token so two identically-structured functions
+        // with different names produce the exact same structural fingerprint.
+        if sp == name_span {
+            continue;
+        }
+        let kind = node.kind();
+        if profile.branch_kinds.contains(&kind) {
+            branches += 1;
+        }
+
+        let child_count = node.child_count();
+        node_count += 1;
+        hasher.update(&node.kind_id().to_le_bytes());
+
+        if child_count == 0 {
+            let text = node_text(node, source);
+            if profile.branch_operators.contains(&text) {
+                branches += 1;
+            }
+            if profile.ident_kinds.contains(&kind) {
+                let id = *alpha_ids.entry(text).or_insert_with(|| {
+                    let cur = next_alpha;
+                    next_alpha += 1;
+                    cur
+                });
+                hasher.update(&[1u8]);
+                hasher.update(&id.to_le_bytes());
+            } else {
+                hasher.update(&[2u8]);
+                hasher.update(&(text.len() as u32).to_le_bytes());
+                hasher.update(text.as_bytes());
+            }
+        } else {
+            hasher.update(&(child_count as u32).to_le_bytes());
+            for i in (0..child_count).rev() {
+                if let Some(ch) = node.child(i) {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
+
+    let fp = if body_lines >= MIN_DUPLICATE_LINES && node_count >= MIN_DUPLICATE_NODES {
+        let digest = hasher.finalize();
+        let bytes: [u8; 8] = digest.as_bytes()[..8].try_into().unwrap();
+        Some(u64::from_le_bytes(bytes))
+    } else {
+        None
+    };
+
+    let cyclomatic = (1 + branches).min(u32::from(u16::MAX)) as u16;
+    (fp, cyclomatic)
+}
+
+fn is_non_ref_field(node: Node<'_>, profile: &crate::SyntaxProfile) -> bool {
+    if profile.non_ref_fields.is_empty() {
+        return false;
+    }
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let pk = parent.kind();
+    profile.non_ref_fields.iter().any(|&(p, field)| {
+        p == pk
+            && parent
+                .child_by_field_name(field)
+                .is_some_and(|c| c.id() == node.id())
+    })
+}
+
+pub fn node_span(node: Node<'_>) -> Span {
+    Span::new(node.start_byte() as u32, node.end_byte() as u32)
+}
+
+#[inline]
+pub fn node_text<'a>(node: Node<'_>, source: &'a [u8]) -> &'a str {
+    node.utf8_text(source).unwrap_or("")
+}

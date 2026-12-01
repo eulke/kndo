@@ -1,280 +1,274 @@
 name: Release
 
-# The only human gesture is pushing a tag `vX.Y.Z`. The GitHub Release this
-# workflow creates is the source of truth for every secondary channel — none of them compile
-# anything, they all consume this run's own artifacts. If a secondary job fails, the release
-# still shipped; only that one channel needs a retry.
+# The human gesture that releases is merging a pull request that changes
+# `version` under `[workspace.package]` in `Cargo.toml`: a version on `main`
+# with no GitHub release of its own is published with no further step. The
+# run that publishes is the run that built and checked the binaries: CI
+# uploads them, and the release publishes those very archives. It runs no
+# lint and no test: the branch rule merges a pull request only when it is up
+# to date with `main` and its checks pass, so the commit on `main` is a tree
+# they already held. A push that publishes nothing runs CI only when it
+# changed the dependencies, so `main` saves the build caches every pull
+# request restores; any other push ends at `plan`. A pushed tag releases
+# nothing; the release creates its tag `v<version>` at the commit it built.
+# The GitHub release is the single source of truth: every other channel
+# (the Homebrew tap, `install.sh`) consumes its artifacts and never compiles
+# anything itself, so a secondary channel failing never un-publishes the release.
 on:
+  # Every push to `main`, with no path filter: a version whose release
+  # failed is taken up again by the next push.
   push:
-    tags:
-      - "v*"
+    branches: [main]
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
-jobs:
-  # Same gate every push/PR already passes (dtolnay/rust-toolchain, clippy, fmt, the full test
-  # suite, kndo's own self-check) — called, not duplicated, so there is exactly one
-  # definition of "green."
-  test:
-    uses: ./.github/workflows/ci.yml
+defaults:
+  run:
+    shell: bash
 
-  build:
-    name: build (${{ matrix.target }})
-    needs: test
-    runs-on: ${{ matrix.os }}
+# A run is never cancelled, and the next one waits for it, so it reads the
+# release the one before it made.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  # The state, read once: the version, whether this run publishes it, and
+  # whether a run that publishes nothing has build caches to save.
+  plan:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
+      seed: ${{ steps.plan.outputs.seed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          version="$(python3 -c '
+          import re, tomllib
+          version = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit(f"version {version!r} under [workspace.package] is not X.Y.Z")
+          print(version)
+          ')"
+          tag="v$version"
+          status="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
+          case "$status" in
+            200)
+              publish=false
+              ;;
+            404)
+              publish=true
+              said="$tag has no release: this run builds $GITHUB_SHA and publishes it as $tag."
+              ;;
+            *)
+              echo "::error::GitHub answered HTTP $status when asked for the release $tag"
+              exit 1
+              ;;
+          esac
+          seed=false
+          if [ "$publish" = false ]; then
+            said="$tag is released: this run publishes nothing."
+            seed="$(curl -sS --fail \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" \
+              | jq '(.files | length) >= 300
+                  or any(.files[]; .filename | test("(^|/)Cargo\\.(lock|toml)$|^rust-toolchain\\.toml$"))' \
+              || echo true)"
+            if [ "$seed" = true ]; then
+              said="$said It changed the dependencies: CI runs on $GITHUB_SHA and saves the build caches."
+            fi
+          fi
+          {
+            echo "version=$version"
+            echo "publish=$publish"
+            echo "seed=$seed"
+          } >> "$GITHUB_OUTPUT"
+          echo "$said" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # `ci.yml` itself, on the commit `main` holds after the merge. With a
+  # version to publish it builds every target, checks each binary and
+  # uploads each archive, and runs nothing else; if it fails, no release and
+  # no tag is made. With caches to save it runs every job a pull request
+  # runs. Otherwise it does not run.
+  ci:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true' || needs.plan.outputs.seed == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      release: ${{ needs.plan.outputs.publish == 'true' }}
+      version: ${{ needs.plan.outputs.version }}
+
+  # Origin of truth: gathers the archives CI built and checked in this run,
+  # checksums them, attests where each was built, and publishes the GitHub
+  # release `v<version>` with GitHub's auto-generated release notes from
+  # merged pull requests. Creates the tag at `$GITHUB_SHA` last.
+  release:
+    needs: [plan, ci]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # creates the release, its tag and its assets
+      id-token: write # OIDC token signing the build provenance attestation
+      attestations: write # stores the attestation beside the repository
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kndo-*
+          path: dist
+          merge-multiple: true
+
+      - name: checksums
+        working-directory: dist
+        run: sha256sum kndo-*.tar.gz > checksums.txt
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/kndo-*.tar.gz
+
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: v${{ needs.plan.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/kndo-*.tar.gz
+            dist/checksums.txt
+
+  # Renders `Formula/kndo.rb` from the published release's `checksums.txt`,
+  # proves Homebrew installs and tests it on a clean macOS runner, and only
+  # then publishes the formula to `eulke/homebrew-tap` with a short-lived
+  # GitHub App token via the Contents API. Rehearsals on other repositories
+  # run the full local Homebrew check without touching the tap.
+  update-tap:
+    needs: [plan, release]
+    runs-on: macos-26
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: render and verify Homebrew formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          NONINTERACTIVE: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/tap/Formula"
+          gh release download "v$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern checksums.txt \
+            --dir "$RUNNER_TEMP/release"
+
+          ./scripts/render-homebrew-formula.sh \
+            "$VERSION" \
+            "$RUNNER_TEMP/release/checksums.txt" \
+            "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/tap/Formula/kndo.rb"
+
+          tap_dir="$(brew --repository)/Library/Taps/eulke/homebrew-tap"
+          rm -rf "$tap_dir"
+          mkdir -p "$(dirname "$tap_dir")"
+          ln -s "$RUNNER_TEMP/tap" "$tap_dir"
+
+          if brew commands --quiet | grep -qx trust; then
+            brew trust eulke/tap
+          fi
+
+          brew style --formula eulke/tap/kndo
+          brew audit --strict --formula eulke/tap/kndo
+          brew install --verbose eulke/tap/kndo
+          brew test --verbose eulke/tap/kndo
+
+      - name: mint tap token
+        id: tap-token
+        if: github.repository == 'eulke/kndo'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.HOMEBREW_TAP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          owner: eulke
+          repositories: homebrew-tap
+          permission-contents: write
+
+      - name: publish formula to eulke/homebrew-tap
+        if: github.repository == 'eulke/kndo'
+        env:
+          GH_TOKEN: ${{ steps.tap-token.outputs.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          formula_path="$RUNNER_TEMP/tap/Formula/kndo.rb"
+          endpoint="repos/eulke/homebrew-tap/contents/Formula/kndo.rb"
+
+          current_sha=""
+          if current_json="$(gh api "$endpoint" 2>/dev/null)"; then
+            current_sha="$(jq -r '.sha' <<< "$current_json")"
+            jq -r '.content' <<< "$current_json" | tr -d '\n' | base64 -d > "$RUNNER_TEMP/current-kndo.rb"
+            if cmp -s "$formula_path" "$RUNNER_TEMP/current-kndo.rb"; then
+              echo "eulke/homebrew-tap already holds Formula/kndo.rb for $VERSION." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+
+          encoded="$(base64 < "$formula_path" | tr -d '\n')"
+          payload="$(jq -n \
+            --arg message "kndo $VERSION" \
+            --arg content "$encoded" \
+            --arg sha "$current_sha" \
+            '{ message: $message, content: $content } + (if $sha != "" then { sha: $sha } else {} end)')"
+          gh api --method PUT "$endpoint" --input - <<< "$payload" > /dev/null
+          echo "Published Formula/kndo.rb for $VERSION to eulke/homebrew-tap." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Proves `install.sh` downloads, checksum-verifies, and installs the exact
+  # release binaries on Linux and macOS.
+  install:
+    needs: [plan, release]
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            cross: true
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
-            cross: true
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            cross: false
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            cross: false
+        os: [ubuntu-26.04, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
-      # musl (Linux) needs `cross` — it produces a real static binary independent of the host's
-      # glibc, and `cross` runs the build in a container with the musl toolchain preinstalled.
-      # macOS builds natively on its own runner: cross-compiling to it from
-      # Linux costs more than it saves. Both macOS targets build on the same
-      # (Apple Silicon) runner — Xcode's linker targets either arch without a second runner.
-      - name: Install cross
-        if: matrix.cross
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cross
-
-      - name: Build (cross)
-        if: matrix.cross
-        run: cross build --release --locked -p kndo-cli --target ${{ matrix.target }}
-
-      - name: Build (native)
-        if: ${{ !matrix.cross }}
-        run: cargo build --release --locked -p kndo-cli --target ${{ matrix.target }}
-
-      # One producer for the artifact's name and layout, on every platform. Four channels
-      # consume these archives — the installer, the Action, the Homebrew formula, the docs —
-      # and `xtask/tests/release_channels.rs` checks each of them against this same code, so a
-      # channel cannot drift from the release without failing a test on the PR that drifts it.
-      # A `tar -czf` line here instead would be a second producer, and the layout is precisely
-      # what two of those consumers used to get wrong.
-      - name: Package
-        shell: bash
-        run: |
-          set -eu
-          asset=$(cargo run -p xtask --quiet -- package \
-            --target ${{ matrix.target }} --tag "${GITHUB_REF_NAME}" --out-dir dist)
-          echo "ASSET=${asset}" >> "$GITHUB_ENV"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.target }}
-          path: ${{ env.ASSET }}
-          if-no-files-found: error
-
-  release:
-    name: release
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # git-cliff needs full history to generate notes since the last tag
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Compute checksums
-        working-directory: dist
-        run: sha256sum -- * > checksums.txt
-
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: git-cliff
-
-      - name: Generate release notes
-        run: git-cliff --latest --strip header -o RELEASE_NOTES.md
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          body_path: RELEASE_NOTES.md
-          files: dist/*
-          fail_on_unmatched_files: true
-
-  publish-crates:
-    name: publish-crates
-    needs: release
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-
-      # Dependency order (crates.io rejects a crate whose dependencies aren't indexed yet):
-      # kndo-core -> kndo-adapter-toolkit -> each kndo-adapter-* / kndo-plugin-* -> kndo ->
-      # kndo-cli. `--no-verify` is not used — each publish still builds from the packaged
-      # crate, catching a manifest/packaging mistake before it reaches anyone. No manual
-      # index-availability polling here: cargo (1.70+) already blocks `cargo publish` until the
-      # crate is live in the index before returning — a hand-rolled wait loop would just
-      # duplicate that, and would have leaned on `cargo search`, whose backing API crates.io
-      # deprecates.
-      #
-      # NOT RUNNABLE AS-IS: the workspace has two real blockers, both
-      # unrelated to this workflow. (1) `publish = false` at the workspace level (Cargo.toml) —
-      # names are reserved ahead of publish; deliberate, not a bug, but it means
-      # every one of these calls fails by design. (2) every internal dependency is
-      # `{ path = "../foo" }` with no `version =` field — crates.io requires one on every
-      # dependency of a published crate, path or not. Both need fixing together, when the
-      # workspace is actually ready to publish.
-      - name: Publish crates in dependency order
+          persist-credentials: false
+      - name: install.sh installs the released binaries
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          set -eu
-          for crate in \
-            kndo-core \
-            kndo-adapter-toolkit \
-            kndo-adapter-css \
-            kndo-adapter-go \
-            kndo-adapter-java \
-            kndo-adapter-js \
-            kndo-adapter-json \
-            kndo-adapter-kotlin \
-            kndo-adapter-rust \
-            kndo-adapter-swift \
-            kndo-plugin-api \
-            kndo-plugin-nextjs \
-            kndo-plugin-express \
-            kndo \
-            kndo-cli; do
-            echo "::group::publish $crate"
-            cargo publish -p "$crate" --locked
-            echo "::endgroup::"
-          done
-
-  update-tap:
-    name: update-tap
-    needs: release
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Render formula
-        working-directory: dist
-        run: |
-          set -eu
-          version="${GITHUB_REF_NAME#v}"
-          sha() { sha256sum "$1" | awk '{print $1}'; }
-          sha_macos_arm64=$(sha "kndo-${GITHUB_REF_NAME}-aarch64-apple-darwin.tar.gz")
-          sha_macos_x86_64=$(sha "kndo-${GITHUB_REF_NAME}-x86_64-apple-darwin.tar.gz")
-          sha_linux_arm64=$(sha "kndo-${GITHUB_REF_NAME}-aarch64-unknown-linux-musl.tar.gz")
-          sha_linux_x86_64=$(sha "kndo-${GITHUB_REF_NAME}-x86_64-unknown-linux-musl.tar.gz")
-          sed \
-            -e "s/{{VERSION}}/${version}/g" \
-            -e "s/{{SHA256_MACOS_ARM64}}/${sha_macos_arm64}/" \
-            -e "s/{{SHA256_MACOS_X86_64}}/${sha_macos_x86_64}/" \
-            -e "s/{{SHA256_LINUX_ARM64}}/${sha_linux_arm64}/" \
-            -e "s/{{SHA256_LINUX_X86_64}}/${sha_linux_x86_64}/" \
-            ../packaging/homebrew/kndo.rb.tmpl > kndo.rb
-
-      # Needs the tap repo (e.g. eulke/homebrew-tap) to already exist and a token with push
-      # access to it (secrets.HOMEBREW_TAP_TOKEN) — neither is assumed to exist yet.
-      - name: Push formula to tap
-        env:
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-        run: |
-          set -eu
-          git clone "https://x-access-token:${TAP_TOKEN}@github.com/eulke/homebrew-tap.git" tap
-          mkdir -p tap/Formula
-          cp dist/kndo.rb tap/Formula/kndo.rb
-          cd tap
-          git config user.name "kndo-release-bot"
-          git config user.email "actions@github.com"
-          git add Formula/kndo.rb
-          git commit -m "kndo ${GITHUB_REF_NAME}" || echo "no changes to commit"
-          git push
-
-  publish-container:
-    name: publish-container
-    needs: release
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      # Docker's TARGETARCH values (amd64/arm64) differ from Rust's target triples
-      # (x86_64/aarch64) — stage each binary under the name the Dockerfile's
-      # `COPY --from=bin kndo-linux-${TARGETARCH}` expects.
-      - name: Stage per-arch binaries
-        run: |
-          set -eu
-          mkdir -p ctx
-          tar -xzf "dist/kndo-${GITHUB_REF_NAME}-x86_64-unknown-linux-musl.tar.gz" \
-            -C ctx --strip-components=1 "kndo-${GITHUB_REF_NAME}-x86_64-unknown-linux-musl/kndo"
-          mv "ctx/kndo" "ctx/kndo-linux-amd64"
-          tar -xzf "dist/kndo-${GITHUB_REF_NAME}-aarch64-unknown-linux-musl.tar.gz" \
-            -C ctx --strip-components=1 "kndo-${GITHUB_REF_NAME}-aarch64-unknown-linux-musl/kndo"
-          mv "ctx/kndo" "ctx/kndo-linux-arm64"
-
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Compute image tags
-        id: tags
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          minor="${version%.*}"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "minor=$minor" >> "$GITHUB_OUTPUT"
-
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: packaging/docker/Dockerfile
-          build-contexts: |
-            bin=ctx
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ghcr.io/eulke/kndo:latest
-            ghcr.io/eulke/kndo:${{ steps.tags.outputs.version }}
-            ghcr.io/eulke/kndo:${{ steps.tags.outputs.minor }}
+          export KNDO_VERSION="v$VERSION" KNDO_INSTALL_DIR="$RUNNER_TEMP/bin" KNDO_REPOSITORY="$GITHUB_REPOSITORY"
+          ./install.sh 2>&1 | tee "$RUNNER_TEMP/install.log"
+          if ! grep -q '^downloaded and verified: ' "$RUNNER_TEMP/install.log"; then
+            echo "::error::install.sh did not download and verify v$VERSION"
+            exit 1
+          fi
+          said="$("$KNDO_INSTALL_DIR/kndo" --version)"
+          if [ "$said" != "kndo $VERSION" ]; then
+            echo "::error::installed binary says '$said', not 'kndo $VERSION'"
+            exit 1
+          fi
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize"}' | "$KNDO_INSTALL_DIR/kndo-mcp" | grep -q "kndo-mcp"

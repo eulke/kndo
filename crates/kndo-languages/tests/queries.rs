@@ -1,0 +1,477 @@
+use kndo_languages::{
+    css::CssLanguage, go::GoLanguage, html::HtmlLanguage, java::JavaLanguage,
+    kotlin::KotlinLanguage, manifests, python::PythonLanguage, rust::RustLanguage,
+    swift::SwiftLanguage, ts::TypeScriptLanguage,
+};
+use kndo_model::{ProjectPath, Receiver, SymbolKind};
+use kndo_syntax::{ManifestReader, extract_file};
+
+#[test]
+fn go_queries_compile_and_extract_scopes_and_receivers() {
+    let lang = GoLanguage::new();
+    let src = br#"
+package app
+
+import "fmt"
+
+type User struct {
+    Name string
+}
+
+func NewUser(name string) *User {
+    return &User{Name: name}
+}
+
+func (u *User) Greet() string {
+    return u.Name
+}
+
+func helper() {}
+
+func Run() {
+    helper := 42
+    fmt.Println(helper)
+    u := NewUser("ana")
+    _ = u.Greet()
+}
+"#;
+    let ir = extract_file(&lang, &ProjectPath::new("app/main.go"), src).unwrap();
+
+    // `helper := 42; fmt.Println(helper)` MUST discard local `helper` and NOT emit a ref to `func helper`!
+    assert!(
+        ir.locals_discarded >= 2,
+        "expected locals discarded, got {}",
+        ir.locals_discarded
+    );
+    let helper_refs: Vec<_> = ir
+        .references
+        .iter()
+        .filter(|r| r.name == "helper")
+        .collect();
+    assert!(
+        helper_refs.is_empty(),
+        "local variable shadowed helper() must not emit ref: {helper_refs:?}"
+    );
+
+    // `u.Greet()` must carry a structured ValueOf receiver pointing to `NewUser`!
+    let greet_ref = ir
+        .references
+        .iter()
+        .find(|r| r.name == "Greet")
+        .expect("Greet ref");
+    assert!(
+        matches!(greet_ref.receiver, Receiver::ValueOf(_)),
+        "expected ValueOf receiver for u.Greet(), got {:?}",
+        greet_ref.receiver
+    );
+
+    // `fmt.Println(...)` must carry Receiver::Namespace(0)!
+    let println_ref = ir
+        .references
+        .iter()
+        .find(|r| r.name == "Println")
+        .expect("Println ref");
+    assert!(
+        matches!(println_ref.receiver, Receiver::Namespace(_)),
+        "expected Namespace receiver for fmt.Println, got {:?}",
+        println_ref.receiver
+    );
+
+    // Method `Greet` must be declared with owner_type `User`!
+    let greet_sym = ir
+        .symbols
+        .iter()
+        .find(|s| s.name == "Greet")
+        .expect("Greet symbol");
+    assert_eq!(greet_sym.kind, SymbolKind::Method);
+    assert_eq!(
+        greet_sym.owner_type.as_ref().map(|t| t.name.as_str()),
+        Some("User")
+    );
+}
+
+#[test]
+fn ts_and_tsx_queries_compile_and_extract_scopes_and_receivers() {
+    let lang = TypeScriptLanguage::new();
+    let src = br#"
+import { Client } from './client';
+
+export class Service {
+    private client: Client;
+    constructor(c: Client) {
+        this.client = c;
+    }
+    run(): void {
+        const secret = 123;
+        console.log(secret);
+        this.client.send();
+        const fresh = new Client();
+        fresh.close();
+    }
+}
+
+function secret() {}
+"#;
+    let ir = extract_file(&lang, &ProjectPath::new("src/service.ts"), src).unwrap();
+
+    // Local `secret` must not emit a reference to `function secret()`!
+    let secret_refs: Vec<_> = ir
+        .references
+        .iter()
+        .filter(|r| r.name == "secret")
+        .collect();
+    assert!(
+        secret_refs.is_empty(),
+        "local `secret` must not reference dead function: {secret_refs:?}"
+    );
+
+    // `fresh.close()` must carry Receiver::Type(Client) from `new Client()`!
+    let close_ref = ir
+        .references
+        .iter()
+        .find(|r| r.name == "close")
+        .expect("close ref");
+    assert!(
+        matches!(&close_ref.receiver, Receiver::Type(t) if t.name == "Client"),
+        "expected Type(Client) receiver for fresh.close(), got {:?}",
+        close_ref.receiver
+    );
+
+    // `this.client.send()` must chain via ValueOf!
+    let send_ref = ir
+        .references
+        .iter()
+        .find(|r| r.name == "send")
+        .expect("send ref");
+    assert!(
+        matches!(send_ref.receiver, Receiver::ValueOf(_)),
+        "expected ValueOf receiver for this.client.send(), got {:?}",
+        send_ref.receiver
+    );
+
+    // Verify TSX grammar compiles and parses JSX cleanly too.
+    let tsx = br#"export function App() { return <div>hello</div>; }"#;
+    let tsx_ir = extract_file(&lang, &ProjectPath::new("src/App.tsx"), tsx).unwrap();
+    assert!(tsx_ir.symbols.iter().any(|s| s.name == "App"));
+}
+
+#[test]
+fn manifests_parse_go_and_npm() {
+    let go = manifests::go::GoManifestReader;
+    let go_mod =
+        b"module github.com/acme/demo\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n)\n";
+    let md = go.parse(&ProjectPath::new("go.mod"), go_mod);
+    assert_eq!(md.units.len(), 1);
+    assert_eq!(
+        md.units[0].module_path.as_deref(),
+        Some("github.com/acme/demo")
+    );
+    assert_eq!(md.units[0].dependencies.len(), 1);
+
+    let npm = manifests::npm::NpmManifestReader;
+    let pkg = br#"{"name":"@acme/web","private":true,"main":"src/index.ts","dependencies":{"react":"^18.0.0"}}"#;
+    let md = npm.parse(&ProjectPath::new("package.json"), pkg);
+    assert_eq!(md.units.len(), 1);
+    assert!(!md.units[0].published);
+    assert_eq!(md.units[0].dependencies.len(), 1);
+
+    let tsconfig = br#"// comment
+    { "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["src/*"], } } }"#;
+    let md2 = npm.parse(&ProjectPath::new("tsconfig.json"), tsconfig);
+    assert_eq!(md2.path_aliases.len(), 1);
+    assert_eq!(md2.path_aliases[0].prefix.as_str(), "@/*");
+
+    let cargo = manifests::cargo::CargoManifestReader;
+    let cargo_toml = br#"
+[package]
+name = "demo-cli"
+publish = false
+
+[dependencies]
+serde-json = "1"
+local-lib = { path = "../local-lib" }
+"#;
+    let md3 = cargo.parse(&ProjectPath::new("Cargo.toml"), cargo_toml);
+    assert_eq!(md3.units.len(), 1);
+    assert!(!md3.units[0].published);
+    assert_eq!(md3.units[0].dependencies.len(), 2);
+}
+
+#[test]
+fn rust_queries_compile_and_extract_scopes_methods_and_receivers() {
+    let lang = RustLanguage::new();
+    let src = br#"
+mod client;
+use crate::client::Client;
+
+pub struct Runner {
+    client: Client,
+}
+
+impl Runner {
+    pub fn run(&self) {
+        let helper = 99;
+        println!("{}", helper);
+        self.client.send();
+        let fresh = Client::new();
+        fresh.close();
+    }
+}
+
+fn helper() {}
+"#;
+    let ir = extract_file(&lang, &ProjectPath::new("src/lib.rs"), src).unwrap();
+
+    // Local `helper` must be discarded and NOT reference dead `fn helper()`.
+    let helper_refs: Vec<_> = ir
+        .references
+        .iter()
+        .filter(|r| r.name == "helper")
+        .collect();
+    assert!(
+        helper_refs.is_empty(),
+        "local `helper` shadowed dead fn: {helper_refs:?}"
+    );
+
+    // `Runner::run` must be a Method with owner_type `Runner`.
+    let run_sym = ir
+        .symbols
+        .iter()
+        .find(|s| s.name == "run")
+        .expect("run symbol");
+    assert_eq!(run_sym.kind, SymbolKind::Method);
+    assert_eq!(
+        run_sym.owner_type.as_ref().map(|t| t.name.as_str()),
+        Some("Runner")
+    );
+
+    // `fresh.close()` must chain via ValueOf to `Client::new()`.
+    let close_ref = ir
+        .references
+        .iter()
+        .find(|r| r.name == "close")
+        .expect("close ref");
+    assert!(
+        matches!(close_ref.receiver, Receiver::ValueOf(_)),
+        "expected ValueOf receiver for fresh.close(), got {:?}",
+        close_ref.receiver
+    );
+
+    // `mod client;` must produce a Mount import.
+    assert!(ir.imports.iter().any(|i| i.specifier == "mod:client"));
+}
+
+#[test]
+fn java_and_kotlin_queries_compile_and_extract() {
+    let java = JavaLanguage::new();
+    let j_src = br#"
+package com.acme;
+
+import com.acme.Client;
+
+public class Service {
+    private Client client;
+    public void run() {
+        int helper = 7;
+        System.out.println(helper);
+        this.client.send();
+        Client fresh = new Client();
+        fresh.close();
+    }
+    private void helper() {}
+}
+"#;
+    let jir = extract_file(
+        &java,
+        &ProjectPath::new("src/main/java/com/acme/Service.java"),
+        j_src,
+    )
+    .unwrap();
+    assert!(jir.references.iter().all(|r| r.name != "helper"));
+    let close_ref = jir
+        .references
+        .iter()
+        .find(|r| r.name == "close")
+        .expect("close ref");
+    assert!(matches!(&close_ref.receiver, Receiver::Type(t) if t.name == "Client"));
+
+    let kt = KotlinLanguage::new();
+    let k_src = br#"
+package com.acme
+
+class Repo(val name: String) {
+    fun fetch(): String {
+        val secret = 1
+        println(secret)
+        return this.name
+    }
+    private fun secret() {}
+}
+"#;
+    let kir = extract_file(
+        &kt,
+        &ProjectPath::new("src/main/kotlin/com/acme/Repo.kt"),
+        k_src,
+    )
+    .unwrap();
+    assert!(kir.references.iter().all(|r| r.name != "secret"));
+    assert!(
+        kir.symbols
+            .iter()
+            .any(|s| s.name == "fetch" && s.kind == SymbolKind::Method)
+    );
+
+    let jvm = manifests::jvm::JvmManifestReader;
+    let pom = br#"<project><groupId>com.acme</groupId><artifactId>app</artifactId>
+<dependencies><dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>2.0.0</version></dependency></dependencies></project>"#;
+    let md = jvm.parse(&ProjectPath::new("pom.xml"), pom);
+    assert_eq!(md.units.len(), 1);
+    assert_eq!(md.units[0].dependencies.len(), 1);
+}
+
+#[test]
+fn python_queries_compile_and_extract() {
+    let py = PythonLanguage::new();
+    let src = br#"
+from .client import Client
+
+class Service:
+    def run(self, client: Client) -> None:
+        helper = 42
+        print(helper, timeout=10)
+        client.send()
+
+    def _dead_method(self) -> None:
+        pass
+
+def helper() -> None:
+    pass
+"#;
+    let ir = extract_file(&py, &ProjectPath::new("src/app/service.py"), src).unwrap();
+    // Local `helper` shadows module function `helper` and kwarg `timeout` is not a ref.
+    assert!(ir.references.iter().all(|r| r.name != "helper"));
+    assert!(ir.references.iter().all(|r| r.name != "timeout"));
+
+    // `client.send()` must carry Receiver::Type(Client) from typed parameter!
+    let send_ref = ir
+        .references
+        .iter()
+        .find(|r| r.name == "send")
+        .expect("send ref");
+    assert!(
+        matches!(&send_ref.receiver, Receiver::Type(t) if t.name == "Client"),
+        "expected Receiver::Type(Client), got {:?}",
+        send_ref.receiver
+    );
+
+    let reader = manifests::python::PythonManifestReader;
+    let pyproject = br#"
+[build-system]
+requires = ["hatchling"]
+
+[project]
+name = "demo"
+dependencies = ["werkzeug>=3.1", "PyYAML>=6.0"]
+"#;
+    let md = reader.parse(&ProjectPath::new("pyproject.toml"), pyproject);
+    assert_eq!(md.units.len(), 1);
+    assert_eq!(md.units[0].dependencies.len(), 2);
+    assert!(md.units[0].dependencies[1].matches_import("yaml", Some('.')));
+}
+
+#[test]
+fn swift_queries_compile_and_extract() {
+    let swift = SwiftLanguage::new();
+    let src = br#"
+import Foundation
+
+public struct Client {
+    public let baseURL: String
+    public func send(to path: String) -> String {
+        let helper = 42
+        print(helper)
+        return self.baseURL
+    }
+    private func helper() {}
+}
+
+extension Client {
+    public func ping() -> String {
+        return self.send(to: "/ping")
+    }
+}
+"#;
+    let ir = extract_file(&swift, &ProjectPath::new("Sources/Net/Client.swift"), src).unwrap();
+    // Local `helper` shadows private method `helper` and label `to:` is excluded from refs.
+    assert!(ir.references.iter().all(|r| r.name != "helper"));
+    assert!(ir.references.iter().all(|r| r.name != "to"));
+
+    // Extension method `ping` has owner_type `Client`.
+    let ping = ir
+        .symbols
+        .iter()
+        .find(|s| s.name == "ping")
+        .expect("ping symbol");
+    assert_eq!(ping.kind, SymbolKind::Method);
+    assert_eq!(
+        ping.owner_type.as_ref().map(|t| t.name.as_str()),
+        Some("Client")
+    );
+
+    let reader = manifests::swift::SwiftManifestReader;
+    let pkg = br#"
+// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "Net",
+    products: [.library(name: "Net", targets: ["Net"])],
+    dependencies: [.package(url: "https://github.com/apple/swift-log.git", from: "1.5.0")],
+    targets: [
+        .target(name: "Net"),
+        .testTarget(name: "NetTests", dependencies: ["Net"])
+    ]
+)
+"#;
+    let md = reader.parse(&ProjectPath::new("Package.swift"), pkg);
+    assert_eq!(md.units.len(), 2);
+    assert_eq!(md.units[0].name.as_str(), "Net");
+    assert_eq!(md.units[0].dependencies.len(), 1);
+}
+
+#[test]
+fn css_and_html_queries_extract_tokens_classes_and_links() {
+    let css = CssLanguage::new();
+    let css_src = br#"
+@import "./tokens.css";
+:root { --local-gap: 8px; }
+@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+.btn {
+    color: var(--brand);
+    gap: var(--local-gap);
+    animation: fadeIn 0.2s ease-in;
+}
+"#;
+    let cir = extract_file(&css, &ProjectPath::new("src/styles.css"), css_src).unwrap();
+    assert!(cir.imports.iter().any(|i| i.specifier == "./tokens.css"));
+    assert!(cir.symbols.iter().any(|s| s.name == "--local-gap"));
+    assert!(cir.symbols.iter().any(|s| s.name == "fadeIn"));
+    assert!(cir.symbols.iter().any(|s| s.name == "btn"));
+    assert!(cir.references.iter().any(|r| r.name == "--brand"));
+    assert!(cir.references.iter().any(|r| r.name == "fadeIn"));
+
+    let html = HtmlLanguage::new();
+    let html_src = br#"<!doctype html>
+<html>
+<head><link rel="stylesheet" href="./styles.css"></head>
+<body>
+  <button class="btn primary">Go</button>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
+"#;
+    let hir = extract_file(&html, &ProjectPath::new("index.html"), html_src).unwrap();
+    assert!(hir.imports.iter().any(|i| i.specifier == "./styles.css"));
+    assert!(hir.imports.iter().any(|i| i.specifier == "/src/main.ts"));
+    assert!(hir.references.iter().any(|r| r.name == "btn"));
+    assert!(hir.references.iter().any(|r| r.name == "primary"));
+}
