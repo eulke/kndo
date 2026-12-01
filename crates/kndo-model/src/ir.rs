@@ -95,6 +95,10 @@ pub struct TypeExpr {
 pub enum TypeExprKind {
     #[default]
     Named,
+    /// Refers to the enclosing owner type itself (e.g. `Self` in Rust/Swift).
+    SelfType,
+    /// Language primitive or built-in container type whose members live outside the project.
+    Builtin,
     Pointer,
     Array,
     Map,
@@ -110,6 +114,24 @@ impl TypeExpr {
             qualifier: None,
             args: Vec::new(),
             kind: TypeExprKind::Named,
+        }
+    }
+
+    pub fn self_type() -> Self {
+        Self {
+            name: SmolStr::new_static(""),
+            qualifier: None,
+            args: Vec::new(),
+            kind: TypeExprKind::SelfType,
+        }
+    }
+
+    pub fn builtin(name: impl Into<SmolStr>) -> Self {
+        Self {
+            name: name.into(),
+            qualifier: None,
+            args: Vec::new(),
+            kind: TypeExprKind::Builtin,
         }
     }
 
@@ -137,7 +159,8 @@ impl TypeExpr {
     }
 
     pub fn is_unknown(&self) -> bool {
-        self.kind == TypeExprKind::Unknown || self.name.is_empty()
+        self.kind == TypeExprKind::Unknown
+            || (self.kind == TypeExprKind::Named && self.name.is_empty())
     }
 }
 

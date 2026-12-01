@@ -3,7 +3,7 @@ use kndo_model::{
     RuleTrigger, TypeExpr, TypeExprKind, Visibility,
 };
 use kndo_syntax::extract::{node_span, node_text};
-use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext};
+use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::sync::OnceLock;
@@ -57,11 +57,32 @@ impl Language for GoLanguage {
         &[Visibility::Namespace, Visibility::Exported]
     }
 
+    fn syntax_profile(&self) -> SyntaxProfile {
+        SyntaxProfile {
+            ident_kinds: &[
+                "identifier",
+                "type_identifier",
+                "package_identifier",
+                "field_identifier",
+            ],
+            unwrap_expr_kinds: &["parenthesized_expression"],
+            type_receiver_kinds: &["qualified_type", "generic_type", "pointer_type"],
+            pruned_ref_kinds: &[],
+            self_keywords: &[],
+            super_keywords: &[],
+            blank_idents: &["_"],
+        }
+    }
+
     fn co_compiles_namespace(&self) -> bool {
         true
     }
 
     fn structural_interfaces(&self) -> bool {
+        true
+    }
+
+    fn implicit_external_qualifiers(&self) -> bool {
         true
     }
 
@@ -265,6 +286,11 @@ impl Language for GoLanguage {
 
     fn built_in_rules(&self) -> Vec<Rule> {
         vec![
+            Rule {
+                id: SmolStr::new_static("go:main"),
+                trigger: RuleTrigger::Marker(SmolStr::new_static("go:main")),
+                effect: RuleEffect::ProductionRoot,
+            },
             Rule {
                 id: SmolStr::new_static("go:init"),
                 trigger: RuleTrigger::Name {

@@ -4,7 +4,7 @@ use kndo_model::{
     TypeExprKind, Visibility,
 };
 use kndo_syntax::extract::{node_span, node_text};
-use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext};
+use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::collections::HashMap;
@@ -59,8 +59,16 @@ impl Language for RustLanguage {
         &[Visibility::File, Visibility::Unit, Visibility::Exported]
     }
 
-    fn pruned_ref_kinds(&self) -> &'static [&'static str] {
-        &["attribute_item", "inner_attribute_item", "lifetime"]
+    fn syntax_profile(&self) -> SyntaxProfile {
+        SyntaxProfile {
+            ident_kinds: &["identifier", "type_identifier", "field_identifier"],
+            unwrap_expr_kinds: &["parenthesized_expression"],
+            type_receiver_kinds: &["scoped_type_identifier", "generic_type"],
+            pruned_ref_kinds: &["attribute_item", "inner_attribute_item", "lifetime"],
+            self_keywords: &["self"],
+            super_keywords: &[],
+            blank_idents: &["_"],
+        }
     }
 
     fn is_test_file(&self, path: &ProjectPath) -> bool {
@@ -484,8 +492,14 @@ impl Language for RustLanguage {
 
 fn parse_rust_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
     match node.kind() {
-        "type_identifier" | "primitive_type" | "identifier" => {
-            Some(TypeExpr::named(node_text(node, source)))
+        "primitive_type" => Some(TypeExpr::builtin(node_text(node, source))),
+        "type_identifier" | "identifier" => {
+            let txt = node_text(node, source);
+            if txt == "Self" {
+                Some(TypeExpr::self_type())
+            } else {
+                Some(TypeExpr::named(txt))
+            }
         }
         "scoped_type_identifier" | "scoped_identifier" => {
             let name = node.child_by_field_name("name")?;

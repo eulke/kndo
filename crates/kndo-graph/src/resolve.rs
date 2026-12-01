@@ -494,34 +494,37 @@ impl<'a> Resolver<'a> {
                 if lang.is_builtin_value(qual.as_str()) || lang.is_builtin_type(qual.as_str()) {
                     return Resolution::External;
                 }
-                // 2. Co-compiled package symbol in another file (Go package var / type!).
-                if lang.co_compiles_namespace() && !ef.ir.namespace.is_empty() {
-                    if let Some(syms) = self.ns_symbols.get(&(ef.ir.namespace.clone(), qual.clone())) {
-                        let syms = syms.clone();
-                        let mut hits = SmallVec::new();
-                        let mut saw_external = false;
-                        for sid in syms {
-                            match self.type_of_symbol(sid) {
-                                ResolvedType::Project(tids) => {
-                                    for tid in tids {
-                                        hits.extend(self.lookup_member_on_type(tid, name.as_str(), arity));
-                                    }
+                // 2. Co-compiled namespace symbol in another file.
+                if lang.co_compiles_namespace()
+                    && !ef.ir.namespace.is_empty()
+                    && let Some(syms) = self.ns_symbols.get(&(ef.ir.namespace.clone(), qual.clone()))
+                {
+                    let syms = syms.clone();
+                    let mut hits = SmallVec::new();
+                    let mut saw_external = false;
+                    for sid in syms {
+                        match self.type_of_symbol(sid) {
+                            ResolvedType::Project(tids) => {
+                                for tid in tids {
+                                    hits.extend(self.lookup_member_on_type(tid, name.as_str(), arity));
                                 }
-                                ResolvedType::External => saw_external = true,
-                                ResolvedType::Unknown => {}
                             }
-                        }
-                        if !hits.is_empty() {
-                            hits.sort();
-                            hits.dedup();
-                            return Resolution::Project(hits);
-                        }
-                        if saw_external {
-                            return Resolution::External;
+                            ResolvedType::External => saw_external = true,
+                            ResolvedType::Unknown => {}
                         }
                     }
-                    // 3. Go heuristic: an external import whose package clause differed from its
-                    //    last path segment (e.g. `gopkg.in/yaml.v3` imported as `yaml`).
+                    if !hits.is_empty() {
+                        hits.sort();
+                        hits.dedup();
+                        return Resolution::Project(hits);
+                    }
+                    if saw_external {
+                        return Resolution::External;
+                    }
+                }
+                // 3. Languages where external imports can introduce qualifiers not derivable
+                //    from the import path spelling (declared via `implicit_external_qualifiers`).
+                if lang.implicit_external_qualifiers() {
                     let has_external_imp = self.import_resolutions[file_id.index()]
                         .iter()
                         .any(|ir| matches!(ir, ImportResolution::ExternalPackage(_)));
@@ -809,8 +812,7 @@ impl<'a> Resolver<'a> {
         if sym.kind.is_callable() {
             if let Some(ret) = &sym.return_type {
                 let ret = ret.clone();
-                // Rust `fn new() -> Self` returns the impl's owner type!
-                if ret.name == "Self"
+                if ret.kind == TypeExprKind::SelfType
                     && let Some(owner_id) = self
                         .resolved_owner
                         .get(&sid)
@@ -820,12 +822,6 @@ impl<'a> Resolver<'a> {
                     let mut v = SmallVec::new();
                     v.push(owner_id);
                     return ResolvedType::Project(v);
-                }
-                // Unwrap `Promise<T>` so `await fn().bar` resolves `T`!
-                if ret.name == "Promise"
-                    && let Some(inner) = ret.args.first()
-                {
-                    return self.resolve_type_expr(sid.file, inner);
                 }
                 return self.resolve_type_expr(sid.file, &ret);
             }
@@ -870,9 +866,10 @@ impl<'a> Resolver<'a> {
         if ty.is_unknown() {
             return ResolvedType::Unknown;
         }
-        if matches!(ty.kind, TypeExprKind::Array | TypeExprKind::Map | TypeExprKind::Function)
-            && (ty.name == "Array" || ty.name == "map" || ty.name == "func" || ty.name == "Function")
-        {
+        if matches!(
+            ty.kind,
+            TypeExprKind::Builtin | TypeExprKind::Map | TypeExprKind::Function
+        ) {
             return ResolvedType::External;
         }
         let ef = &self.files[file_id.index()];

@@ -2,7 +2,8 @@ use crate::liveness::Liveness;
 use kndo_graph::CodeGraph;
 use kndo_model::{
     Check, Confidence, DeclIdx, DepScope, FileId, Finding, ImportResolution, ImportTiming,
-    ProjectPath, ReachColors, Severity, Subject, SymbolId, SymbolKind, Visibility,
+    ProjectPath, PublishedSurface, ReachColors, Severity, Subject, SymbolId, SymbolKind,
+    Visibility,
 };
 use smol_str::SmolStr;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -66,8 +67,8 @@ pub fn unused(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
             if liveness.is_ambiguous_name(sym.name.as_str()) {
                 continue;
             }
-            // Do not accuse constructors (`constructor`) separately from their class.
-            if sym.kind == SymbolKind::Constructor || sym.name == "constructor" {
+            // Do not accuse constructors separately from their owner type.
+            if sym.kind == SymbolKind::Constructor {
                 continue;
             }
 
@@ -154,17 +155,19 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
         if f.ir.is_test_file || f.ir.is_generated {
             continue;
         }
-        let is_published = f
-            .unit
-            .is_some_and(|u| graph.units[u.index()].published);
         let is_entry = f.unit.is_some_and(|u| {
             graph.units[u.index()]
                 .entries
                 .iter()
                 .any(|e| e == &f.path)
         });
-        // Never advise narrowing exports on a published library's entry/surface.
-        if is_published && (is_entry || f.unit.is_some_and(|u| graph.units[u.index()].entries.is_empty())) {
+        // Never advise narrowing exports on a published unit's public surface.
+        let on_published_surface = f.unit.is_some_and(|u| {
+            let unit = &graph.units[u.index()];
+            unit.published
+                && (unit.published_surface == PublishedSurface::AllExports || is_entry)
+        });
+        if on_published_surface {
             continue;
         }
 
@@ -314,20 +317,12 @@ pub fn unused_dependencies(graph: &CodeGraph) -> Vec<Finding> {
     for (u_idx, unit) in graph.units.iter().enumerate() {
         let used = unit_imported.get(&u_idx);
         for dep in &unit.dependencies {
-            if dep.is_workspace_local || dep.scope == DepScope::Build {
-                continue;
-            }
-            // `@types/*` packages provide ambient TS types without runtime imports.
-            if dep.name.starts_with("@types/") {
+            if dep.is_workspace_local || matches!(dep.scope, DepScope::Build | DepScope::Ambient) {
                 continue;
             }
             let is_used = used.is_some_and(|set| {
-                set.contains(dep.name.as_str())
-                    || dep.import_names.iter().any(|n| set.contains(n.as_str()))
-                    || set.iter().any(|imp| {
-                        // Go subpackage imports (`github.com/gin-gonic/gin/binding` uses `github.com/gin-gonic/gin`).
-                        imp.starts_with(&format!("{}/", dep.name))
-                    })
+                set.iter()
+                    .any(|imp| dep.matches_import(imp.as_str(), unit.subpackage_separator))
             });
             if !is_used {
                 out.push(Finding::new(
@@ -360,11 +355,10 @@ pub fn undeclared_dependencies(graph: &CodeGraph) -> Vec<Finding> {
             continue;
         };
         for pkg in used {
-            let declared = unit.dependencies.iter().any(|d| {
-                d.name == pkg.as_str()
-                    || d.import_names.iter().any(|n| n == pkg.as_str())
-                    || pkg.starts_with(&format!("{}/", d.name))
-            });
+            let declared = unit
+                .dependencies
+                .iter()
+                .any(|d| d.matches_import(pkg.as_str(), unit.subpackage_separator));
             if !declared {
                 out.push(Finding::new(
                     Check::UndeclaredDependency,

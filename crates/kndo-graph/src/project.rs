@@ -43,7 +43,27 @@ impl<'a> GraphBuilder<'a> {
     }
 
     pub fn build(self) -> Result<CodeGraph, GraphError> {
-        let all_paths = self.source.list_files()?;
+        // Collect ecosystem/language-declared ignored directories dynamically.
+        let mut ignored_dirs: Vec<&str> = Vec::new();
+        for l in &self.languages {
+            ignored_dirs.extend_from_slice(l.ignored_dirs());
+        }
+        for r in &self.manifest_readers {
+            ignored_dirs.extend_from_slice(r.ignored_dirs());
+        }
+        ignored_dirs.sort_unstable();
+        ignored_dirs.dedup();
+
+        let all_paths: Vec<ProjectPath> = self
+            .source
+            .list_files()?
+            .into_iter()
+            .filter(|p| {
+                !p.as_str()
+                    .split('/')
+                    .any(|seg| ignored_dirs.binary_search(&seg).is_ok())
+            })
+            .collect();
 
         // 1. Parse all claimed manifests deterministically.
         let mut units: Vec<UnitSpec> = Vec::new();

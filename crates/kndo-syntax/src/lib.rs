@@ -73,39 +73,83 @@ impl<'a> ResolveContext<'a> {
     }
 }
 
+/// Declarative grammar & syntax facts supplied by each language so `kndo-syntax`
+/// never hardcodes any grammar node kind or keyword.
+#[derive(Debug, Clone, Copy)]
+pub struct SyntaxProfile {
+    /// AST node kinds representing a single simple identifier leaf.
+    pub ident_kinds: &'static [&'static str],
+    /// Transparent wrapper expression kinds unwrapped when inspecting a receiver
+    /// (e.g. parenthesized expressions or type casts).
+    pub unwrap_expr_kinds: &'static [&'static str],
+    /// AST node kinds that, when appearing as a member receiver, should be parsed
+    /// via `Language::parse_type_expr` directly.
+    pub type_receiver_kinds: &'static [&'static str],
+    /// AST node kinds whose subtrees never contain value/type references.
+    pub pruned_ref_kinds: &'static [&'static str],
+    /// Keywords referring to the enclosing owner instance (e.g. `this`, `self`).
+    pub self_keywords: &'static [&'static str],
+    /// Keywords referring to the enclosing owner's supertype (e.g. `super`).
+    pub super_keywords: &'static [&'static str],
+    /// Blank / discard identifier names that never bind or reference a symbol.
+    pub blank_idents: &'static [&'static str],
+}
+
+impl Default for SyntaxProfile {
+    fn default() -> Self {
+        Self {
+            ident_kinds: &["identifier"],
+            unwrap_expr_kinds: &[],
+            type_receiver_kinds: &[],
+            pruned_ref_kinds: &[],
+            self_keywords: &[],
+            super_keywords: &[],
+            blank_idents: &["_"],
+        }
+    }
+}
+
 /// Language definition: declarative `.scm` queries + minimal semantic hooks.
 pub trait Language: Send + Sync {
-    /// Stable lowercase identifier (e.g. `"go"`, `"typescript"`).
+    /// Stable lowercase identifier.
     fn id(&self) -> &'static str;
 
     /// File extensions claimed by this language (without leading dot).
     fn extensions(&self) -> &'static [&'static str];
 
-    /// Tree-sitter grammar to parse `path` (e.g. TSX vs TS).
+    /// Tree-sitter grammar to parse `path`.
     fn grammar_for(&self, path: &ProjectPath) -> tree_sitter::Language;
 
     /// Compiled & grammar-validated `.scm` queries for `path`.
     fn queries_for(&self, path: &ProjectPath) -> &CompiledQueries;
 
+    /// Declarative grammar node kinds and keywords for generic extraction.
+    fn syntax_profile(&self) -> SyntaxProfile;
+
     /// Visibility steps expressible by this language, narrowest -> widest.
     fn visibility_ladder(&self) -> &'static [Visibility];
 
-    /// Whether files sharing the same `namespace` see each other without explicit imports
-    /// (true for Go packages; false for JS/TS/Rust/Python modules).
+    /// Directory names belonging to this language's build/cache artifacts that
+    /// discovery should skip by default.
+    fn ignored_dirs(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Whether files sharing the same `namespace` see each other without explicit imports.
     fn co_compiles_namespace(&self) -> bool {
         false
     }
 
     /// Whether interfaces are satisfied structurally by method-set superset rather than
-    /// explicit `implements` clauses (true for Go).
+    /// explicit inheritance clauses.
     fn structural_interfaces(&self) -> bool {
         false
     }
 
-    /// AST node kinds whose subtrees never contain value/type references
-    /// (e.g. Rust `attribute_item`, `inner_attribute_item`, `lifetime`).
-    fn pruned_ref_kinds(&self) -> &'static [&'static str] {
-        &[]
+    /// Whether an external import can introduce a qualifier whose spelling differs from
+    /// its import path (so an unbound qualifier in a file with external imports may be external).
+    fn implicit_external_qualifiers(&self) -> bool {
+        false
     }
 
     /// Whether a file path is a test file by language convention (e.g. `*_test.go`, `*.test.ts`).
@@ -163,13 +207,17 @@ pub trait Language: Send + Sync {
     }
 }
 
-/// Ecosystem manifest reader (e.g. `go`, `npm`, `cargo`, `jvm`, `python`, `swift`).
-///
-/// Decoupled from `Language` because one ecosystem often governs multiple languages
-/// (e.g. `jvm` governs Java + Kotlin; `npm` governs JS + TS + HTML + CSS).
+/// Ecosystem manifest reader, decoupled from `Language` because one ecosystem
+/// can govern multiple languages.
 pub trait ManifestReader: Send + Sync {
-    /// Stable ecosystem identifier (e.g. `"go"`, `"npm"`, `"cargo"`, `"jvm"`).
+    /// Stable ecosystem identifier.
     fn ecosystem(&self) -> &'static str;
+
+    /// Directory names belonging to this ecosystem's dependency/build outputs
+    /// that discovery should skip by default.
+    fn ignored_dirs(&self) -> &'static [&'static str] {
+        &[]
+    }
 
     /// Whether this reader claims the given project-relative path.
     fn claims(&self, path: &ProjectPath) -> bool;

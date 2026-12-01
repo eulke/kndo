@@ -3,7 +3,7 @@ use kndo_model::{
     SymbolKind, TypeExpr, TypeExprKind, Visibility,
 };
 use kndo_syntax::extract::{node_span, node_text};
-use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext};
+use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::collections::HashMap;
@@ -73,6 +73,27 @@ impl Language for TypeScriptLanguage {
 
     fn visibility_ladder(&self) -> &'static [Visibility] {
         &[Visibility::Owner, Visibility::File, Visibility::Exported]
+    }
+
+    fn syntax_profile(&self) -> SyntaxProfile {
+        SyntaxProfile {
+            ident_kinds: &[
+                "identifier",
+                "type_identifier",
+                "property_identifier",
+                "shorthand_property_identifier",
+            ],
+            unwrap_expr_kinds: &[
+                "parenthesized_expression",
+                "as_expression",
+                "non_null_expression",
+            ],
+            type_receiver_kinds: &[],
+            pruned_ref_kinds: &[],
+            self_keywords: &["this"],
+            super_keywords: &["super"],
+            blank_idents: &[],
+        }
     }
 
     fn is_test_file(&self, path: &ProjectPath) -> bool {
@@ -522,9 +543,12 @@ impl Language for TypeScriptLanguage {
             }
         }
 
-        // Reclassify top-level `const fn = (...) => ...` as `Function` for cleaner queries.
+        // Reclassify JS/TS `constructor` methods as `SymbolKind::Constructor` and
+        // top-level arrow function constants as `SymbolKind::Function`.
         for sym in &mut ir.symbols {
-            if sym.kind == SymbolKind::Constant
+            if sym.kind == SymbolKind::Method && sym.name == "constructor" {
+                sym.kind = SymbolKind::Constructor;
+            } else if sym.kind == SymbolKind::Constant
                 && let Some(ty) = &sym.declared_type
                 && ty.kind == TypeExprKind::Function
             {
@@ -536,9 +560,8 @@ impl Language for TypeScriptLanguage {
 
 fn parse_ts_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
     match node.kind() {
-        "type_identifier" | "predefined_type" | "identifier" => {
-            Some(TypeExpr::named(node_text(node, source)))
-        }
+        "predefined_type" => Some(TypeExpr::builtin(node_text(node, source))),
+        "type_identifier" | "identifier" => Some(TypeExpr::named(node_text(node, source))),
         "nested_type_identifier" => {
             let module = node.child_by_field_name("module")?;
             let name = node.child_by_field_name("name")?;
@@ -559,7 +582,12 @@ fn parse_ts_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
                     }
                 }
             }
-            // Unwrap `Promise<T>` -> inner `T` as well as preserving args so `await fn().x` works!
+            // Unwrap `Promise<T>` at the TS language layer so `await fn().bar` resolves `T`.
+            if base.name == "Promise"
+                && let Some(inner) = base.args.first().cloned()
+            {
+                return Some(inner);
+            }
             Some(base)
         }
         "array_type" => {

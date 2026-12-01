@@ -1,5 +1,6 @@
 use kndo_model::{
-    DepScope, DependencySpec, ManifestData, PathAlias, ProjectPath, UnitKind, UnitSpec,
+    DepScope, DependencySpec, ManifestData, PathAlias, ProjectPath, PublishedSurface, UnitKind,
+    UnitSpec,
 };
 use kndo_syntax::ManifestReader;
 use smol_str::SmolStr;
@@ -9,6 +10,10 @@ pub struct GoManifestReader;
 impl ManifestReader for GoManifestReader {
     fn ecosystem(&self) -> &'static str {
         "go"
+    }
+
+    fn ignored_dirs(&self) -> &'static [&'static str] {
+        &["vendor"]
     }
 
     fn claims(&self, path: &ProjectPath) -> bool {
@@ -92,6 +97,8 @@ fn parse_go_mod(path: &ProjectPath, text: &str) -> ManifestData {
             excludes: vec![SmolStr::new_static("vendor")],
             entries: Vec::new(),
             published: true,
+            published_surface: PublishedSurface::AllExports,
+            subpackage_separator: Some('/'),
             module_path: Some(mp),
             dependencies,
             friends: Vec::new(),

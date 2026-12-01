@@ -1,5 +1,6 @@
 use kndo_model::{
-    DepScope, DependencySpec, ManifestData, PathAlias, ProjectPath, UnitKind, UnitSpec,
+    DepScope, DependencySpec, ManifestData, PathAlias, ProjectPath, PublishedSurface, UnitKind,
+    UnitSpec,
 };
 use kndo_syntax::ManifestReader;
 use serde_json::Value;
@@ -10,6 +11,18 @@ pub struct NpmManifestReader;
 impl ManifestReader for NpmManifestReader {
     fn ecosystem(&self) -> &'static str {
         "npm"
+    }
+
+    fn ignored_dirs(&self) -> &'static [&'static str] {
+        &[
+            "node_modules",
+            "dist",
+            "build",
+            ".next",
+            ".nuxt",
+            ".turbo",
+            ".cache",
+        ]
     }
 
     fn claims(&self, path: &ProjectPath) -> bool {
@@ -76,11 +89,16 @@ fn parse_package_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
                 let is_workspace_local = ver_str
                     .as_deref()
                     .is_some_and(|v| v.starts_with("workspace:") || v.starts_with("file:"));
+                let eff_scope = if pkg.starts_with("@types/") {
+                    DepScope::Ambient
+                } else {
+                    scope
+                };
                 dependencies.push(DependencySpec {
                     name: SmolStr::new(pkg),
                     import_names: Vec::new(),
                     version: ver_str,
-                    scope,
+                    scope: eff_scope,
                     is_workspace_local,
                 });
             }
@@ -124,6 +142,11 @@ fn parse_package_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
         UnitKind::Library
     };
 
+    let published_surface = if entries.is_empty() {
+        PublishedSurface::AllExports
+    } else {
+        PublishedSurface::EntriesOnly
+    };
     data.units.push(UnitSpec {
         name,
         ecosystem: SmolStr::new_static("npm"),
@@ -137,6 +160,8 @@ fn parse_package_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
         ],
         entries,
         published: !private,
+        published_surface,
+        subpackage_separator: None,
         module_path: None,
         dependencies,
         friends: Vec::new(),

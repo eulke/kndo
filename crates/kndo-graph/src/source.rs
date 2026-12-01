@@ -19,24 +19,12 @@ pub trait FileSource: Send + Sync {
     }
 }
 
-/// Default directories always skipped during disk discovery.
-const IGNORED_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "vendor",
-    "dist",
-    "build",
-    ".next",
-    ".nuxt",
-    ".turbo",
-    ".cache",
-    "__pycache__",
-    ".venv",
-    "venv",
-];
+/// Universal VCS metadata directories always skipped regardless of active languages.
+const UNIVERSAL_IGNORED_DIRS: &[&str] = &[".git", ".hg", ".svn"];
 
-/// Reads a directory tree from disk, respecting `.gitignore` and standard build ignores.
+/// Reads a directory tree from disk, respecting `.gitignore` and VCS ignores.
+/// Ecosystem-specific build/dependency directories (`node_modules`, `target`, `vendor`, etc.)
+/// are supplied dynamically by the active `Language` and `ManifestReader` registrations.
 pub struct DiskSource {
     root: PathBuf,
 }
@@ -68,7 +56,7 @@ impl FileSource for DiskSource {
                 }
                 if e.file_type().is_some_and(|ft| ft.is_dir()) {
                     let name = e.file_name().to_string_lossy();
-                    return !IGNORED_DIRS.iter().any(|&d| d == name.as_ref());
+                    return !UNIVERSAL_IGNORED_DIRS.iter().any(|&d| d == name.as_ref());
                 }
                 true
             })
@@ -207,7 +195,7 @@ impl FileSource for GitSource {
             .split(|&b| b == 0)
             .filter(|s| !s.is_empty())
             .filter_map(|s| std::str::from_utf8(s).ok())
-            .filter(|p| !p.split('/').any(|seg| IGNORED_DIRS.contains(&seg)))
+            .filter(|p| !p.split('/').any(|seg| UNIVERSAL_IGNORED_DIRS.contains(&seg)))
             .map(ProjectPath::new)
             .collect();
         files.sort();

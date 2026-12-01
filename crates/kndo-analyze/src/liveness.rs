@@ -1,7 +1,7 @@
 use kndo_graph::CodeGraph;
 use kndo_model::{
-    DeclIdx, FileId, ImportShape, ReachColors, Resolution, Rule, RuleEffect, RulePack, RuleTrigger,
-    SymbolId, UnitKind, Visibility,
+    DeclIdx, FileId, ImportShape, PublishedSurface, ReachColors, Resolution, Rule, RuleEffect,
+    RulePack, RuleTrigger, SymbolId, UnitKind, Visibility,
 };
 use smol_str::SmolStr;
 use std::collections::{HashSet, VecDeque};
@@ -123,35 +123,23 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
     // --- 2. Seed symbol-level roots (entries, published API, markers, rules) ---
     for f in &graph.files {
         let is_entry_file = entry_files.contains(&f.id);
-        let is_published_unit = f
-            .unit
-            .is_some_and(|uid| graph.units[uid.index()].published);
 
         for (i, sym) in f.ir.symbols.iter().enumerate() {
             let sid = SymbolId::new(f.id, DeclIdx(i as u32));
 
-            // Built-in `go:main` marker -> production root!
-            if sym.markers.iter().any(|m| m.name == "go:main") {
-                seed_sym(sid, ReachColors::PRODUCTION);
-                seed_file(f.id, ReachColors::PRODUCTION);
-            }
-
-            // Exported symbols of an entry file or published library unit are part of its public API.
+            // Exported symbols of an entry file or published unit surface are part of its public API.
             if sym.visibility == Visibility::Exported && !f.ir.is_test_file {
                 let effective_exported = match graph.symbol_owner(sid) {
                     Some(owner) => graph.symbol(owner).visibility == Visibility::Exported,
                     None => true,
                 };
-                if effective_exported && (is_entry_file || is_published_unit) {
-                    // For npm packages with explicit entries, only entry files define the published surface;
-                    // for Go/library units with no explicit entries, all exported non-test symbols are surface.
-                    let has_unit_entries = f
-                        .unit
-                        .is_some_and(|uid| !graph.units[uid.index()].entries.is_empty());
-                    if is_entry_file || !has_unit_entries {
-                        seed_sym(sid, ReachColors::PRODUCTION);
-                        seed_file(f.id, ReachColors::PRODUCTION);
-                    }
+                let surface_all = f.unit.is_some_and(|uid| {
+                    let u = &graph.units[uid.index()];
+                    u.published && u.published_surface == PublishedSurface::AllExports
+                });
+                if effective_exported && (is_entry_file || surface_all) {
+                    seed_sym(sid, ReachColors::PRODUCTION);
+                    seed_file(f.id, ReachColors::PRODUCTION);
                 }
             }
 

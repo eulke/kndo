@@ -22,14 +22,28 @@ pub enum DepScope {
     Dev,
     Build,
     Optional,
+    /// Ambient type declarations that supply compile-time types without explicit imports.
+    Ambient,
+}
+
+/// Which exported declarations of a published unit constitute its external public API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum PublishedSurface {
+    /// Every exported non-test declaration in the unit is published surface.
+    #[default]
+    AllExports,
+    /// Only exports reachable from the unit's explicit `entries` are published surface.
+    EntriesOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DependencySpec {
-    /// Canonical package name (e.g. `serde`, `@scope/pkg`, `github.com/stretchr/testify`).
+    /// Canonical package name.
     pub name: SmolStr,
-    /// Import aliases when the imported module name differs from package name.
+    /// Import aliases when the imported module name differs from the manifest package name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import_names: Vec<SmolStr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -38,6 +52,31 @@ pub struct DependencySpec {
     /// True if this dependency points to another unit inside the same repository/workspace.
     #[serde(default)]
     pub is_workspace_local: bool,
+}
+
+impl DependencySpec {
+    /// Whether an imported external package identifier is satisfied by this dependency,
+    /// honoring an optional ecosystem subpackage separator (e.g. `'/'` or `'.'`).
+    pub fn matches_import(&self, imported: &str, subpackage_sep: Option<char>) -> bool {
+        if self.name == imported || self.import_names.iter().any(|n| n == imported) {
+            return true;
+        }
+        if let Some(sep) = subpackage_sep {
+            if let Some(rest) = imported.strip_prefix(self.name.as_str())
+                && rest.starts_with(sep)
+            {
+                return true;
+            }
+            for alias in &self.import_names {
+                if let Some(rest) = imported.strip_prefix(alias.as_str())
+                    && rest.starts_with(sep)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Path rewrite rule declared by a manifest (`tsconfig.json` paths, `go.mod` replace, etc.).
@@ -68,9 +107,15 @@ pub struct UnitSpec {
     /// Entrypoint files (`main`, `bin`, `exports` targets).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<ProjectPath>,
-    /// Whether this unit's exported surface is consumed externally (`!private`, `publish != false`).
+    /// Whether this unit's exported surface is consumed externally.
     pub published: bool,
-    /// Module/import path prefix (e.g. Go module path `github.com/gin-gonic/gin`).
+    /// Which exports of this unit form its public API when `published == true`.
+    #[serde(default)]
+    pub published_surface: PublishedSurface,
+    /// Separator used when an imported subpackage belongs to a parent dependency (e.g. `'/'` or `'.'`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpackage_separator: Option<char>,
+    /// Module/import path prefix for ecosystems with module-rooted imports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module_path: Option<SmolStr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

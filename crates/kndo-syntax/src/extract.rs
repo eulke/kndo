@@ -1,5 +1,5 @@
 use crate::unread::{collect_suppressions, collect_unread, is_generated_header};
-use crate::{Language, SyntaxError};
+use crate::{Language, SyntaxError, SyntaxProfile};
 use kndo_model::{
     DeclIdx, FileIR, Import, ImportIdx, ImportShape, Marker, Param, ProjectPath, Receiver, RefIdx,
     RefKind, Reference, Relation, RelationKind, Span, Symbol, SymbolKind, TypeExpr,
@@ -203,7 +203,8 @@ fn extract_symbols_and_relations(
             .unwrap_or(name_node);
 
         let name = node_text(name_node, source);
-        if name.is_empty() || name == "_" {
+        let profile = lang.syntax_profile();
+        if name.is_empty() || profile.blank_idents.contains(&name) {
             continue;
         }
         let kind = parse_symbol_kind(prop_str("kind").unwrap_or("function"));
@@ -380,6 +381,7 @@ fn extract_scopes(
 
     let mut raw_bindings: Vec<LocalBinding> = Vec::new();
 
+    let profile = lang.syntax_profile();
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&queries.scopes, root, source);
     while let Some(m) = matches.next() {
@@ -392,7 +394,7 @@ fn extract_scopes(
             && let Some(bn) = find_cap(m, bn_cap)
         {
             let name = node_text(bn, source);
-            if name.is_empty() || name == "_" {
+            if name.is_empty() || profile.blank_idents.contains(&name) {
                 continue;
             }
             let name_span = node_span(bn);
@@ -513,6 +515,7 @@ fn extract_references(
     binder_spans: &BTreeSet<Span>,
     ir: &mut FileIR,
 ) -> HashMap<Span, RefIdx> {
+    let profile = lang.syntax_profile();
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&queries.refs, root, source);
 
@@ -536,10 +539,9 @@ fn extract_references(
             (find_cap(m, mn_cap), find_cap(m, obj_cap), find_cap(m, name_cap))
         {
             claimed_name_spans.insert(node_span(nm));
-            // If the receiver object is a namespace import alias (e.g. `fmt` in `fmt.Println`
-            // or `binding` in `binding.JSON`), claim its span so it isn't ALSO emitted as a
-            // spurious bare reference to a symbol named `binding`.
-            if is_simple_ident_kind(obj.kind()) {
+            // If the receiver object is a namespace import alias, claim its span so it isn't
+            // ALSO emitted as a spurious bare reference to a symbol inside that namespace.
+            if profile.ident_kinds.contains(&obj.kind()) {
                 let obj_txt = node_text(obj, source);
                 if import_locals
                     .get(obj_txt)
@@ -598,11 +600,10 @@ fn extract_references(
     }
 
     // Also skip any identifier sitting strictly inside an import statement or pruned subtree
-    // (such as Rust `#[derive(...)]` attributes or `'static` lifetimes).
+    // declared by the language's `SyntaxProfile`.
     let mut skip_spans: Vec<Span> = ir.imports.iter().map(|i| i.span).collect();
-    let pruned_kinds = lang.pruned_ref_kinds();
-    if !pruned_kinds.is_empty() {
-        collect_node_spans_of_kinds(root, pruned_kinds, &mut skip_spans);
+    if !profile.pruned_ref_kinds.is_empty() {
+        collect_node_spans_of_kinds(root, profile.pruned_ref_kinds, &mut skip_spans);
     }
     let in_import = |sp: Span| skip_spans.iter().any(|isp| isp.encloses(sp));
 
@@ -642,7 +643,7 @@ fn extract_references(
         if member_expr_spans.contains(&callee_span) || in_import(callee_span) {
             continue;
         }
-        if is_simple_ident_kind(callee.kind()) {
+        if profile.ident_kinds.contains(&callee.kind()) {
             bare_call_callee_spans.insert(callee_span);
             claimed_name_spans.insert(callee_span);
             items.push(RawRef::Call {
@@ -702,7 +703,11 @@ fn extract_references(
                     continue;
                 }
                 let name = node_text(name_node, source);
-                if name.is_empty() || name == "_" || matches!(name, "this" | "self" | "super") {
+                if name.is_empty()
+                    || profile.blank_idents.contains(&name)
+                    || profile.self_keywords.contains(&name)
+                    || profile.super_keywords.contains(&name)
+                {
                     continue;
                 }
                 if resolve_local(scopes, name, sp).is_some() {
@@ -726,7 +731,7 @@ fn extract_references(
                     continue;
                 }
                 let name = node_text(name_node, source);
-                if name.is_empty() || name == "_" {
+                if name.is_empty() || profile.blank_idents.contains(&name) {
                     continue;
                 }
                 // Check enclosing symbol's generic type parameters (`<T>`).
@@ -757,7 +762,11 @@ fn extract_references(
                     continue;
                 }
                 let name = node_text(callee_node, source);
-                if name.is_empty() || name == "_" || matches!(name, "this" | "self" | "super") {
+                if name.is_empty()
+                    || profile.blank_idents.contains(&name)
+                    || profile.self_keywords.contains(&name)
+                    || profile.super_keywords.contains(&name)
+                {
                     continue;
                 }
                 if resolve_local(scopes, name, sp).is_some() {
@@ -833,12 +842,13 @@ fn extract_references(
                     continue;
                 }
                 let name = node_text(name_node, source);
-                if name.is_empty() || name == "_" {
+                if name.is_empty() || profile.blank_idents.contains(&name) {
                     continue;
                 }
                 let enclosing = find_enclosing_symbol(&ir.symbols, name_span);
                 let receiver = classify_receiver(
                     lang,
+                    &profile,
                     source,
                     object,
                     enclosing,
@@ -904,6 +914,7 @@ fn emit_bare_or_call(
 #[allow(clippy::too_many_arguments)]
 fn classify_receiver(
     lang: &dyn Language,
+    profile: &SyntaxProfile,
     source: &[u8],
     object: Node<'_>,
     enclosing: Option<DeclIdx>,
@@ -913,35 +924,35 @@ fn classify_receiver(
     expr_ref_by_span: &HashMap<Span, RefIdx>,
     ir: &FileIR,
 ) -> Receiver {
-    // Unwrap simple parenthesized expressions `(x).foo`.
-    let obj = unwrap_parens(object);
+    // Unwrap transparent wrapper expressions declared by the language's SyntaxProfile.
+    let obj = unwrap_parens(object, profile.unwrap_expr_kinds);
     let obj_span = node_span(obj);
     let obj_text = node_text(obj, source);
 
-    // 1. `this` / `self` / `super`
-    if matches!(obj_text, "this" | "self") {
+    // 1. Self / super keywords declared by the language.
+    if profile.self_keywords.contains(&obj_text) {
         let owner = enclosing.and_then(|d| ir.symbols[d.index()].owner.or(Some(d)));
         return Receiver::SelfType(owner);
     }
-    if obj_text == "super" {
+    if profile.super_keywords.contains(&obj_text) {
         let owner = enclosing.and_then(|d| ir.symbols[d.index()].owner.or(Some(d)));
         return Receiver::SuperType(owner);
     }
 
-    // 2. Direct syntactic type hint (e.g. `new Foo().bar`, `(&Foo{}).bar`, `"hi".trim()`).
+    // 2. Direct syntactic type hint (constructors, literals, casts).
     if let Some(ty) = lang.expr_type_hint(obj, source) {
         return Receiver::Type(ty);
     }
 
-    // 2b. Qualified type node used as receiver (e.g. Go `http.Server{Handler: h}`).
-    if matches!(obj.kind(), "qualified_type" | "generic_type" | "pointer_type")
+    // 2b. Type node kinds that can appear directly as a member receiver.
+    if profile.type_receiver_kinds.contains(&obj.kind())
         && let Some(ty) = lang.parse_type_expr(obj, source)
     {
         return Receiver::Type(ty);
     }
 
     // 3. Simple identifier receiver: check local scope -> import -> same-file symbol -> unbound.
-    if is_simple_ident_kind(obj.kind()) {
+    if profile.ident_kinds.contains(&obj.kind()) {
         if let Some(binding) = resolve_local(scopes, obj_text, obj_span) {
             if let Some(ty) = &binding.declared_type {
                 return Receiver::Type(ty.clone());
@@ -985,8 +996,8 @@ fn classify_receiver(
     Receiver::Unknown
 }
 
-fn unwrap_parens<'t>(mut node: Node<'t>) -> Node<'t> {
-    while matches!(node.kind(), "parenthesized_expression" | "as_expression" | "non_null_expression")
+fn unwrap_parens<'t>(mut node: Node<'t>, unwrap_kinds: &[&str]) -> Node<'t> {
+    while unwrap_kinds.contains(&node.kind())
         && let Some(inner) = node.named_child(0)
     {
         node = inner;
@@ -1090,18 +1101,6 @@ fn collect_node_spans_of_kinds(root: Node<'_>, kinds: &[&str], out: &mut Vec<Spa
 
 fn count_named_children(node: Node<'_>) -> u16 {
     node.named_child_count() as u16
-}
-
-fn is_simple_ident_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "identifier"
-            | "type_identifier"
-            | "package_identifier"
-            | "field_identifier"
-            | "property_identifier"
-            | "shorthand_property_identifier"
-    )
 }
 
 #[inline]
