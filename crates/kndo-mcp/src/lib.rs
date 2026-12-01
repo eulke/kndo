@@ -329,8 +329,11 @@ pub fn serve(reader: impl BufRead, mut writer: impl Write) -> std::io::Result<()
             continue;
         }
         if let Some(resp) = server.handle_line(&line) {
-            writeln!(writer, "{resp}")?;
-            writer.flush()?;
+            match writeln!(writer, "{resp}").and_then(|()| writer.flush()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(())
