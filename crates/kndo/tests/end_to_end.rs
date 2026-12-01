@@ -274,3 +274,86 @@ function realDead() {}
         .iter()
         .any(|f| f.subject.render().contains("realDead")));
 }
+
+#[test]
+fn rust_cross_file_mounts_impl_methods_and_dead_code() {
+    let ws = Kndo::from_memory([
+        (
+            "Cargo.toml",
+            br#"[package]
+name = "demo-app"
+publish = false
+
+[dependencies]
+unused_crate = "1.0"
+"#
+            .as_slice(),
+        ),
+        (
+            "src/main.rs",
+            br#"mod client;
+use crate::client::Client;
+
+fn dead_helper() {}
+
+fn main() {
+    let dead_helper = 42;
+    let _ = dead_helper;
+    let c = Client::new();
+    c.send();
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/client.rs",
+            br#"pub struct Client {
+    pub url: String,
+}
+
+impl Client {
+    pub fn new() -> Client {
+        Client { url: String::new() }
+    }
+
+    pub fn send(&self) {
+        let _ = &self.url;
+    }
+
+    pub fn dead_method(&self) {}
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // `c.send()` in src/main.rs resolves through `Client::new() -> Client` to `src/client.rs#Client.send`!
+    let callers = ws.used_by("src/client.rs#Client.send").expect("Client.send");
+    assert_eq!(callers.len(), 1, "expected 1 caller for Client.send, got {callers:?}");
+    assert_eq!(callers[0].from, "src/main.rs#main");
+
+    let report = ws.check(CheckOptions::default());
+    let unused: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+
+    assert!(
+        unused.iter().any(|s| s == "src/main.rs#dead_helper"),
+        "dead_helper shadowed by local must be unused; got {unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "src/client.rs#Client.dead_method"),
+        "Client.dead_method must be unused; got {unused:?}"
+    );
+    assert!(
+        !unused.iter().any(|s| s.contains("send")),
+        "Client.send is live; got {unused:?}"
+    );
+    assert!(report.findings.iter().any(|f| {
+        f.check == Check::UnusedDependency && f.subject.render().contains("unused_crate")
+    }));
+}

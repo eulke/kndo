@@ -6,9 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["analyze", "lang-go", "lang-ts"]
+default = ["analyze", "lang-go", "lang-rust", "lang-ts"]
 analyze = ["dep:kndo-analyze"]
 lang-go = ["kndo-languages/lang-go"]
+lang-rust = ["kndo-languages/lang-rust"]
 lang-ts = ["kndo-languages/lang-ts"]
 schema = ["kndo-model/schema"]
 

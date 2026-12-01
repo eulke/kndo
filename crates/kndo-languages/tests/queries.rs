@@ -1,4 +1,4 @@
-use kndo_languages::{go::GoLanguage, manifests, ts::TypeScriptLanguage};
+use kndo_languages::{go::GoLanguage, manifests, rust::RustLanguage, ts::TypeScriptLanguage};
 use kndo_model::{ProjectPath, Receiver, SymbolKind};
 use kndo_syntax::{extract_file, ManifestReader};
 
@@ -131,4 +131,65 @@ fn manifests_parse_go_and_npm() {
     let md2 = npm.parse(&ProjectPath::new("tsconfig.json"), tsconfig);
     assert_eq!(md2.path_aliases.len(), 1);
     assert_eq!(md2.path_aliases[0].prefix.as_str(), "@/*");
+
+    let cargo = manifests::cargo::CargoManifestReader;
+    let cargo_toml = br#"
+[package]
+name = "demo-cli"
+publish = false
+
+[dependencies]
+serde-json = "1"
+local-lib = { path = "../local-lib" }
+"#;
+    let md3 = cargo.parse(&ProjectPath::new("Cargo.toml"), cargo_toml);
+    assert_eq!(md3.units.len(), 1);
+    assert!(!md3.units[0].published);
+    assert_eq!(md3.units[0].dependencies.len(), 2);
+}
+
+#[test]
+fn rust_queries_compile_and_extract_scopes_methods_and_receivers() {
+    let lang = RustLanguage::new();
+    let src = br#"
+mod client;
+use crate::client::Client;
+
+pub struct Runner {
+    client: Client,
+}
+
+impl Runner {
+    pub fn run(&self) {
+        let helper = 99;
+        println!("{}", helper);
+        self.client.send();
+        let fresh = Client::new();
+        fresh.close();
+    }
+}
+
+fn helper() {}
+"#;
+    let ir = extract_file(&lang, &ProjectPath::new("src/lib.rs"), src).unwrap();
+
+    // Local `helper` must be discarded and NOT reference dead `fn helper()`.
+    let helper_refs: Vec<_> = ir.references.iter().filter(|r| r.name == "helper").collect();
+    assert!(helper_refs.is_empty(), "local `helper` shadowed dead fn: {helper_refs:?}");
+
+    // `Runner::run` must be a Method with owner_type `Runner`.
+    let run_sym = ir.symbols.iter().find(|s| s.name == "run").expect("run symbol");
+    assert_eq!(run_sym.kind, SymbolKind::Method);
+    assert_eq!(run_sym.owner_type.as_ref().map(|t| t.name.as_str()), Some("Runner"));
+
+    // `fresh.close()` must chain via ValueOf to `Client::new()`.
+    let close_ref = ir.references.iter().find(|r| r.name == "close").expect("close ref");
+    assert!(
+        matches!(close_ref.receiver, Receiver::ValueOf(_)),
+        "expected ValueOf receiver for fresh.close(), got {:?}",
+        close_ref.receiver
+    );
+
+    // `mod client;` must produce a Mount import.
+    assert!(ir.imports.iter().any(|i| i.specifier == "mod:client"));
 }

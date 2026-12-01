@@ -6,8 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["lang-go", "lang-ts"]
+default = ["lang-go", "lang-rust", "lang-ts"]
 lang-go = ["dep:tree-sitter-go"]
+lang-rust = ["dep:tree-sitter-rust"]
 lang-ts = ["dep:tree-sitter-typescript"]
 
 [dependencies]
@@ -17,6 +18,8 @@ serde.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
 smol_str.workspace = true
+toml.workspace = true
 tree-sitter.workspace = true
 tree-sitter-go = { workspace = true, optional = true }
+tree-sitter-rust = { workspace = true, optional = true }
 tree-sitter-typescript = { workspace = true, optional = true }

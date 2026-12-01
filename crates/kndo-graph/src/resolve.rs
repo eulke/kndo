@@ -809,7 +809,19 @@ impl<'a> Resolver<'a> {
         if sym.kind.is_callable() {
             if let Some(ret) = &sym.return_type {
                 let ret = ret.clone();
-                // Unwrap `Promise<T>` so `await fn().bar` or chained `.then` resolves `T`!
+                // Rust `fn new() -> Self` returns the impl's owner type!
+                if ret.name == "Self"
+                    && let Some(owner_id) = self
+                        .resolved_owner
+                        .get(&sid)
+                        .copied()
+                        .or_else(|| sym.owner.map(|o| SymbolId::new(sid.file, o)))
+                {
+                    let mut v = SmallVec::new();
+                    v.push(owner_id);
+                    return ResolvedType::Project(v);
+                }
+                // Unwrap `Promise<T>` so `await fn().bar` resolves `T`!
                 if ret.name == "Promise"
                     && let Some(inner) = ret.args.first()
                 {

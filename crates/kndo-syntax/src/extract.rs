@@ -597,9 +597,14 @@ fn extract_references(
         }
     }
 
-    // Also skip any identifier sitting strictly inside an import statement span.
-    let import_spans: Vec<Span> = ir.imports.iter().map(|i| i.span).collect();
-    let in_import = |sp: Span| import_spans.iter().any(|isp| isp.encloses(sp));
+    // Also skip any identifier sitting strictly inside an import statement or pruned subtree
+    // (such as Rust `#[derive(...)]` attributes or `'static` lifetimes).
+    let mut skip_spans: Vec<Span> = ir.imports.iter().map(|i| i.span).collect();
+    let pruned_kinds = lang.pruned_ref_kinds();
+    if !pruned_kinds.is_empty() {
+        collect_node_spans_of_kinds(root, pruned_kinds, &mut skip_spans);
+    }
+    let in_import = |sp: Span| skip_spans.iter().any(|isp| isp.encloses(sp));
 
     // Combine into a unified bottom-up list (inner expressions before outer chains!).
     let mut items: Vec<RawRef<'_>> = Vec::new();
@@ -1067,6 +1072,20 @@ fn parse_symbol_kind(s: &str) -> SymbolKind {
 
 fn find_cap<'t>(m: &tree_sitter::QueryMatch<'_, 't>, idx: u32) -> Option<Node<'t>> {
     m.captures.iter().find(|c| c.index == idx).map(|c| c.node)
+}
+
+fn collect_node_spans_of_kinds(root: Node<'_>, kinds: &[&str], out: &mut Vec<Span>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if kinds.contains(&node.kind()) {
+            out.push(node_span(node));
+            continue;
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            stack.push(ch);
+        }
+    }
 }
 
 fn count_named_children(node: Node<'_>) -> u16 {

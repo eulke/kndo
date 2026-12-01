@@ -1,0 +1,865 @@
+use kndo_model::{
+    DeclIdx, FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming, Marker,
+    ProjectPath, Relation, RelationKind, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr,
+    TypeExprKind, Visibility,
+};
+use kndo_syntax::extract::{node_span, node_text};
+use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext};
+use smallvec::SmallVec;
+use smol_str::SmolStr;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use tree_sitter::Node;
+
+const RUST_QUERIES: QuerySetSource = QuerySetSource {
+    scopes: include_str!("scopes.scm"),
+    symbols: include_str!("symbols.scm"),
+    refs: include_str!("refs.scm"),
+};
+
+pub struct RustLanguage {
+    queries: OnceLock<CompiledQueries>,
+}
+
+impl RustLanguage {
+    pub fn new() -> Self {
+        Self {
+            queries: OnceLock::new(),
+        }
+    }
+}
+
+impl Default for RustLanguage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Language for RustLanguage {
+    fn id(&self) -> &'static str {
+        "rust"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["rs"]
+    }
+
+    fn grammar_for(&self, _path: &ProjectPath) -> tree_sitter::Language {
+        tree_sitter_rust::LANGUAGE.into()
+    }
+
+    fn queries_for(&self, path: &ProjectPath) -> &CompiledQueries {
+        self.queries.get_or_init(|| {
+            CompiledQueries::compile(&self.grammar_for(path), RUST_QUERIES)
+                .expect("built-in Rust .scm queries must match tree-sitter-rust grammar")
+        })
+    }
+
+    fn visibility_ladder(&self) -> &'static [Visibility] {
+        &[Visibility::File, Visibility::Unit, Visibility::Exported]
+    }
+
+    fn pruned_ref_kinds(&self) -> &'static [&'static str] {
+        &["attribute_item", "inner_attribute_item", "lifetime"]
+    }
+
+    fn is_test_file(&self, path: &ProjectPath) -> bool {
+        let s = path.as_str();
+        s.starts_with("tests/")
+            || s.contains("/tests/")
+            || s.starts_with("benches/")
+            || s.contains("/benches/")
+    }
+
+    fn is_builtin_type(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "bool"
+                | "char"
+                | "str"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "isize"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "usize"
+                | "f32"
+                | "f64"
+                | "Self"
+                | "Option"
+                | "Result"
+                | "Vec"
+                | "String"
+                | "Box"
+                | "Rc"
+                | "Arc"
+                | "Cow"
+                | "Pin"
+                | "PhantomData"
+                | "HashMap"
+                | "HashSet"
+                | "BTreeMap"
+                | "BTreeSet"
+                | "VecDeque"
+                | "Path"
+                | "PathBuf"
+                | "OsStr"
+                | "OsString"
+                | "Copy"
+                | "Clone"
+                | "Debug"
+                | "Default"
+                | "Display"
+                | "Drop"
+                | "Eq"
+                | "PartialEq"
+                | "Ord"
+                | "PartialOrd"
+                | "Hash"
+                | "Send"
+                | "Sync"
+                | "Sized"
+                | "Unpin"
+                | "From"
+                | "Into"
+                | "TryFrom"
+                | "TryInto"
+                | "AsRef"
+                | "AsMut"
+                | "Deref"
+                | "DerefMut"
+                | "Iterator"
+                | "IntoIterator"
+                | "Extend"
+                | "FromIterator"
+                | "Fn"
+                | "FnMut"
+                | "FnOnce"
+                | "Future"
+                | "Error"
+                | "Read"
+                | "Write"
+                | "BufRead"
+                | "Seek"
+        )
+    }
+
+    fn is_builtin_value(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "true"
+                | "false"
+                | "Some"
+                | "None"
+                | "Ok"
+                | "Err"
+                | "drop"
+                | "std"
+                | "core"
+                | "alloc"
+                | "crate"
+                | "self"
+                | "super"
+                | "Self"
+                | "println"
+                | "eprintln"
+                | "print"
+                | "eprint"
+                | "format"
+                | "write"
+                | "writeln"
+                | "vec"
+                | "panic"
+                | "assert"
+                | "assert_eq"
+                | "assert_ne"
+                | "debug_assert"
+                | "debug_assert_eq"
+                | "matches"
+                | "todo"
+                | "unimplemented"
+                | "unreachable"
+                | "cfg"
+                | "env"
+                | "option_env"
+                | "include_str"
+                | "include_bytes"
+                | "concat"
+                | "stringify"
+                | "file"
+                | "line"
+                | "column"
+                | "module_path"
+        )
+    }
+
+    fn is_stdlib(&self, specifier: &str) -> bool {
+        let head = specifier.split("::").next().unwrap_or("");
+        matches!(head, "std" | "core" | "alloc" | "proc_macro" | "test")
+    }
+
+    fn namespace_for(&self, path: &ProjectPath, _source: &[u8], _root: Node<'_>) -> Vec<SmolStr> {
+        vec![SmolStr::new(path.as_str())]
+    }
+
+    fn symbol_visibility(
+        &self,
+        _path: &ProjectPath,
+        decl_node: Node<'_>,
+        _name: &str,
+        source: &[u8],
+    ) -> Visibility {
+        // Trait methods and enum variants inherit their parent's reach.
+        if matches!(decl_node.kind(), "enum_variant" | "function_signature_item") {
+            return Visibility::Exported;
+        }
+        // Check `visibility_modifier` child (`pub`, `pub(crate)`, `pub(super)`, `pub(in ...)`).
+        let mut cursor = decl_node.walk();
+        for child in decl_node.children(&mut cursor) {
+            if child.kind() == "visibility_modifier" {
+                let txt = node_text(child, source).trim();
+                return if txt == "pub" {
+                    Visibility::Exported
+                } else if txt.contains("crate") {
+                    Visibility::Unit
+                } else {
+                    Visibility::Namespace
+                };
+            }
+        }
+        // Methods inside a trait impl (`impl Trait for Type`) have no `pub` keyword but satisfy the trait!
+        if let Some(parent) = decl_node.parent()
+            && parent.kind() == "declaration_list"
+            && let Some(gp) = parent.parent()
+            && gp.kind() == "impl_item"
+            && gp.child_by_field_name("trait").is_some()
+        {
+            return Visibility::Exported;
+        }
+        Visibility::File
+    }
+
+    fn parse_type_expr(&self, node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
+        parse_rust_type(node, source)
+    }
+
+    fn expr_type_hint(&self, node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
+        match node.kind() {
+            "struct_expression" => node
+                .child_by_field_name("name")
+                .and_then(|n| parse_rust_type(n, source)),
+            "string_literal" | "raw_string_literal" => Some(TypeExpr::named("str")),
+            "integer_literal" => Some(TypeExpr::named("i32")),
+            "float_literal" => Some(TypeExpr::named("f64")),
+            "boolean_literal" => Some(TypeExpr::named("bool")),
+            "array_expression" => Some(TypeExpr {
+                name: SmolStr::new_static("Vec"),
+                qualifier: None,
+                args: Vec::new(),
+                kind: TypeExprKind::Array,
+            }),
+            "reference_expression" => node
+                .child_by_field_name("value")
+                .and_then(|v| self.expr_type_hint(v, source)),
+            _ => None,
+        }
+    }
+
+    fn extract_imports(&self, root: Node<'_>, source: &[u8]) -> Vec<Import> {
+        let mut out = Vec::new();
+        collect_rust_imports(root, source, &mut out);
+        out
+    }
+
+    fn resolve_import(
+        &self,
+        specifier: &str,
+        from_file: &ProjectPath,
+        ctx: &ResolveContext<'_>,
+    ) -> ImportResolution {
+        // 1. External module mount: `mod foo;` -> specifier `"mod:foo"`
+        if let Some(mod_name) = specifier.strip_prefix("mod:") {
+            let candidates = mod_mount_candidates(from_file, mod_name);
+            for cand in candidates {
+                if let Some(fid) = ctx.file_id(&cand) {
+                    let mut v = SmallVec::new();
+                    v.push(fid);
+                    return ImportResolution::Files(v);
+                }
+            }
+            return ImportResolution::Unresolved;
+        }
+
+        let segments: Vec<&str> = specifier.split("::").filter(|s| !s.is_empty()).collect();
+        let Some(&head) = segments.first() else {
+            return ImportResolution::Unresolved;
+        };
+
+        // 2. Stdlib crates
+        if matches!(head, "std" | "core" | "alloc" | "proc_macro" | "test") {
+            return ImportResolution::Stdlib;
+        }
+
+        // 3. `crate::...` -> resolve inside enclosing Cargo unit's `src/` root
+        if head == "crate" {
+            let src_root = find_crate_src_root(from_file, ctx);
+            if let Some(fid) = resolve_mod_path(&src_root, &segments[1..], ctx) {
+                let mut v = SmallVec::new();
+                v.push(fid);
+                return ImportResolution::Files(v);
+            }
+            // Fall back to crate root (`src/lib.rs` or `src/main.rs`) for root re-exports!
+            for root_file in ["lib.rs", "main.rs"] {
+                if let Some(fid) = ctx.file_id(&src_root.join(root_file)) {
+                    let mut v = SmallVec::new();
+                    v.push(fid);
+                    return ImportResolution::Files(v);
+                }
+            }
+            return ImportResolution::Unresolved;
+        }
+
+        // 4. `self::...` / `super::...` -> relative to current file's module dir
+        if head == "self" || head == "super" {
+            let mut dir = current_mod_dir(from_file);
+            let mut idx = 0;
+            while idx < segments.len() {
+                match segments[idx] {
+                    "self" => idx += 1,
+                    "super" => {
+                        dir = ProjectPath::new(dir.dir());
+                        idx += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if let Some(fid) = resolve_mod_path(&dir, &segments[idx..], ctx) {
+                let mut v = SmallVec::new();
+                v.push(fid);
+                return ImportResolution::Files(v);
+            }
+            // Could be a sibling symbol in parent `mod.rs` / `lib.rs` / `main.rs`!
+            for root_file in ["mod.rs", "lib.rs", "main.rs"] {
+                if let Some(fid) = ctx.file_id(&dir.join(root_file)) {
+                    let mut v = SmallVec::new();
+                    v.push(fid);
+                    return ImportResolution::Files(v);
+                }
+            }
+            if !dir.as_str().is_empty()
+                && let Some(fid) = ctx.file_id(&ProjectPath::new(format!("{}.rs", dir.as_str())))
+            {
+                let mut v = SmallVec::new();
+                v.push(fid);
+                return ImportResolution::Files(v);
+            }
+            return ImportResolution::Unresolved;
+        }
+
+        // 4b. Local sibling submodule in current module dir (e.g. `pub use finding::*;` in `lib.rs`!)
+        let cur_dir = current_mod_dir(from_file);
+        if let Some(fid) = resolve_mod_path(&cur_dir, &segments, ctx) {
+            let mut v = SmallVec::new();
+            v.push(fid);
+            return ImportResolution::Files(v);
+        }
+
+        // 5. Workspace Cargo crate (e.g. `kndo_model::ir` -> `crates/kndo-model/src/ir.rs` or `lib.rs`)
+        for unit in ctx.units {
+            if unit.ecosystem != "cargo" {
+                continue;
+            }
+            let crate_ident = unit
+                .module_path
+                .as_deref()
+                .unwrap_or(unit.name.as_str());
+            if head == crate_ident || head == unit.name.as_str() {
+                let src_root = unit.root_dir.join("src");
+                if let Some(fid) = resolve_mod_path(&src_root, &segments[1..], ctx) {
+                    let mut v = SmallVec::new();
+                    v.push(fid);
+                    return ImportResolution::Files(v);
+                }
+                for entry in &unit.entries {
+                    if let Some(fid) = ctx.file_id(entry) {
+                        let mut v = SmallVec::new();
+                        v.push(fid);
+                        return ImportResolution::Files(v);
+                    }
+                }
+            }
+        }
+
+        // 6. External crate from crates.io
+        ImportResolution::ExternalPackage(SmolStr::new(head))
+    }
+
+    fn built_in_rules(&self) -> Vec<Rule> {
+        vec![
+            Rule {
+                id: SmolStr::new_static("rust:main"),
+                trigger: RuleTrigger::Marker(SmolStr::new_static("rust:main")),
+                effect: RuleEffect::ProductionRoot,
+            },
+            Rule {
+                id: SmolStr::new_static("rust:test-attr"),
+                trigger: RuleTrigger::Marker(SmolStr::new_static("*test*")),
+                effect: RuleEffect::TestRoot,
+            },
+            Rule {
+                id: SmolStr::new_static("rust:bench-attr"),
+                trigger: RuleTrigger::Marker(SmolStr::new_static("*bench*")),
+                effect: RuleEffect::TestRoot,
+            },
+            Rule {
+                id: SmolStr::new_static("rust:allow-dead-code"),
+                trigger: RuleTrigger::Marker(SmolStr::new_static("allow(dead_code)")),
+                effect: RuleEffect::Exempt,
+            },
+        ]
+    }
+
+    fn post_extract(&self, path: &ProjectPath, source: &[u8], root: Node<'_>, ir: &mut FileIR) {
+        // 1. Attach preceding `#[...]` attribute_item markers to symbols (e.g. `#[test]`,
+        //    `#[allow(dead_code)]`, `#[cfg(test)]`).
+        let mut attrs_by_item_start: HashMap<u32, Vec<Marker>> = HashMap::new();
+        collect_preceding_attributes(root, source, &mut attrs_by_item_start);
+
+        let mut test_mod_spans = Vec::new();
+        for sym in &mut ir.symbols {
+            if let Some(mks) = attrs_by_item_start.remove(&sym.span.start) {
+                let is_cfg_test = mks.iter().any(|m| m.name.contains("cfg(test)"));
+                if is_cfg_test && sym.kind == SymbolKind::Module {
+                    test_mod_spans.push(sym.span);
+                }
+                sym.markers.extend(mks);
+            }
+            // Mark `fn main()` inside `main.rs`, `build.rs`, or `src/bin/*.rs` as production root.
+            if sym.name == "main"
+                && sym.kind == SymbolKind::Function
+                && sym.owner.is_none()
+                && (path.file_name() == "main.rs"
+                    || path.file_name() == "build.rs"
+                    || path.as_str().contains("/bin/"))
+            {
+                sym.markers.push(Marker {
+                    name: SmolStr::new_static("rust:main"),
+                    args: None,
+                    span: sym.name_span,
+                });
+            }
+        }
+        // Any function inside `#[cfg(test)] mod tests { ... }` gets test marker.
+        if !test_mod_spans.is_empty() {
+            for sym in &mut ir.symbols {
+                if test_mod_spans.iter().any(|sp| sp.encloses(sym.span) && *sp != sym.span)
+                    && sym.kind == SymbolKind::Function
+                {
+                    sym.markers.push(Marker {
+                        name: SmolStr::new_static("cfg(test)"),
+                        args: None,
+                        span: sym.name_span,
+                    });
+                }
+            }
+        }
+
+        // 2. Wire `impl Trait for Type` relations to same-file `Type` declarations so trait
+        //    methods are recognized as witnesses automatically!
+        let mut type_by_name: HashMap<SmolStr, DeclIdx> = HashMap::new();
+        for (i, sym) in ir.symbols.iter().enumerate() {
+            if sym.kind.is_type_like() {
+                type_by_name.entry(sym.name.clone()).or_insert(DeclIdx(i as u32));
+            }
+        }
+        collect_trait_impl_relations(root, source, &type_by_name, &mut ir.relations);
+    }
+}
+
+fn parse_rust_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
+    match node.kind() {
+        "type_identifier" | "primitive_type" | "identifier" => {
+            Some(TypeExpr::named(node_text(node, source)))
+        }
+        "scoped_type_identifier" | "scoped_identifier" => {
+            let name = node.child_by_field_name("name")?;
+            let path = node.child_by_field_name("path")?;
+            Some(TypeExpr::qualified(
+                node_text(path, source),
+                node_text(name, source),
+            ))
+        }
+        "generic_type" => {
+            let mut base = node
+                .child_by_field_name("type")
+                .and_then(|t| parse_rust_type(t, source))?;
+            if let Some(args) = node.child_by_field_name("type_arguments") {
+                let mut c = args.walk();
+                for arg in args.named_children(&mut c) {
+                    if let Some(t) = parse_rust_type(arg, source) {
+                        base.args.push(t);
+                    }
+                }
+            }
+            // Smart pointers (`Box<T>`, `Arc<T>`, `Rc<T>`, `Cow<T>`) transparently Deref to `T`;
+            // keep `Result`/`Option`/`Vec` intact so `.unwrap()`, `.iter()`, `.map()` resolve to External!
+            if matches!(base.name.as_str(), "Box" | "Arc" | "Rc" | "Cow")
+                && let Some(inner) = base.args.first().cloned()
+            {
+                return Some(inner);
+            }
+            Some(base)
+        }
+        "reference_type" | "pointer_type" => {
+            let mut inner = node
+                .child_by_field_name("type")
+                .and_then(|t| parse_rust_type(t, source))?;
+            inner.kind = TypeExprKind::Pointer;
+            Some(inner)
+        }
+        "array_type" => {
+            let mut inner = node
+                .child_by_field_name("element")
+                .and_then(|t| parse_rust_type(t, source))?;
+            inner.kind = TypeExprKind::Array;
+            Some(inner)
+        }
+        "tuple_type" => {
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                if let Some(t) = parse_rust_type(ch, source) {
+                    return Some(t);
+                }
+            }
+            None
+        }
+        "function_type" => Some(TypeExpr {
+            name: SmolStr::new_static("Fn"),
+            qualifier: None,
+            args: Vec::new(),
+            kind: TypeExprKind::Function,
+        }),
+        _ => None,
+    }
+}
+
+fn collect_rust_imports(root: Node<'_>, source: &[u8], out: &mut Vec<Import>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "mod_item" => {
+                // External module file mount: `mod foo;` (has NO `body:` declaration_list).
+                if node.child_by_field_name("body").is_none()
+                    && let Some(name) = node.child_by_field_name("name")
+                {
+                    let mod_name = node_text(name, source);
+                    out.push(Import {
+                        specifier: SmolStr::new(format!("mod:{mod_name}")),
+                        shape: ImportShape::Mount,
+                        timing: ImportTiming::Load,
+                        span: node_span(node),
+                    });
+                    continue;
+                }
+            }
+            "use_declaration" => {
+                let is_pub = {
+                    let mut c = node.walk();
+                    node.children(&mut c)
+                        .any(|ch| ch.kind() == "visibility_modifier")
+                };
+                if let Some(arg) = node.child_by_field_name("argument") {
+                    let mut expanded: Vec<(String, Option<String>, bool, kndo_model::Span)> =
+                        Vec::new();
+                    expand_use_tree(arg, source, "", &mut expanded);
+
+                    // Group bindings by module path prefix so `use crate::foo::{A, B}` creates
+                    // one clean `Import` with `Bindings([A, B])`!
+                    let mut grouped: Vec<(String, Vec<ImportBinding>, bool)> = Vec::new();
+                    for (full_path, alias, is_glob, sp) in expanded {
+                        if is_glob {
+                            grouped.push((full_path, Vec::new(), true));
+                            continue;
+                        }
+                        let (mod_path, item) = match full_path.rsplit_once("::") {
+                            Some((m, it)) => (m.to_string(), it.to_string()),
+                            None => (full_path.clone(), full_path.clone()),
+                        };
+                        let local = alias.unwrap_or_else(|| item.clone());
+                        if let Some(entry) = grouped
+                            .iter_mut()
+                            .find(|(m, _, g)| !*g && *m == mod_path)
+                        {
+                            entry.1.push(ImportBinding {
+                                imported: SmolStr::new(item),
+                                local: SmolStr::new(local),
+                                span: sp,
+                            });
+                        } else {
+                            grouped.push((
+                                mod_path,
+                                vec![ImportBinding {
+                                    imported: SmolStr::new(item),
+                                    local: SmolStr::new(local),
+                                    span: sp,
+                                }],
+                                false,
+                            ));
+                        }
+                    }
+
+                    let decl_span = node_span(node);
+                    for (spec, bindings, is_glob) in grouped {
+                        let shape = if is_glob {
+                            if is_pub {
+                                ImportShape::ReexportAll
+                            } else {
+                                ImportShape::Glob
+                            }
+                        } else if is_pub {
+                            ImportShape::Reexport(bindings)
+                        } else {
+                            ImportShape::Bindings(bindings)
+                        };
+                        out.push(Import {
+                            specifier: SmolStr::new(spec),
+                            shape,
+                            timing: ImportTiming::Load,
+                            span: decl_span,
+                        });
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let mut c = node.walk();
+        let children: Vec<Node<'_>> = node.named_children(&mut c).collect();
+        for ch in children.into_iter().rev() {
+            stack.push(ch);
+        }
+    }
+}
+
+fn expand_use_tree(
+    node: Node<'_>,
+    source: &[u8],
+    prefix: &str,
+    out: &mut Vec<(String, Option<String>, bool, kndo_model::Span)>,
+) {
+    match node.kind() {
+        "scoped_identifier" | "identifier" | "self" | "super" | "crate" => {
+            let txt = node_text(node, source);
+            let full = join_path(prefix, txt);
+            if txt == "self" {
+                // `use foo::bar::{self, Baz}` binds `bar`!
+                if !prefix.is_empty() {
+                    out.push((prefix.to_string(), None, false, node_span(node)));
+                }
+            } else {
+                out.push((full, None, false, node_span(node)));
+            }
+        }
+        "use_as_clause" => {
+            let Some(path) = node.child_by_field_name("path") else {
+                return;
+            };
+            let alias = node
+                .child_by_field_name("alias")
+                .map(|a| node_text(a, source).to_string());
+            let txt = node_text(path, source);
+            let full = if txt == "self" {
+                prefix.to_string()
+            } else {
+                join_path(prefix, txt)
+            };
+            out.push((full, alias, false, node_span(node)));
+        }
+        "use_wildcard" => {
+            let base = node
+                .named_child(0)
+                .map(|p| join_path(prefix, node_text(p, source)))
+                .unwrap_or_else(|| prefix.to_string());
+            out.push((base, None, true, node_span(node)));
+        }
+        "scoped_use_list" => {
+            let new_prefix = node
+                .child_by_field_name("path")
+                .map(|p| join_path(prefix, node_text(p, source)))
+                .unwrap_or_else(|| prefix.to_string());
+            if let Some(list) = node.child_by_field_name("list") {
+                expand_use_tree(list, source, &new_prefix, out);
+            }
+        }
+        "use_list" => {
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                expand_use_tree(ch, source, prefix, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn join_path(prefix: &str, seg: &str) -> String {
+    if prefix.is_empty() {
+        seg.to_string()
+    } else if seg.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}::{seg}")
+    }
+}
+
+fn mod_mount_candidates(from_file: &ProjectPath, mod_name: &str) -> Vec<ProjectPath> {
+    let fname = from_file.file_name();
+    let base_dir = if matches!(fname, "lib.rs" | "main.rs" | "mod.rs") {
+        ProjectPath::new(from_file.dir())
+    } else {
+        let stem = fname.strip_suffix(".rs").unwrap_or(fname);
+        ProjectPath::new(from_file.dir()).join(stem)
+    };
+    vec![
+        base_dir.join(&format!("{mod_name}.rs")),
+        base_dir.join(&format!("{mod_name}/mod.rs")),
+    ]
+}
+
+fn current_mod_dir(from_file: &ProjectPath) -> ProjectPath {
+    let fname = from_file.file_name();
+    if matches!(fname, "lib.rs" | "main.rs" | "mod.rs") {
+        ProjectPath::new(from_file.dir())
+    } else {
+        let stem = fname.strip_suffix(".rs").unwrap_or(fname);
+        ProjectPath::new(from_file.dir()).join(stem)
+    }
+}
+
+fn find_crate_src_root(from_file: &ProjectPath, ctx: &ResolveContext<'_>) -> ProjectPath {
+    let p = from_file.as_str();
+    let mut best: Option<&ProjectPath> = None;
+    for u in ctx.units {
+        if u.ecosystem != "cargo" {
+            continue;
+        }
+        let r = u.root_dir.as_str();
+        let inside = r.is_empty()
+            || p == r
+            || (p.starts_with(r) && p.as_bytes().get(r.len()) == Some(&b'/'));
+        if inside && best.is_none_or(|b| r.len() >= b.as_str().len()) {
+            best = Some(&u.root_dir);
+        }
+    }
+    match best {
+        Some(root) => root.join("src"),
+        None => ProjectPath::new("src"),
+    }
+}
+
+fn resolve_mod_path(
+    base: &ProjectPath,
+    segments: &[&str],
+    ctx: &ResolveContext<'_>,
+) -> Option<kndo_model::FileId> {
+    if segments.is_empty() {
+        for f in ["lib.rs", "mod.rs", "main.rs"] {
+            if let Some(id) = ctx.file_id(&base.join(f)) {
+                return Some(id);
+            }
+        }
+        return None;
+    }
+    // Walk longest matching module prefix (because the last segment may be an item inside the module!).
+    for len in (1..=segments.len()).rev() {
+        let sub = segments[..len].join("/");
+        let direct = base.join(&format!("{sub}.rs"));
+        if let Some(id) = ctx.file_id(&direct) {
+            return Some(id);
+        }
+        let mod_rs = base.join(&format!("{sub}/mod.rs"));
+        if let Some(id) = ctx.file_id(&mod_rs) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn collect_preceding_attributes(
+    root: Node<'_>,
+    source: &[u8],
+    out: &mut HashMap<u32, Vec<Marker>>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let mut c = node.walk();
+        let children: Vec<Node<'_>> = node.named_children(&mut c).collect();
+        let mut pending_attrs: Vec<Marker> = Vec::new();
+        for ch in &children {
+            if ch.kind() == "attribute_item" {
+                let raw = node_text(*ch, source);
+                let cleaned = raw
+                    .trim()
+                    .trim_start_matches("#[")
+                    .trim_end_matches(']')
+                    .trim();
+                pending_attrs.push(Marker {
+                    name: SmolStr::new(cleaned),
+                    args: None,
+                    span: node_span(*ch),
+                });
+            } else if ch.kind() == "line_comment" || ch.kind() == "block_comment" {
+                continue;
+            } else {
+                if !pending_attrs.is_empty() {
+                    out.entry(ch.start_byte() as u32)
+                        .or_default()
+                        .append(&mut pending_attrs);
+                }
+                if matches!(ch.kind(), "mod_item" | "impl_item" | "trait_item" | "declaration_list") {
+                    stack.push(*ch);
+                }
+            }
+        }
+    }
+}
+
+fn collect_trait_impl_relations(
+    root: Node<'_>,
+    source: &[u8],
+    type_by_name: &HashMap<SmolStr, DeclIdx>,
+    relations: &mut Vec<Relation>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "impl_item"
+            && let (Some(trait_node), Some(ty_node)) = (
+                node.child_by_field_name("trait"),
+                node.child_by_field_name("type"),
+            )
+            && let (Some(target_ty), Some(for_ty)) = (
+                parse_rust_type(trait_node, source),
+                parse_rust_type(ty_node, source),
+            )
+            && let Some(&from_decl) = type_by_name.get(&for_ty.name)
+        {
+            relations.push(Relation {
+                from: from_decl,
+                kind: RelationKind::Implements,
+                target: target_ty,
+                span: node_span(trait_node),
+            });
+        }
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            if matches!(ch.kind(), "impl_item" | "mod_item" | "declaration_list") {
+                stack.push(ch);
+            }
+        }
+    }
+}

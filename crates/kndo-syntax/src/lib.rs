@@ -102,6 +102,12 @@ pub trait Language: Send + Sync {
         false
     }
 
+    /// AST node kinds whose subtrees never contain value/type references
+    /// (e.g. Rust `attribute_item`, `inner_attribute_item`, `lifetime`).
+    fn pruned_ref_kinds(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Whether a file path is a test file by language convention (e.g. `*_test.go`, `*.test.ts`).
     fn is_test_file(&self, path: &ProjectPath) -> bool;
 
