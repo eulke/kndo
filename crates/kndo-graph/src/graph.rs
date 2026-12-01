@@ -1,0 +1,143 @@
+use kndo_model::{
+    DeclIdx, FileId, FileIR, ImportResolution, ImportTiming, LineSpan, ManifestIncomplete,
+    ProjectPath, RefIdx, Resolution, ResolutionStats, Span, Symbol, SymbolId, UnitId, UnitSpec,
+};
+use smol_str::SmolStr;
+use std::collections::{BTreeMap, HashMap};
+
+/// One resolved edge from a reference site to a project symbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedEdge {
+    pub from_file: FileId,
+    pub from_symbol: Option<SymbolId>,
+    pub ref_index: RefIdx,
+    pub to_symbol: SymbolId,
+    pub span: Span,
+}
+
+/// Complete resolved record for one source file in the `CodeGraph`.
+#[derive(Debug, Clone)]
+pub struct GraphFile {
+    pub id: FileId,
+    pub path: ProjectPath,
+    pub unit: Option<UnitId>,
+    pub ir: FileIR,
+    pub import_resolutions: Vec<ImportResolution>,
+    pub ref_resolutions: Vec<Resolution>,
+    /// Byte offsets of the start of each 1-based line (for fast Span -> LineSpan).
+    pub line_starts: Vec<u32>,
+}
+
+impl GraphFile {
+    pub fn line_span(&self, span: Span) -> LineSpan {
+        let start = self.line_of(span.start);
+        let end = self.line_of(span.end.saturating_sub(1).max(span.start));
+        LineSpan::new(start, end)
+    }
+
+    pub fn line_of(&self, byte_offset: u32) -> u32 {
+        match self.line_starts.binary_search(&byte_offset) {
+            Ok(idx) => (idx + 1) as u32,
+            Err(idx) => idx.max(1) as u32,
+        }
+    }
+}
+
+/// The unified, immutable, resolved project graph shared by queries AND analyses.
+#[derive(Debug, Clone)]
+pub struct CodeGraph {
+    pub files: Vec<GraphFile>,
+    pub path_to_file: BTreeMap<ProjectPath, FileId>,
+    pub units: Vec<UnitSpec>,
+    pub manifest_incomplete: Vec<ManifestIncomplete>,
+    pub launched_files: Vec<FileId>,
+    /// Forward edges: `from_symbol -> references it makes to project symbols`.
+    pub outgoing_refs: HashMap<SymbolId, Vec<ResolvedEdge>>,
+    /// Reverse edges: `to_symbol -> every reference site across the project targeting it`.
+    pub incoming_refs: HashMap<SymbolId, Vec<ResolvedEdge>>,
+    /// File-level import graph: `from_file -> [(to_file, timing)]`.
+    pub file_imports: Vec<Vec<(FileId, ImportTiming)>>,
+    /// Reverse file-level import graph: `to_file -> [importing_files]`.
+    pub file_imported_by: Vec<Vec<FileId>>,
+    /// Members belonging to each type symbol (including out-of-body Go methods!).
+    pub type_members: HashMap<SymbolId, Vec<SymbolId>>,
+    /// Resolved owner type for out-of-body methods (e.g. Go receiver type in another file).
+    pub resolved_owner: HashMap<SymbolId, SymbolId>,
+    /// Resolved supertypes / embedded types (`Extends`, `Implements`, `Embeds`).
+    pub supertypes: HashMap<SymbolId, Vec<SymbolId>>,
+    /// Reverse hierarchy (`supertype -> subtypes`).
+    pub subtypes: HashMap<SymbolId, Vec<SymbolId>>,
+    /// External base type names for symbols implementing/extending types outside the project.
+    pub external_supertypes: HashMap<SymbolId, Vec<SmolStr>>,
+    /// Built-in language rules collected from active languages.
+    pub language_rules: Vec<kndo_model::Rule>,
+    /// Aggregate resolution telemetry.
+    pub stats: ResolutionStats,
+}
+
+impl CodeGraph {
+    pub fn file(&self, id: FileId) -> &GraphFile {
+        &self.files[id.index()]
+    }
+
+    pub fn file_by_path(&self, path: &ProjectPath) -> Option<&GraphFile> {
+        self.path_to_file.get(path).map(|&id| self.file(id))
+    }
+
+    pub fn symbol(&self, id: SymbolId) -> &Symbol {
+        &self.files[id.file.index()].ir.symbols[id.index.index()]
+    }
+
+    pub fn symbol_owner(&self, id: SymbolId) -> Option<SymbolId> {
+        if let Some(&ext_owner) = self.resolved_owner.get(&id) {
+            return Some(ext_owner);
+        }
+        self.symbol(id)
+            .owner
+            .map(|o| SymbolId::new(id.file, o))
+    }
+
+    pub fn all_symbols(&self) -> impl Iterator<Item = (SymbolId, &Symbol)> {
+        self.files.iter().flat_map(|f| {
+            f.ir.symbols
+                .iter()
+                .enumerate()
+                .map(move |(i, s)| (SymbolId::new(f.id, DeclIdx(i as u32)), s))
+        })
+    }
+
+    pub fn format_symbol(&self, id: SymbolId) -> String {
+        let f = self.file(id.file);
+        let sym = self.symbol(id);
+        match self.symbol_owner(id) {
+            Some(owner_id) => {
+                let owner_name = &self.symbol(owner_id).name;
+                format!("{}#{owner_name}.{}", f.path, sym.name)
+            }
+            None => format!("{}#{}", f.path, sym.name),
+        }
+    }
+
+    pub fn symbol_line_span(&self, id: SymbolId) -> LineSpan {
+        let f = self.file(id.file);
+        f.line_span(self.symbol(id).span)
+    }
+
+    pub fn incoming_for(&self, id: SymbolId) -> &[ResolvedEdge] {
+        self.incoming_refs.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn outgoing_for(&self, id: SymbolId) -> &[ResolvedEdge] {
+        self.outgoing_refs.get(&id).map_or(&[], Vec::as_slice)
+    }
+}
+
+pub fn compute_line_starts(source: &[u8]) -> Vec<u32> {
+    let mut starts = vec![0u32];
+    for (i, &b) in source.iter().enumerate() {
+        if b == b'\n' {
+            starts.push((i + 1) as u32);
+        }
+    }
+    starts
+}

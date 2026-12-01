@@ -1,3 +1,0 @@
-[workspace]
-resolver = "2"
-members = ["fingerprint", "fingerprint-derive", "experiments"]

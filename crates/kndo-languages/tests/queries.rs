@@ -1,0 +1,134 @@
+use kndo_languages::{go::GoLanguage, manifests, ts::TypeScriptLanguage};
+use kndo_model::{ProjectPath, Receiver, SymbolKind};
+use kndo_syntax::{extract_file, ManifestReader};
+
+#[test]
+fn go_queries_compile_and_extract_scopes_and_receivers() {
+    let lang = GoLanguage::new();
+    let src = br#"
+package app
+
+import "fmt"
+
+type User struct {
+    Name string
+}
+
+func NewUser(name string) *User {
+    return &User{Name: name}
+}
+
+func (u *User) Greet() string {
+    return u.Name
+}
+
+func helper() {}
+
+func Run() {
+    helper := 42
+    fmt.Println(helper)
+    u := NewUser("ana")
+    _ = u.Greet()
+}
+"#;
+    let ir = extract_file(&lang, &ProjectPath::new("app/main.go"), src).unwrap();
+
+    // `helper := 42; fmt.Println(helper)` MUST discard local `helper` and NOT emit a ref to `func helper`!
+    assert!(ir.locals_discarded >= 2, "expected locals discarded, got {}", ir.locals_discarded);
+    let helper_refs: Vec<_> = ir.references.iter().filter(|r| r.name == "helper").collect();
+    assert!(helper_refs.is_empty(), "local variable shadowed helper() must not emit ref: {helper_refs:?}");
+
+    // `u.Greet()` must carry a structured ValueOf receiver pointing to `NewUser`!
+    let greet_ref = ir.references.iter().find(|r| r.name == "Greet").expect("Greet ref");
+    assert!(
+        matches!(greet_ref.receiver, Receiver::ValueOf(_)),
+        "expected ValueOf receiver for u.Greet(), got {:?}",
+        greet_ref.receiver
+    );
+
+    // `fmt.Println(...)` must carry Receiver::Namespace(0)!
+    let println_ref = ir.references.iter().find(|r| r.name == "Println").expect("Println ref");
+    assert!(
+        matches!(println_ref.receiver, Receiver::Namespace(_)),
+        "expected Namespace receiver for fmt.Println, got {:?}",
+        println_ref.receiver
+    );
+
+    // Method `Greet` must be declared with owner_type `User`!
+    let greet_sym = ir.symbols.iter().find(|s| s.name == "Greet").expect("Greet symbol");
+    assert_eq!(greet_sym.kind, SymbolKind::Method);
+    assert_eq!(greet_sym.owner_type.as_ref().map(|t| t.name.as_str()), Some("User"));
+}
+
+#[test]
+fn ts_and_tsx_queries_compile_and_extract_scopes_and_receivers() {
+    let lang = TypeScriptLanguage::new();
+    let src = br#"
+import { Client } from './client';
+
+export class Service {
+    private client: Client;
+    constructor(c: Client) {
+        this.client = c;
+    }
+    run(): void {
+        const secret = 123;
+        console.log(secret);
+        this.client.send();
+        const fresh = new Client();
+        fresh.close();
+    }
+}
+
+function secret() {}
+"#;
+    let ir = extract_file(&lang, &ProjectPath::new("src/service.ts"), src).unwrap();
+
+    // Local `secret` must not emit a reference to `function secret()`!
+    let secret_refs: Vec<_> = ir.references.iter().filter(|r| r.name == "secret").collect();
+    assert!(secret_refs.is_empty(), "local `secret` must not reference dead function: {secret_refs:?}");
+
+    // `fresh.close()` must carry Receiver::Type(Client) from `new Client()`!
+    let close_ref = ir.references.iter().find(|r| r.name == "close").expect("close ref");
+    assert!(
+        matches!(&close_ref.receiver, Receiver::Type(t) if t.name == "Client"),
+        "expected Type(Client) receiver for fresh.close(), got {:?}",
+        close_ref.receiver
+    );
+
+    // `this.client.send()` must chain via ValueOf!
+    let send_ref = ir.references.iter().find(|r| r.name == "send").expect("send ref");
+    assert!(
+        matches!(send_ref.receiver, Receiver::ValueOf(_)),
+        "expected ValueOf receiver for this.client.send(), got {:?}",
+        send_ref.receiver
+    );
+
+    // Verify TSX grammar compiles and parses JSX cleanly too.
+    let tsx = br#"export function App() { return <div>hello</div>; }"#;
+    let tsx_ir = extract_file(&lang, &ProjectPath::new("src/App.tsx"), tsx).unwrap();
+    assert!(tsx_ir.symbols.iter().any(|s| s.name == "App"));
+}
+
+#[test]
+fn manifests_parse_go_and_npm() {
+    let go = manifests::go::GoManifestReader;
+    let go_mod = b"module github.com/acme/demo\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n)\n";
+    let md = go.parse(&ProjectPath::new("go.mod"), go_mod);
+    assert_eq!(md.units.len(), 1);
+    assert_eq!(md.units[0].module_path.as_deref(), Some("github.com/acme/demo"));
+    assert_eq!(md.units[0].dependencies.len(), 1);
+
+    let npm = manifests::npm::NpmManifestReader;
+    let pkg = br#"{"name":"@acme/web","private":true,"main":"src/index.ts","dependencies":{"react":"^18.0.0"}}"#;
+    let md = npm.parse(&ProjectPath::new("package.json"), pkg);
+    assert_eq!(md.units.len(), 1);
+    assert!(!md.units[0].published);
+    assert_eq!(md.units[0].dependencies.len(), 1);
+
+    let tsconfig = br#"// comment
+    { "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["src/*"], } } }"#;
+    let md2 = npm.parse(&ProjectPath::new("tsconfig.json"), tsconfig);
+    assert_eq!(md2.path_aliases.len(), 1);
+    assert_eq!(md2.path_aliases[0].prefix.as_str(), "@/*");
+}

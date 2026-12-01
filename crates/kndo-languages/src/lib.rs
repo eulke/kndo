@@ -1,0 +1,33 @@
+//! Built-in language definitions (`.scm` queries + semantic hooks) and ecosystem
+//! manifest readers, gated by Cargo features (`lang-go`, `lang-ts`, ...).
+
+pub mod manifests;
+
+#[cfg(feature = "lang-go")]
+pub mod go;
+#[cfg(feature = "lang-ts")]
+pub mod ts;
+
+use kndo_syntax::{Language, ManifestReader};
+
+/// All enabled built-in languages in deterministic order.
+#[allow(clippy::vec_init_then_push)]
+pub fn default_languages() -> Vec<Box<dyn Language>> {
+    let mut langs: Vec<Box<dyn Language>> = Vec::new();
+    #[cfg(feature = "lang-go")]
+    langs.push(Box::new(go::GoLanguage::new()));
+    #[cfg(feature = "lang-ts")]
+    langs.push(Box::new(ts::TypeScriptLanguage::new()));
+    langs
+}
+
+/// All enabled built-in ecosystem manifest readers in deterministic order.
+#[allow(clippy::vec_init_then_push)]
+pub fn default_manifest_readers() -> Vec<Box<dyn ManifestReader>> {
+    let mut readers: Vec<Box<dyn ManifestReader>> = Vec::new();
+    #[cfg(feature = "lang-go")]
+    readers.push(Box::new(manifests::go::GoManifestReader));
+    #[cfg(feature = "lang-ts")]
+    readers.push(Box::new(manifests::npm::NpmManifestReader));
+    readers
+}

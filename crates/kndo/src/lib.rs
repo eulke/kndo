@@ -1,142 +1,274 @@
-//! The facade. Frontends — the CLI, `kndo serve`, anything that renders results —
-//! import `kndo::<Name>` and nothing deeper; when a frontend needs data or logic this
-//! root does not export, that is a change to core, never a local re-derivation. This
-//! crate also owns composition: [`default_plugins`] is the ONE list of everything
-//! a stock kndo run speaks and runs — languages and conduct alike, one door.
+//! Embeddable static code-intelligence and waste-analysis library.
+//!
+//! Installable by any Rust project (`cargo add kndo`) with feature-gated languages
+//! (`lang-go`, `lang-ts`, ...) and optional `analyze` suite. Both `kndo-cli` and
+//! `kndo-mcp` are thin frontends over this exact API.
 
-pub use kndo_contract::adapter::{ResolveContext, SourceFile};
-pub use kndo_contract::evidence::{DiagnosticLevel, RootKind};
-pub use kndo_contract::finding::{Finding, LineSpan, Severity, sort_findings};
-pub use kndo_contract::plugin::{
-    DeclaredSymbol, DependencyIdentity, DependencyScoping, GraphAccess, MutatesGraph, Plugin,
-    PluginSpec, PluginSpecBuilder,
+pub mod config;
+pub mod format;
+
+pub use config::ProjectConfig;
+#[cfg(feature = "analyze")]
+pub use kndo_analyze as analyze;
+pub use kndo_graph::{
+    CodeGraph, DiskSource, EdgeView, FileSource, GitSource, GraphBuilder, GraphError, ImpactResult,
+    MemorySource, NodeDescription, NodeRef, SearchHit,
 };
-pub use kndo_contract::subject::{FindingId, Subject, SymbolSelector};
-pub use kndo_contract::vocab::{Category, Confidence, ProjectPath, Span, SubjectKind};
-pub use kndo_core::query;
-pub use kndo_core::{
-    Abstention, AbstentionReason, AbstentionScope, Activation, ActivationRule, CONTENT_MAX_BYTES,
-    CONTENT_MAX_FILES, CacheLocation, Categories, CategoryCount, Config, ContentView, Contribution,
-    GatePolicy, Graph, GraphView, Health, Mode, PhaseTimings, PinnedSide, PluginRun,
-    PluginSeverity, PluginSink, PluginTarget, REPORT_SCHEMA, Refusal, Report, ReportDiagnostic,
-    RuleDescriptor, RunInfo, RunMode, RunOutcome, Session, Snapshot, SuppressedSummary, Threads,
-    Universe, UnreadRun, is_reserved_coordinate,
-};
+pub use kndo_model::*;
+pub use kndo_syntax::{Language, ManifestReader};
 
-use kndo_adapter_css::CssAdapter;
-use kndo_adapter_go::GoAdapter;
-use kndo_adapter_html::HtmlAdapter;
-use kndo_adapter_java::JavaAdapter;
-use kndo_adapter_kotlin::KotlinAdapter;
-use kndo_adapter_python::PythonAdapter;
-use kndo_adapter_rust::RustAdapter;
-use kndo_adapter_swift::SwiftAdapter;
-use kndo_adapter_ts::TypeScriptAdapter;
-use kndo_apple::{InfoPlistPlugin, InterfaceBuilderPlugin};
-use kndo_coverage::{CoberturaPlugin, GoCoverPlugin, JacocoPlugin, LcovPlugin};
-use kndo_plugins::SpringRules;
+use std::path::PathBuf;
+use thiserror::Error;
 
-/// Everything a stock run is, in deterministic registration order: claim priority
-/// among claiming plugins, and — among conduct-declaring ones — coverage
-/// precedence and contribution order. The `builtin_plugin_proofs` gate closes over
-/// this list's conduct subset: a conducting coordinate shipped without its
-/// baseline-then-plugin proof fails the suite.
-pub fn default_plugins() -> Vec<Box<dyn Plugin>> {
-    vec![
-        Box::new(TypeScriptAdapter::new()),
-        Box::new(RustAdapter::new()),
-        Box::new(GoAdapter::new()),
-        Box::new(JavaAdapter::new()),
-        Box::new(KotlinAdapter::new()),
-        Box::new(PythonAdapter::new()),
-        Box::new(SwiftAdapter::new()),
-        Box::new(HtmlAdapter::new()),
-        Box::new(CssAdapter::new()),
-        Box::new(LcovPlugin),
-        Box::new(CoberturaPlugin),
-        Box::new(JacocoPlugin),
-        Box::new(GoCoverPlugin),
-        Box::new(InterfaceBuilderPlugin),
-        Box::new(InfoPlistPlugin),
-        Box::new(SpringRules),
-    ]
+#[derive(Debug, Error)]
+pub enum KndoError {
+    #[error(transparent)]
+    Graph(#[from] GraphError),
+    #[error("config error in kndo.toml: {0}")]
+    Config(String),
+    #[error("git diff requires a disk-backed workspace")]
+    NoDiskRoot,
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
 }
 
-/// A session over `root` with the default plugin set — the one-call
-/// entry frontends start from. Under the `wasm` feature (the build shell), the
-/// composition also loads external components from `<root>/.kndo/plugins/`.
-pub fn open(root: impl Into<std::path::PathBuf>, config: Config) -> Result<Session, Refusal> {
-    let root = root.into();
-    #[cfg_attr(not(feature = "wasm"), allow(unused_mut))]
-    let mut plugins = default_plugins();
-    #[cfg(feature = "wasm")]
-    let diagnostics = external::load_into(&root, &mut plugins);
-    #[cfg(not(feature = "wasm"))]
-    let diagnostics = Vec::new();
-    Ok(Session::open(root, config, plugins)?.with_composition_diagnostics(diagnostics))
+/// Entrypoint & builder for constructing a `Workspace`.
+pub struct Kndo;
+
+impl Kndo {
+    /// Open a directory on disk with all enabled built-in languages and manifest readers.
+    /// Automatically loads `kndo.toml` if present in the source.
+    pub fn open(root: impl Into<PathBuf>) -> Result<Workspace, KndoError> {
+        let src = DiskSource::new(root)?;
+        Self::builder().source(src).build()
+    }
+
+    /// Open a pure in-memory project (zero disk IO).
+    pub fn from_memory<P, B>(entries: impl IntoIterator<Item = (P, B)>) -> Result<Workspace, KndoError>
+    where
+        P: Into<ProjectPath>,
+        B: Into<Vec<u8>>,
+    {
+        let src = MemorySource::from_entries(entries);
+        Self::builder().source(src).build()
+    }
+
+    /// Open a git tree/commit (`HEAD`, `main`, etc.) directly via git plumbing.
+    pub fn from_git(
+        repo_root: impl Into<PathBuf>,
+        tree_ref: impl Into<String>,
+    ) -> Result<Workspace, KndoError> {
+        let src = GitSource::tree(repo_root, tree_ref);
+        Self::builder().source(src).build()
+    }
+
+    /// Open the git staged index directly via git plumbing.
+    pub fn from_staged(repo_root: impl Into<PathBuf>) -> Result<Workspace, KndoError> {
+        let src = GitSource::staged(repo_root);
+        Self::builder().source(src).build()
+    }
+
+    /// Fluent builder for customizing file sources, languages, manifest readers, and rule packs.
+    pub fn builder() -> WorkspaceBuilder {
+        WorkspaceBuilder::default()
+    }
 }
 
-#[cfg(feature = "wasm")]
-mod external {
-    //! `.kndo/plugins/*.wasm`: presence is the opt-in, and there is ONE load
-    //! path — a component states everything it does in its spec, so the loader
-    //! never guesses. External plugins are SECOND in every ordering on
-    //! purpose (an external cannot steal a built-in language's claims; the
-    //! built-in ingester keeps first-answer precedence), their activation is
-    //! evaluated by the same rules as every plugin's, and a component that
-    //! fails to load degrades to a Warn diagnostic on every report the session
-    //! produces: an opted-in component silently vanishing would hide exactly
-    //! the mistake the channel exists to show.
+#[derive(Default)]
+pub struct WorkspaceBuilder {
+    source: Option<Box<dyn FileSource>>,
+    languages: Option<Vec<Box<dyn Language>>>,
+    manifest_readers: Option<Vec<Box<dyn ManifestReader>>>,
+    extra_languages: Vec<Box<dyn Language>>,
+    extra_manifests: Vec<Box<dyn ManifestReader>>,
+    #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
+    rule_packs: Vec<RulePack>,
+}
 
-    use kndo_contract::evidence::DiagnosticLevel;
-    use kndo_contract::plugin::Plugin;
-    use kndo_contract::vocab::ProjectPath;
-    use kndo_core::ReportDiagnostic;
-    use kndo_host_wasm::WasmPlugin;
-    use std::path::Path;
+impl WorkspaceBuilder {
+    pub fn source(mut self, source: impl FileSource + 'static) -> Self {
+        self.source = Some(Box::new(source));
+        self
+    }
 
-    pub(crate) fn load_into(
-        root: &Path,
-        plugins: &mut Vec<Box<dyn Plugin>>,
-    ) -> Vec<ReportDiagnostic> {
-        let dir = root.join(".kndo/plugins");
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return Vec::new();
+    /// Replace the default language set with an explicit list.
+    pub fn languages(mut self, languages: Vec<Box<dyn Language>>) -> Self {
+        self.languages = Some(languages);
+        self
+    }
+
+    /// Register an additional custom language alongside the defaults.
+    pub fn with_language(mut self, lang: impl Language + 'static) -> Self {
+        self.extra_languages.push(Box::new(lang));
+        self
+    }
+
+    /// Register an additional custom ecosystem `ManifestReader`.
+    pub fn with_manifest_reader(mut self, reader: impl ManifestReader + 'static) -> Self {
+        self.extra_manifests.push(Box::new(reader));
+        self
+    }
+
+    /// Register a declarative framework `RulePack`.
+    pub fn with_rule_pack(mut self, pack: RulePack) -> Self {
+        self.rule_packs.push(pack);
+        self
+    }
+
+    pub fn build(self) -> Result<Workspace, KndoError> {
+        let source = self.source.ok_or_else(|| {
+            KndoError::Config("WorkspaceBuilder requires a FileSource (call `.source(...)`)".into())
+        })?;
+
+        // Read `kndo.toml` through the exact same FileSource so disk/git/memory behave identically!
+        let config = match source.read_file(&ProjectPath::new("kndo.toml")) {
+            Ok(bytes) => {
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|e| KndoError::Config(format!("invalid UTF-8: {e}")))?;
+                toml::from_str::<ProjectConfig>(text)
+                    .map_err(|e| KndoError::Config(e.to_string()))?
+            }
+            Err(_) => ProjectConfig::default(),
         };
-        let mut components: Vec<_> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "wasm"))
-            .collect();
-        components.sort();
 
-        let mut diagnostics = Vec::new();
-        for path in components {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let report_path = ProjectPath::new(format!(".kndo/plugins/{name}"));
-            match WasmPlugin::load(&path) {
-                Ok(plugin) => plugins.push(Box::new(plugin)),
-                Err(kndo_host_wasm::LoadError::ReservedCoordinate { coordinate }) => {
-                    diagnostics.push(ReportDiagnostic {
-                        path: report_path,
-                        level: DiagnosticLevel::Warn,
-                        message: format!(
-                            "rejected: the component claims the reserved `kndo:` coordinate \
-                             namespace (`{coordinate}`) — built-ins are native; an external \
-                             coordinate names its own provenance"
-                        ),
-                    });
-                }
-                Err(e) => diagnostics.push(ReportDiagnostic {
-                    path: report_path,
-                    level: DiagnosticLevel::Warn,
-                    message: format!("not a loadable kndo:vocab plugin component — skipped: {e}"),
-                }),
+        let mut languages = self
+            .languages
+            .unwrap_or_else(kndo_languages::default_languages);
+        languages.extend(self.extra_languages);
+
+        let mut manifest_readers = self
+            .manifest_readers
+            .unwrap_or_else(kndo_languages::default_manifest_readers);
+        manifest_readers.extend(self.extra_manifests);
+
+        let graph = GraphBuilder::new(source.as_ref(), languages, manifest_readers).build()?;
+        let root_dir = source.root_dir().map(PathBuf::from);
+
+        Ok(Workspace {
+            root_dir,
+            config,
+            rule_packs: self.rule_packs,
+            graph,
+        })
+    }
+}
+
+/// An analyzed project workspace holding its resolved `CodeGraph` and configuration.
+///
+/// Serves both navigation queries (`find`, `describe`, `uses`, `used_by`, `trace`, `impact`)
+/// and analyses (`check`, `health`, `diff_git`, `diff_baseline`) from one single graph.
+pub struct Workspace {
+    root_dir: Option<PathBuf>,
+    config: ProjectConfig,
+    #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
+    rule_packs: Vec<RulePack>,
+    graph: CodeGraph,
+}
+
+impl Workspace {
+    pub fn graph(&self) -> &CodeGraph {
+        &self.graph
+    }
+
+    pub fn config(&self) -> &ProjectConfig {
+        &self.config
+    }
+
+    pub fn root_dir(&self) -> Option<&std::path::Path> {
+        self.root_dir.as_deref()
+    }
+
+    // --- Direct graph & navigation delegates ---
+
+    pub fn find(&self, query: &str, kind: Option<&str>, limit: usize) -> Vec<SearchHit> {
+        self.graph.find(query, kind, limit)
+    }
+
+    pub fn describe(&self, selector: &str) -> Option<NodeDescription> {
+        self.graph.describe(selector)
+    }
+
+    pub fn uses(&self, selector: &str) -> Option<Vec<EdgeView>> {
+        self.graph.uses(selector)
+    }
+
+    pub fn used_by(&self, selector: &str) -> Option<Vec<EdgeView>> {
+        self.graph.used_by(selector)
+    }
+
+    pub fn trace(&self, from: &str, to: &str) -> Option<Vec<String>> {
+        self.graph.trace(from, to)
+    }
+
+    pub fn impact(&self, selector: &str) -> Option<ImpactResult> {
+        self.graph.impact(selector)
+    }
+
+    // --- Analyses (behind `analyze` feature, enabled by default) ---
+
+    #[cfg(feature = "analyze")]
+    pub fn check(&self, mut opts: analyze::CheckOptions) -> Report {
+        if !self.config.checks.disabled.is_empty() {
+            for c in &self.config.checks.disabled {
+                opts.checks.remove(c);
             }
         }
-        diagnostics
+        for pack in &self.rule_packs {
+            opts.rule_packs.push(pack.clone());
+        }
+        for pack in &self.config.rules {
+            opts.rule_packs.push(pack.clone());
+        }
+        analyze::run_checks(&self.graph, &opts)
+    }
+
+    #[cfg(feature = "analyze")]
+    pub fn health(&self) -> Health {
+        let mut packs = self.rule_packs.clone();
+        packs.extend(self.config.rules.iter().cloned());
+        let liveness = analyze::compute_liveness(&self.graph, &packs);
+        analyze::compute_health(&self.graph, &liveness)
+    }
+
+    #[cfg(feature = "analyze")]
+    pub fn diff_git(
+        &self,
+        base_ref: &str,
+        opts: analyze::CheckOptions,
+    ) -> Result<DiffReport, KndoError> {
+        let root = self.root_dir.as_deref().ok_or(KndoError::NoDiskRoot)?;
+        let base_ws = Kndo::from_git(root, base_ref)?;
+        let base_report = base_ws.check(analyze::CheckOptions {
+            checks: opts.checks.clone(),
+            rule_packs: opts.rule_packs.clone(),
+            custom_checks: Vec::new(),
+        });
+        let head_report = self.check(opts);
+        Ok(analyze::diff_reports(&base_report, &head_report))
+    }
+
+    #[cfg(feature = "analyze")]
+    pub fn save_baseline(&self, opts: analyze::CheckOptions) -> Result<PathBuf, KndoError> {
+        let root = self.root_dir.as_deref().ok_or(KndoError::NoDiskRoot)?;
+        let report = self.check(opts);
+        let baseline = analyze::Baseline::from_report(&report);
+        let dir = root.join(".kndo");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("baseline.json");
+        let json = serde_json::to_string_pretty(&baseline)?;
+        std::fs::write(&path, json)?;
+        Ok(path)
+    }
+
+    #[cfg(feature = "analyze")]
+    pub fn diff_baseline(&self, opts: analyze::CheckOptions) -> Result<DiffReport, KndoError> {
+        let root = self.root_dir.as_deref().ok_or(KndoError::NoDiskRoot)?;
+        let path = root.join(".kndo/baseline.json");
+        let raw = std::fs::read(&path)?;
+        let baseline: analyze::Baseline = serde_json::from_slice(&raw)?;
+        let report = self.check(opts);
+        Ok(analyze::diff_baseline(&baseline, &report))
     }
 }

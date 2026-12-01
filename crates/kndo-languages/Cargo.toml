@@ -1,0 +1,22 @@
+[package]
+name = "kndo-languages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["lang-go", "lang-ts"]
+lang-go = ["dep:tree-sitter-go"]
+lang-ts = ["dep:tree-sitter-typescript"]
+
+[dependencies]
+kndo-model.workspace = true
+kndo-syntax.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+smol_str.workspace = true
+tree-sitter.workspace = true
+tree-sitter-go = { workspace = true, optional = true }
+tree-sitter-typescript = { workspace = true, optional = true }

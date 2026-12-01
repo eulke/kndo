@@ -1,0 +1,48 @@
+; Lexical scopes in TypeScript / TSX / JavaScript
+(function_declaration) @scope
+(function_expression) @scope
+(arrow_function) @scope
+(method_definition) @scope
+(statement_block) @scope
+(for_statement) @scope
+(for_in_statement) @scope
+(catch_clause) @scope
+(switch_case) @scope
+(switch_default) @scope
+
+; Function / method parameters (typed & untyped)
+(required_parameter
+  pattern: (identifier) @bind.name
+  type: (type_annotation (_) @bind.type)?)
+
+(optional_parameter
+  pattern: (identifier) @bind.name
+  type: (type_annotation (_) @bind.type)?)
+
+(arrow_function
+  parameter: (identifier) @bind.name)
+
+; Variable declarators (locals; top-level symbols are automatically skipped as binders)
+(variable_declarator
+  name: (identifier) @bind.name
+  type: (type_annotation (_) @bind.type)?
+  value: (_)? @bind.init)
+
+; Destructured shorthand local variables: `const { a, b } = obj`
+(object_pattern
+  (shorthand_property_identifier_pattern) @bind.name)
+
+(object_pattern
+  (pair_pattern
+    value: (identifier) @bind.name))
+
+(array_pattern
+  (identifier) @bind.name)
+
+; Catch clause error variable
+(catch_clause
+  parameter: (identifier) @bind.name)
+
+; Generic type parameters
+(type_parameter
+  name: (type_identifier) @bind.name)

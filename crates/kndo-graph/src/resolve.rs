@@ -1,0 +1,964 @@
+use crate::graph::{CodeGraph, GraphFile, ResolvedEdge};
+use kndo_model::{
+    AmbiguityReason, DeclIdx, FileId, FileIR, ImportResolution, ImportShape, ImportTiming,
+    ManifestIncomplete, ProjectPath, Receiver, RefIdx, Resolution, ResolutionStats, Rule, SymbolId,
+    TypeExpr, TypeExprKind, UnitId, UnitSpec, Visibility,
+};
+use kndo_syntax::{Language, ResolveContext};
+use smallvec::SmallVec;
+use smol_str::SmolStr;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub struct ExtractedFile {
+    pub id: FileId,
+    pub path: ProjectPath,
+    pub lang_idx: usize,
+    pub unit: Option<UnitId>,
+    pub ir: FileIR,
+    pub line_starts: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedType {
+    Project(SmallVec<[SymbolId; 1]>),
+    External,
+    Unknown,
+}
+
+/// Assemble extracted files & manifests into a fully resolved `CodeGraph`.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_and_resolve(
+    extracted: Vec<ExtractedFile>,
+    languages: &[Box<dyn Language>],
+    units: Vec<UnitSpec>,
+    path_aliases: &[kndo_model::PathAlias],
+    manifest_incomplete: Vec<ManifestIncomplete>,
+    launched_paths: &[ProjectPath],
+) -> CodeGraph {
+    let n = extracted.len();
+    let mut path_to_file: BTreeMap<ProjectPath, FileId> = BTreeMap::new();
+    let mut dir_to_files: HashMap<String, Vec<FileId>> = HashMap::new();
+    for ef in &extracted {
+        path_to_file.insert(ef.path.clone(), ef.id);
+        dir_to_files
+            .entry(ef.path.dir().to_string())
+            .or_default()
+            .push(ef.id);
+    }
+
+    // --- Step 1: Resolve imports per file ---
+    let file_lookup = |p: &ProjectPath| path_to_file.get(p).copied();
+    let dir_files = |dir: &str| dir_to_files.get(dir).cloned().unwrap_or_default();
+    let ctx = ResolveContext::new(&file_lookup, &dir_files, &units, path_aliases);
+
+    let mut import_resolutions: Vec<Vec<ImportResolution>> = Vec::with_capacity(n);
+    let mut file_imports: Vec<Vec<(FileId, ImportTiming)>> = vec![Vec::new(); n];
+    let mut file_imported_by: Vec<Vec<FileId>> = vec![Vec::new(); n];
+
+    for ef in &extracted {
+        let lang = languages[ef.lang_idx].as_ref();
+        let mut res_list = Vec::with_capacity(ef.ir.imports.len());
+        for imp in &ef.ir.imports {
+            let res = lang.resolve_import(&imp.specifier, &ef.path, &ctx);
+            if let ImportResolution::Files(targets) = &res {
+                for &t in targets {
+                    if t != ef.id {
+                        file_imports[ef.id.index()].push((t, imp.timing));
+                        file_imported_by[t.index()].push(ef.id);
+                    }
+                }
+            }
+            res_list.push(res);
+        }
+        import_resolutions.push(res_list);
+    }
+    for adj in &mut file_imports {
+        adj.sort_by_key(|&(f, _)| f);
+        adj.dedup();
+    }
+    for adj in &mut file_imported_by {
+        adj.sort();
+        adj.dedup();
+    }
+
+    // --- Step 2: Build namespace & symbol lookup tables ---
+    // Co-compiled namespace key (`Vec<SmolStr>`) -> all files in that namespace (e.g. Go package).
+    let mut ns_files: HashMap<Vec<SmolStr>, Vec<FileId>> = HashMap::new();
+    // (namespace_key, symbol_name) -> top-level SymbolIds across files in that namespace.
+    let mut ns_symbols: HashMap<(Vec<SmolStr>, SmolStr), SmallVec<[SymbolId; 1]>> = HashMap::new();
+
+    for ef in &extracted {
+        if !ef.ir.namespace.is_empty() {
+            ns_files.entry(ef.ir.namespace.clone()).or_default().push(ef.id);
+            for (i, sym) in ef.ir.symbols.iter().enumerate() {
+                if sym.owner.is_none() && sym.owner_type.is_none() {
+                    ns_symbols
+                        .entry((ef.ir.namespace.clone(), sym.name.clone()))
+                        .or_default()
+                        .push(SymbolId::new(ef.id, DeclIdx(i as u32)));
+                }
+            }
+        }
+    }
+
+    let mut resolver = Resolver {
+        files: &extracted,
+        languages,
+        import_resolutions: &import_resolutions,
+        ns_symbols: &ns_symbols,
+        type_members: HashMap::new(),
+        resolved_owner: HashMap::new(),
+        supertypes: HashMap::new(),
+        subtypes: HashMap::new(),
+        external_supertypes: HashMap::new(),
+        ref_cache: HashMap::new(),
+        in_progress_refs: HashSet::new(),
+        in_progress_types: HashSet::new(),
+    };
+
+    // --- Step 3: Wire member ownership (in-body AND out-of-body Go methods) & type hierarchy ---
+    resolver.build_type_tables();
+
+    // --- Step 4: Resolve every reference across the project (memoized + cycle-safe) ---
+    let mut all_ref_resolutions: Vec<Vec<Resolution>> = Vec::with_capacity(n);
+    let mut stats = ResolutionStats::default();
+    let mut outgoing_refs: HashMap<SymbolId, Vec<ResolvedEdge>> = HashMap::new();
+    let mut incoming_refs: HashMap<SymbolId, Vec<ResolvedEdge>> = HashMap::new();
+
+    for ef in &extracted {
+        stats.locals_discarded += ef.ir.locals_discarded as u64;
+        stats.unread_spans += ef.ir.unread.len() as u64;
+        let mut refs_out = Vec::with_capacity(ef.ir.references.len());
+        for r_idx in 0..ef.ir.references.len() {
+            let rid = RefIdx(r_idx as u32);
+            let res = resolver.resolve_ref(ef.id, rid);
+            match &res {
+                Resolution::Project(targets) => {
+                    stats.resolved_project += 1;
+                    let r = &ef.ir.references[r_idx];
+                    let from_symbol = r.enclosing.map(|d| SymbolId::new(ef.id, d));
+                    for &to_symbol in targets {
+                        // Do not record a self-reference to the exact same declaration as keeping it alive.
+                        if from_symbol == Some(to_symbol) {
+                            continue;
+                        }
+                        let edge = ResolvedEdge {
+                            from_file: ef.id,
+                            from_symbol,
+                            ref_index: rid,
+                            to_symbol,
+                            span: r.span,
+                        };
+                        if let Some(fs) = from_symbol {
+                            outgoing_refs.entry(fs).or_default().push(edge.clone());
+                        }
+                        incoming_refs.entry(to_symbol).or_default().push(edge);
+                    }
+                }
+                Resolution::External => stats.resolved_external += 1,
+                Resolution::Ambiguous { .. } => stats.ambiguous += 1,
+            }
+            refs_out.push(res);
+        }
+        all_ref_resolutions.push(refs_out);
+    }
+
+    let type_members = resolver.type_members;
+    let resolved_owner = resolver.resolved_owner;
+    let supertypes = resolver.supertypes;
+    let subtypes = resolver.subtypes;
+    let external_supertypes = resolver.external_supertypes;
+
+    let launched_files: Vec<FileId> = launched_paths
+        .iter()
+        .filter_map(|p| path_to_file.get(p).copied())
+        .collect();
+
+    let language_rules: Vec<Rule> = languages
+        .iter()
+        .flat_map(|l| l.built_in_rules())
+        .collect();
+
+    let files: Vec<GraphFile> = extracted
+        .into_iter()
+        .zip(import_resolutions)
+        .zip(all_ref_resolutions)
+        .map(|((ef, imp_res), ref_res)| GraphFile {
+            id: ef.id,
+            path: ef.path,
+            unit: ef.unit,
+            ir: ef.ir,
+            import_resolutions: imp_res,
+            ref_resolutions: ref_res,
+            line_starts: ef.line_starts,
+        })
+        .collect();
+
+    CodeGraph {
+        files,
+        path_to_file,
+        units,
+        manifest_incomplete,
+        launched_files,
+        outgoing_refs,
+        incoming_refs,
+        file_imports,
+        file_imported_by,
+        type_members,
+        resolved_owner,
+        supertypes,
+        subtypes,
+        external_supertypes,
+        language_rules,
+        stats,
+    }
+}
+
+struct Resolver<'a> {
+    files: &'a [ExtractedFile],
+    languages: &'a [Box<dyn Language>],
+    import_resolutions: &'a [Vec<ImportResolution>],
+    ns_symbols: &'a HashMap<(Vec<SmolStr>, SmolStr), SmallVec<[SymbolId; 1]>>,
+    type_members: HashMap<SymbolId, Vec<SymbolId>>,
+    resolved_owner: HashMap<SymbolId, SymbolId>,
+    supertypes: HashMap<SymbolId, Vec<SymbolId>>,
+    subtypes: HashMap<SymbolId, Vec<SymbolId>>,
+    external_supertypes: HashMap<SymbolId, Vec<SmolStr>>,
+    ref_cache: HashMap<(FileId, RefIdx), Resolution>,
+    in_progress_refs: HashSet<(FileId, RefIdx)>,
+    in_progress_types: HashSet<SymbolId>,
+}
+
+impl<'a> Resolver<'a> {
+    fn build_type_tables(&mut self) {
+        // 1. In-body members (`owner: Some(decl_idx)`) and out-of-body methods (`owner_type: Some(ty)`).
+        for ef in self.files {
+            for (i, sym) in ef.ir.symbols.iter().enumerate() {
+                let sid = SymbolId::new(ef.id, DeclIdx(i as u32));
+                if let Some(owner_decl) = sym.owner {
+                    let owner_id = SymbolId::new(ef.id, owner_decl);
+                    self.type_members.entry(owner_id).or_default().push(sid);
+                } else if let Some(owner_ty) = &sym.owner_type
+                    && let ResolvedType::Project(owners) = self.resolve_type_expr(ef.id, owner_ty)
+                {
+                    for owner_id in owners {
+                        self.type_members.entry(owner_id).or_default().push(sid);
+                        self.resolved_owner.entry(sid).or_insert(owner_id);
+                    }
+                }
+            }
+        }
+
+        // 2. Type relations (`extends`, `implements`, `embeds`).
+        for ef in self.files {
+            for rel in &ef.ir.relations {
+                let from_id = SymbolId::new(ef.id, rel.from);
+                match self.resolve_type_expr(ef.id, &rel.target) {
+                    ResolvedType::Project(targets) => {
+                        for target_id in targets {
+                            if target_id != from_id {
+                                self.supertypes.entry(from_id).or_default().push(target_id);
+                                self.subtypes.entry(target_id).or_default().push(from_id);
+                            }
+                        }
+                    }
+                    ResolvedType::External | ResolvedType::Unknown => {
+                        let base_name = match &rel.target.qualifier {
+                            Some(q) => SmolStr::new(format!("{q}.{}", rel.target.name)),
+                            None => rel.target.name.clone(),
+                        };
+                        self.external_supertypes
+                            .entry(from_id)
+                            .or_default()
+                            .push(base_name);
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_ref(&mut self, file_id: FileId, ref_idx: RefIdx) -> Resolution {
+        let key = (file_id, ref_idx);
+        if let Some(cached) = self.ref_cache.get(&key) {
+            return cached.clone();
+        }
+        if !self.in_progress_refs.insert(key) {
+            return Resolution::Ambiguous {
+                reason: AmbiguityReason::UntypedReceiver,
+                candidates: SmallVec::new(),
+            };
+        }
+        let res = self.compute_ref(file_id, ref_idx);
+        self.in_progress_refs.remove(&key);
+        self.ref_cache.insert(key, res.clone());
+        res
+    }
+
+    fn compute_ref(&mut self, file_id: FileId, ref_idx: RefIdx) -> Resolution {
+        let ef = &self.files[file_id.index()];
+        let lang = self.languages[ef.lang_idx].as_ref();
+        let r = &ef.ir.references[ref_idx.index()];
+
+        // Fast path 1: same-file declaration target already resolved in syntax pass.
+        if let Some(local_decl) = r.local_target
+            && matches!(r.receiver, Receiver::None)
+        {
+            return Resolution::one(SymbolId::new(file_id, local_decl));
+        }
+
+        // Fast path 2: bare reference bound by an explicit import binding in this file.
+        if let Some(imp_idx) = r.via_import
+            && matches!(r.receiver, Receiver::None)
+        {
+            return self.resolve_via_import(file_id, imp_idx, r.name.as_str());
+        }
+
+        // Dispatch on structured receiver!
+        match &r.receiver {
+            Receiver::None => self.resolve_bare_cross_file(file_id, lang, r.name.as_str()),
+
+            Receiver::Namespace(imp_idx) => {
+                self.resolve_namespace_member(file_id, *imp_idx, r.name.as_str())
+            }
+
+            Receiver::SelfType(owner_opt) => {
+                if let Some(owner_decl) = owner_opt {
+                    let owner_sym = SymbolId::new(file_id, *owner_decl);
+                    // For out-of-body methods (Go), redirect to the resolved owner type.
+                    let type_id = self.resolved_owner.get(&owner_sym).copied().unwrap_or(owner_sym);
+                    let members = self.lookup_member_on_type(type_id, r.name.as_str(), r.arity);
+                    if !members.is_empty() {
+                        return Resolution::Project(members);
+                    }
+                    if self.has_external_supertype(type_id) {
+                        return Resolution::External;
+                    }
+                }
+                Resolution::Ambiguous {
+                    reason: AmbiguityReason::UntypedReceiver,
+                    candidates: SmallVec::new(),
+                }
+            }
+
+            Receiver::SuperType(owner_opt) => {
+                if let Some(owner_decl) = owner_opt {
+                    let owner_sym = SymbolId::new(file_id, *owner_decl);
+                    let type_id = self.resolved_owner.get(&owner_sym).copied().unwrap_or(owner_sym);
+                    let supers = self.supertypes.get(&type_id).cloned().unwrap_or_default();
+                    let mut hits = SmallVec::new();
+                    for sup in supers {
+                        hits.extend(self.lookup_member_on_type(sup, r.name.as_str(), r.arity));
+                    }
+                    if !hits.is_empty() {
+                        hits.sort();
+                        hits.dedup();
+                        return Resolution::Project(hits);
+                    }
+                    if self.has_external_supertype(type_id) {
+                        return Resolution::External;
+                    }
+                }
+                Resolution::Ambiguous {
+                    reason: AmbiguityReason::UntypedReceiver,
+                    candidates: SmallVec::new(),
+                }
+            }
+
+            Receiver::Type(ty_expr) => {
+                let ty_expr = ty_expr.clone();
+                let name = r.name.clone();
+                let arity = r.arity;
+                self.resolve_member_on_type_expr(file_id, &ty_expr, name.as_str(), arity)
+            }
+
+            Receiver::ValueOf(prev_ref) => {
+                let prev_ref = *prev_ref;
+                let name = r.name.clone();
+                let arity = r.arity;
+                match self.resolve_ref(file_id, prev_ref) {
+                    Resolution::Project(targets) => {
+                        let mut hits = SmallVec::new();
+                        let mut saw_external = false;
+                        for target in targets {
+                            match self.type_of_symbol(target) {
+                                ResolvedType::Project(type_ids) => {
+                                    for tid in type_ids {
+                                        let m = self.lookup_member_on_type(tid, name.as_str(), arity);
+                                        if !m.is_empty() {
+                                            hits.extend(m);
+                                        } else if self.has_external_supertype(tid) {
+                                            saw_external = true;
+                                        }
+                                    }
+                                }
+                                ResolvedType::External => saw_external = true,
+                                ResolvedType::Unknown => {}
+                            }
+                        }
+                        if !hits.is_empty() {
+                            hits.sort();
+                            hits.dedup();
+                            Resolution::Project(hits)
+                        } else if saw_external {
+                            Resolution::External
+                        } else {
+                            Resolution::Ambiguous {
+                                reason: AmbiguityReason::UntypedReceiver,
+                                candidates: SmallVec::new(),
+                            }
+                        }
+                    }
+                    Resolution::External => Resolution::External,
+                    Resolution::Ambiguous { .. } => Resolution::Ambiguous {
+                        reason: AmbiguityReason::UntypedReceiver,
+                        candidates: SmallVec::new(),
+                    },
+                }
+            }
+
+            Receiver::Unbound(qual) => {
+                let qual = qual.clone();
+                let name = r.name.clone();
+                let arity = r.arity;
+                // 1. Builtin global object (`console.log`, `Math.max`, `Object.keys`, `JSON.parse`).
+                if lang.is_builtin_value(qual.as_str()) || lang.is_builtin_type(qual.as_str()) {
+                    return Resolution::External;
+                }
+                // 2. Co-compiled package symbol in another file (Go package var / type!).
+                if lang.co_compiles_namespace() && !ef.ir.namespace.is_empty() {
+                    if let Some(syms) = self.ns_symbols.get(&(ef.ir.namespace.clone(), qual.clone())) {
+                        let syms = syms.clone();
+                        let mut hits = SmallVec::new();
+                        let mut saw_external = false;
+                        for sid in syms {
+                            match self.type_of_symbol(sid) {
+                                ResolvedType::Project(tids) => {
+                                    for tid in tids {
+                                        hits.extend(self.lookup_member_on_type(tid, name.as_str(), arity));
+                                    }
+                                }
+                                ResolvedType::External => saw_external = true,
+                                ResolvedType::Unknown => {}
+                            }
+                        }
+                        if !hits.is_empty() {
+                            hits.sort();
+                            hits.dedup();
+                            return Resolution::Project(hits);
+                        }
+                        if saw_external {
+                            return Resolution::External;
+                        }
+                    }
+                    // 3. Go heuristic: an external import whose package clause differed from its
+                    //    last path segment (e.g. `gopkg.in/yaml.v3` imported as `yaml`).
+                    let has_external_imp = self.import_resolutions[file_id.index()]
+                        .iter()
+                        .any(|ir| matches!(ir, ImportResolution::ExternalPackage(_)));
+                    if has_external_imp {
+                        return Resolution::External;
+                    }
+                }
+                Resolution::Ambiguous {
+                    reason: AmbiguityReason::UntypedReceiver,
+                    candidates: SmallVec::new(),
+                }
+            }
+
+            Receiver::Unknown => Resolution::Ambiguous {
+                reason: AmbiguityReason::UntypedReceiver,
+                candidates: SmallVec::new(),
+            },
+        }
+    }
+
+    fn resolve_bare_cross_file(
+        &self,
+        file_id: FileId,
+        lang: &dyn Language,
+        name: &str,
+    ) -> Resolution {
+        let ef = &self.files[file_id.index()];
+
+        // 1. Co-compiled package siblings (Go package scope across files!).
+        if lang.co_compiles_namespace()
+            && !ef.ir.namespace.is_empty()
+            && let Some(syms) = self
+                .ns_symbols
+                .get(&(ef.ir.namespace.clone(), SmolStr::new(name)))
+        {
+            return Resolution::Project(syms.clone());
+        }
+
+        // 2. Language builtins (primitives, globals, universe functions).
+        if lang.is_builtin_type(name) || lang.is_builtin_value(name) {
+            return Resolution::External;
+        }
+
+        // 3. Glob imports (`import . "pkg"`).
+        let mut saw_external_glob = false;
+        let mut glob_hits = SmallVec::new();
+        for (i, imp) in ef.ir.imports.iter().enumerate() {
+            if matches!(imp.shape, ImportShape::Glob) {
+                match &self.import_resolutions[file_id.index()][i] {
+                    ImportResolution::Files(targets) => {
+                        for &t in targets {
+                            glob_hits.extend(self.resolve_export(t, name, &mut HashSet::new()));
+                        }
+                    }
+                    ImportResolution::ExternalPackage(_) | ImportResolution::Stdlib => {
+                        saw_external_glob = true;
+                    }
+                    ImportResolution::Unresolved => {}
+                }
+            }
+        }
+        if !glob_hits.is_empty() {
+            glob_hits.sort();
+            glob_hits.dedup();
+            return Resolution::Project(glob_hits);
+        }
+        if saw_external_glob {
+            return Resolution::External;
+        }
+
+        Resolution::Ambiguous {
+            reason: AmbiguityReason::UnresolvedName,
+            candidates: SmallVec::new(),
+        }
+    }
+
+    fn resolve_via_import(
+        &self,
+        file_id: FileId,
+        imp_idx: kndo_model::ImportIdx,
+        local_name: &str,
+    ) -> Resolution {
+        let ef = &self.files[file_id.index()];
+        let imp = &ef.ir.imports[imp_idx.index()];
+        let imported_name = match &imp.shape {
+            ImportShape::Bindings(bs) => bs
+                .iter()
+                .find(|b| b.local == local_name)
+                .map_or(local_name, |b| b.imported.as_str()),
+            _ => local_name,
+        };
+        match &self.import_resolutions[file_id.index()][imp_idx.index()] {
+            ImportResolution::Files(targets) => {
+                let mut hits = SmallVec::new();
+                for &t in targets {
+                    hits.extend(self.resolve_export(t, imported_name, &mut HashSet::new()));
+                }
+                if !hits.is_empty() {
+                    hits.sort();
+                    hits.dedup();
+                    Resolution::Project(hits)
+                } else {
+                    Resolution::Ambiguous {
+                        reason: AmbiguityReason::UnresolvedName,
+                        candidates: SmallVec::new(),
+                    }
+                }
+            }
+            ImportResolution::ExternalPackage(_) | ImportResolution::Stdlib => Resolution::External,
+            ImportResolution::Unresolved => Resolution::Ambiguous {
+                reason: AmbiguityReason::UnresolvedName,
+                candidates: SmallVec::new(),
+            },
+        }
+    }
+
+    fn resolve_namespace_member(
+        &self,
+        file_id: FileId,
+        imp_idx: kndo_model::ImportIdx,
+        member_name: &str,
+    ) -> Resolution {
+        match &self.import_resolutions[file_id.index()][imp_idx.index()] {
+            ImportResolution::Files(targets) => {
+                let mut hits = SmallVec::new();
+                for &t in targets {
+                    hits.extend(self.resolve_export(t, member_name, &mut HashSet::new()));
+                }
+                if !hits.is_empty() {
+                    hits.sort();
+                    hits.dedup();
+                    Resolution::Project(hits)
+                } else {
+                    Resolution::Ambiguous {
+                        reason: AmbiguityReason::UnresolvedName,
+                        candidates: SmallVec::new(),
+                    }
+                }
+            }
+            ImportResolution::ExternalPackage(_) | ImportResolution::Stdlib => Resolution::External,
+            ImportResolution::Unresolved => Resolution::Ambiguous {
+                reason: AmbiguityReason::UnresolvedName,
+                candidates: SmallVec::new(),
+            },
+        }
+    }
+
+    /// Look up an exported symbol in `file_id`, following `export { x } from` and `export * from`
+    /// barrel chains with cycle protection.
+    fn resolve_export(
+        &self,
+        file_id: FileId,
+        name: &str,
+        visited: &mut HashSet<FileId>,
+    ) -> SmallVec<[SymbolId; 1]> {
+        if !visited.insert(file_id) {
+            return SmallVec::new();
+        }
+        let ef = &self.files[file_id.index()];
+        let mut out = SmallVec::new();
+
+        // 1. Direct top-level declarations in this file matching `exported_as` or `name`.
+        for (i, sym) in ef.ir.symbols.iter().enumerate() {
+            if sym.owner.is_some() || sym.owner_type.is_some() {
+                continue;
+            }
+            let matches_name = sym.exported_as.as_deref() == Some(name)
+                || (sym.exported_as.is_none() && sym.name == name);
+            if matches_name && sym.visibility >= Visibility::Namespace {
+                out.push(SymbolId::new(file_id, DeclIdx(i as u32)));
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+
+        // 2. Follow explicit re-exports (`export { a as b } from './c'`) & barrel `export * from`.
+        for (i, imp) in ef.ir.imports.iter().enumerate() {
+            let ImportResolution::Files(targets) = &self.import_resolutions[file_id.index()][i]
+            else {
+                continue;
+            };
+            match &imp.shape {
+                ImportShape::Reexport(bs) => {
+                    for b in bs {
+                        if b.local == name {
+                            for &t in targets {
+                                out.extend(self.resolve_export(t, b.imported.as_str(), visited));
+                            }
+                        }
+                    }
+                }
+                ImportShape::ReexportAll => {
+                    for &t in targets {
+                        out.extend(self.resolve_export(t, name, visited));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn resolve_member_on_type_expr(
+        &mut self,
+        file_id: FileId,
+        ty_expr: &TypeExpr,
+        member_name: &str,
+        arity: Option<u16>,
+    ) -> Resolution {
+        match self.resolve_type_expr(file_id, ty_expr) {
+            ResolvedType::Project(type_ids) => {
+                let mut hits = SmallVec::new();
+                let mut saw_external = false;
+                for tid in type_ids {
+                    let m = self.lookup_member_on_type(tid, member_name, arity);
+                    if !m.is_empty() {
+                        hits.extend(m);
+                    } else if self.has_external_supertype(tid) {
+                        saw_external = true;
+                    }
+                }
+                if !hits.is_empty() {
+                    hits.sort();
+                    hits.dedup();
+                    Resolution::Project(hits)
+                } else if saw_external {
+                    Resolution::External
+                } else {
+                    Resolution::Ambiguous {
+                        reason: AmbiguityReason::UntypedReceiver,
+                        candidates: SmallVec::new(),
+                    }
+                }
+            }
+            ResolvedType::External => Resolution::External,
+            ResolvedType::Unknown => Resolution::Ambiguous {
+                reason: AmbiguityReason::UntypedReceiver,
+                candidates: SmallVec::new(),
+            },
+        }
+    }
+
+    fn type_of_symbol(&mut self, sid: SymbolId) -> ResolvedType {
+        if !self.in_progress_types.insert(sid) {
+            return ResolvedType::Unknown;
+        }
+        let res = self.compute_type_of_symbol(sid);
+        self.in_progress_types.remove(&sid);
+        res
+    }
+
+    fn compute_type_of_symbol(&mut self, sid: SymbolId) -> ResolvedType {
+        let ef = &self.files[sid.file.index()];
+        let sym = &ef.ir.symbols[sid.index.index()];
+
+        if sym.kind.is_type_like() {
+            // For type aliases (`type MyAlias = OtherType`), resolve the RHS if it's a named type!
+            if let Some(aliased) = &sym.declared_type
+                && !aliased.is_unknown()
+                && aliased.name != sym.name
+                && self.type_members.get(&sid).is_none_or(Vec::is_empty)
+            {
+                let aliased = aliased.clone();
+                let target = self.resolve_type_expr(sid.file, &aliased);
+                if !matches!(target, ResolvedType::Unknown) {
+                    return target;
+                }
+            }
+            let mut v = SmallVec::new();
+            v.push(sid);
+            return ResolvedType::Project(v);
+        }
+
+        if sym.kind.is_callable() {
+            if let Some(ret) = &sym.return_type {
+                let ret = ret.clone();
+                // Unwrap `Promise<T>` so `await fn().bar` or chained `.then` resolves `T`!
+                if ret.name == "Promise"
+                    && let Some(inner) = ret.args.first()
+                {
+                    return self.resolve_type_expr(sid.file, inner);
+                }
+                return self.resolve_type_expr(sid.file, &ret);
+            }
+            return ResolvedType::Unknown;
+        }
+
+        if let Some(decl_ty) = &sym.declared_type {
+            let decl_ty = decl_ty.clone();
+            return self.resolve_type_expr(sid.file, &decl_ty);
+        }
+
+        if let Some(init_ref) = sym.init_ref {
+            match self.resolve_ref(sid.file, init_ref) {
+                Resolution::Project(targets) => {
+                    let mut tids = SmallVec::new();
+                    let mut saw_ext = false;
+                    for t in targets {
+                        match self.type_of_symbol(t) {
+                            ResolvedType::Project(ts) => tids.extend(ts),
+                            ResolvedType::External => saw_ext = true,
+                            ResolvedType::Unknown => {}
+                        }
+                    }
+                    if !tids.is_empty() {
+                        tids.sort();
+                        tids.dedup();
+                        return ResolvedType::Project(tids);
+                    }
+                    if saw_ext {
+                        return ResolvedType::External;
+                    }
+                }
+                Resolution::External => return ResolvedType::External,
+                Resolution::Ambiguous { .. } => {}
+            }
+        }
+
+        ResolvedType::Unknown
+    }
+
+    fn resolve_type_expr(&self, file_id: FileId, ty: &TypeExpr) -> ResolvedType {
+        if ty.is_unknown() {
+            return ResolvedType::Unknown;
+        }
+        if matches!(ty.kind, TypeExprKind::Array | TypeExprKind::Map | TypeExprKind::Function)
+            && (ty.name == "Array" || ty.name == "map" || ty.name == "func" || ty.name == "Function")
+        {
+            return ResolvedType::External;
+        }
+        let ef = &self.files[file_id.index()];
+        let lang = self.languages[ef.lang_idx].as_ref();
+
+        // 1. Qualified type (`pkg.Type`): resolve through namespace import!
+        if let Some(qual) = &ty.qualifier {
+            for (i, imp) in ef.ir.imports.iter().enumerate() {
+                if let ImportShape::Namespace { local } = &imp.shape
+                    && local == qual
+                {
+                    return match &self.import_resolutions[file_id.index()][i] {
+                        ImportResolution::Files(targets) => {
+                            let mut hits = SmallVec::new();
+                            for &t in targets {
+                                hits.extend(self.resolve_export(
+                                    t,
+                                    ty.name.as_str(),
+                                    &mut HashSet::new(),
+                                ));
+                            }
+                            if hits.is_empty() {
+                                ResolvedType::Unknown
+                            } else {
+                                ResolvedType::Project(hits)
+                            }
+                        }
+                        ImportResolution::ExternalPackage(_) | ImportResolution::Stdlib => {
+                            ResolvedType::External
+                        }
+                        ImportResolution::Unresolved => ResolvedType::Unknown,
+                    };
+                }
+            }
+            if lang.is_builtin_type(qual.as_str()) || lang.is_builtin_value(qual.as_str()) {
+                return ResolvedType::External;
+            }
+            return ResolvedType::External;
+        }
+
+        // 2. Builtin / primitive type (`string`, `int`, `Promise`, ...).
+        if lang.is_builtin_type(ty.name.as_str()) {
+            return ResolvedType::External;
+        }
+
+        // 3. Same-file type declaration.
+        for (i, sym) in ef.ir.symbols.iter().enumerate() {
+            if sym.owner.is_none() && sym.owner_type.is_none() && sym.name == ty.name {
+                let mut v = SmallVec::new();
+                v.push(SymbolId::new(file_id, DeclIdx(i as u32)));
+                return ResolvedType::Project(v);
+            }
+        }
+
+        // 4. Imported type binding in this file.
+        for (i, imp) in ef.ir.imports.iter().enumerate() {
+            if let ImportShape::Bindings(bs) = &imp.shape
+                && let Some(b) = bs.iter().find(|b| b.local == ty.name)
+            {
+                return match &self.import_resolutions[file_id.index()][i] {
+                    ImportResolution::Files(targets) => {
+                        let mut hits = SmallVec::new();
+                        for &t in targets {
+                            hits.extend(self.resolve_export(
+                                t,
+                                b.imported.as_str(),
+                                &mut HashSet::new(),
+                            ));
+                        }
+                        if hits.is_empty() {
+                            ResolvedType::Unknown
+                        } else {
+                            ResolvedType::Project(hits)
+                        }
+                    }
+                    ImportResolution::ExternalPackage(_) | ImportResolution::Stdlib => {
+                        ResolvedType::External
+                    }
+                    ImportResolution::Unresolved => ResolvedType::Unknown,
+                };
+            }
+        }
+
+        // 5. Same co-compiled package namespace (Go!).
+        if lang.co_compiles_namespace()
+            && !ef.ir.namespace.is_empty()
+            && let Some(syms) = self
+                .ns_symbols
+                .get(&(ef.ir.namespace.clone(), ty.name.clone()))
+        {
+            return ResolvedType::Project(syms.clone());
+        }
+
+        ResolvedType::Unknown
+    }
+
+    fn lookup_member_on_type(
+        &self,
+        type_id: SymbolId,
+        member_name: &str,
+        arity: Option<u16>,
+    ) -> SmallVec<[SymbolId; 1]> {
+        let mut visited = HashSet::new();
+        self.lookup_member_recursive(type_id, member_name, arity, &mut visited)
+    }
+
+    fn lookup_member_recursive(
+        &self,
+        type_id: SymbolId,
+        member_name: &str,
+        arity: Option<u16>,
+        visited: &mut HashSet<SymbolId>,
+    ) -> SmallVec<[SymbolId; 1]> {
+        if !visited.insert(type_id) {
+            return SmallVec::new();
+        }
+        let mut direct: SmallVec<[SymbolId; 1]> = SmallVec::new();
+        if let Some(members) = self.type_members.get(&type_id) {
+            for &mid in members {
+                let sym = &self.files[mid.file.index()].ir.symbols[mid.index.index()];
+                if sym.name == member_name {
+                    direct.push(mid);
+                }
+            }
+        }
+        if !direct.is_empty() {
+            // Narrow overloads by argument count when multiple same-named callables exist.
+            if direct.len() > 1
+                && let Some(arg_count) = arity
+            {
+                let narrowed: SmallVec<[SymbolId; 1]> = direct
+                    .iter()
+                    .copied()
+                    .filter(|&mid| {
+                        let sym = &self.files[mid.file.index()].ir.symbols[mid.index.index()];
+                        sym.params.len() as u16 == arg_count
+                    })
+                    .collect();
+                if !narrowed.is_empty() {
+                    return narrowed;
+                }
+            }
+            return direct;
+        }
+
+        // Walk supertypes / embedded structs / interfaces.
+        if let Some(supers) = self.supertypes.get(&type_id) {
+            let mut inherited = SmallVec::new();
+            for &sup in supers {
+                inherited.extend(self.lookup_member_recursive(sup, member_name, arity, visited));
+            }
+            if !inherited.is_empty() {
+                inherited.sort();
+                inherited.dedup();
+                return inherited;
+            }
+        }
+        SmallVec::new()
+    }
+
+    fn has_external_supertype(&self, type_id: SymbolId) -> bool {
+        let mut stack = vec![type_id];
+        let mut seen = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            if self
+                .external_supertypes
+                .get(&cur)
+                .is_some_and(|v| !v.is_empty())
+            {
+                return true;
+            }
+            if let Some(supers) = self.supertypes.get(&cur) {
+                stack.extend(supers.iter().copied());
+            }
+        }
+        false
+    }
+}
