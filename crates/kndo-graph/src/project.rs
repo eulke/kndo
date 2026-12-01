@@ -26,6 +26,13 @@ pub enum GraphError {
     Syntax(#[from] SyntaxError),
 }
 
+/// Result parts returned by `GraphBuilder::build_with_parts`.
+pub type BuiltGraphParts = (
+    CodeGraph,
+    Vec<Box<dyn Language>>,
+    Vec<Box<dyn ManifestReader>>,
+);
+
 /// Builds a resolved `CodeGraph` from any `FileSource`, registered languages, and manifest readers.
 pub struct GraphBuilder<'a> {
     source: &'a dyn FileSource,
@@ -66,6 +73,11 @@ impl<'a> GraphBuilder<'a> {
     }
 
     pub fn build(self) -> Result<CodeGraph, GraphError> {
+        let (graph, _, _) = self.build_with_parts()?;
+        Ok(graph)
+    }
+
+    pub fn build_with_parts(self) -> Result<BuiltGraphParts, GraphError> {
         // Collect ecosystem/language-declared ignored directories dynamically.
         let mut ignored_dirs: Vec<&str> = Vec::new();
         for l in &self.languages {
@@ -259,7 +271,7 @@ impl<'a> GraphBuilder<'a> {
             &launched_paths,
         );
         graph.cache_stats = cache_stats;
-        Ok(graph)
+        Ok((graph, self.languages, self.manifest_readers))
     }
 }
 

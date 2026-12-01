@@ -49,6 +49,116 @@ impl ManifestReader for PythonManifestReader {
             parse_requirements_txt(path, text)
         }
     }
+
+    fn propose_remove_dep(
+        &self,
+        path: &ProjectPath,
+        content: &[u8],
+        dep_name: &str,
+    ) -> Option<kndo_model::TextEdit> {
+        let text = std::str::from_utf8(content).ok()?;
+        let name = path.file_name();
+        if name == "pyproject.toml" {
+            remove_pyproject_dep(path, text, dep_name)
+        } else if name.starts_with("requirements") && name.ends_with(".txt") {
+            remove_requirements_dep(path, text, dep_name)
+        } else {
+            None
+        }
+    }
+}
+
+fn remove_requirements_dep(
+    path: &ProjectPath,
+    text: &str,
+    dep_name: &str,
+) -> Option<kndo_model::TextEdit> {
+    let target = dep_name.to_ascii_lowercase().replace('-', "_");
+    let mut offset = 0usize;
+    for raw_line in text.split_inclusive('\n') {
+        let start = offset;
+        let end = offset + raw_line.len();
+        offset = end;
+        let clean = raw_line.split('#').next().unwrap_or("").trim();
+        if let Some(dep) = parse_pep508_dep(clean, DepScope::Runtime)
+            && dep.name.to_ascii_lowercase().replace('-', "_") == target
+        {
+            return Some(kndo_model::TextEdit {
+                path: path.clone(),
+                span: kndo_model::Span::new(start as u32, end as u32),
+                replacement: String::new(),
+            });
+        }
+    }
+    None
+}
+
+fn remove_pyproject_dep(
+    path: &ProjectPath,
+    text: &str,
+    dep_name: &str,
+) -> Option<kndo_model::TextEdit> {
+    let target = dep_name.to_ascii_lowercase().replace('-', "_");
+    let mut in_dep_area = false;
+    let mut offset = 0usize;
+    for raw_line in text.split_inclusive('\n') {
+        let start = offset;
+        let end = offset + raw_line.len();
+        offset = end;
+        let trimmed = raw_line.trim();
+
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            let sec = trimmed
+                .trim_start_matches('[')
+                .split(']')
+                .next()
+                .unwrap_or("")
+                .trim();
+            in_dep_area = sec == "project"
+                || sec == "project.optional-dependencies"
+                || sec == "dependency-groups"
+                || sec.starts_with("tool.poetry.")
+                    && sec.ends_with("dependencies");
+            continue;
+        }
+        if !in_dep_area || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        // Case 1: PEP 508 string entry on its own line (`"requests>=2.0",`).
+        let uncomma = trimmed.trim_end_matches(',').trim();
+        let matches_pep508 = ((uncomma.starts_with('"') && uncomma.ends_with('"'))
+            || (uncomma.starts_with('\'') && uncomma.ends_with('\'')))
+            && uncomma.len() >= 2
+            && parse_pep508_dep(&uncomma[1..uncomma.len() - 1], DepScope::Runtime).is_some_and(
+                |d| d.name.to_ascii_lowercase().replace('-', "_") == target,
+            );
+        // Case 2: Poetry key (`requests = "^2.0"`).
+        let matches_poetry = trimmed
+            .split_once('=')
+            .is_some_and(|(lhs, _)| {
+                lhs.trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_ascii_lowercase()
+                    .replace('-', "_")
+                    == target
+            });
+
+        if matches_pep508 || matches_poetry {
+            let mut candidate = String::with_capacity(text.len());
+            candidate.push_str(&text[..start]);
+            candidate.push_str(&text[end..]);
+            if toml::from_str::<toml::Value>(&candidate).is_ok() {
+                return Some(kndo_model::TextEdit {
+                    path: path.clone(),
+                    span: kndo_model::Span::new(start as u32, end as u32),
+                    replacement: String::new(),
+                });
+            }
+        }
+    }
+    None
 }
 
 fn parse_pyproject(path: &ProjectPath, text: &str) -> ManifestData {

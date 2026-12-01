@@ -58,6 +58,12 @@ kndo check .
 # Fast PR / CI gate: check only files touched since `main`, probable+ confidence, fail on warnings/errors
 kndo check . --since main --min-confidence probable --fail-on warning
 
+# Deterministic autofix (preview diff first, apply Safe fixes with Tree-sitter syntax guard, or cascade + unsafe)
+kndo fix . --dry-run
+kndo fix . --cascade
+kndo fix . -i
+kndo fix . --unsafe --cascade --since main
+
 # Run a specific subset of checks, with framework presets and coverage reports
 kndo check . --only unused,cyclic,duplicate,untested,crap \
   --preset fastapi \
@@ -203,4 +209,4 @@ function suppressAllChecksOnNextLine() {}
 - **Framework & custom `RulePack`s** (authoring, publishing in another repository, and installing via TOML/JSON or Rust crate): see [`docs/RULE_PACKS.md`](docs/RULE_PACKS.md).
 - **Custom checks:** implement `kndo::analyze::CustomCheck` and register with `CheckOptions::with_custom_check(...)`.
 - **Custom languages & manifests:** implement `kndo::Language` (`.scm` queries or `extract_custom`) and `kndo::ManifestReader`, then register via `Kndo::builder().with_language(...).with_manifest_reader(...)`.
-- **MCP server:** run `kndo-mcp` over stdio exposing `check`, `packs`, `health`, `find`, `describe`, `uses`, `used_by`, `trace`, and `impact` with live incremental disk-change auto-reload backed by `DiskIrCache`.
+- **MCP server:** run `kndo-mcp` over stdio exposing `check`, `plan_fixes`, `apply_fixes`, `packs`, `health`, `find`, `describe`, `uses`, `used_by`, `trace`, and `impact` with live incremental disk-change auto-reload backed by `DiskIrCache`.

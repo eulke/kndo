@@ -127,6 +127,37 @@ impl Language for SwiftLanguage {
         1
     }
 
+    fn propose_symbol_fix(&self, req: &kndo_syntax::SymbolFixRequest<'_>) -> Option<kndo_model::Fix> {
+        use crate::fix_helpers::*;
+        match req.finding.check {
+            kndo_model::Check::Unused => propose_delete_symbol(
+                req,
+                DeleteStyle {
+                    attached_line_prefixes: &["///", "//", "@"],
+                    block_comments: true,
+                    leading_wrapper_keywords: &[],
+                },
+            ),
+            kndo_model::Check::InternalOnly => {
+                let (repl, label) = match req.target_visibility {
+                    Some(Visibility::File) => ("private", "`private`"),
+                    _ => ("", "`internal`"),
+                };
+                propose_replace_header_keyword(
+                    req,
+                    &["open", "public"],
+                    repl,
+                    format!("narrow visibility of `{}` to {label}", req.symbol.name),
+                    kndo_model::FixSafety::Safe,
+                )
+            }
+            kndo_model::Check::PrivateTypeLeak => {
+                propose_promote_visibility(req, &["private", "fileprivate", "internal"], "public ")
+            }
+            _ => None,
+        }
+    }
+
     fn is_test_file(&self, path: &ProjectPath) -> bool {
         let name = path.file_name();
         let s = path.as_str();

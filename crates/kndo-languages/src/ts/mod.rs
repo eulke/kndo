@@ -125,6 +125,81 @@ impl Language for TypeScriptLanguage {
         2
     }
 
+    fn propose_symbol_fix(&self, req: &kndo_syntax::SymbolFixRequest<'_>) -> Option<kndo_model::Fix> {
+        use crate::fix_helpers::*;
+        match req.finding.check {
+            kndo_model::Check::Unused => propose_delete_symbol(
+                req,
+                DeleteStyle {
+                    attached_line_prefixes: &["//", "@"],
+                    block_comments: true,
+                    leading_wrapper_keywords: &["export"],
+                },
+            ),
+            kndo_model::Check::InternalOnly => {
+                // Only strip plain `export ` (never `export default` which alters import shape).
+                let src = std::str::from_utf8(req.source).ok()?;
+                let decl_start = req.symbol.span.start as usize;
+                let line_start = src[..decl_start].rfind('\n').map_or(0, |i| i + 1);
+                let header = &src[line_start..req.symbol.name_span.start.max(req.symbol.span.start) as usize];
+                if find_whole_token(header, "default").is_some() {
+                    return None;
+                }
+                propose_replace_header_keyword(
+                    req,
+                    &["export"],
+                    "",
+                    format!("remove unnecessary `export` from `{}`", req.symbol.name),
+                    kndo_model::FixSafety::Safe,
+                )
+            }
+            kndo_model::Check::PrivateTypeLeak => {
+                propose_promote_visibility(req, &[], "export ")
+            }
+            _ => None,
+        }
+    }
+
+    fn propose_import_type_fix(
+        &self,
+        req: &kndo_syntax::ImportFixRequest<'_>,
+    ) -> Option<kndo_model::Fix> {
+        let src = std::str::from_utf8(req.source).ok()?;
+        let start = req.import.span.start as usize;
+        let end = req.import.span.end as usize;
+        if start >= end || end > src.len() || !src.is_char_boundary(start) || !src.is_char_boundary(end) {
+            return None;
+        }
+        let stmt = &src[start..end];
+        let rest = stmt.strip_prefix("import ")?.trim_start();
+        if rest.starts_with("type ")
+            || rest.starts_with("type{")
+            || rest.starts_with('\'')
+            || rest.starts_with('"')
+        {
+            return None;
+        }
+        // `import type Default, { Named }` is invalid TypeScript syntax — skip mixed default+named.
+        if !rest.starts_with('{') && !rest.starts_with('*') && rest.contains('{') {
+            return None;
+        }
+        let insert_at = (start + "import ".len()) as u32;
+        Some(kndo_model::Fix {
+            finding_id: req.finding.id.clone(),
+            check: req.finding.check,
+            title: format!(
+                "convert `{}` import to `import type` to break load-time cycle",
+                req.import.specifier
+            ),
+            safety: kndo_model::FixSafety::Safe,
+            ops: vec![kndo_model::FileOp::Edit(kndo_model::TextEdit {
+                path: req.path.clone(),
+                span: kndo_model::Span::new(insert_at, insert_at),
+                replacement: "type ".to_string(),
+            })],
+        })
+    }
+
     fn has_load_time_cycles(&self) -> bool {
         true
     }

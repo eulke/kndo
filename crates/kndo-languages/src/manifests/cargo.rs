@@ -220,4 +220,102 @@ impl ManifestReader for CargoManifestReader {
 
         data
     }
+
+    fn propose_remove_dep(
+        &self,
+        path: &ProjectPath,
+        content: &[u8],
+        dep_name: &str,
+    ) -> Option<kndo_model::TextEdit> {
+        if path.file_name() != "Cargo.toml" {
+            return None;
+        }
+        let text = std::str::from_utf8(content).ok()?;
+        remove_cargo_toml_dep(path, text, dep_name)
+    }
+}
+
+fn remove_cargo_toml_dep(
+    path: &ProjectPath,
+    text: &str,
+    dep_name: &str,
+) -> Option<kndo_model::TextEdit> {
+    let mut in_dep_section = false;
+    let mut removing_subtable_start: Option<usize> = None;
+    let mut offset = 0usize;
+
+    for raw_line in text.split_inclusive('\n') {
+        let line_start = offset;
+        let line_end = offset + raw_line.len();
+        offset = line_end;
+        let trimmed = raw_line.trim();
+
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            if let Some(sub_start) = removing_subtable_start {
+                return validate_toml_delete(path, text, sub_start, line_start);
+            }
+            let sec = trimmed
+                .trim_start_matches('[')
+                .split(']')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let sub_matches = [
+                format!("dependencies.{dep_name}"),
+                format!("dev-dependencies.{dep_name}"),
+                format!("build-dependencies.{dep_name}"),
+            ];
+            if sub_matches.iter().any(|s| s == sec) {
+                removing_subtable_start = Some(line_start);
+                in_dep_section = false;
+                continue;
+            }
+            in_dep_section = sec == "dependencies"
+                || sec == "dev-dependencies"
+                || sec == "build-dependencies"
+                || sec.ends_with(".dependencies")
+                || sec.ends_with(".dev-dependencies");
+            continue;
+        }
+
+        if removing_subtable_start.is_some() {
+            continue;
+        }
+
+        if in_dep_section
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && let Some((lhs, _)) = trimmed.split_once('=')
+        {
+            let key = lhs.trim().trim_matches('"').trim_matches('\'');
+            if key == dep_name {
+                return validate_toml_delete(path, text, line_start, line_end);
+            }
+        }
+    }
+
+    if let Some(sub_start) = removing_subtable_start {
+        return validate_toml_delete(path, text, sub_start, text.len());
+    }
+    None
+}
+
+fn validate_toml_delete(
+    path: &ProjectPath,
+    text: &str,
+    start: usize,
+    end: usize,
+) -> Option<kndo_model::TextEdit> {
+    let mut candidate = String::with_capacity(text.len());
+    candidate.push_str(&text[..start]);
+    candidate.push_str(&text[end..]);
+    if toml::from_str::<Value>(&candidate).is_ok() {
+        Some(kndo_model::TextEdit {
+            path: path.clone(),
+            span: kndo_model::Span::new(start as u32, end as u32),
+            replacement: String::new(),
+        })
+    } else {
+        None
+    }
 }

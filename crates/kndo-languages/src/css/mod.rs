@@ -205,6 +205,72 @@ impl Language for CssLanguage {
         // and fallback `var(--token)` references safely by appending to `ir.references`.
         collect_css_animation_refs(root, source, ir);
     }
+
+    fn propose_symbol_fix(&self, req: &kndo_syntax::SymbolFixRequest<'_>) -> Option<kndo_model::Fix> {
+        use crate::fix_helpers::*;
+        if req.finding.check != kndo_model::Check::Unused {
+            return None;
+        }
+        // For CSS class selectors (`.dead-btn`), expand span to the enclosing `rule_set` ONLY
+        // when this class is the sole selector in that rule (never touch shared `.live, .dead`).
+        if req.symbol.kind == kndo_model::SymbolKind::Variable {
+            let mut parser = tree_sitter::Parser::new();
+            parser.set_language(&self.grammar_for(req.path)).ok()?;
+            let tree = parser.parse(req.source, None)?;
+            let node = tree
+                .root_node()
+                .descendant_for_byte_range(
+                    req.symbol.span.start as usize,
+                    req.symbol.span.end as usize,
+                )?;
+            let mut cur = node;
+            let mut rule_span = None;
+            while let Some(parent) = cur.parent() {
+                if parent.kind() == "selectors" {
+                    // Only delete the entire rule_set when this selector is the sole selector.
+                    if parent.named_child_count() != 1 {
+                        return None;
+                    }
+                }
+                if parent.kind() == "rule_set" {
+                    rule_span = Some(kndo_model::Span::new(
+                        parent.start_byte() as u32,
+                        parent.end_byte() as u32,
+                    ));
+                    break;
+                }
+                cur = parent;
+            }
+            let span = rule_span?;
+            let mut sym_copy = req.symbol.clone();
+            sym_copy.span = span;
+            let expanded_req = kndo_syntax::SymbolFixRequest {
+                finding: req.finding,
+                path: req.path,
+                source: req.source,
+                symbol: &sym_copy,
+                target_visibility: req.target_visibility,
+                incoming_ref_spans: req.incoming_ref_spans,
+                file_symbol_names: req.file_symbol_names,
+            };
+            return propose_delete_symbol(
+                &expanded_req,
+                DeleteStyle {
+                    attached_line_prefixes: &[],
+                    block_comments: true,
+                    leading_wrapper_keywords: &[],
+                },
+            );
+        }
+        propose_delete_symbol(
+            req,
+            DeleteStyle {
+                attached_line_prefixes: &[],
+                block_comments: true,
+                leading_wrapper_keywords: &[],
+            },
+        )
+    }
 }
 
 fn collect_css_imports(node: Node<'_>, source: &[u8], out: &mut Vec<Import>) {

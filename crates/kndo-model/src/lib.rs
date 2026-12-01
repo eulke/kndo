@@ -4,12 +4,14 @@
 //! on directly when consuming graphs, queries, or analysis reports.
 
 pub mod finding;
+pub mod fix;
 pub mod id;
 pub mod ir;
 pub mod manifest;
 pub mod resolution;
 
 pub use finding::*;
+pub use fix::*;
 pub use id::*;
 pub use ir::*;
 pub use manifest::*;

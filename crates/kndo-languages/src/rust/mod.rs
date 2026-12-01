@@ -110,7 +110,38 @@ impl Language for RustLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        3
+        4
+    }
+
+    fn propose_symbol_fix(&self, req: &kndo_syntax::SymbolFixRequest<'_>) -> Option<kndo_model::Fix> {
+        use crate::fix_helpers::*;
+        match req.finding.check {
+            kndo_model::Check::Unused => propose_delete_symbol(
+                req,
+                DeleteStyle {
+                    attached_line_prefixes: &["///", "//", "#["],
+                    block_comments: true,
+                    leading_wrapper_keywords: &[],
+                },
+            ),
+            kndo_model::Check::InternalOnly => {
+                let (repl, desc) = match req.target_visibility {
+                    Some(Visibility::File) => ("", "private"),
+                    _ => ("pub(crate)", "`pub(crate)`"),
+                };
+                propose_replace_header_keyword(
+                    req,
+                    &["pub(crate)", "pub(super)", "pub"],
+                    repl,
+                    format!("narrow visibility of `{}` to {desc}", req.symbol.name),
+                    kndo_model::FixSafety::Safe,
+                )
+            }
+            kndo_model::Check::PrivateTypeLeak => {
+                propose_promote_visibility(req, &["pub(crate)", "pub(super)"], "pub ")
+            }
+            _ => None,
+        }
     }
 
     fn embedded_fragments(&self, root: Node<'_>, source: &[u8]) -> Vec<EmbeddedFragment> {
@@ -313,12 +344,13 @@ impl Language for RustLanguage {
                 };
             }
         }
-        // Methods inside a trait impl (`impl Trait for Type`) have no `pub` keyword but satisfy the trait!
+        // Methods inside a trait definition (default methods) or trait impl (`impl Trait for Type`)
+        // have no `pub` keyword in Rust — they inherit the trait's visibility.
         if let Some(parent) = decl_node.parent()
             && parent.kind() == "declaration_list"
             && let Some(gp) = parent.parent()
-            && gp.kind() == "impl_item"
-            && gp.child_by_field_name("trait").is_some()
+            && (gp.kind() == "trait_item"
+                || (gp.kind() == "impl_item" && gp.child_by_field_name("trait").is_some()))
         {
             return Visibility::Exported;
         }

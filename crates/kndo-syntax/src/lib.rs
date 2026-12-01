@@ -11,8 +11,8 @@ pub use extract::extract_file;
 pub use query::{CompiledQueries, QuerySetSource};
 
 use kndo_model::{
-    FileId, FileIR, Import, ImportResolution, ManifestData, PathAlias, ProjectPath, Rule, Span,
-    TypeExpr, UnitSpec, Visibility,
+    FileId, FileIR, Finding, Fix, Import, ImportResolution, ManifestData, PathAlias, ProjectPath,
+    Rule, Span, Symbol, TextEdit, TypeExpr, UnitSpec, Visibility,
 };
 use smol_str::SmolStr;
 use thiserror::Error;
@@ -181,6 +181,30 @@ pub struct EmbeddedFragment {
     pub suffix: &'static str,
 }
 
+/// Context supplied to `Language::propose_symbol_fix` when planning a deterministic autofix
+/// for a symbol-level finding (`unused`, `internal-only`, or `private-type-leak`).
+pub struct SymbolFixRequest<'a> {
+    pub finding: &'a Finding,
+    pub path: &'a ProjectPath,
+    pub source: &'a [u8],
+    pub symbol: &'a Symbol,
+    /// Target visibility when narrowing (`internal-only`) or promoting (`private-type-leak`).
+    pub target_visibility: Option<Visibility>,
+    /// All resolved reference spans targeting this symbol across the project.
+    pub incoming_ref_spans: &'a [(ProjectPath, Span)],
+    /// All symbol names declared in the same file (for collision-free renames).
+    pub file_symbol_names: &'a [SmolStr],
+}
+
+/// Context supplied to `Language::propose_import_type_fix` when a load-time cycle edge
+/// is used exclusively in type positions and can be rewritten as a type-only import.
+pub struct ImportFixRequest<'a> {
+    pub finding: &'a Finding,
+    pub path: &'a ProjectPath,
+    pub source: &'a [u8],
+    pub import: &'a Import,
+}
+
 /// Language definition: declarative `.scm` queries + minimal semantic hooks.
 pub trait Language: Send + Sync {
     /// Stable lowercase identifier.
@@ -342,6 +366,31 @@ pub trait Language: Send + Sync {
         self.queries_for(path).source_hash
     }
 
+    /// Optional deterministic autofix proposal for a symbol-level finding (`unused`,
+    /// `internal-only`, or `private-type-leak`).
+    fn propose_symbol_fix(&self, _req: &SymbolFixRequest<'_>) -> Option<Fix> {
+        None
+    }
+
+    /// Optional deterministic autofix converting a load-time import on a cycle edge into
+    /// a type-only import when every reference across that edge is in a type position.
+    fn propose_import_type_fix(&self, _req: &ImportFixRequest<'_>) -> Option<Fix> {
+        None
+    }
+
+    /// Count Tree-sitter parse errors (`ERROR` / missing nodes) in `source`, used as a
+    /// post-edit syntax guard so autofixes never write syntactically broken files.
+    /// Returns `None` for custom non-Tree-sitter extractors.
+    fn count_syntax_errors(&self, path: &ProjectPath, source: &[u8]) -> Option<usize> {
+        if self.extract_custom(path, b"").is_some() {
+            return None;
+        }
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&self.grammar_for(path)).ok()?;
+        let tree = parser.parse(source, None)?;
+        Some(count_tree_errors(tree.root_node()))
+    }
+
     /// Deterministic digest identifying this language's extraction behavior for `path`.
     /// Any edit to `.scm` queries, `SyntaxProfile`, or `extractor_version` automatically
     /// invalidates cached `FileIR` entries.
@@ -380,4 +429,39 @@ pub trait ManifestReader: Send + Sync {
 
     /// Parse a single manifest file into uniform `ManifestData`.
     fn parse(&self, path: &ProjectPath, content: &[u8]) -> ManifestData;
+
+    /// Optional deterministic text edit removing `dep_name` from a claimed manifest file
+    /// while preserving formatting and comments.
+    fn propose_remove_dep(
+        &self,
+        _path: &ProjectPath,
+        _content: &[u8],
+        _dep_name: &str,
+    ) -> Option<TextEdit> {
+        None
+    }
+}
+
+fn count_tree_errors(root: Node<'_>) -> usize {
+    if !root.has_error() {
+        return 0;
+    }
+    let mut count = 0;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.is_error() || node.is_missing() {
+            count += 1;
+            continue;
+        }
+        if !node.has_error() {
+            continue;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.has_error() || child.is_error() || child.is_missing() {
+                stack.push(child);
+            }
+        }
+    }
+    count
 }

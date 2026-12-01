@@ -297,6 +297,84 @@ impl Language for GoLanguage {
         }
     }
 
+    fn propose_symbol_fix(&self, req: &kndo_syntax::SymbolFixRequest<'_>) -> Option<kndo_model::Fix> {
+        use crate::fix_helpers::*;
+        match req.finding.check {
+            kndo_model::Check::Unused => propose_delete_symbol(
+                req,
+                DeleteStyle {
+                    attached_line_prefixes: &["//"],
+                    block_comments: true,
+                    leading_wrapper_keywords: &[],
+                },
+            ),
+            kndo_model::Check::InternalOnly => {
+                // Go exports by leading uppercase letter: unexporting requires renaming the
+                // declaration and every resolved package-local reference site (`Unsafe`).
+                let name = req.symbol.name.as_str();
+                let mut chars = name.chars();
+                let first = chars.next()?;
+                if !first.is_ascii_uppercase() {
+                    return None;
+                }
+                let lower_name = format!("{}{}", first.to_ascii_lowercase(), chars.as_str());
+                if matches!(
+                    lower_name.as_str(),
+                    "break"
+                        | "case"
+                        | "chan"
+                        | "const"
+                        | "continue"
+                        | "default"
+                        | "defer"
+                        | "else"
+                        | "fallthrough"
+                        | "for"
+                        | "func"
+                        | "go"
+                        | "goto"
+                        | "if"
+                        | "import"
+                        | "interface"
+                        | "map"
+                        | "package"
+                        | "range"
+                        | "return"
+                        | "select"
+                        | "struct"
+                        | "switch"
+                        | "type"
+                        | "var"
+                ) {
+                    return None;
+                }
+                if req.file_symbol_names.iter().any(|s| s.as_str() == lower_name) {
+                    return None;
+                }
+                let mut ops = vec![kndo_model::FileOp::Edit(kndo_model::TextEdit {
+                    path: req.path.clone(),
+                    span: req.symbol.name_span,
+                    replacement: lower_name.clone(),
+                })];
+                for (ref_path, ref_span) in req.incoming_ref_spans {
+                    ops.push(kndo_model::FileOp::Edit(kndo_model::TextEdit {
+                        path: ref_path.clone(),
+                        span: *ref_span,
+                        replacement: lower_name.clone(),
+                    }));
+                }
+                Some(kndo_model::Fix {
+                    finding_id: req.finding.id.clone(),
+                    check: req.finding.check,
+                    title: format!("unexport `{name}` -> `{lower_name}` across package"),
+                    safety: kndo_model::FixSafety::Unsafe,
+                    ops,
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn built_in_rules(&self) -> Vec<Rule> {
         vec![
             Rule {

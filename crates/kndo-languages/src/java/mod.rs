@@ -104,6 +104,31 @@ impl Language for JavaLanguage {
         1
     }
 
+    fn propose_symbol_fix(&self, req: &kndo_syntax::SymbolFixRequest<'_>) -> Option<kndo_model::Fix> {
+        use crate::fix_helpers::*;
+        match req.finding.check {
+            kndo_model::Check::Unused => propose_delete_symbol(
+                req,
+                DeleteStyle {
+                    attached_line_prefixes: &["//", "@"],
+                    block_comments: true,
+                    leading_wrapper_keywords: &[],
+                },
+            ),
+            kndo_model::Check::InternalOnly => propose_replace_header_keyword(
+                req,
+                &["public"],
+                "",
+                format!("narrow `{}` from `public` to package-private", req.symbol.name),
+                kndo_model::FixSafety::Safe,
+            ),
+            kndo_model::Check::PrivateTypeLeak => {
+                propose_promote_visibility(req, &["private", "protected"], "public ")
+            }
+            _ => None,
+        }
+    }
+
     fn is_test_file(&self, path: &ProjectPath) -> bool {
         let s = path.as_str();
         s.contains("/src/test/")

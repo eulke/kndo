@@ -1,6 +1,7 @@
 //! Built-in language definitions (`.scm` queries + semantic hooks) and ecosystem
 //! manifest readers, gated by Cargo features (`lang-go`, `lang-ts`, ...).
 
+pub mod fix_helpers;
 pub mod manifests;
 pub mod rule_packs;
 

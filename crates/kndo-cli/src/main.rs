@@ -3,10 +3,11 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use kndo::analyze::{CheckOptions, CoverageMap};
 use kndo::{
-    format, rule_packs, CacheConfig, Check, Confidence, DiskSource, GitSource, Kndo, Severity,
-    Workspace,
+    format, rule_packs, CacheConfig, Check, Confidence, DiskSource, FixOptions, GitSource, Kndo,
+    Severity, Workspace,
 };
 use std::collections::HashSet;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -103,6 +104,43 @@ enum Command {
         /// CRAP score threshold for `--coverage` runs (default: 30.0)
         #[arg(long)]
         crap_threshold: Option<f64>,
+    },
+    /// Deterministically fix safe (or opt-in `--unsafe`) findings with Tree-sitter syntax verification
+    Fix {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Preview planned fixes and unified diff without modifying any files
+        #[arg(long)]
+        dry_run: bool,
+        /// Include opt-in unsafe fixes (manifest dependency removal, fields/variants, Go renames, private-type promotion)
+        #[arg(long = "unsafe")]
+        include_unsafe: bool,
+        /// Re-run analysis iteratively until fixed point to clean newly orphaned code/files
+        #[arg(long)]
+        cascade: bool,
+        /// Do not delete completely unreachable files (only edit existing files)
+        #[arg(long)]
+        no_delete_files: bool,
+        /// Confirm each fix interactively (`y`es / `n`o / `a`ll / `q`uit)
+        #[arg(short = 'i', long)]
+        interactive: bool,
+        /// Restrict fixes to files modified since `<GIT_REF>` (+ dirty working tree)
+        #[arg(long)]
+        since: Option<String>,
+        /// Optional comma-separated subset of checks (e.g. unused,internal-only,cyclic)
+        #[arg(long)]
+        only: Option<String>,
+        /// Minimum finding confidence to fix (`certain`, `probable`, `possible`)
+        #[arg(long, value_enum, default_value_t = ConfidenceArg::Possible)]
+        min_confidence: ConfidenceArg,
+        /// Built-in framework rule pack preset(s)
+        #[arg(long = "preset")]
+        presets: Vec<String>,
+        /// External `.toml` or `.json` RulePack file(s)
+        #[arg(long = "pack")]
+        packs: Vec<PathBuf>,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
     /// Generate a tailored `kndo.toml` with auto-detected framework presets
     Init {
@@ -348,6 +386,112 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 OutputFormat::Text => print!("{}", format::render_report_compact(&report)),
             }
             Ok(kndo::should_fail_findings(&report.findings, fail_sev))
+        }
+        Command::Fix {
+            path,
+            dry_run,
+            include_unsafe,
+            cascade,
+            no_delete_files,
+            interactive,
+            since,
+            only,
+            min_confidence,
+            presets,
+            packs,
+            format: fmt,
+        } => {
+            let mut check_opts = parse_check_options(only.as_deref())?;
+            for name in &presets {
+                let pack = rule_packs::by_name(name).ok_or_else(|| {
+                    format!(
+                        "unknown preset `{name}` (run `kndo packs` to list all {} built-in packs)",
+                        rule_packs::AVAILABLE.len()
+                    )
+                })?;
+                check_opts = check_opts.with_rule_pack(pack);
+            }
+            for pack_path in &packs {
+                let pack = kndo::load_rule_pack(pack_path).map_err(|e| e.to_string())?;
+                check_opts = check_opts.with_rule_pack(pack);
+            }
+
+            let ws = open_workspace(&path, no_cache)?;
+            let only_paths = if let Some(ref since_ref) = since {
+                let root = ws
+                    .root_dir()
+                    .ok_or_else(|| "--since requires a disk-backed git repository".to_string())?;
+                Some(kndo::git_changed_files(root, since_ref).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            let fix_opts = FixOptions {
+                check_options: check_opts,
+                min_confidence: min_confidence.into_confidence(),
+                include_unsafe,
+                delete_files: !no_delete_files,
+                cascade,
+                max_iterations: 10,
+                only_paths,
+            };
+
+            let outcome = if interactive {
+                let planned = ws.plan_fixes(&fix_opts).map_err(|e| e.to_string())?;
+                let mut chosen = Vec::new();
+                let mut accept_all = false;
+                let stdin = std::io::stdin();
+                let mut stdin_lines = stdin.lock().lines();
+                let mut stdout = std::io::stdout();
+
+                for (i, fix) in planned.iter().enumerate() {
+                    if accept_all {
+                        chosen.push(fix.clone());
+                        continue;
+                    }
+                    let preview = ws.preview_single_fix(fix).unwrap_or_default();
+                    let _ = writeln!(
+                        stdout,
+                        "\n[{}/{}] [{} {}] {}",
+                        i + 1,
+                        planned.len(),
+                        fix.safety.as_str(),
+                        fix.check.as_str(),
+                        fix.title
+                    );
+                    if !preview.is_empty() {
+                        let _ = write!(stdout, "{preview}");
+                    }
+                    let _ = write!(stdout, "Apply fix? [y]es / [n]o / [a]ll / [q]uit: ");
+                    let _ = stdout.flush();
+                    let answer = stdin_lines
+                        .next()
+                        .transpose()
+                        .map_err(|e| e.to_string())?
+                        .unwrap_or_default();
+                    match answer.trim().to_ascii_lowercase().as_str() {
+                        "y" | "yes" => chosen.push(fix.clone()),
+                        "a" | "all" => {
+                            accept_all = true;
+                            chosen.push(fix.clone());
+                        }
+                        "q" | "quit" => break,
+                        _ => {}
+                    }
+                }
+                ws.apply_selected_fixes(&chosen, dry_run)
+                    .map_err(|e| e.to_string())?
+            } else {
+                ws.apply_fixes(&fix_opts, dry_run)
+                    .map_err(|e| e.to_string())?
+            };
+
+            match fmt {
+                OutputFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&outcome).unwrap());
+                }
+                OutputFormat::Text => print!("{}", format::render_fix_outcome_compact(&outcome)),
+            }
+            Ok(false)
         }
         Command::Init {
             path,

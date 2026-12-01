@@ -6,7 +6,7 @@
 //! always query live code without restarting the server.
 
 use kndo::analyze::CheckOptions;
-use kndo::{format, rule_packs, Confidence, DiskSource, FileSource, Kndo, Workspace};
+use kndo::{format, rule_packs, Check, Confidence, DiskSource, FileSource, FixOptions, Kndo, Workspace};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Write};
@@ -84,6 +84,83 @@ impl McpServer {
                     }
                 }
                 Ok(tool_text(format::render_report_compact(&report), false))
+            }
+            "plan_fixes" | "apply_fixes" => {
+                let dry_run = name == "plan_fixes";
+                let include_unsafe = args
+                    .get("include_unsafe")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let cascade = args
+                    .get("cascade")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let delete_files = args
+                    .get("delete_files")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let check_options = match args.get("only").and_then(Value::as_str) {
+                    Some(raw) => {
+                        let mut selected = Vec::new();
+                        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            let Some(c) = Check::ALL.iter().copied().find(|c| c.as_str() == part)
+                            else {
+                                return Ok(tool_text(format!("unknown check `{part}`"), true));
+                            };
+                            selected.push(c);
+                        }
+                        CheckOptions::only(selected)
+                    }
+                    None => CheckOptions::default(),
+                };
+                let min_confidence = match args
+                    .get("min_confidence")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
+                    Some("certain") => Confidence::Certain,
+                    Some("probable") => Confidence::Probable,
+                    _ => Confidence::Possible,
+                };
+
+                let ws = match self.workspace_for(path) {
+                    Ok(w) => w,
+                    Err(e) => return Ok(tool_text(e, true)),
+                };
+                let only_paths = if let Some(since_ref) = args.get("since").and_then(Value::as_str)
+                    && let Some(root) = ws.root_dir()
+                {
+                    match kndo::git_changed_files(root, since_ref) {
+                        Ok(changed) => Some(changed),
+                        Err(e) => return Ok(tool_text(format!("error: {e}"), true)),
+                    }
+                } else {
+                    None
+                };
+                let opts = FixOptions {
+                    check_options,
+                    min_confidence,
+                    include_unsafe,
+                    delete_files,
+                    cascade,
+                    max_iterations: 10,
+                    only_paths,
+                };
+                match ws.apply_fixes(&opts, dry_run) {
+                    Ok(outcome) => {
+                        if !dry_run && !outcome.applied.is_empty() {
+                            // Invalidate held workspace so the next query reloads fresh disk state.
+                            let key = canonical_key(path);
+                            self.workspaces.remove(&key);
+                        }
+                        Ok(tool_text(
+                            format::render_fix_outcome_compact(&outcome),
+                            false,
+                        ))
+                    }
+                    Err(e) => Ok(tool_text(format!("error: {e}"), true)),
+                }
             }
             "packs" => {
                 let detected_set: HashSet<&str> = match self.workspace_for(path) {
@@ -267,6 +344,8 @@ fn tools_list() -> Value {
     json!({
         "tools": [
             { "name": "check", "description": "Analyze project (auto-reloads on disk edits; supports min_confidence and since git ref)", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "min_confidence": { "type": "string", "enum": ["certain", "probable", "possible"] }, "since": { "type": "string" } } } },
+            { "name": "plan_fixes", "description": "Preview deterministic autofixes and unified diff without modifying files", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "include_unsafe": { "type": "boolean" }, "delete_files": { "type": "boolean" }, "only": { "type": "string" }, "since": { "type": "string" }, "min_confidence": { "type": "string", "enum": ["certain", "probable", "possible"] } } } },
+            { "name": "apply_fixes", "description": "Apply deterministic autofixes with Tree-sitter syntax verification and optional cascade", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "include_unsafe": { "type": "boolean" }, "cascade": { "type": "boolean" }, "delete_files": { "type": "boolean" }, "only": { "type": "string" }, "since": { "type": "string" }, "min_confidence": { "type": "string", "enum": ["certain", "probable", "possible"] } } } },
             { "name": "packs", "description": "List built-in framework RulePack store and auto-detected presets for path", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } } },
             { "name": "health", "description": "Project health and resolution accuracy summary", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } } },
             { "name": "find", "description": "Search files and symbols by name", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "query": { "type": "string" }, "kind": { "type": "string" }, "limit": { "type": "integer" } }, "required": ["query"] } },

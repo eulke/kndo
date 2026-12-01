@@ -148,3 +148,45 @@ pub fn render_impact_compact(impact: &ImpactResult) -> String {
     }
     out
 }
+
+pub fn render_fix_outcome_compact(outcome: &kndo_model::FixOutcome) -> String {
+    let mut out = String::new();
+    let verb = if outcome.dry_run {
+        "planned (dry-run)"
+    } else {
+        "applied"
+    };
+    let _ = writeln!(
+        out,
+        "kndo fix: {} {verb}, {} skipped | {} files modified, {} files deleted (iterations: {})",
+        outcome.applied.len(),
+        outcome.skipped.len(),
+        outcome.files_modified.len(),
+        outcome.files_deleted.len(),
+        outcome.iterations,
+    );
+    for f in &outcome.applied {
+        let _ = writeln!(
+            out,
+            "  [{} {} {}] {}",
+            f.safety.as_str(),
+            f.check.as_str(),
+            f.finding_id.as_str(),
+            f.title
+        );
+    }
+    for s in &outcome.skipped {
+        let _ = writeln!(
+            out,
+            "  [skipped {}] {} — {}",
+            s.finding_id.as_str(),
+            s.title,
+            s.reason
+        );
+    }
+    if !outcome.unified_diff.is_empty() {
+        out.push('\n');
+        out.push_str(&outcome.unified_diff);
+    }
+    out
+}

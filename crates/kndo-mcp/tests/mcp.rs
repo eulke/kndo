@@ -91,4 +91,50 @@ fn mcp_initialize_list_and_query_hold_same_workspace() {
         .unwrap();
     let packs_text = packs["result"]["content"][0]["text"].as_str().unwrap();
     assert!(packs_text.contains("nextjs") && packs_text.contains("fastapi"));
+
+    // Verify `plan_fixes` previews without modifying disk, then `apply_fixes` cleans `brandNewLiveSymbol`.
+    let plan = server
+        .handle_line(
+            &json!({
+                "jsonrpc":"2.0","id":7,"method":"tools/call",
+                "params":{"name":"plan_fixes","arguments":{"path":root}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let plan_text = plan["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        plan_text.contains("brandNewLiveSymbol") && plan_text.contains("dry-run"),
+        "expected plan_fixes dry-run output:\n{plan_text}"
+    );
+
+    let apply = server
+        .handle_line(
+            &json!({
+                "jsonrpc":"2.0","id":8,"method":"tools/call",
+                "params":{"name":"apply_fixes","arguments":{"path":root}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let apply_text = apply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        apply_text.contains("applied") && apply_text.contains("brandNewLiveSymbol"),
+        "expected apply_fixes output:\n{apply_text}"
+    );
+
+    let after_check = server
+        .handle_line(
+            &json!({
+                "jsonrpc":"2.0","id":9,"method":"tools/call",
+                "params":{"name":"check","arguments":{"path":root}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let after_text = after_check["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !after_text.contains("brandNewLiveSymbol"),
+        "expected brandNewLiveSymbol to be gone after apply_fixes:\n{after_text}"
+    );
 }

@@ -40,6 +40,97 @@ impl ManifestReader for NpmManifestReader {
             _ => ManifestData::default(),
         }
     }
+
+    fn propose_remove_dep(
+        &self,
+        path: &ProjectPath,
+        content: &[u8],
+        dep_name: &str,
+    ) -> Option<kndo_model::TextEdit> {
+        if path.file_name() != "package.json" {
+            return None;
+        }
+        let text = std::str::from_utf8(content).ok()?;
+        remove_package_json_dep(path, text, dep_name)
+    }
+}
+
+fn remove_package_json_dep(
+    path: &ProjectPath,
+    text: &str,
+    dep_name: &str,
+) -> Option<kndo_model::TextEdit> {
+    let needle = format!("\"{dep_name}\"");
+    let mut in_dep_section = false;
+    let mut brace_depth: i32 = 0;
+    let mut prev_non_empty: Option<(usize, usize)> = None;
+
+    let mut offset = 0usize;
+    for raw_line in text.split_inclusive('\n') {
+        let line_start = offset;
+        let line_end = offset + raw_line.len();
+        offset = line_end;
+        let trimmed = raw_line.trim();
+
+        if !in_dep_section {
+            if (trimmed.starts_with("\"dependencies\"")
+                || trimmed.starts_with("\"devDependencies\"")
+                || trimmed.starts_with("\"peerDependencies\"")
+                || trimmed.starts_with("\"optionalDependencies\""))
+                && trimmed.contains('{')
+            {
+                in_dep_section = true;
+                brace_depth = 1;
+                prev_non_empty = None;
+            }
+            continue;
+        }
+
+        // Check if this line declares `dep_name`.
+        if brace_depth == 1
+            && let Some(rest) = trimmed.strip_prefix(&needle)
+            && rest.trim_start().starts_with(':')
+        {
+            let has_trailing_comma = trimmed.ends_with(',');
+            let (edit_start, edit_end, replacement) = if !has_trailing_comma
+                && let Some((p_start, p_end)) = prev_non_empty
+                && let Some(comma_rel) = text[p_start..p_end].rfind(',')
+            {
+                let comma_abs = p_start + comma_rel;
+                (comma_abs, line_end, "\n".to_string())
+            } else {
+                (line_start, line_end, String::new())
+            };
+
+            let mut candidate = String::with_capacity(text.len());
+            candidate.push_str(&text[..edit_start]);
+            candidate.push_str(&replacement);
+            candidate.push_str(&text[edit_end..]);
+            if serde_json::from_str::<Value>(&candidate).is_ok() {
+                return Some(kndo_model::TextEdit {
+                    path: path.clone(),
+                    span: kndo_model::Span::new(edit_start as u32, edit_end as u32),
+                    replacement,
+                });
+            }
+            return None;
+        }
+
+        for b in trimmed.bytes() {
+            match b {
+                b'{' => brace_depth += 1,
+                b'}' => brace_depth -= 1,
+                _ => {}
+            }
+        }
+        if brace_depth <= 0 {
+            in_dep_section = false;
+            prev_non_empty = None;
+        } else if !trimmed.is_empty() {
+            prev_non_empty = Some((line_start, line_end));
+        }
+    }
+    None
 }
 
 fn parse_package_json(path: &ProjectPath, content: &[u8]) -> ManifestData {

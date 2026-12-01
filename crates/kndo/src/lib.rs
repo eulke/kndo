@@ -5,9 +5,13 @@
 //! `kndo-mcp` are thin frontends over this exact API.
 
 pub mod config;
+#[cfg(feature = "analyze")]
+pub mod fix;
 pub mod format;
 
 pub use config::{parse_rule_pack, ProjectConfig};
+#[cfg(feature = "analyze")]
+pub use fix::FixOptions;
 #[cfg(feature = "analyze")]
 pub use kndo_analyze as analyze;
 pub use kndo_graph::{
@@ -193,12 +197,16 @@ impl WorkspaceBuilder {
         manifest_readers.extend(self.extra_manifests);
 
         let cache_config = self.cache.clone();
-        let graph = GraphBuilder::new(source.as_ref(), languages, manifest_readers)
-            .with_cache(self.cache)
-            .build()?;
+        let (graph, languages, manifest_readers) =
+            GraphBuilder::new(source.as_ref(), languages, manifest_readers)
+                .with_cache(self.cache)
+                .build_with_parts()?;
 
         Ok(Workspace {
             root_dir,
+            source,
+            languages,
+            manifest_readers,
             config,
             cache_config,
             rule_packs,
@@ -210,14 +218,21 @@ impl WorkspaceBuilder {
 /// An analyzed project workspace holding its resolved `CodeGraph` and configuration.
 ///
 /// Serves both navigation queries (`find`, `describe`, `uses`, `used_by`, `trace`, `impact`)
-/// and analyses (`check`, `health`, `diff_git`, `diff_baseline`) from one single graph.
+/// and analyses (`check`, `health`, `diff_git`, `diff_baseline`, `plan_fixes`, `apply_fixes`)
+/// from one single graph.
 pub struct Workspace {
     root_dir: Option<PathBuf>,
+    #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
+    pub(crate) source: Box<dyn FileSource>,
+    #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
+    pub(crate) languages: Vec<Box<dyn Language>>,
+    #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
+    pub(crate) manifest_readers: Vec<Box<dyn ManifestReader>>,
     config: ProjectConfig,
     #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
-    cache_config: CacheConfig,
+    pub(crate) cache_config: CacheConfig,
     #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
-    rule_packs: Vec<RulePack>,
+    pub(crate) rule_packs: Vec<RulePack>,
     graph: CodeGraph,
 }
 
@@ -363,6 +378,35 @@ impl Workspace {
         let baseline: analyze::Baseline = serde_json::from_slice(&raw)?;
         let report = self.check(opts);
         Ok(analyze::diff_baseline(&baseline, &report))
+    }
+
+    /// Plan deterministic autofixes eligible under `opts` without modifying any files.
+    #[cfg(feature = "analyze")]
+    pub fn plan_fixes(&self, opts: &FixOptions) -> Result<Vec<Fix>, KndoError> {
+        fix::plan_fixes(self, opts)
+    }
+
+    /// Apply deterministic autofixes (`dry_run = true` previews unified diff without disk writes).
+    /// Supports fixed-point `--cascade` cleanup and Tree-sitter post-edit syntax verification.
+    #[cfg(feature = "analyze")]
+    pub fn apply_fixes(&self, opts: &FixOptions, dry_run: bool) -> Result<FixOutcome, KndoError> {
+        fix::apply_fixes(self, opts, dry_run)
+    }
+
+    /// Apply a caller-selected subset of planned `Fix`es (used by interactive confirmation flows).
+    #[cfg(feature = "analyze")]
+    pub fn apply_selected_fixes(
+        &self,
+        fixes: &[Fix],
+        dry_run: bool,
+    ) -> Result<FixOutcome, KndoError> {
+        fix::apply_selected_fixes(self, fixes, dry_run)
+    }
+
+    /// Preview the unified diff for one planned `Fix` without touching disk.
+    #[cfg(feature = "analyze")]
+    pub fn preview_single_fix(&self, f: &Fix) -> Result<String, KndoError> {
+        fix::preview_single_fix(self, f)
     }
 }
 

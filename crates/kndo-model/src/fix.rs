@@ -1,0 +1,88 @@
+//! Pure, serializable autofix model shared across `kndo-syntax`, `kndo`, `kndo-cli`, and `kndo-mcp`.
+//!
+//! Zero IO and zero language coupling.
+
+use crate::finding::{Check, FindingId};
+use crate::id::{ProjectPath, Span};
+use serde::{Deserialize, Serialize};
+
+/// Safety classification of a deterministic autofix (modeled after ruff / biome / clippy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum FixSafety {
+    /// Guaranteed not to alter observable program behavior under static semantics.
+    Safe,
+    /// Deterministic edit that may affect reflection, dynamic loading, or symbol naming;
+    /// requires explicit opt-in (`--unsafe`).
+    Unsafe,
+}
+
+impl FixSafety {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::Unsafe => "unsafe",
+        }
+    }
+}
+
+/// One byte-span replacement inside a project-relative file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TextEdit {
+    pub path: ProjectPath,
+    pub span: Span,
+    pub replacement: String,
+}
+
+/// Atomic file operation inside a `Fix`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum FileOp {
+    Edit(TextEdit),
+    DeleteFile { path: ProjectPath },
+}
+
+impl FileOp {
+    pub fn path(&self) -> &ProjectPath {
+        match self {
+            Self::Edit(e) => &e.path,
+            Self::DeleteFile { path } => path,
+        }
+    }
+}
+
+/// One deterministic remediation proposed for a specific `Finding`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Fix {
+    pub finding_id: FindingId,
+    pub check: Check,
+    pub title: String,
+    pub safety: FixSafety,
+    pub ops: Vec<FileOp>,
+}
+
+/// Fix that was planned but could not be applied (e.g. overlap or syntax-guard rejection).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SkippedFix {
+    pub finding_id: FindingId,
+    pub title: String,
+    pub reason: String,
+}
+
+/// Result of planning or applying fixes across one or more cascade iterations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FixOutcome {
+    pub dry_run: bool,
+    pub iterations: u32,
+    pub applied: Vec<Fix>,
+    pub skipped: Vec<SkippedFix>,
+    pub files_modified: Vec<ProjectPath>,
+    pub files_deleted: Vec<ProjectPath>,
+    pub unified_diff: String,
+}

@@ -121,6 +121,50 @@ impl Language for KotlinLanguage {
         1
     }
 
+    fn propose_symbol_fix(&self, req: &kndo_syntax::SymbolFixRequest<'_>) -> Option<kndo_model::Fix> {
+        use crate::fix_helpers::*;
+        match req.finding.check {
+            kndo_model::Check::Unused => propose_delete_symbol(
+                req,
+                DeleteStyle {
+                    attached_line_prefixes: &["//", "@"],
+                    block_comments: true,
+                    leading_wrapper_keywords: &[],
+                },
+            ),
+            kndo_model::Check::InternalOnly => {
+                let target_kw = match req.target_visibility {
+                    Some(Visibility::File) => "private",
+                    _ => "internal",
+                };
+                let title = format!("narrow visibility of `{}` to `{target_kw}`", req.symbol.name);
+                propose_replace_header_keyword(
+                    req,
+                    &["public"],
+                    target_kw,
+                    title.clone(),
+                    kndo_model::FixSafety::Safe,
+                )
+                .or_else(|| {
+                    propose_insert_visibility_prefix(
+                        req,
+                        &format!("{target_kw} "),
+                        title,
+                        kndo_model::FixSafety::Safe,
+                    )
+                })
+            }
+            kndo_model::Check::PrivateTypeLeak => propose_replace_header_keyword(
+                req,
+                &["private", "internal"],
+                "",
+                format!("promote leaked private type `{}` to public", req.symbol.name),
+                kndo_model::FixSafety::Unsafe,
+            ),
+            _ => None,
+        }
+    }
+
     fn is_test_file(&self, path: &ProjectPath) -> bool {
         let s = path.as_str();
         s.contains("/src/test/")

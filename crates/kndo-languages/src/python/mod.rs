@@ -96,6 +96,21 @@ impl Language for PythonLanguage {
         2
     }
 
+    fn propose_symbol_fix(&self, req: &kndo_syntax::SymbolFixRequest<'_>) -> Option<kndo_model::Fix> {
+        use crate::fix_helpers::*;
+        match req.finding.check {
+            kndo_model::Check::Unused => propose_delete_symbol(
+                req,
+                DeleteStyle {
+                    attached_line_prefixes: &["#", "@"],
+                    block_comments: false,
+                    leading_wrapper_keywords: &[],
+                },
+            ),
+            _ => None,
+        }
+    }
+
     fn has_load_time_cycles(&self) -> bool {
         true
     }
