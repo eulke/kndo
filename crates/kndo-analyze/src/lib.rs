@@ -8,13 +8,15 @@
 
 pub mod baseline;
 pub mod checks;
+pub mod coverage;
 pub mod liveness;
 pub mod runner;
 
 pub use baseline::{diff_baseline, diff_reports, Baseline};
 pub use checks::{
-    cyclic, internal_only, private_type_leak, test_only, undeclared_dependencies,
+    cyclic, duplicate, internal_only, private_type_leak, test_only, undeclared_dependencies,
     unresolved_imports, unused, unused_dependencies, version_skew,
 };
+pub use coverage::{crap, untested, CoverageMap, DEFAULT_CRAP_THRESHOLD};
 pub use liveness::{compute_liveness, Liveness};
 pub use runner::{compute_health, run_checks, CheckOptions, CustomCheck};

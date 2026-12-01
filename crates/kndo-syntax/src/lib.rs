@@ -112,6 +112,10 @@ pub struct SyntaxProfile {
     /// `(parent_node_kind, field_name)` pairs whose child identifier is a syntactic label
     /// (e.g. named call argument key) rather than a symbol reference.
     pub non_ref_fields: &'static [(&'static str, &'static str)],
+    /// AST node kinds that introduce a control-flow branch (for cyclomatic complexity).
+    pub branch_kinds: &'static [&'static str],
+    /// Leaf operator tokens that short-circuit control flow (e.g. `&&`, `||`, `??`, `and`, `or`).
+    pub branch_operators: &'static [&'static str],
 }
 
 impl SyntaxProfile {
@@ -126,6 +130,8 @@ impl SyntaxProfile {
             self.self_keywords,
             self.super_keywords,
             self.blank_idents,
+            self.branch_kinds,
+            self.branch_operators,
         ] {
             h.update(&(list.len() as u64).to_le_bytes());
             for item in list {
@@ -155,6 +161,8 @@ impl Default for SyntaxProfile {
             super_keywords: &[],
             blank_idents: &["_"],
             non_ref_fields: &[],
+            branch_kinds: &[],
+            branch_operators: &[],
         }
     }
 }

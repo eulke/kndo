@@ -224,6 +224,12 @@ pub struct Symbol {
     pub markers: Vec<Marker>,
     #[serde(default)]
     pub body_lines: u32,
+    /// Alpha-normalized structural AST fingerprint for callable clone detection (`Check::Duplicate`).
+    #[serde(default)]
+    pub body_fingerprint: Option<u64>,
+    /// McCabe cyclomatic complexity of callable bodies (`1` + branch count), used by `Check::Crap`.
+    #[serde(default)]
+    pub cyclomatic: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

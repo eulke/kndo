@@ -1,4 +1,5 @@
 use crate::checks;
+use crate::coverage::{self, CoverageMap, DEFAULT_CRAP_THRESHOLD};
 use crate::liveness::{compute_liveness, Liveness};
 use kndo_graph::CodeGraph;
 use kndo_model::{sort_findings, Check, Finding, Health, Report, RulePack};
@@ -15,6 +16,8 @@ pub struct CheckOptions {
     pub checks: BTreeSet<Check>,
     pub rule_packs: Vec<RulePack>,
     pub custom_checks: Vec<Box<dyn CustomCheck>>,
+    pub coverage: Option<CoverageMap>,
+    pub crap_threshold: f64,
 }
 
 impl Default for CheckOptions {
@@ -23,6 +26,8 @@ impl Default for CheckOptions {
             checks: Check::ALL.iter().copied().collect(),
             rule_packs: Vec::new(),
             custom_checks: Vec::new(),
+            coverage: None,
+            crap_threshold: DEFAULT_CRAP_THRESHOLD,
         }
     }
 }
@@ -34,6 +39,8 @@ impl CheckOptions {
             checks: checks.into_iter().collect(),
             rule_packs: Vec::new(),
             custom_checks: Vec::new(),
+            coverage: None,
+            crap_threshold: DEFAULT_CRAP_THRESHOLD,
         }
     }
 
@@ -44,6 +51,16 @@ impl CheckOptions {
 
     pub fn with_custom_check(mut self, check: impl CustomCheck + 'static) -> Self {
         self.custom_checks.push(Box::new(check));
+        self
+    }
+
+    pub fn with_coverage(mut self, coverage: CoverageMap) -> Self {
+        self.coverage = Some(coverage);
+        self
+    }
+
+    pub fn with_crap_threshold(mut self, threshold: f64) -> Self {
+        self.crap_threshold = threshold;
         self
     }
 }
@@ -65,7 +82,17 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
             Check::UnresolvedImport => raw.extend(checks::unresolved_imports(graph)),
             Check::VersionSkew => raw.extend(checks::version_skew(graph)),
             Check::PrivateTypeLeak => raw.extend(checks::private_type_leak(graph)),
-            Check::Duplicate => {}
+            Check::Duplicate => raw.extend(checks::duplicate(graph)),
+            Check::Untested => {
+                if let Some(ref cov) = opts.coverage {
+                    raw.extend(coverage::untested(graph, &liveness, cov));
+                }
+            }
+            Check::Crap => {
+                if let Some(ref cov) = opts.coverage {
+                    raw.extend(coverage::crap(graph, &liveness, cov, opts.crap_threshold));
+                }
+            }
         }
     }
     for custom in &opts.custom_checks {

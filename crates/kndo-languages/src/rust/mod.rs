@@ -73,6 +73,14 @@ impl Language for RustLanguage {
             super_keywords: &[],
             blank_idents: &["_"],
             non_ref_fields: &[],
+            branch_kinds: &[
+                "if_expression",
+                "for_expression",
+                "while_expression",
+                "loop_expression",
+                "match_arm",
+            ],
+            branch_operators: &["&&", "||"],
         }
     }
 

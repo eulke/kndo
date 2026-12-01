@@ -1,8 +1,8 @@
 //! Thin CLI frontend over `kndo` — zero analysis or resolution logic lives here.
 
 use clap::{Parser, Subcommand, ValueEnum};
-use kndo::analyze::CheckOptions;
-use kndo::{format, CacheConfig, Check, DiskSource, GitSource, Kndo, Workspace};
+use kndo::analyze::{CheckOptions, CoverageMap};
+use kndo::{format, rule_packs, CacheConfig, Check, DiskSource, GitSource, Kndo, Workspace};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -36,9 +36,18 @@ enum Command {
         baseline: bool,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
-        /// Optional comma-separated subset of checks (e.g. unused,cyclic,internal-only)
+        /// Optional comma-separated subset of checks (e.g. unused,cyclic,duplicate,crap)
         #[arg(long)]
         only: Option<String>,
+        /// Coverage report file(s) (LCOV, GoCover, Cobertura XML, or JaCoCo XML; auto-detected)
+        #[arg(long = "coverage")]
+        coverage: Vec<PathBuf>,
+        /// Built-in framework rule pack preset(s) (e.g. react, nextjs, spring, fastapi, swiftui)
+        #[arg(long = "preset")]
+        presets: Vec<String>,
+        /// CRAP score threshold for `--coverage` runs (default: 30.0)
+        #[arg(long)]
+        crap_threshold: Option<f64>,
     },
     /// Project health & resolution accuracy summary
     Health {
@@ -118,6 +127,9 @@ fn main() -> ExitCode {
         baseline: false,
         format: OutputFormat::Text,
         only: None,
+        coverage: Vec::new(),
+        presets: Vec::new(),
+        crap_threshold: None,
     });
 
     match run(cmd, no_cache) {
@@ -172,8 +184,32 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             baseline,
             format: fmt,
             only,
+            coverage,
+            presets,
+            crap_threshold,
         } => {
-            let opts = parse_check_options(only.as_deref())?;
+            let mut opts = parse_check_options(only.as_deref())?;
+            if let Some(th) = crap_threshold {
+                opts = opts.with_crap_threshold(th);
+            }
+            for name in &presets {
+                let pack = rule_packs::by_name(name).ok_or_else(|| {
+                    format!(
+                        "unknown preset `{name}` (available: {})",
+                        rule_packs::AVAILABLE.join(", ")
+                    )
+                })?;
+                opts = opts.with_rule_pack(pack);
+            }
+            if !coverage.is_empty() {
+                let mut cov = CoverageMap::new();
+                for cov_path in &coverage {
+                    let text = std::fs::read_to_string(cov_path)
+                        .map_err(|e| format!("failed to read coverage file {}: {e}", cov_path.display()))?;
+                    cov.merge(CoverageMap::from_auto(&text));
+                }
+                opts = opts.with_coverage(cov);
+            }
             let ws = if staged {
                 open_staged(&path, no_cache)?
             } else {

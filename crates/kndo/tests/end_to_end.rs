@@ -841,3 +841,199 @@ fn html_css_and_ts_cross_language_graph_and_dead_styles() {
     );
     assert!(!unused.iter().any(|s| s.ends_with("#btn") || s.ends_with("#--brand") || s.ends_with("#fadeIn") || s == "src/main.ts"));
 }
+
+#[test]
+fn duplicate_check_detects_alpha_renamed_type2_clones() {
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{"name":"dup-demo","private":true,"main":"src/index.ts"}"#.as_slice(),
+        ),
+        (
+            "src/index.ts",
+            br#"export function calcPriceA(items: number[], tax: number): number {
+    let total = 0;
+    for (let i = 0; i < items.length; i++) {
+        if (items[i] > 0) {
+            total += items[i] * (1 + tax);
+        }
+    }
+    return total;
+}
+
+export function calcPriceB(values: number[], rate: number): number {
+    let sum = 0;
+    for (let j = 0; j < values.length; j++) {
+        if (values[j] > 0) {
+            sum += values[j] * (1 + rate);
+        }
+    }
+    return sum;
+}
+
+export function differentLogic(items: number[]): number {
+    let total = 1;
+    for (let i = 0; i < items.length; i++) {
+        if (items[i] > 10) {
+            total *= items[i];
+        }
+    }
+    return total;
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let dups = analyze::duplicate(ws.graph());
+    assert_eq!(dups.len(), 1, "expected exactly 1 duplicate finding, got {dups:?}");
+    assert_eq!(dups[0].check, Check::Duplicate);
+    assert_eq!(dups[0].subject.render(), "src/index.ts#calcPriceB");
+}
+
+#[test]
+fn coverage_ingestion_and_untested_crap_checks_work_across_formats() {
+    use kndo::analyze::CoverageMap;
+    use kndo::ProjectPath;
+
+    // 1. Verify all 4 coverage parsers (LCOV, GoCover, Cobertura XML, JaCoCo XML) via auto-detect.
+    let lcov = "SF:/ci/build/src/app.ts\nDA:1,1\nDA:2,0\nend_of_record\n";
+    let gocov = "mode: set\ngithub.com/acme/repo/pkg/calc.go:10.1,12.2 2 0\n";
+    let cobertura = r#"<?xml version="1.0"?><coverage><packages><package><classes>
+<class filename="src/app.py"><lines><line number="5" hits="0"/><line number="6" hits="3"/></lines></class>
+</classes></package></packages></coverage>"#;
+    let jacoco = r#"<?xml version="1.0"?><report name="demo"><package name="com/acme">
+<sourcefile name="Svc.java"><line nr="12" mi="4" ci="0"/><line nr="13" mi="0" ci="5"/></sourcefile>
+</package></report>"#;
+
+    let mut merged = CoverageMap::new();
+    for raw in [lcov, gocov, cobertura, jacoco] {
+        merged.merge(CoverageMap::from_auto(raw));
+    }
+    assert_eq!(merged.span_coverage(&ProjectPath::new("src/app.ts"), 1, 2), (1, 2));
+    assert_eq!(merged.span_coverage(&ProjectPath::new("pkg/calc.go"), 10, 12), (0, 3));
+    assert_eq!(merged.span_coverage(&ProjectPath::new("src/app.py"), 5, 6), (1, 2));
+    assert_eq!(
+        merged.span_coverage(&ProjectPath::new("src/main/java/com/acme/Svc.java"), 12, 13),
+        (1, 2)
+    );
+
+    // 2. End-to-end Untested + CRAP check on a TS module with one complex uncovered function
+    //    and one fully covered function.
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{"name":"cov-demo","private":true,"main":"src/app.ts"}"#.as_slice(),
+        ),
+        (
+            "src/app.ts",
+            br#"export function riskyUncovered(a: number, b: number, c: number): number {
+    if (a > 0 && b > 0) {
+        if (c > 0 || a > 10) {
+            for (let i = 0; i < a; i++) {
+                if (i % 2 === 0) return i + b;
+            }
+        }
+    }
+    return a + b + c;
+}
+
+export function wellTested(a: number): number {
+    if (a > 0) {
+        return a * 2;
+    }
+    return 0;
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // `riskyUncovered` (lines 1..=10): 0 hits; `wellTested` (lines 12..=17): covered!
+    let lcov_report = "\
+SF:src/app.ts
+DA:2,0
+DA:3,0
+DA:4,0
+DA:5,0
+DA:9,0
+DA:13,5
+DA:14,5
+DA:16,5
+end_of_record
+";
+    let cov = CoverageMap::from_auto(lcov_report);
+    let report = ws.check(CheckOptions::only([Check::Untested, Check::Crap]).with_coverage(cov));
+
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.check == Check::Untested && f.subject.render() == "src/app.ts#riskyUncovered"),
+        "riskyUncovered must be flagged Untested; got {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.check == Check::Crap && f.subject.render() == "src/app.ts#riskyUncovered"),
+        "riskyUncovered must be flagged Crap (cyclomatic >= 6, cov=0%); got {:?}",
+        report.findings
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.subject.render() == "src/app.ts#wellTested"),
+        "wellTested must not be flagged Untested or Crap"
+    );
+}
+
+#[test]
+fn framework_rule_packs_work_via_kndo_toml_presets_and_rust_api() {
+    let ws = Kndo::from_memory([
+        ("kndo.toml", b"presets = [\"fastapi\"]\n".as_slice()),
+        (
+            "pyproject.toml",
+            b"[project]\nname = \"api\"\n".as_slice(),
+        ),
+        (
+            "src/api/routes.py",
+            br#"@app.get("/health")
+def health_endpoint() -> str:
+    return _helper()
+
+def _helper() -> str:
+    return "ok"
+
+def _truly_dead() -> None:
+    pass
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::only([Check::Unused]));
+    let unused: Vec<_> = report
+        .findings
+        .iter()
+        .map(|f| f.subject.render())
+        .collect();
+
+    assert!(
+        !unused.iter().any(|s| s.contains("health_endpoint") || s.contains("_helper")),
+        "FastAPI preset must keep @app.get handler and its callee alive; got {unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "src/api/routes.py#_truly_dead"),
+        "_truly_dead must still be reported unused; got {unused:?}"
+    );
+
+    // Also verify programmatic lookup of built-in packs works cleanly.
+    assert!(kndo::rule_packs::by_name("spring").is_some());
+    assert!(kndo::rule_packs::by_name("swiftui").is_some());
+}

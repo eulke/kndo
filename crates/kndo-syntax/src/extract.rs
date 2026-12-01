@@ -249,6 +249,13 @@ fn extract_symbols_and_relations(
             sym_init_spans.insert(DeclIdx(idx as u32), node_span(init));
         }
 
+        let (body_fingerprint, cyclomatic) = if kind.is_callable() {
+            let profile = lang.syntax_profile();
+            compute_callable_metrics(decl_node, name_span, body_lines, source, &profile)
+        } else {
+            (None, 0)
+        };
+
         ir.symbols.push(Symbol {
             name: SmolStr::new(name),
             kind,
@@ -265,6 +272,8 @@ fn extract_symbols_and_relations(
             init_ref: None,
             markers: Vec::new(),
             body_lines,
+            body_fingerprint,
+            cyclomatic,
         });
     }
 
@@ -1132,7 +1141,85 @@ fn count_named_children(node: Node<'_>) -> u16 {
     node.named_child_count() as u16
 }
 
-#[inline]
+const MIN_DUPLICATE_LINES: u32 = 5;
+const MIN_DUPLICATE_NODES: u32 = 24;
+
+/// Single-pass walk over a callable AST node computing both:
+/// - an alpha-normalized structural fingerprint (Type-1 + Type-2 clone detection), and
+/// - McCabe cyclomatic complexity (`1 + branch_count`) driven purely by `SyntaxProfile`.
+fn compute_callable_metrics(
+    decl_node: Node<'_>,
+    name_span: Span,
+    body_lines: u32,
+    source: &[u8],
+    profile: &SyntaxProfile,
+) -> (Option<u64>, u16) {
+    let mut hasher = blake3::Hasher::new();
+    let mut alpha_ids: HashMap<&str, u32> = HashMap::new();
+    let mut next_alpha: u32 = 0;
+    let mut node_count: u32 = 0;
+    let mut branches: u32 = 0;
+
+    let mut stack: Vec<Node<'_>> = vec![decl_node];
+    while let Some(node) = stack.pop() {
+        if node.is_extra() {
+            continue;
+        }
+        let sp = node_span(node);
+        // Skip the declaration's own name token so two identically-structured functions
+        // with different names produce the exact same structural fingerprint.
+        if sp == name_span {
+            continue;
+        }
+        let kind = node.kind();
+        if profile.branch_kinds.contains(&kind) {
+            branches += 1;
+        }
+
+        let child_count = node.child_count();
+        node_count += 1;
+        hasher.update(&node.kind_id().to_le_bytes());
+
+        if child_count == 0 {
+            let text = node_text(node, source);
+            if profile.branch_operators.contains(&text) {
+                branches += 1;
+            }
+            if profile.ident_kinds.contains(&kind) {
+                let id = *alpha_ids.entry(text).or_insert_with(|| {
+                    let cur = next_alpha;
+                    next_alpha += 1;
+                    cur
+                });
+                hasher.update(&[1u8]);
+                hasher.update(&id.to_le_bytes());
+            } else {
+                hasher.update(&[2u8]);
+                hasher.update(&(text.len() as u32).to_le_bytes());
+                hasher.update(text.as_bytes());
+            }
+        } else {
+            hasher.update(&(child_count as u32).to_le_bytes());
+            for i in (0..child_count).rev() {
+                if let Some(ch) = node.child(i) {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
+
+    let fp = if body_lines >= MIN_DUPLICATE_LINES && node_count >= MIN_DUPLICATE_NODES {
+        let digest = hasher.finalize();
+        let bytes: [u8; 8] = digest.as_bytes()[..8].try_into().unwrap();
+        Some(u64::from_le_bytes(bytes))
+    } else {
+        None
+    };
+
+    let cyclomatic = (1 + branches).min(u32::from(u16::MAX)) as u16;
+    (fp, cyclomatic)
+}
+
 fn is_non_ref_field(node: Node<'_>, profile: &crate::SyntaxProfile) -> bool {
     if profile.non_ref_fields.is_empty() {
         return false;

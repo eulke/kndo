@@ -20,6 +20,8 @@ pub enum Check {
     VersionSkew,
     Duplicate,
     PrivateTypeLeak,
+    Untested,
+    Crap,
 }
 
 impl Check {
@@ -34,6 +36,8 @@ impl Check {
         Check::VersionSkew,
         Check::Duplicate,
         Check::PrivateTypeLeak,
+        Check::Untested,
+        Check::Crap,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -48,6 +52,8 @@ impl Check {
             Self::VersionSkew => "version-skew",
             Self::Duplicate => "duplicate",
             Self::PrivateTypeLeak => "private-type-leak",
+            Self::Untested => "untested",
+            Self::Crap => "crap",
         }
     }
 }

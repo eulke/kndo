@@ -199,6 +199,8 @@ fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
                 span: doc_span,
             }],
             body_lines: ir.line_count,
+            body_fingerprint: None,
+            cyclomatic: 0,
         });
     }
 

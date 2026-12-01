@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 pub struct ProjectConfig {
     #[serde(default)]
     pub checks: ChecksConfig,
+    /// Named built-in framework rule packs (e.g. `["react", "spring", "fastapi"]`).
+    #[serde(default)]
+    pub presets: Vec<String>,
     #[serde(default)]
     pub rules: Vec<RulePack>,
 }
@@ -17,4 +20,7 @@ pub struct ProjectConfig {
 pub struct ChecksConfig {
     #[serde(default)]
     pub disabled: Vec<Check>,
+    /// Optional CRAP score threshold override for `Check::Crap` (default: 30.0).
+    #[serde(default)]
+    pub crap_threshold: Option<f64>,
 }

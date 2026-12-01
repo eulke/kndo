@@ -74,6 +74,17 @@ impl Language for PythonLanguage {
             super_keywords: &["super"],
             blank_idents: &["_"],
             non_ref_fields: &[("keyword_argument", "name")],
+            branch_kinds: &[
+                "if_statement",
+                "elif_clause",
+                "for_statement",
+                "while_statement",
+                "except_clause",
+                "conditional_expression",
+                "case_clause",
+                "if_clause",
+            ],
+            branch_operators: &["and", "or"],
         }
     }
 

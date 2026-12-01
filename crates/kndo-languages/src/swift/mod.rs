@@ -79,6 +79,17 @@ impl Language for SwiftLanguage {
                 ("tuple_expression", "name"),
                 ("parameter", "external_name"),
             ],
+            branch_kinds: &[
+                "if_statement",
+                "guard_statement",
+                "for_statement",
+                "while_statement",
+                "repeat_while_statement",
+                "switch_entry",
+                "catch_block",
+                "ternary_expression",
+            ],
+            branch_operators: &["&&", "||", "??"],
         }
     }
 

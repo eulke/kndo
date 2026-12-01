@@ -67,6 +67,8 @@ impl Language for CssLanguage {
             super_keywords: &[],
             blank_idents: &[],
             non_ref_fields: &[],
+            branch_kinds: &[],
+            branch_operators: &[],
         }
     }
 

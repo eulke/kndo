@@ -509,6 +509,76 @@ pub fn private_type_leak(graph: &CodeGraph) -> Vec<Finding> {
     out
 }
 
+/// Structurally identical callable bodies (alpha-normalized Type-1 + Type-2 clones).
+pub fn duplicate(graph: &CodeGraph) -> Vec<Finding> {
+    let mut groups: BTreeMap<(&str, u64), Vec<SymbolId>> = BTreeMap::new();
+    for f in &graph.files {
+        if f.ir.is_test_file || f.ir.is_generated {
+            continue;
+        }
+        for (i, sym) in f.ir.symbols.iter().enumerate() {
+            if sym.kind.is_callable()
+                && let Some(fp) = sym.body_fingerprint
+            {
+                groups
+                    .entry((f.ir.language.as_str(), fp))
+                    .or_default()
+                    .push(SymbolId::new(f.id, DeclIdx(i as u32)));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (_, mut members) in groups {
+        if members.len() < 2 {
+            continue;
+        }
+        members.sort_by(|&a, &b| {
+            let fa = graph.file(a.file);
+            let fb = graph.file(b.file);
+            let sa = graph.symbol(a);
+            let sb = graph.symbol(b);
+            (fa.path.as_str(), sa.span.start).cmp(&(fb.path.as_str(), sb.span.start))
+        });
+
+        let canonical = members[0];
+        let c_file = graph.file(canonical.file);
+        let c_sym = graph.symbol(canonical);
+        let c_line = c_file.line_of(c_sym.span.start);
+        let group_size = members.len();
+
+        for &dup in &members[1..] {
+            let df = graph.file(dup.file);
+            let ds = graph.symbol(dup);
+            let owner = graph
+                .symbol_owner(dup)
+                .map(|oid| graph.symbol(oid).name.clone());
+            out.push(Finding::new(
+                Check::Duplicate,
+                Severity::Info,
+                Confidence::Probable,
+                Subject::Symbol {
+                    path: df.path.clone(),
+                    owner,
+                    name: ds.name.clone(),
+                    nth: 0,
+                },
+                Some(df.line_span(ds.span)),
+                format!(
+                    "{} `{}` duplicates `{}` at {}:{} ({group_size} structurally identical bodies, {} lines)",
+                    ds.kind.as_str(),
+                    ds.name,
+                    c_sym.name,
+                    c_file.path,
+                    c_line,
+                    ds.body_lines,
+                ),
+            ));
+        }
+    }
+    out
+}
+
 fn collect_unit_external_imports(graph: &CodeGraph) -> HashMap<usize, BTreeSet<SmolStr>> {
     let mut map: HashMap<usize, BTreeSet<SmolStr>> = HashMap::new();
     for f in &graph.files {

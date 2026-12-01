@@ -98,6 +98,17 @@ impl Language for TypeScriptLanguage {
             super_keywords: &["super"],
             blank_idents: &[],
             non_ref_fields: &[],
+            branch_kinds: &[
+                "if_statement",
+                "for_statement",
+                "for_in_statement",
+                "while_statement",
+                "do_statement",
+                "switch_case",
+                "catch_clause",
+                "ternary_expression",
+            ],
+            branch_operators: &["&&", "||", "??"],
         }
     }
 

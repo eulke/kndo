@@ -67,6 +67,17 @@ impl Language for JavaLanguage {
             super_keywords: &["super"],
             blank_idents: &["_"],
             non_ref_fields: &[],
+            branch_kinds: &[
+                "if_statement",
+                "for_statement",
+                "enhanced_for_statement",
+                "while_statement",
+                "do_statement",
+                "switch_label",
+                "catch_clause",
+                "ternary_expression",
+            ],
+            branch_operators: &["&&", "||"],
         }
     }
 

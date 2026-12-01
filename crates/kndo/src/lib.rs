@@ -15,6 +15,7 @@ pub use kndo_graph::{
     FileSource, GitSource, GraphBuilder, GraphError, ImpactResult, IrCache, MemoryIrCache,
     MemorySource, NodeDescription, NodeRef, SearchHit,
 };
+pub use kndo_languages::rule_packs;
 pub use kndo_model::*;
 pub use kndo_syntax::{Language, ManifestReader};
 
@@ -235,6 +236,16 @@ impl Workspace {
                 opts.checks.remove(c);
             }
         }
+        if let Some(th) = self.config.checks.crap_threshold
+            && (opts.crap_threshold - analyze::DEFAULT_CRAP_THRESHOLD).abs() < f64::EPSILON
+        {
+            opts.crap_threshold = th;
+        }
+        for preset in &self.config.presets {
+            if let Some(pack) = rule_packs::by_name(preset) {
+                opts.rule_packs.push(pack);
+            }
+        }
         for pack in &self.rule_packs {
             opts.rule_packs.push(pack.clone());
         }
@@ -246,7 +257,13 @@ impl Workspace {
 
     #[cfg(feature = "analyze")]
     pub fn health(&self) -> Health {
-        let mut packs = self.rule_packs.clone();
+        let mut packs = Vec::new();
+        for preset in &self.config.presets {
+            if let Some(pack) = rule_packs::by_name(preset) {
+                packs.push(pack);
+            }
+        }
+        packs.extend(self.rule_packs.iter().cloned());
         packs.extend(self.config.rules.iter().cloned());
         let liveness = analyze::compute_liveness(&self.graph, &packs);
         analyze::compute_health(&self.graph, &liveness)
@@ -267,6 +284,8 @@ impl Workspace {
             checks: opts.checks.clone(),
             rule_packs: opts.rule_packs.clone(),
             custom_checks: Vec::new(),
+            coverage: opts.coverage.clone(),
+            crap_threshold: opts.crap_threshold,
         });
         let head_report = self.check(opts);
         Ok(analyze::diff_reports(&base_report, &head_report))

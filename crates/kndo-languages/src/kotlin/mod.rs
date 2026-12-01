@@ -67,6 +67,15 @@ impl Language for KotlinLanguage {
             super_keywords: &["super"],
             blank_idents: &["_"],
             non_ref_fields: &[],
+            branch_kinds: &[
+                "if_expression",
+                "for_statement",
+                "while_statement",
+                "do_while_statement",
+                "when_entry",
+                "catch_block",
+            ],
+            branch_operators: &["&&", "||", "?:"],
         }
     }
 

@@ -76,6 +76,14 @@ impl Language for GoLanguage {
             super_keywords: &[],
             blank_idents: &["_"],
             non_ref_fields: &[],
+            branch_kinds: &[
+                "if_statement",
+                "for_statement",
+                "expression_case",
+                "type_case",
+                "communication_case",
+            ],
+            branch_operators: &["&&", "||"],
         }
     }
 

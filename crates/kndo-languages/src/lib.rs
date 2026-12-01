@@ -2,6 +2,7 @@
 //! manifest readers, gated by Cargo features (`lang-go`, `lang-ts`, ...).
 
 pub mod manifests;
+pub mod rule_packs;
 
 #[cfg(feature = "lang-css")]
 pub mod css;
