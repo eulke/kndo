@@ -13,6 +13,8 @@ pub mod kotlin;
 pub mod python;
 #[cfg(feature = "lang-rust")]
 pub mod rust;
+#[cfg(feature = "lang-swift")]
+pub mod swift;
 #[cfg(feature = "lang-ts")]
 pub mod ts;
 
@@ -32,6 +34,8 @@ pub fn default_languages() -> Vec<Box<dyn Language>> {
     langs.push(Box::new(python::PythonLanguage::new()));
     #[cfg(feature = "lang-rust")]
     langs.push(Box::new(rust::RustLanguage::new()));
+    #[cfg(feature = "lang-swift")]
+    langs.push(Box::new(swift::SwiftLanguage::new()));
     #[cfg(feature = "lang-ts")]
     langs.push(Box::new(ts::TypeScriptLanguage::new()));
     langs
@@ -51,5 +55,7 @@ pub fn default_manifest_readers() -> Vec<Box<dyn ManifestReader>> {
     readers.push(Box::new(manifests::npm::NpmManifestReader));
     #[cfg(feature = "lang-python")]
     readers.push(Box::new(manifests::python::PythonManifestReader));
+    #[cfg(feature = "lang-swift")]
+    readers.push(Box::new(manifests::swift::SwiftManifestReader));
     readers
 }

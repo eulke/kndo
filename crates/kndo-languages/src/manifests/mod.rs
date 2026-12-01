@@ -8,3 +8,5 @@ pub mod jvm;
 pub mod npm;
 #[cfg(feature = "lang-python")]
 pub mod python;
+#[cfg(feature = "lang-swift")]
+pub mod swift;

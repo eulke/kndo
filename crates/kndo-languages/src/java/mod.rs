@@ -53,6 +53,10 @@ impl Language for JavaLanguage {
         })
     }
 
+    fn query_source_hash(&self, _path: &ProjectPath) -> [u8; 32] {
+        JAVA_QUERIES.source_hash()
+    }
+
     fn syntax_profile(&self) -> SyntaxProfile {
         SyntaxProfile {
             ident_kinds: &["identifier", "type_identifier"],

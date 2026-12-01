@@ -71,6 +71,10 @@ impl Language for TypeScriptLanguage {
         }
     }
 
+    fn query_source_hash(&self, _path: &ProjectPath) -> [u8; 32] {
+        TS_QUERIES.source_hash()
+    }
+
     fn visibility_ladder(&self) -> &'static [Visibility] {
         &[Visibility::Owner, Visibility::File, Visibility::Exported]
     }

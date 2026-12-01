@@ -38,6 +38,7 @@ pub struct ResolveContext<'a> {
     file_lookup: &'a (dyn Fn(&ProjectPath) -> Option<FileId> + Sync),
     file_exists_fn: &'a (dyn Fn(&ProjectPath) -> bool + Sync),
     dir_files: &'a (dyn Fn(&str) -> Vec<FileId> + Sync),
+    tree_files: &'a (dyn Fn(&str) -> Vec<FileId> + Sync),
     dir_exists_fn: &'a (dyn Fn(&str) -> bool + Sync),
     pub units: &'a [UnitSpec],
     pub path_aliases: &'a [PathAlias],
@@ -48,6 +49,7 @@ impl<'a> ResolveContext<'a> {
         file_lookup: &'a (dyn Fn(&ProjectPath) -> Option<FileId> + Sync),
         file_exists_fn: &'a (dyn Fn(&ProjectPath) -> bool + Sync),
         dir_files: &'a (dyn Fn(&str) -> Vec<FileId> + Sync),
+        tree_files: &'a (dyn Fn(&str) -> Vec<FileId> + Sync),
         dir_exists_fn: &'a (dyn Fn(&str) -> bool + Sync),
         units: &'a [UnitSpec],
         path_aliases: &'a [PathAlias],
@@ -56,6 +58,7 @@ impl<'a> ResolveContext<'a> {
             file_lookup,
             file_exists_fn,
             dir_files,
+            tree_files,
             dir_exists_fn,
             units,
             path_aliases,
@@ -73,6 +76,11 @@ impl<'a> ResolveContext<'a> {
 
     pub fn files_in_dir(&self, dir: &str) -> Vec<FileId> {
         (self.dir_files)(dir)
+    }
+
+    /// All discovered source files located directly or recursively under `dir`.
+    pub fn files_under_dir(&self, dir: &str) -> Vec<FileId> {
+        (self.tree_files)(dir)
     }
 
     /// True if any discovered source file resides inside `dir` (recursively).
@@ -254,6 +262,12 @@ pub trait Language: Send + Sync {
         0
     }
 
+    /// Optional fast digest of the raw `.scm` sources so cache hits skip compiling Tree-sitter
+    /// queries altogether. Defaults to `self.queries_for(path).source_hash`.
+    fn query_source_hash(&self, path: &ProjectPath) -> [u8; 32] {
+        self.queries_for(path).source_hash
+    }
+
     /// Deterministic digest identifying this language's extraction behavior for `path`.
     /// Any edit to `.scm` queries, `SyntaxProfile`, or `extractor_version` automatically
     /// invalidates cached `FileIR` entries.
@@ -263,7 +277,7 @@ pub trait Language: Send + Sync {
         h.update(&(id.len() as u64).to_le_bytes());
         h.update(id.as_bytes());
         h.update(&self.extractor_version().to_le_bytes());
-        h.update(&self.queries_for(path).source_hash);
+        h.update(&self.query_source_hash(path));
         h.update(&self.syntax_profile().fingerprint());
         h.update(&[
             u8::from(self.co_compiles_namespace()),

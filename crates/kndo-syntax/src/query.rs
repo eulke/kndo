@@ -9,6 +9,18 @@ pub struct QuerySetSource {
     pub refs: &'static str,
 }
 
+impl QuerySetSource {
+    /// Deterministic BLAKE3 digest of the raw `.scm` sources, computed without compiling Tree-sitter queries.
+    pub fn source_hash(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        for part in [self.scopes, self.symbols, self.refs] {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part.as_bytes());
+        }
+        *hasher.finalize().as_bytes()
+    }
+}
+
 /// Pre-compiled, grammar-validated Tree-sitter queries with resolved capture indices.
 ///
 /// Any unknown node type, unknown field name, or invalid grammar shape fails
@@ -70,12 +82,7 @@ impl CompiledQueries {
             source,
         })?;
 
-        let mut hasher = blake3::Hasher::new();
-        for part in [src.scopes, src.symbols, src.refs] {
-            hasher.update(&(part.len() as u64).to_le_bytes());
-            hasher.update(part.as_bytes());
-        }
-        let source_hash = *hasher.finalize().as_bytes();
+        let source_hash = src.source_hash();
 
         Ok(Self {
             source_hash,

@@ -659,3 +659,95 @@ def main() -> None:
         f.check == Check::UnusedDependency && f.subject.render().contains("requests")
     }));
 }
+
+#[test]
+fn swift_co_compilation_extensions_and_dead_code() {
+    let ws = Kndo::from_memory([
+        (
+            "Package.swift",
+            br#"// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "Demo",
+    dependencies: [.package(url: "https://github.com/org/UnusedKit.git", from: "1.0.0")],
+    targets: [
+        .executableTarget(name: "App")
+    ]
+)
+"#
+            .as_slice(),
+        ),
+        (
+            "Sources/App/Client.swift",
+            br#"public struct Client {
+    public init() {}
+    public func send() {}
+    private func deadPrivate() {}
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "Sources/App/Client+Ping.swift",
+            br#"extension Client {
+    public func ping() {
+        self.send()
+    }
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "Sources/App/Main.swift",
+            br#"@main
+struct AppMain {
+    static func main() {
+        let deadHelper = 1
+        print(deadHelper)
+        let client: Client = Client()
+        client.ping()
+    }
+}
+
+private func deadHelper() {}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // `client.ping()` in Main.swift resolves across files to out-of-body extension `Client.ping`,
+    // and `self.send()` inside the extension resolves to `Client.send` in `Client.swift`!
+    let ping_callers = ws
+        .used_by("Sources/App/Client+Ping.swift#Client.ping")
+        .expect("Client.ping");
+    assert_eq!(ping_callers.len(), 1, "expected caller of Client.ping, got {ping_callers:?}");
+    assert_eq!(ping_callers[0].from, "Sources/App/Main.swift#AppMain.main");
+
+    let send_callers = ws
+        .used_by("Sources/App/Client.swift#Client.send")
+        .expect("Client.send");
+    assert_eq!(send_callers.len(), 1, "expected caller of Client.send, got {send_callers:?}");
+    assert_eq!(send_callers[0].from, "Sources/App/Client+Ping.swift#Client.ping");
+
+    let report = ws.check(CheckOptions::default());
+    let unused: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+
+    assert!(
+        unused.iter().any(|s| s == "Sources/App/Client.swift#Client.deadPrivate"),
+        "deadPrivate must be unused; got {unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "Sources/App/Main.swift#deadHelper"),
+        "deadHelper must be unused; got {unused:?}"
+    );
+    assert!(!unused.iter().any(|s| s.contains("send") || s.contains("ping")));
+    assert!(report.findings.iter().any(|f| {
+        f.check == Check::UnusedDependency && f.subject.render().contains("UnusedKit")
+    }));
+}

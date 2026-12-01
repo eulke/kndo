@@ -55,6 +55,10 @@ impl Language for RustLanguage {
         })
     }
 
+    fn query_source_hash(&self, _path: &ProjectPath) -> [u8; 32] {
+        RUST_QUERIES.source_hash()
+    }
+
     fn visibility_ladder(&self) -> &'static [Visibility] {
         &[Visibility::File, Visibility::Unit, Visibility::Exported]
     }

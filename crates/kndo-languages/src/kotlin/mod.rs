@@ -53,6 +53,10 @@ impl Language for KotlinLanguage {
         })
     }
 
+    fn query_source_hash(&self, _path: &ProjectPath) -> [u8; 32] {
+        KOTLIN_QUERIES.source_hash()
+    }
+
     fn syntax_profile(&self) -> SyntaxProfile {
         SyntaxProfile {
             ident_kinds: &["identifier"],

@@ -1,6 +1,6 @@
 use kndo_languages::{
     go::GoLanguage, java::JavaLanguage, kotlin::KotlinLanguage, manifests, python::PythonLanguage,
-    rust::RustLanguage, ts::TypeScriptLanguage,
+    rust::RustLanguage, swift::SwiftLanguage, ts::TypeScriptLanguage,
 };
 use kndo_model::{ProjectPath, Receiver, SymbolKind};
 use kndo_syntax::{extract_file, ManifestReader};
@@ -293,4 +293,56 @@ dependencies = ["werkzeug>=3.1", "PyYAML>=6.0"]
     assert_eq!(md.units.len(), 1);
     assert_eq!(md.units[0].dependencies.len(), 2);
     assert!(md.units[0].dependencies[1].matches_import("yaml", Some('.')));
+}
+
+#[test]
+fn swift_queries_compile_and_extract() {
+    let swift = SwiftLanguage::new();
+    let src = br#"
+import Foundation
+
+public struct Client {
+    public let baseURL: String
+    public func send(to path: String) -> String {
+        let helper = 42
+        print(helper)
+        return self.baseURL
+    }
+    private func helper() {}
+}
+
+extension Client {
+    public func ping() -> String {
+        return self.send(to: "/ping")
+    }
+}
+"#;
+    let ir = extract_file(&swift, &ProjectPath::new("Sources/Net/Client.swift"), src).unwrap();
+    // Local `helper` shadows private method `helper` and label `to:` is excluded from refs.
+    assert!(ir.references.iter().all(|r| r.name != "helper"));
+    assert!(ir.references.iter().all(|r| r.name != "to"));
+
+    // Extension method `ping` has owner_type `Client`.
+    let ping = ir.symbols.iter().find(|s| s.name == "ping").expect("ping symbol");
+    assert_eq!(ping.kind, SymbolKind::Method);
+    assert_eq!(ping.owner_type.as_ref().map(|t| t.name.as_str()), Some("Client"));
+
+    let reader = manifests::swift::SwiftManifestReader;
+    let pkg = br#"
+// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "Net",
+    products: [.library(name: "Net", targets: ["Net"])],
+    dependencies: [.package(url: "https://github.com/apple/swift-log.git", from: "1.5.0")],
+    targets: [
+        .target(name: "Net"),
+        .testTarget(name: "NetTests", dependencies: ["Net"])
+    ]
+)
+"#;
+    let md = reader.parse(&ProjectPath::new("Package.swift"), pkg);
+    assert_eq!(md.units.len(), 2);
+    assert_eq!(md.units[0].name.as_str(), "Net");
+    assert_eq!(md.units[0].dependencies.len(), 1);
 }

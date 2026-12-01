@@ -41,6 +41,7 @@ pub fn assemble_and_resolve(
     let mut path_to_file: BTreeMap<ProjectPath, FileId> = BTreeMap::new();
     let mut fast_path_to_file: HashMap<&str, FileId> = HashMap::with_capacity(n);
     let mut dir_to_files: HashMap<String, Vec<FileId>> = HashMap::new();
+    let mut tree_to_files: HashMap<String, Vec<FileId>> = HashMap::new();
     let mut existing_dirs: HashSet<String> = HashSet::new();
     let existing_paths: HashSet<&ProjectPath> = all_paths.iter().collect();
     for ef in &extracted {
@@ -53,22 +54,27 @@ pub fn assemble_and_resolve(
             .push(ef.id);
         let mut cur = dir;
         while !cur.is_empty() {
-            if !existing_dirs.insert(cur.to_string()) {
-                break;
-            }
+            existing_dirs.insert(cur.to_string());
+            tree_to_files
+                .entry(cur.to_string())
+                .or_default()
+                .push(ef.id);
             cur = cur.rsplit_once('/').map_or("", |(parent, _)| parent);
         }
+        tree_to_files.entry(String::new()).or_default().push(ef.id);
     }
 
     // --- Step 1: Resolve imports per file in parallel ---
     let file_lookup = |p: &ProjectPath| fast_path_to_file.get(p.as_str()).copied();
     let file_exists = |p: &ProjectPath| existing_paths.contains(p);
     let dir_files = |dir: &str| dir_to_files.get(dir).cloned().unwrap_or_default();
+    let tree_files = |dir: &str| tree_to_files.get(dir).cloned().unwrap_or_default();
     let dir_exists = |dir: &str| existing_dirs.contains(dir);
     let ctx = ResolveContext::new(
         &file_lookup,
         &file_exists,
         &dir_files,
+        &tree_files,
         &dir_exists,
         &units,
         path_aliases,

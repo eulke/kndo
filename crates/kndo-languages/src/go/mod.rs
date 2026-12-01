@@ -53,6 +53,10 @@ impl Language for GoLanguage {
         })
     }
 
+    fn query_source_hash(&self, _path: &ProjectPath) -> [u8; 32] {
+        GO_QUERIES.source_hash()
+    }
+
     fn visibility_ladder(&self) -> &'static [Visibility] {
         &[Visibility::Namespace, Visibility::Exported]
     }
