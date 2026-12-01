@@ -38,7 +38,7 @@ impl ManifestReader for JvmManifestReader {
         match path.file_name() {
             "pom.xml" => parse_pom_xml(path, text),
             "build.gradle" | "build.gradle.kts" => parse_gradle_build(path, text),
-            "settings.gradle" | "settings.gradle.kts" => parse_gradle_settings(text),
+            "settings.gradle" | "settings.gradle.kts" => parse_gradle_settings(path, text),
             _ => ManifestData::default(),
         }
     }
@@ -123,19 +123,21 @@ fn parse_pom_xml(path: &ProjectPath, text: &str) -> ManifestData {
 
     let packaging = extract_tag(&without_deps, "packaging").map(str::trim);
     if packaging != Some("pom") {
+        let kind = classify_jvm_unit_kind(artifact, root_dir.as_str());
         data.units.push(UnitSpec {
             name: unit_name,
             ecosystem: SmolStr::new_static("jvm"),
-            kind: UnitKind::Library,
+            kind,
             root_dir,
             source_roots: Vec::new(),
             excludes: vec![SmolStr::new_static("target"), SmolStr::new_static("build")],
             entries: Vec::new(),
-            published: true,
+            published: kind == UnitKind::Library,
             published_surface: PublishedSurface::AllExports,
             subpackage_separator: Some('.'),
             module_path: (!group.is_empty()).then(|| SmolStr::new(group)),
             dependencies,
+            tool_invocations: Vec::new(),
             friends: Vec::new(),
         });
     }
@@ -145,6 +147,9 @@ fn parse_pom_xml(path: &ProjectPath, text: &str) -> ManifestData {
 
 fn parse_gradle_build(path: &ProjectPath, text: &str) -> ManifestData {
     let mut data = ManifestData::default();
+    if path.file_name().ends_with(".kts") {
+        data.launched_files.push(path.clone());
+    }
     let root_dir = ProjectPath::new(path.dir());
     let name = if root_dir.as_str().is_empty() {
         SmolStr::new_static("root")
@@ -205,27 +210,32 @@ fn parse_gradle_build(path: &ProjectPath, text: &str) -> ManifestData {
         }
     }
 
+    let kind = classify_jvm_unit_kind(name.as_str(), root_dir.as_str());
     data.units.push(UnitSpec {
         name,
         ecosystem: SmolStr::new_static("jvm"),
-        kind: UnitKind::Library,
+        kind,
         root_dir,
         source_roots: Vec::new(),
         excludes: vec![SmolStr::new_static("build"), SmolStr::new_static(".gradle")],
         entries: Vec::new(),
-        published: true,
+        published: kind == UnitKind::Library,
         published_surface: PublishedSurface::AllExports,
         subpackage_separator: Some('.'),
         module_path: None,
         dependencies,
+        tool_invocations: Vec::new(),
         friends: Vec::new(),
     });
 
     data
 }
 
-fn parse_gradle_settings(text: &str) -> ManifestData {
+fn parse_gradle_settings(path: &ProjectPath, text: &str) -> ManifestData {
     let mut data = ManifestData::default();
+    if path.file_name().ends_with(".kts") {
+        data.launched_files.push(path.clone());
+    }
     for raw_line in text.lines() {
         let line = raw_line.split("//").next().unwrap_or("").trim();
         if line.starts_with("include") {
@@ -240,6 +250,35 @@ fn parse_gradle_settings(text: &str) -> ManifestData {
         }
     }
     data
+}
+
+fn classify_jvm_unit_kind(artifact: &str, root_dir: &str) -> UnitKind {
+    for candidate in [artifact, root_dir.rsplit('/').next().unwrap_or(root_dir)] {
+        let lower = candidate.to_ascii_lowercase();
+        if lower == "test"
+            || lower == "tests"
+            || lower == "testlib"
+            || lower == "testing"
+            || lower.ends_with("-tests")
+            || lower.ends_with("-test")
+            || lower.ends_with("-testlib")
+            || lower.ends_with("-testing")
+            || lower.ends_with("_tests")
+            || lower.ends_with("_test")
+        {
+            return UnitKind::Test;
+        }
+        if lower == "bench"
+            || lower == "benchmark"
+            || lower == "benchmarks"
+            || lower.ends_with("-bench")
+            || lower.ends_with("-benchmark")
+            || lower.ends_with("-benchmarks")
+        {
+            return UnitKind::Bench;
+        }
+    }
+    UnitKind::Library
 }
 
 fn strip_xml_comments(input: &str) -> String {

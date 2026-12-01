@@ -22,7 +22,11 @@ pub trait FileSource: Send + Sync {
 /// Universal VCS and tool metadata directories always skipped regardless of active languages.
 const UNIVERSAL_IGNORED_DIRS: &[&str] = &[".git", ".hg", ".svn", ".kndo"];
 
-/// Reads a directory tree from disk, respecting `.gitignore` and VCS ignores.
+/// Maximum file size scanned for AST extraction (2 MiB). Prevents giant minified bundles
+/// or generated data dumps from stalling parsing.
+pub const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Reads a directory tree from disk, respecting `.gitignore`, `.kndoignore`, and VCS ignores.
 /// Ecosystem-specific build/dependency directories (`node_modules`, `target`, `vendor`, etc.)
 /// are supplied dynamically by the active `Language` and `ManifestReader` registrations.
 pub struct DiskSource {
@@ -47,9 +51,13 @@ impl FileSource for DiskSource {
         let mut out = Vec::new();
         let walker = ignore::WalkBuilder::new(&self.root)
             .hidden(false)
+            .follow_links(false)
+            .require_git(false)
             .git_ignore(true)
             .git_global(false)
             .git_exclude(true)
+            .add_custom_ignore_filename(".kndoignore")
+            .max_filesize(Some(MAX_SOURCE_FILE_BYTES))
             .filter_entry(|e| {
                 if e.depth() == 0 {
                     return true;

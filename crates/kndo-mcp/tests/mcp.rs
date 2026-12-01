@@ -57,4 +57,38 @@ fn mcp_initialize_list_and_query_hold_same_workspace() {
         .unwrap();
     let ub_text = used_by["result"]["content"][0]["text"].as_str().unwrap();
     assert!(ub_text.contains("src/index.ts#main"), "expected caller in MCP used_by:\n{ub_text}");
+
+    // Modify disk file and verify live incremental reload picks up the new symbol immediately.
+    std::fs::write(
+        dir.path().join("src/greet.ts"),
+        "export function greet() {}\nexport function brandNewLiveSymbol() {}\n",
+    )
+    .unwrap();
+    let find_live = server
+        .handle_line(
+            &json!({
+                "jsonrpc":"2.0","id":5,"method":"tools/call",
+                "params":{"name":"find","arguments":{"path":root,"query":"brandNewLiveSymbol"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let live_text = find_live["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        live_text.contains("brandNewLiveSymbol"),
+        "expected MCP live-reload to pick up newly written symbol:\n{live_text}"
+    );
+
+    // Verify `packs` tool lists built-in RulePack store entries.
+    let packs = server
+        .handle_line(
+            &json!({
+                "jsonrpc":"2.0","id":6,"method":"tools/call",
+                "params":{"name":"packs","arguments":{"path":root}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let packs_text = packs["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(packs_text.contains("nextjs") && packs_text.contains("fastapi"));
 }

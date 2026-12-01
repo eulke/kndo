@@ -60,9 +60,36 @@ fn parse_pyproject(path: &ProjectPath, text: &str) -> ManifestData {
 
     let mut name: Option<String> = None;
     let mut dependencies: Vec<DependencySpec> = Vec::new();
+    let mut tool_invocations: Vec<SmolStr> = Vec::new();
     let mut entries: Vec<ProjectPath> = Vec::new();
     let mut source_roots: Vec<ProjectPath> = Vec::new();
     let mut published = val.get("build-system").is_some();
+
+    // `[build-system].requires` packages are build/tooling invocations.
+    if let Some(reqs) = val
+        .get("build-system")
+        .and_then(|v| v.get("requires"))
+        .and_then(|v| v.as_array())
+    {
+        for item in reqs {
+            if let Some(spec) = item.as_str()
+                && let Some(dep) = parse_pep508_dep(spec, DepScope::Build)
+                && !tool_invocations.contains(&dep.name)
+            {
+                tool_invocations.push(dep.name);
+            }
+        }
+    }
+
+    // `[tool.<name>]` sections configure external tools (pytest, ruff, mypy, coverage, ...).
+    if let Some(tools) = val.get("tool").and_then(|v| v.as_table()) {
+        for tool_name in tools.keys() {
+            let t = SmolStr::new(tool_name);
+            if !tool_invocations.contains(&t) {
+                tool_invocations.push(t);
+            }
+        }
+    }
 
     // PEP 621 `[project]`
     if let Some(proj) = val.get("project").and_then(|v| v.as_table()) {
@@ -249,6 +276,7 @@ fn parse_pyproject(path: &ProjectPath, text: &str) -> ManifestData {
         subpackage_separator: Some('.'),
         module_path: None,
         dependencies,
+        tool_invocations,
         friends: Vec::new(),
     });
 
@@ -294,6 +322,7 @@ fn parse_requirements_txt(path: &ProjectPath, text: &str) -> ManifestData {
             subpackage_separator: Some('.'),
             module_path: None,
             dependencies,
+            tool_invocations: Vec::new(),
             friends: Vec::new(),
         });
     }
@@ -306,6 +335,7 @@ fn parse_setup_cfg(path: &ProjectPath, text: &str) -> ManifestData {
     let mut in_install_requires = false;
     let mut name: Option<String> = None;
     let mut dependencies = Vec::new();
+    let mut tool_invocations: Vec<SmolStr> = Vec::new();
 
     for raw in text.lines() {
         let trimmed = raw.trim();
@@ -314,6 +344,23 @@ fn parse_setup_cfg(path: &ProjectPath, text: &str) -> ManifestData {
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             in_install_requires = false;
+            let section = trimmed[1..trimmed.len() - 1].trim();
+            let tool = if let Some(rest) = section.strip_prefix("tool:") {
+                rest.split(':').next().unwrap_or("")
+            } else {
+                section.split(':').next().unwrap_or("")
+            };
+            if !tool.is_empty()
+                && !matches!(
+                    tool,
+                    "metadata" | "options" | "options.extras_require" | "options.packages.find"
+                )
+            {
+                let t = SmolStr::new(tool);
+                if !tool_invocations.contains(&t) {
+                    tool_invocations.push(t);
+                }
+            }
             continue;
         }
         if !raw.starts_with(' ') && !raw.starts_with('\t') {
@@ -360,8 +407,13 @@ fn parse_setup_cfg(path: &ProjectPath, text: &str) -> ManifestData {
             subpackage_separator: Some('.'),
             module_path: None,
             dependencies,
+            tool_invocations,
             friends: Vec::new(),
         });
+    } else {
+        for tool in tool_invocations {
+            data.tool_invocations.push((root_dir.clone(), tool));
+        }
     }
     data
 }

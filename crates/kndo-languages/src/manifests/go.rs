@@ -104,6 +104,7 @@ fn parse_go_mod(path: &ProjectPath, text: &str) -> ManifestData {
             subpackage_separator: Some('/'),
             module_path: Some(mp),
             dependencies,
+            tool_invocations: Vec::new(),
             friends: Vec::new(),
         });
     }

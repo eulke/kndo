@@ -299,6 +299,16 @@ pub struct DiffReport {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RulePack {
     pub name: SmolStr,
+    /// Optional human-readable description shown in pack catalogs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<SmolStr>,
+    /// Optional ecosystem tag (e.g. `"npm"`, `"python"`, `"jvm"`, `"cargo"`, `"go"`, `"swift"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecosystem: Option<SmolStr>,
+    /// Parent rule packs to compose before this pack's own rules (resolved recursively, cycle-safe).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extends: Vec<SmolStr>,
+    #[serde(default)]
     pub rules: Vec<Rule>,
 }
 
@@ -328,6 +338,8 @@ pub enum RuleTrigger {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         member: Option<SmolStr>,
     },
+    /// Project-relative file path matches a `*` wildcard pattern (e.g. `"*vite.config.*"`).
+    FilePath(SmolStr),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

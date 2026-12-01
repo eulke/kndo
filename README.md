@@ -46,8 +46,17 @@ kndo-mcp        Thin stdio JSON-RPC MCP server (`kndo-mcp`) holding cached `Work
 ## Quick Start (CLI)
 
 ```sh
+# Generate a tailored `kndo.toml` with auto-detected framework presets
+kndo init .
+
+# Explore the 36 built-in RulePack store presets (highlights auto-detected ones)
+kndo packs .
+
 # Run all checks on the current repository (uses `.kndo/cache/ir-v1.bin` automatically)
 kndo check .
+
+# Fast PR / CI gate: check only files touched since `main`, probable+ confidence, fail on warnings/errors
+kndo check . --since main --min-confidence probable --fail-on warning
 
 # Run a specific subset of checks, with framework presets and coverage reports
 kndo check . --only unused,cyclic,duplicate,untested,crap \
@@ -55,7 +64,7 @@ kndo check . --only unused,cyclic,duplicate,untested,crap \
   --pack ./packs/my-company.toml \
   --coverage coverage/lcov.info
 
-# Compare against git ref, staged index, or saved baseline
+# Compare against full git snapshot diff, staged index, or saved baseline
 kndo check . --diff main
 kndo check . --staged
 kndo baseline .
@@ -128,8 +137,11 @@ let ws = Kndo::builder()
 `kndo.toml` is always read through `FileSource` (so disk, `--staged`, `--diff <ref>`, MCP, and `MemorySource` honor the exact same config):
 
 ```toml
-# Built-in framework presets: react, nextjs, spring, ktor, fastapi, flask, django, axum, actix, swiftui
-presets = ["react", "spring"]
+# Built-in RulePack Store (36 presets — run `kndo packs` to list all & auto-detected)
+presets = ["nextjs", "vitest", "prisma"]
+
+# Or auto-detect recommended store presets dynamically on every run:
+# auto_presets = true
 
 # External RulePack files (.toml or .json) — local or installed via npm / git submodule / vendor
 pack_files = [
@@ -141,9 +153,10 @@ pack_files = [
 disabled = ["internal-only"]
 crap_threshold = 30.0
 
-# Inline custom rules (see docs/RULE_PACKS.md for full schema & external pack authoring)
+# Inline custom rules (composable via `extends = [...]`, see docs/RULE_PACKS.md)
 [[rules]]
 name = "my-app"
+extends = ["react"]
 
 [[rules.rules]]
 id = "my-app:webhook"
@@ -151,6 +164,8 @@ effect = "production-root"
 [rules.rules.trigger]
 marker = "*WebhookHandler*"
 ```
+
+Exclude paths using standard `.gitignore` or a dedicated `.kndoignore` (gitignore syntax, including `!negation`). Binary files, symlink loops, and oversized bundles (> 2 MiB) are skipped automatically.
 
 Inline suppressions work in any language comment:
 
@@ -188,4 +203,4 @@ function suppressAllChecksOnNextLine() {}
 - **Framework & custom `RulePack`s** (authoring, publishing in another repository, and installing via TOML/JSON or Rust crate): see [`docs/RULE_PACKS.md`](docs/RULE_PACKS.md).
 - **Custom checks:** implement `kndo::analyze::CustomCheck` and register with `CheckOptions::with_custom_check(...)`.
 - **Custom languages & manifests:** implement `kndo::Language` (`.scm` queries or `extract_custom`) and `kndo::ManifestReader`, then register via `Kndo::builder().with_language(...).with_manifest_reader(...)`.
-- **MCP server:** run `kndo-mcp` over stdio exposing `check`, `health`, `find`, `describe`, `uses`, `used_by`, `trace`, and `impact` backed by cached `Workspace`s.
+- **MCP server:** run `kndo-mcp` over stdio exposing `check`, `packs`, `health`, `find`, `describe`, `uses`, `used_by`, `trace`, and `impact` with live incremental disk-change auto-reload backed by `DiskIrCache`.

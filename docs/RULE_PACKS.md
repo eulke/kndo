@@ -14,10 +14,13 @@ A `RulePack` is a purely declarative set of rules telling `kndo`'s liveness engi
 Every rule has three fields:
 
 - `id`: stable unique identifier (e.g. `"nestjs:controller"`).
-- `trigger`: matches a declaration in the `CodeGraph`:
+- `trigger`: matches a declaration or file in the `CodeGraph`:
   - **`marker`** (`string`, `*` wildcards): matches any decorator, attribute, or annotation attached to the symbol (e.g. `"*Controller"`, `"app.*"`, `"*tokio::main*"`).
   - **`name`** (`{ pattern, test_files_only }`): matches the symbol's name (`*` wildcards), optionally restricted to test files.
   - **`inherits-from`** (`{ base, member? }`): matches types extending/implementing `base` (`*` wildcards), or a specific `member` method/field on any subtype of `base` (e.g. `base = "View"`, `member = "body"`).
+  - **`file-path`** (`string`, `*` wildcards): matches a project-relative file path (e.g. `"*vite.config.*"`, `"*app/*page.*"`, `"*.stories.*"`), rooting the file itself and its top-level exported symbols.
+- `extends` (optional `string[]` on `RulePack`): recursively composes parent packs (built-in store names or other loaded custom packs) before this pack's own rules. Diamond dependencies are deduplicated and cycles terminate safely.
+- `description` & `ecosystem` (optional `string` metadata): displayed by `kndo packs`.
 - `effect`: how matching symbols participate in single-pass liveness:
   - `"production-root"`: roots the symbol (and everything it calls) with `PRODUCTION` reachability.
   - `"test-root"`: roots the symbol with `TEST` reachability.
@@ -155,6 +158,9 @@ use smol_str::SmolStr;
 pub fn pack() -> RulePack {
     RulePack {
         name: SmolStr::new_static("nestjs"),
+        description: Some(SmolStr::new_static("NestJS decorators and lifecycle hooks")),
+        ecosystem: Some(SmolStr::new_static("npm")),
+        extends: vec![],
         rules: vec![
             Rule {
                 id: SmolStr::new_static("nestjs:controller"),
@@ -189,13 +195,43 @@ let ws = kndo::Kndo::builder()
 
 ---
 
-## 4. Built-in Presets
+## 4. Built-in RulePack Store (36 Presets) & Auto-Detection
 
-`kndo` ships with 10 ready-to-use presets in `kndo::rule_packs`:
+`kndo` ships with **36 curated, composable presets** in `kndo::rule_packs` across all 6 ecosystems:
 
-`react`, `nextjs`, `spring`, `ktor`, `fastapi`, `flask`, `django`, `axum`, `actix`, `swiftui`.
+| Ecosystem | Built-in Presets |
+|---|---|
+| **JS / TS (`npm`)** | `react`, `nextjs` *(extends `react`)*, `vite`, `vitest`, `jest`, `playwright`, `storybook`, `vue`, `nuxt` *(extends `vue`)*, `svelte`, `angular`, `nestjs`, `express`, `prisma`, `astro` |
+| **Python** | `fastapi` *(extends `pydantic`)*, `flask`, `django`, `pytest`, `celery`, `pydantic` |
+| **JVM (Java & Kotlin)** | `spring`, `ktor`, `quarkus`, `junit`, `android` |
+| **Rust (`cargo`)** | `axum` *(extends `tokio`)*, `actix`, `tokio`, `clap`, `serde` |
+| **Go** | `gin`, `cobra`, `grpc` |
+| **Swift** | `swiftui`, `uikit` |
 
-Enable via `kndo.toml` (`presets = ["spring"]`), CLI (`--preset spring`), or Rust (`kndo::rule_packs::spring()`).
+Discover and inspect presets for any repo:
+
+```sh
+kndo packs .            # list all 36 store packs and mark [detected] ones
+kndo packs . --detected # show only packs auto-detected from manifests/imports
+kndo init .             # generate kndo.toml pre-populated with detected presets
+```
+
+Compose your own company pack on top of store packs:
+
+```toml
+name = "acme-web"
+description = "Acme internal Next.js + Prisma + Storybook stack"
+ecosystem = "npm"
+extends = ["nextjs", "prisma", "storybook"]
+
+[[rules]]
+id = "acme:cron"
+effect = "production-root"
+[rules.trigger]
+marker = "*AcmeCron*"
+```
+
+Enable via `kndo.toml` (`presets = [...]` or `auto_presets = true`), CLI (`--preset ...`), or Rust (`kndo::rule_packs::nextjs()`).
 
 ---
 

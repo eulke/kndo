@@ -11,6 +11,9 @@ pub struct ProjectConfig {
     /// Named built-in framework rule packs (e.g. `["react", "spring", "fastapi"]`).
     #[serde(default)]
     pub presets: Vec<String>,
+    /// Automatically enable recommended built-in presets detected from manifests and imports.
+    #[serde(default)]
+    pub auto_presets: bool,
     /// External `.toml` or `.json` `RulePack` files (local paths or installed package paths
     /// such as `node_modules/@acme/kndo-pack/kndo-pack.toml`).
     #[serde(default)]

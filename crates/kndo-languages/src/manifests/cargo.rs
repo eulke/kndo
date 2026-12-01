@@ -176,6 +176,25 @@ impl ManifestReader for CargoManifestReader {
             }
         }
 
+        // Record feature-referenced dependencies (`[features] foo = ["dep:bar", "baz/feat"]`).
+        let mut tool_invocations = Vec::new();
+        if let Some(features) = doc.get("features").and_then(Value::as_table) {
+            for arr in features.values().filter_map(Value::as_array) {
+                for item in arr.iter().filter_map(Value::as_str) {
+                    if let Some(dep_name) = item.strip_prefix("dep:") {
+                        tool_invocations.push(SmolStr::new(dep_name));
+                    } else if let Some((crate_name, _)) = item.split_once('/') {
+                        let clean = crate_name.trim_end_matches('?');
+                        if !clean.is_empty() {
+                            tool_invocations.push(SmolStr::new(clean));
+                        }
+                    }
+                }
+            }
+        }
+        tool_invocations.sort();
+        tool_invocations.dedup();
+
         let kind = if has_bin && !has_lib {
             UnitKind::Executable
         } else {
@@ -195,6 +214,7 @@ impl ManifestReader for CargoManifestReader {
             subpackage_separator: None,
             module_path: Some(SmolStr::new(pkg_name.replace('-', "_"))),
             dependencies,
+            tool_invocations,
             friends: Vec::new(),
         });
 

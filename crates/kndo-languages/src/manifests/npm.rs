@@ -28,7 +28,7 @@ impl ManifestReader for NpmManifestReader {
     fn claims(&self, path: &ProjectPath) -> bool {
         matches!(
             path.file_name(),
-            "package.json" | "tsconfig.json" | "jsconfig.json"
+            "package.json" | "tsconfig.json" | "jsconfig.json" | "pnpm-workspace.yaml"
         )
     }
 
@@ -36,6 +36,7 @@ impl ManifestReader for NpmManifestReader {
         match path.file_name() {
             "package.json" => parse_package_json(path, content),
             "tsconfig.json" | "jsconfig.json" => parse_tsconfig_json(path, content),
+            "pnpm-workspace.yaml" => parse_pnpm_workspace(content),
             _ => ManifestData::default(),
         }
     }
@@ -164,7 +165,17 @@ fn parse_package_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
         }
     }
 
-    // Script file mentions (e.g. `"build": "node scripts/build.mjs"`).
+    // Script file mentions (e.g. `"build": "node scripts/build.mjs"`) and invoked CLI tools.
+    let mut tool_invocations: Vec<SmolStr> = Vec::new();
+    let mut push_tool = |name: &str| {
+        if name.is_empty() {
+            return;
+        }
+        let s = SmolStr::new(name);
+        if !tool_invocations.contains(&s) {
+            tool_invocations.push(s);
+        }
+    };
     if let Some(scripts) = val.get("scripts").and_then(Value::as_object) {
         for cmd in scripts.values().filter_map(Value::as_str) {
             for tok in cmd.split_whitespace() {
@@ -177,6 +188,33 @@ fn parse_package_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
                     data.launched_files.push(root_dir.join(clean));
                 }
             }
+            for bin in extract_script_tools(cmd) {
+                push_tool(&bin);
+                for mapped in npm_cli_to_packages(&bin) {
+                    push_tool(mapped);
+                }
+            }
+        }
+    }
+    // Top-level tool configuration blocks in `package.json`.
+    for (key, pkg) in [
+        ("eslintConfig", "eslint"),
+        ("prettier", "prettier"),
+        ("babel", "@babel/core"),
+        ("postcss", "postcss"),
+        ("lint-staged", "lint-staged"),
+        ("husky", "husky"),
+        ("simple-git-hooks", "simple-git-hooks"),
+        ("browserslist", "browserslist"),
+        ("jest", "jest"),
+        ("stylelint", "stylelint"),
+        ("commitlint", "@commitlint/cli"),
+        ("ava", "ava"),
+        ("nyc", "nyc"),
+        ("c8", "c8"),
+    ] {
+        if val.get(key).is_some() {
+            push_tool(pkg);
         }
     }
 
@@ -209,6 +247,7 @@ fn parse_package_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
         subpackage_separator: None,
         module_path: None,
         dependencies,
+        tool_invocations,
         friends: Vec::new(),
     });
 
@@ -244,9 +283,34 @@ fn parse_tsconfig_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
     };
     let mut data = ManifestData::default();
     let root_dir = ProjectPath::new(path.dir());
+
+    // Record non-relative `extends` packages (e.g. `"@tsconfig/node20/tsconfig.json"`).
+    if let Some(ext) = val.get("extends") {
+        let mut specs: Vec<&str> = Vec::new();
+        if let Some(s) = ext.as_str() {
+            specs.push(s);
+        } else if let Some(arr) = ext.as_array() {
+            specs.extend(arr.iter().filter_map(Value::as_str));
+        }
+        for spec in specs {
+            if let Some(pkg) = npm_package_from_specifier(spec) {
+                data.tool_invocations
+                    .push((root_dir.clone(), SmolStr::new(pkg)));
+            }
+        }
+    }
+
     let Some(opts) = val.get("compilerOptions").and_then(Value::as_object) else {
         return data;
     };
+    if let Some(types) = opts.get("types").and_then(Value::as_array) {
+        for t in types.iter().filter_map(Value::as_str) {
+            if !t.is_empty() {
+                data.tool_invocations
+                    .push((root_dir.clone(), SmolStr::new(t)));
+            }
+        }
+    }
     let base = opts
         .get("baseUrl")
         .and_then(Value::as_str)
@@ -280,6 +344,142 @@ fn parse_tsconfig_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
     }
 
     data
+}
+
+fn parse_pnpm_workspace(content: &[u8]) -> ManifestData {
+    let mut data = ManifestData::default();
+    let Ok(text) = std::str::from_utf8(content) else {
+        return data;
+    };
+    let mut in_packages = false;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("");
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            in_packages = trimmed == "packages:";
+            continue;
+        }
+        if in_packages
+            && let Some(item) = trimmed.strip_prefix('-')
+        {
+            let clean = item.trim().trim_matches(|c| c == '\'' || c == '"');
+            if !clean.is_empty() && !clean.starts_with('!') {
+                data.workspace_members.push(SmolStr::new(clean));
+            }
+        }
+    }
+    data
+}
+
+fn npm_package_from_specifier(spec: &str) -> Option<&str> {
+    if spec.starts_with('.') || spec.starts_with('/') || spec.is_empty() {
+        return None;
+    }
+    if let Some(rest) = spec.strip_prefix('@') {
+        let (scope, after) = rest.split_once('/')?;
+        let pkg = after.split('/').next()?;
+        let len = 1 + scope.len() + 1 + pkg.len();
+        Some(&spec[..len])
+    } else {
+        spec.split('/').next()
+    }
+}
+
+/// Extract CLI executable names invoked in a `package.json#scripts` command string.
+fn extract_script_tools(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let normalized = cmd
+        .replace("&&", "\n")
+        .replace("||", "\n")
+        .replace([';', '|'], "\n");
+    for segment in normalized.lines() {
+        let mut tokens = segment.split_whitespace().peekable();
+        while let Some(raw) = tokens.next() {
+            let tok = raw.trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')'));
+            if tok.is_empty() || tok.contains('=') || tok.starts_with('-') {
+                continue;
+            }
+            // Skip shell wrappers / package-manager runners and inspect the delegated binary.
+            if matches!(
+                tok,
+                "env"
+                    | "cross-env"
+                    | "npx"
+                    | "pnpx"
+                    | "bunx"
+                    | "exec"
+                    | "time"
+                    | "sh"
+                    | "bash"
+                    | "node"
+            ) {
+                if tok == "cross-env" {
+                    out.push("cross-env".to_string());
+                }
+                continue;
+            }
+            if matches!(tok, "pnpm" | "npm" | "yarn" | "bun") {
+                if let Some(&next) = tokens.peek() {
+                    if matches!(next, "exec" | "dlx" | "x") {
+                        tokens.next();
+                        continue;
+                    }
+                    if matches!(next, "run" | "run-script" | "-r" | "--filter" | "-F" | "-C") {
+                        // Invoking another workspace script, not an external CLI binary.
+                        break;
+                    }
+                }
+                break;
+            }
+            if tok.contains('/') || tok.contains('\\') {
+                // Path-based invocation like `./scripts/foo.mjs` or `node_modules/.bin/tsc`
+                if let Some(bin) = tok.rsplit(['/', '\\']).next()
+                    && !bin.contains('.')
+                {
+                    out.push(bin.to_string());
+                }
+            } else {
+                out.push(tok.to_string());
+            }
+            break;
+        }
+    }
+    out
+}
+
+fn npm_cli_to_packages(bin: &str) -> &'static [&'static str] {
+    match bin {
+        "tsc" | "tsserver" => &["typescript"],
+        "biome" => &["@biomejs/biome"],
+        "playwright" => &["@playwright/test", "playwright"],
+        "changeset" => &["@changesets/cli"],
+        "attw" => &["@arethetypeswrong/cli"],
+        "commitlint" => &["@commitlint/cli"],
+        "run-p" | "run-s" | "npm-run-all" => &["npm-run-all", "npm-run-all2"],
+        "storybook" | "sb" => &["storybook", "@storybook/cli"],
+        "babel" => &["@babel/cli", "@babel/core"],
+        "postcss" => &["postcss-cli", "postcss"],
+        "ng" => &["@angular/cli"],
+        "nest" => &["@nestjs/cli"],
+        "prisma" => &["prisma"],
+        "svelte-check" => &["svelte-check"],
+        "svelte-kit" => &["@sveltejs/kit"],
+        "vue-tsc" => &["vue-tsc"],
+        "nuxt" | "nuxi" => &["nuxt", "nuxi"],
+        "next" => &["next"],
+        "astro" => &["astro"],
+        "turbo" => &["turbo"],
+        "nx" => &["nx"],
+        "lerna" => &["lerna"],
+        "cypress" => &["cypress"],
+        "esbuild" => &["esbuild"],
+        "rollup" => &["rollup"],
+        "webpack" => &["webpack", "webpack-cli"],
+        _ => &[],
+    }
 }
 
 /// Minimal JSONC comment & trailing-comma stripper for `tsconfig.json`.

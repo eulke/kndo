@@ -3,7 +3,7 @@ use crate::cache::{
 };
 use crate::graph::{compute_line_starts, CodeGraph};
 use crate::resolve::{assemble_and_resolve, ExtractedFile};
-use crate::source::FileSource;
+use crate::source::{FileSource, MAX_SOURCE_FILE_BYTES};
 use kndo_model::{
     FileId, ManifestIncomplete, PathAlias, ProjectPath, UnitId, UnitSpec,
 };
@@ -92,6 +92,7 @@ impl<'a> GraphBuilder<'a> {
         let mut units: Vec<UnitSpec> = Vec::new();
         let mut path_aliases: Vec<PathAlias> = Vec::new();
         let mut launched_paths: Vec<ProjectPath> = Vec::new();
+        let mut manifest_tools: Vec<(ProjectPath, smol_str::SmolStr)> = Vec::new();
         let mut manifest_incomplete: Vec<ManifestIncomplete> = Vec::new();
 
         for path in &all_paths {
@@ -103,11 +104,25 @@ impl<'a> GraphBuilder<'a> {
                     units.extend(md.units);
                     path_aliases.extend(md.path_aliases);
                     launched_paths.extend(md.launched_files);
+                    manifest_tools.extend(md.tool_invocations);
                     manifest_incomplete.extend(md.incomplete);
                 }
             }
         }
         units.sort_by(|a, b| (a.root_dir.as_str(), a.name.as_str()).cmp(&(b.root_dir.as_str(), b.name.as_str())));
+        for (dir, tool) in manifest_tools {
+            let probe = if dir.as_str().is_empty() {
+                ProjectPath::new("__manifest__")
+            } else {
+                dir.join("__manifest__")
+            };
+            if let Some(uid) = assign_unit(&probe, &units) {
+                let u = &mut units[uid.0 as usize];
+                if !u.tool_invocations.contains(&tool) {
+                    u.tool_invocations.push(tool);
+                }
+            }
+        }
         launched_paths.sort();
         launched_paths.dedup();
 
@@ -137,6 +152,25 @@ impl<'a> GraphBuilder<'a> {
                 let bytes = self.source.read_file(&path)?;
                 let lang = self.languages[lang_idx].as_ref();
                 let unit = assign_unit(&path, &units);
+
+                // Safely skip binary blobs (NUL byte in prefix) or oversized minified bundles.
+                if bytes.len() as u64 > MAX_SOURCE_FILE_BYTES
+                    || bytes.iter().take(8192).any(|&b| b == 0)
+                {
+                    let mut ir = kndo_model::FileIR::empty(lang.id());
+                    ir.is_generated = true;
+                    return Ok((
+                        ExtractedFile {
+                            id,
+                            path,
+                            lang_idx,
+                            unit,
+                            ir,
+                            line_starts: vec![0],
+                        },
+                        None,
+                    ));
+                }
 
                 if let Some(ref cache) = cache {
                     let fp = lang.extraction_fingerprint(&path);

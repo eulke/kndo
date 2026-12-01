@@ -18,10 +18,19 @@ impl ManifestReader for SwiftManifestReader {
     }
 
     fn claims(&self, path: &ProjectPath) -> bool {
-        path.file_name() == "Package.swift"
+        let name = path.file_name();
+        name == "Package.swift"
+            || (name.starts_with("Package@swift-") && name.ends_with(".swift"))
     }
 
     fn parse(&self, path: &ProjectPath, content: &[u8]) -> ManifestData {
+        // Version-pinned manifests (`Package@swift-6.0.swift`) are valid SwiftPM entry files,
+        // not dead code, without duplicating the targets already defined by `Package.swift`.
+        if path.file_name().starts_with("Package@swift-") {
+            let mut data = ManifestData::default();
+            data.launched_files.push(path.clone());
+            return data;
+        }
         let Ok(text) = std::str::from_utf8(content) else {
             return ManifestData::default();
         };
@@ -153,6 +162,7 @@ fn parse_package_swift(path: &ProjectPath, text: &str) -> ManifestData {
                 } else {
                     pkg_deps.clone()
                 },
+                tool_invocations: Vec::new(),
                 friends,
             });
         }
@@ -183,6 +193,7 @@ fn parse_package_swift(path: &ProjectPath, text: &str) -> ManifestData {
             subpackage_separator: Some('.'),
             module_path: None,
             dependencies: pkg_deps,
+            tool_invocations: Vec::new(),
             friends: Vec::new(),
         });
     }

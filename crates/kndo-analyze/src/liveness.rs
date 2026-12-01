@@ -124,6 +124,19 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                 _ => {}
             }
         }
+        // File-path declarative rules seed the matching file directly even if it has no symbols.
+        for rule in &all_rules {
+            if let RuleTrigger::FilePath(pat) = &rule.trigger
+                && wildcard_match(pat.as_str(), f.path.as_str())
+            {
+                match rule.effect {
+                    RuleEffect::ProductionRoot => seed_file(f.id, ReachColors::PRODUCTION),
+                    RuleEffect::TestRoot => seed_file(f.id, ReachColors::TEST),
+                    RuleEffect::ToolingRoot => seed_file(f.id, ReachColors::TOOLING),
+                    RuleEffect::Witness | RuleEffect::Exempt => {}
+                }
+            }
+        }
     }
 
     // --- 2. Seed symbol-level roots (entries, published API, markers, rules) ---
@@ -384,6 +397,23 @@ fn rule_matches(graph: &CodeGraph, sid: SymbolId, rule: &Rule) -> bool {
                 return true;
             }
             false
+        }
+        RuleTrigger::FilePath(pat) => {
+            if !wildcard_match(pat.as_str(), f.path.as_str()) {
+                return false;
+            }
+            // FilePath rules seed top-level exported symbols (or exempt/witness any symbol).
+            let is_root = matches!(
+                rule.effect,
+                RuleEffect::ProductionRoot | RuleEffect::TestRoot | RuleEffect::ToolingRoot
+            );
+            if is_root {
+                sym.visibility == Visibility::Exported
+                    && sym.owner.is_none()
+                    && sym.owner_type.is_none()
+            } else {
+                true
+            }
         }
     }
 }

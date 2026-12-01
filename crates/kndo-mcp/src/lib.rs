@@ -1,18 +1,28 @@
 //! Thin MCP (Model Context Protocol) server over stdio connected to the exact
 //! same `kndo::Workspace` API as `kndo-cli` and Rust library consumers.
+//!
+//! Automatically detects disk modifications via a fast stat-only fingerprint and
+//! incrementally refreshes held workspaces (reusing `DiskIrCache`) so AI agents
+//! always query live code without restarting the server.
 
 use kndo::analyze::CheckOptions;
-use kndo::{format, Kndo, Workspace};
+use kndo::{format, rule_packs, Confidence, DiskSource, FileSource, Kndo, Workspace};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
+struct HeldWorkspace {
+    workspace: Workspace,
+    fingerprint: u64,
+}
+
 #[derive(Default)]
 pub struct McpServer {
-    workspaces: BTreeMap<PathBuf, Workspace>,
+    workspaces: BTreeMap<PathBuf, HeldWorkspace>,
 }
 
 impl McpServer {
@@ -49,15 +59,50 @@ impl McpServer {
 
         match name {
             "check" => {
-                // Always refresh the held workspace on explicit `check`.
-                let key = canonical_key(path);
-                let ws = match Kndo::open(&key) {
-                    Ok(ws) => ws,
-                    Err(e) => return Ok(tool_text(format!("error: {e}"), true)),
+                let ws = match self.workspace_for(path) {
+                    Ok(w) => w,
+                    Err(e) => return Ok(tool_text(e, true)),
                 };
-                let text = format::render_report_compact(&ws.check(CheckOptions::default()));
-                self.workspaces.insert(key, ws);
-                Ok(tool_text(text, false))
+                let mut report = ws.check(CheckOptions::default());
+                if let Some(mc) = args.get("min_confidence").and_then(Value::as_str) {
+                    let conf = match mc.to_ascii_lowercase().as_str() {
+                        "certain" => Some(Confidence::Certain),
+                        "probable" => Some(Confidence::Probable),
+                        "possible" => Some(Confidence::Possible),
+                        _ => None,
+                    };
+                    if let Some(c) = conf {
+                        kndo::filter_report_by_confidence(&mut report, c);
+                    }
+                }
+                if let Some(since_ref) = args.get("since").and_then(Value::as_str)
+                    && let Some(root) = ws.root_dir()
+                {
+                    match kndo::git_changed_files(root, since_ref) {
+                        Ok(changed) => kndo::filter_report_by_paths(&mut report, &changed),
+                        Err(e) => return Ok(tool_text(format!("error: {e}"), true)),
+                    }
+                }
+                Ok(tool_text(format::render_report_compact(&report), false))
+            }
+            "packs" => {
+                let detected_set: HashSet<&str> = match self.workspace_for(path) {
+                    Ok(ws) => ws.detect_presets().into_iter().collect(),
+                    Err(_) => HashSet::new(),
+                };
+                let mut lines = Vec::new();
+                for p in rule_packs::catalog() {
+                    let tag = if detected_set.contains(p.name.as_str()) {
+                        " [detected]"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!(
+                        "{:<12} {:<8} ({:>2} rules){} — {}",
+                        p.name, p.ecosystem, p.rule_count, tag, p.description
+                    ));
+                }
+                Ok(tool_text(format!("{}\n", lines.join("\n")), false))
             }
             "health" => {
                 let ws = match self.workspace_for(path) {
@@ -141,12 +186,54 @@ impl McpServer {
 
     fn workspace_for(&mut self, path: &str) -> Result<&Workspace, String> {
         let key = canonical_key(path);
-        if !self.workspaces.contains_key(&key) {
-            let ws = Kndo::open(&key).map_err(|e| format!("error: {e}"))?;
-            self.workspaces.insert(key.clone(), ws);
+        let fp = compute_disk_fingerprint(&key);
+        let needs_reload = self
+            .workspaces
+            .get(&key)
+            .is_none_or(|held| held.fingerprint != fp);
+        if needs_reload {
+            let workspace = Kndo::open(&key).map_err(|e| format!("error: {e}"))?;
+            self.workspaces.insert(
+                key.clone(),
+                HeldWorkspace {
+                    workspace,
+                    fingerprint: fp,
+                },
+            );
         }
-        Ok(&self.workspaces[&key])
+        Ok(&self.workspaces[&key].workspace)
     }
+}
+
+/// Fast stat-only FNV-1a fingerprint over discovered project files (`path`, `len`, `mtime`).
+fn compute_disk_fingerprint(root: &Path) -> u64 {
+    let Ok(src) = DiskSource::new(root) else {
+        return 0;
+    };
+    let Ok(files) = src.list_files() else {
+        return 0;
+    };
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    for p in &files {
+        mix(&mut h, p.as_str().as_bytes());
+        mix(&mut h, &[0]);
+        if let Ok(meta) = std::fs::metadata(root.join(p.as_str())) {
+            mix(&mut h, &meta.len().to_le_bytes());
+            if let Ok(mtime) = meta.modified()
+                && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+            {
+                mix(&mut h, &dur.as_secs().to_le_bytes());
+                mix(&mut h, &dur.subsec_nanos().to_le_bytes());
+            }
+        }
+    }
+    h
 }
 
 pub fn serve(reader: impl BufRead, mut writer: impl Write) -> std::io::Result<()> {
@@ -179,7 +266,8 @@ fn err_resp(id: Value, code: i64, message: &str) -> Value {
 fn tools_list() -> Value {
     json!({
         "tools": [
-            { "name": "check", "description": "Analyze project and refresh cached graph", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } } },
+            { "name": "check", "description": "Analyze project (auto-reloads on disk edits; supports min_confidence and since git ref)", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "min_confidence": { "type": "string", "enum": ["certain", "probable", "possible"] }, "since": { "type": "string" } } } },
+            { "name": "packs", "description": "List built-in framework RulePack store and auto-detected presets for path", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } } },
             { "name": "health", "description": "Project health and resolution accuracy summary", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } } },
             { "name": "find", "description": "Search files and symbols by name", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "query": { "type": "string" }, "kind": { "type": "string" }, "limit": { "type": "integer" } }, "required": ["query"] } },
             { "name": "describe", "description": "Describe one file or symbol", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "selector": { "type": "string" } }, "required": ["selector"] } },

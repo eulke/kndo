@@ -120,6 +120,10 @@ pub struct UnitSpec {
     pub module_path: Option<SmolStr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<DependencySpec>,
+    /// External packages/CLIs invoked outside code imports (e.g. `package.json#scripts`,
+    /// `pyproject.toml [tool.*]`, `tsconfig#extends`, feature-gated `dep:*`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_invocations: Vec<SmolStr>,
     /// Unit names allowed to access this unit's internal/unit-scoped symbols.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub friends: Vec<SmolStr>,
@@ -141,6 +145,10 @@ pub struct ManifestData {
     pub path_aliases: Vec<PathAlias>,
     /// Extra root files launched by scripts/CI (e.g. package.json scripts, GitHub Actions).
     pub launched_files: Vec<ProjectPath>,
+    /// External packages/CLIs invoked by standalone config files (dir, package/tool name),
+    /// attached by `GraphBuilder` to the owning unit(s).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_invocations: Vec<(ProjectPath, SmolStr)>,
     /// Workspace member glob patterns declared by an aggregator manifest.
     pub workspace_members: Vec<SmolStr>,
     pub incomplete: Vec<ManifestIncomplete>,

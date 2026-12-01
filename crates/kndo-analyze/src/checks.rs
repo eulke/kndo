@@ -20,6 +20,11 @@ pub fn unused(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
         .collect();
 
     for f in &graph.files {
+        // Generated or binary-skipped files belong to their generator, not dead-code analysis.
+        if f.ir.is_generated {
+            continue;
+        }
+
         // 1. Whole-file unused verdict (only when the project has at least one root).
         //    Skip symbol-less package documentation files sharing a live namespace (e.g. `doc.go`).
         if has_any_live_file && !liveness.is_file_alive(f.id) {
@@ -40,11 +45,6 @@ pub fn unused(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
                 format!("file `{}` is never imported or reached from any entry", f.path),
             ));
             // Don't flood with per-symbol findings inside an already-unused file.
-            continue;
-        }
-
-        // Declarations inside generated files belong to the generator.
-        if f.ir.is_generated {
             continue;
         }
 
@@ -336,7 +336,21 @@ pub fn unused_dependencies(graph: &CodeGraph) -> Vec<Finding> {
     let unit_imported = collect_unit_external_imports(graph);
 
     for (u_idx, unit) in graph.units.iter().enumerate() {
-        let used = unit_imported.get(&u_idx);
+        // Collect candidate units whose imports/tool invocations satisfy this dependency.
+        // For hoisted `Dev` dependencies on an ancestor workspace unit, child units in the
+        // same ecosystem also count as consumers.
+        let descendant_units: Vec<usize> = graph
+            .units
+            .iter()
+            .enumerate()
+            .filter(|&(other_idx, other)| {
+                other_idx != u_idx
+                    && other.ecosystem == unit.ecosystem
+                    && is_ancestor_dir(unit.root_dir.as_str(), other.root_dir.as_str())
+            })
+            .map(|(i, _)| i)
+            .collect();
+
         for dep in &unit.dependencies {
             if dep.is_workspace_local
                 || matches!(
@@ -346,15 +360,48 @@ pub fn unused_dependencies(graph: &CodeGraph) -> Vec<Finding> {
             {
                 continue;
             }
-            let is_used = used.is_some_and(|set| {
-                set.iter()
-                    .any(|imp| dep.matches_import(imp.as_str(), unit.subpackage_separator))
-            });
+            let check_unit = |idx: usize| -> bool {
+                let is_imported = unit_imported.get(&idx).is_some_and(|set| {
+                    set.iter()
+                        .any(|imp| dep.matches_import(imp.as_str(), unit.subpackage_separator))
+                });
+                if is_imported {
+                    return true;
+                }
+                graph.units[idx].tool_invocations.iter().any(|tool| {
+                    let t = tool.as_str();
+                    if dep.matches_import(t, unit.subpackage_separator) {
+                        return true;
+                    }
+                    let dep_norm = dep.name.to_ascii_lowercase().replace('-', "_");
+                    let tool_norm = t.to_ascii_lowercase().replace('-', "_");
+                    if dep_norm == tool_norm {
+                        return true;
+                    }
+                    if let Some((_, pkg_short)) = dep_norm.rsplit_once('/')
+                        && pkg_short == tool_norm
+                    {
+                        return true;
+                    }
+                    dep_norm.starts_with(&format!("{tool_norm}_"))
+                })
+            };
+
+            let is_used = check_unit(u_idx)
+                || (dep.scope == DepScope::Dev
+                    && descendant_units.iter().any(|&child_idx| check_unit(child_idx)));
             if !is_used {
+                // Dev dependencies not found in imports or manifest scripts may still be
+                // invoked manually or from external CI, so classify them as Possible.
+                let confidence = if dep.scope == DepScope::Dev {
+                    Confidence::Possible
+                } else {
+                    Confidence::Probable
+                };
                 out.push(Finding::new(
                     Check::UnusedDependency,
                     Severity::Warning,
-                    Confidence::Probable,
+                    confidence,
                     Subject::Dependency {
                         unit: unit.name.clone(),
                         package: dep.name.clone(),
@@ -369,6 +416,15 @@ pub fn unused_dependencies(graph: &CodeGraph) -> Vec<Finding> {
         }
     }
     out
+}
+
+fn is_ancestor_dir(ancestor: &str, child: &str) -> bool {
+    if ancestor.is_empty() {
+        return !child.is_empty();
+    }
+    child
+        .strip_prefix(ancestor)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// External packages imported by a unit's files that are not declared in its manifest.

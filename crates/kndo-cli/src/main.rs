@@ -2,7 +2,11 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use kndo::analyze::{CheckOptions, CoverageMap};
-use kndo::{format, rule_packs, CacheConfig, Check, DiskSource, GitSource, Kndo, Workspace};
+use kndo::{
+    format, rule_packs, CacheConfig, Check, Confidence, DiskSource, GitSource, Kndo, Severity,
+    Workspace,
+};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -22,16 +26,58 @@ enum OutputFormat {
     Json,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ConfidenceArg {
+    Certain,
+    Probable,
+    Possible,
+}
+
+impl ConfidenceArg {
+    fn into_confidence(self) -> Confidence {
+        match self {
+            ConfidenceArg::Certain => Confidence::Certain,
+            ConfidenceArg::Probable => Confidence::Probable,
+            ConfidenceArg::Possible => Confidence::Possible,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum FailOnArg {
+    Error,
+    Warning,
+    Info,
+    None,
+}
+
+impl FailOnArg {
+    fn into_severity(self) -> Option<Severity> {
+        match self {
+            FailOnArg::Error => Some(Severity::Error),
+            FailOnArg::Warning => Some(Severity::Warning),
+            FailOnArg::Info => Some(Severity::Info),
+            FailOnArg::None => None,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Analyze a project and report findings
     Check {
         #[arg(default_value = ".")]
         path: PathBuf,
+        /// Full two-snapshot semantic diff against a git ref (`main`, `HEAD~1`, ...)
         #[arg(long)]
         diff: Option<String>,
+        /// Fast PR/CI mode: keep only findings in files changed since `<GIT_REF>` (+ dirty tree)
+        #[arg(long)]
+        since: Option<String>,
+        /// Analyze the git staged index instead of the working tree
         #[arg(long)]
         staged: bool,
+        /// Compare against saved `.kndo/baseline.json`
         #[arg(long)]
         baseline: bool,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
@@ -39,6 +85,12 @@ enum Command {
         /// Optional comma-separated subset of checks (e.g. unused,cyclic,duplicate,crap)
         #[arg(long)]
         only: Option<String>,
+        /// Minimum finding confidence to report (`certain`, `probable`, `possible`)
+        #[arg(long, value_enum, default_value_t = ConfidenceArg::Possible)]
+        min_confidence: ConfidenceArg,
+        /// Minimum severity that causes exit code 1 (`error`, `warning`, `info`, `none`)
+        #[arg(long, value_enum, default_value_t = FailOnArg::Info)]
+        fail_on: FailOnArg,
         /// Coverage report file(s) (LCOV, GoCover, Cobertura XML, or JaCoCo XML; auto-detected)
         #[arg(long = "coverage")]
         coverage: Vec<PathBuf>,
@@ -51,6 +103,27 @@ enum Command {
         /// CRAP score threshold for `--coverage` runs (default: 30.0)
         #[arg(long)]
         crap_threshold: Option<f64>,
+    },
+    /// Generate a tailored `kndo.toml` with auto-detected framework presets
+    Init {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Overwrite an existing `kndo.toml`
+        #[arg(long)]
+        force: bool,
+        /// Print generated `kndo.toml` to stdout without writing to disk
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List the built-in RulePack store and highlight packs auto-detected for this project
+    Packs {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Show only packs auto-detected for this project
+        #[arg(long)]
+        detected: bool,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
     /// Project health & resolution accuracy summary
     Health {
@@ -126,10 +199,13 @@ fn main() -> ExitCode {
     let cmd = cli.command.unwrap_or(Command::Check {
         path: PathBuf::from("."),
         diff: None,
+        since: None,
         staged: false,
         baseline: false,
         format: OutputFormat::Text,
         only: None,
+        min_confidence: ConfidenceArg::Possible,
+        fail_on: FailOnArg::Info,
         coverage: Vec::new(),
         presets: Vec::new(),
         packs: Vec::new(),
@@ -137,8 +213,8 @@ fn main() -> ExitCode {
     });
 
     match run(cmd, no_cache) {
-        Ok(has_findings) => {
-            if has_findings {
+        Ok(should_fail) => {
+            if should_fail {
                 ExitCode::from(1)
             } else {
                 ExitCode::SUCCESS
@@ -184,10 +260,13 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
         Command::Check {
             path,
             diff,
+            since,
             staged,
             baseline,
             format: fmt,
             only,
+            min_confidence,
+            fail_on,
             coverage,
             presets,
             packs,
@@ -200,8 +279,8 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             for name in &presets {
                 let pack = rule_packs::by_name(name).ok_or_else(|| {
                     format!(
-                        "unknown preset `{name}` (available: {})",
-                        rule_packs::AVAILABLE.join(", ")
+                        "unknown preset `{name}` (run `kndo packs` to list all {} built-in packs)",
+                        rule_packs::AVAILABLE.len()
                     )
                 })?;
                 opts = opts.with_rule_pack(pack);
@@ -213,8 +292,9 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             if !coverage.is_empty() {
                 let mut cov = CoverageMap::new();
                 for cov_path in &coverage {
-                    let text = std::fs::read_to_string(cov_path)
-                        .map_err(|e| format!("failed to read coverage file {}: {e}", cov_path.display()))?;
+                    let text = std::fs::read_to_string(cov_path).map_err(|e| {
+                        format!("failed to read coverage file {}: {e}", cov_path.display())
+                    })?;
                     cov.merge(CoverageMap::from_auto(&text));
                 }
                 opts = opts.with_coverage(cov);
@@ -224,34 +304,136 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             } else {
                 open_workspace(&path, no_cache)?
             };
+            let min_conf = min_confidence.into_confidence();
+            let min_conf_rank = kndo::confidence_rank(min_conf);
+            let fail_sev = fail_on.into_severity();
+
             if let Some(base_ref) = diff {
-                let d = ws.diff_git(&base_ref, opts).map_err(|e| e.to_string())?;
+                let mut d = ws.diff_git(&base_ref, opts).map_err(|e| e.to_string())?;
+                d.added
+                    .retain(|f| kndo::confidence_rank(f.confidence) >= min_conf_rank);
                 match fmt {
                     OutputFormat::Json => {
                         println!("{}", serde_json::to_string_pretty(&d).unwrap());
                     }
                     OutputFormat::Text => print!("{}", format::render_diff_compact(&d)),
                 }
-                return Ok(!d.added.is_empty());
+                return Ok(kndo::should_fail_findings(&d.added, fail_sev));
             }
             if baseline {
-                let d = ws.diff_baseline(opts).map_err(|e| e.to_string())?;
+                let mut d = ws.diff_baseline(opts).map_err(|e| e.to_string())?;
+                d.added
+                    .retain(|f| kndo::confidence_rank(f.confidence) >= min_conf_rank);
                 match fmt {
                     OutputFormat::Json => {
                         println!("{}", serde_json::to_string_pretty(&d).unwrap());
                     }
                     OutputFormat::Text => print!("{}", format::render_diff_compact(&d)),
                 }
-                return Ok(!d.added.is_empty());
+                return Ok(kndo::should_fail_findings(&d.added, fail_sev));
             }
-            let report = ws.check(opts);
+            let mut report = ws.check(opts);
+            kndo::filter_report_by_confidence(&mut report, min_conf);
+            if let Some(ref since_ref) = since {
+                let root = ws
+                    .root_dir()
+                    .ok_or_else(|| "--since requires a disk-backed git repository".to_string())?;
+                let changed = kndo::git_changed_files(root, since_ref).map_err(|e| e.to_string())?;
+                kndo::filter_report_by_paths(&mut report, &changed);
+            }
             match fmt {
                 OutputFormat::Json => {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap());
                 }
                 OutputFormat::Text => print!("{}", format::render_report_compact(&report)),
             }
-            Ok(!report.findings.is_empty())
+            Ok(kndo::should_fail_findings(&report.findings, fail_sev))
+        }
+        Command::Init {
+            path,
+            force,
+            dry_run,
+        } => {
+            let ws = open_workspace(&path, no_cache)?;
+            let detected = ws.detect_presets();
+            let toml_text = render_init_toml(&detected);
+            let target = path.join("kndo.toml");
+            if dry_run {
+                print!("{toml_text}");
+                return Ok(false);
+            }
+            if target.exists() && !force {
+                return Err(format!(
+                    "{} already exists (pass `--force` to overwrite or `--dry-run` to preview)",
+                    target.display()
+                ));
+            }
+            std::fs::write(&target, toml_text).map_err(|e| e.to_string())?;
+            println!(
+                "wrote {} (detected presets: {})",
+                target.display(),
+                if detected.is_empty() {
+                    "none".to_string()
+                } else {
+                    detected.join(", ")
+                }
+            );
+            Ok(false)
+        }
+        Command::Packs {
+            path,
+            detected: only_detected,
+            format: fmt,
+        } => {
+            let detected_set: HashSet<&str> = match open_workspace(&path, no_cache) {
+                Ok(ws) => ws.detect_presets().into_iter().collect(),
+                Err(_) => HashSet::new(),
+            };
+            let catalog: Vec<_> = rule_packs::catalog()
+                .into_iter()
+                .filter(|p| !only_detected || detected_set.contains(p.name.as_str()))
+                .collect();
+            match fmt {
+                OutputFormat::Json => {
+                    let payload: Vec<_> = catalog
+                        .iter()
+                        .map(|p| {
+                            serde_json::json!({
+                                "name": p.name,
+                                "ecosystem": p.ecosystem,
+                                "extends": p.extends,
+                                "rules": p.rule_count,
+                                "detected": detected_set.contains(p.name.as_str()),
+                                "description": p.description,
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                }
+                OutputFormat::Text => {
+                    if catalog.is_empty() {
+                        println!("no matching packs");
+                    } else {
+                        for p in &catalog {
+                            let tag = if detected_set.contains(p.name.as_str()) {
+                                " [detected]"
+                            } else {
+                                ""
+                            };
+                            let ext = if p.extends.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" (extends: {})", p.extends.join(", "))
+                            };
+                            println!(
+                                "{:<12} {:<8} {:>2} rules{}{} — {}",
+                                p.name, p.ecosystem, p.rule_count, tag, ext, p.description
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(false)
         }
         Command::Health { path, format: fmt } => {
             let ws = open_workspace(&path, no_cache)?;
@@ -368,6 +550,24 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             Ok(false)
         }
     }
+}
+
+fn render_init_toml(presets: &[&str]) -> String {
+    let mut out = String::new();
+    out.push_str("# kndo project configuration — generated by `kndo init`\n");
+    out.push_str("# Run `kndo packs` to explore all built-in framework rule packs.\n\n");
+    if presets.is_empty() {
+        out.push_str("presets = []\n");
+    } else {
+        let quoted: Vec<String> = presets.iter().map(|p| format!("\"{p}\"")).collect();
+        out.push_str(&format!("presets = [{}]\n", quoted.join(", ")));
+    }
+    out.push_str("# auto_presets = true\n");
+    out.push_str("# pack_files = [\"./.kndo/custom-pack.toml\"]\n\n");
+    out.push_str("[checks]\n");
+    out.push_str("# disabled = [\"version-skew\"]\n");
+    out.push_str("# crap_threshold = 30.0\n");
+    out
 }
 
 fn parse_check_options(only: Option<&str>) -> Result<CheckOptions, String> {

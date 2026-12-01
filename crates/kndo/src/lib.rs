@@ -234,6 +234,41 @@ impl Workspace {
         self.root_dir.as_deref()
     }
 
+    /// Auto-detect recommended built-in framework presets from this workspace's
+    /// manifests, tool invocations, and external imports.
+    pub fn detect_presets(&self) -> Vec<&'static str> {
+        let mut external_imports = std::collections::HashSet::new();
+        for f in &self.graph.files {
+            for res in &f.import_resolutions {
+                if let ImportResolution::ExternalPackage(pkg) = res {
+                    external_imports.insert(pkg.clone());
+                }
+            }
+        }
+        rule_packs::detect_recommended_presets(&self.graph.units, &external_imports)
+    }
+
+    #[cfg(feature = "analyze")]
+    fn effective_rule_packs(&self, extra: Vec<RulePack>) -> Vec<RulePack> {
+        let mut packs = Vec::new();
+        if self.config.auto_presets {
+            for preset in self.detect_presets() {
+                if let Some(pack) = rule_packs::by_name(preset) {
+                    packs.push(pack);
+                }
+            }
+        }
+        for preset in &self.config.presets {
+            if let Some(pack) = rule_packs::by_name(preset) {
+                packs.push(pack);
+            }
+        }
+        packs.extend(self.rule_packs.iter().cloned());
+        packs.extend(self.config.rules.iter().cloned());
+        packs.extend(extra);
+        rule_packs::expand_packs(packs)
+    }
+
     // --- Direct graph & navigation delegates ---
 
     pub fn find(&self, query: &str, kind: Option<&str>, limit: usize) -> Vec<SearchHit> {
@@ -274,30 +309,13 @@ impl Workspace {
         {
             opts.crap_threshold = th;
         }
-        for preset in &self.config.presets {
-            if let Some(pack) = rule_packs::by_name(preset) {
-                opts.rule_packs.push(pack);
-            }
-        }
-        for pack in &self.rule_packs {
-            opts.rule_packs.push(pack.clone());
-        }
-        for pack in &self.config.rules {
-            opts.rule_packs.push(pack.clone());
-        }
+        opts.rule_packs = self.effective_rule_packs(opts.rule_packs);
         analyze::run_checks(&self.graph, &opts)
     }
 
     #[cfg(feature = "analyze")]
     pub fn health(&self) -> Health {
-        let mut packs = Vec::new();
-        for preset in &self.config.presets {
-            if let Some(pack) = rule_packs::by_name(preset) {
-                packs.push(pack);
-            }
-        }
-        packs.extend(self.rule_packs.iter().cloned());
-        packs.extend(self.config.rules.iter().cloned());
+        let packs = self.effective_rule_packs(Vec::new());
         let liveness = analyze::compute_liveness(&self.graph, &packs);
         analyze::compute_health(&self.graph, &liveness)
     }
@@ -346,4 +364,117 @@ impl Workspace {
         let report = self.check(opts);
         Ok(analyze::diff_baseline(&baseline, &report))
     }
+}
+
+/// Numeric rank for `Confidence` (`Certain > Probable > Possible`).
+pub const fn confidence_rank(c: Confidence) -> u8 {
+    match c {
+        Confidence::Certain => 3,
+        Confidence::Probable => 2,
+        Confidence::Possible => 1,
+    }
+}
+
+/// Numeric rank for `Severity` (`Error > Warning > Info`).
+pub const fn severity_rank(s: Severity) -> u8 {
+    match s {
+        Severity::Error => 3,
+        Severity::Warning => 2,
+        Severity::Info => 1,
+    }
+}
+
+/// Retain only findings meeting or exceeding `min` confidence, updating `report.counts`.
+pub fn filter_report_by_confidence(report: &mut Report, min: Confidence) {
+    let min_rank = confidence_rank(min);
+    report
+        .findings
+        .retain(|f| confidence_rank(f.confidence) >= min_rank);
+    recompute_counts(report);
+}
+
+/// Retain only findings touching one of `paths`, updating `report.counts`.
+pub fn filter_report_by_paths(
+    report: &mut Report,
+    paths: &std::collections::HashSet<ProjectPath>,
+) {
+    report.findings.retain(|f| match &f.subject {
+        Subject::Cycle { files } => files.iter().any(|p| paths.contains(p)),
+        other => other.path().is_some_and(|p| paths.contains(p)),
+    });
+    recompute_counts(report);
+}
+
+fn recompute_counts(report: &mut Report) {
+    report.counts.clear();
+    for f in &report.findings {
+        *report.counts.entry(f.check).or_insert(0) += 1;
+    }
+}
+
+/// Whether `findings` breaches an optional minimum failure severity threshold.
+pub fn should_fail_findings(findings: &[Finding], fail_on: Option<Severity>) -> bool {
+    let Some(threshold) = fail_on else {
+        return false;
+    };
+    let min_rank = severity_rank(threshold);
+    findings
+        .iter()
+        .any(|f| severity_rank(f.severity) >= min_rank)
+}
+
+/// List project-relative files modified since `since_ref` (committed diff + dirty working tree).
+pub fn git_changed_files(
+    repo_root: &std::path::Path,
+    since_ref: &str,
+) -> Result<std::collections::HashSet<ProjectPath>, KndoError> {
+    let mut out = std::collections::HashSet::new();
+
+    // Committed changes between `since_ref` and HEAD (`...` merge-base first, fallback to `..`).
+    let triple = format!("{since_ref}...HEAD");
+    let diff = std::process::Command::new("git")
+        .args(["diff", "--name-only", &triple])
+        .current_dir(repo_root)
+        .output()?;
+    let diff = if diff.status.success() {
+        diff
+    } else {
+        let double = format!("{since_ref}..HEAD");
+        std::process::Command::new("git")
+            .args(["diff", "--name-only", &double])
+            .current_dir(repo_root)
+            .output()?
+    };
+    if !diff.status.success() {
+        let stderr = String::from_utf8_lossy(&diff.stderr);
+        return Err(KndoError::Graph(GraphError::Git {
+            message: format!("git diff against `{since_ref}` failed: {}", stderr.trim()),
+        }));
+    }
+    for line in String::from_utf8_lossy(&diff.stdout).lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            out.insert(ProjectPath::new(trimmed));
+        }
+    }
+
+    // Working-tree modified, staged, and untracked files.
+    let status = std::process::Command::new("git")
+        .args(["status", "--porcelain", "-uall"])
+        .current_dir(repo_root)
+        .output()?;
+    if status.status.success() {
+        for line in String::from_utf8_lossy(&status.stdout).lines() {
+            if line.len() > 3 {
+                let raw = line[3..].trim();
+                let target = raw.rsplit(" -> ").next().unwrap_or(raw);
+                let unquoted = target.trim_matches('"');
+                if !unquoted.is_empty() {
+                    out.insert(ProjectPath::new(unquoted));
+                }
+            }
+        }
+    }
+
+    Ok(out)
 }

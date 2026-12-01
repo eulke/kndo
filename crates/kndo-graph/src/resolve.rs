@@ -228,29 +228,35 @@ pub fn assemble_and_resolve(
         subtypes: HashMap::new(),
         external_supertypes: HashMap::new(),
         inferred_local_types: HashMap::new(),
-        ref_cache: HashMap::new(),
-        in_progress_refs: HashSet::new(),
-        in_progress_types: HashSet::new(),
     };
 
     // --- Step 3: Wire member ownership, type hierarchy, and duck-type untyped locals ---
     resolver.build_type_tables();
     resolver.infer_untyped_locals();
 
-    // --- Step 4: Resolve every reference across the project (memoized + cycle-safe) ---
-    let mut all_ref_resolutions: Vec<Vec<Resolution>> = Vec::with_capacity(n);
+    // --- Step 4: Resolve every reference in parallel across files (per-thread memo + cycle-safe) ---
+    let all_ref_resolutions: Vec<Vec<Resolution>> = extracted
+        .par_iter()
+        .map_init(ResolveScratch::default, |scratch, ef| {
+            let mut refs_out = Vec::with_capacity(ef.ir.references.len());
+            for r_idx in 0..ef.ir.references.len() {
+                let rid = RefIdx(r_idx as u32);
+                refs_out.push(resolver.resolve_ref(ef.id, rid, scratch));
+            }
+            refs_out
+        })
+        .collect();
+
     let mut stats = ResolutionStats::default();
     let mut outgoing_refs: HashMap<SymbolId, Vec<ResolvedEdge>> = HashMap::new();
     let mut incoming_refs: HashMap<SymbolId, Vec<ResolvedEdge>> = HashMap::new();
 
-    for ef in &extracted {
+    for (ef, refs_out) in extracted.iter().zip(&all_ref_resolutions) {
         stats.locals_discarded += ef.ir.locals_discarded as u64;
         stats.unread_spans += ef.ir.unread.len() as u64;
-        let mut refs_out = Vec::with_capacity(ef.ir.references.len());
-        for r_idx in 0..ef.ir.references.len() {
+        for (r_idx, res) in refs_out.iter().enumerate() {
             let rid = RefIdx(r_idx as u32);
-            let res = resolver.resolve_ref(ef.id, rid);
-            match &res {
+            match res {
                 Resolution::Project(targets) => {
                     stats.resolved_project += 1;
                     let r = &ef.ir.references[r_idx];
@@ -276,9 +282,7 @@ pub fn assemble_and_resolve(
                 Resolution::External => stats.resolved_external += 1,
                 Resolution::Ambiguous { .. } => stats.ambiguous += 1,
             }
-            refs_out.push(res);
         }
-        all_ref_resolutions.push(refs_out);
     }
 
     let type_members = resolver.type_members;
@@ -355,6 +359,11 @@ struct Resolver<'a> {
     subtypes: HashMap<SymbolId, Vec<SymbolId>>,
     external_supertypes: HashMap<SymbolId, Vec<SmolStr>>,
     inferred_local_types: HashMap<(FileId, u32), SymbolId>,
+}
+
+/// Per-thread memoization & cycle-guard scratchpad used during parallel Step 4 resolution.
+#[derive(Default)]
+struct ResolveScratch {
     ref_cache: HashMap<(FileId, RefIdx), Resolution>,
     in_progress_refs: HashSet<(FileId, RefIdx)>,
     in_progress_types: HashSet<SymbolId>,
@@ -610,24 +619,34 @@ impl<'a> Resolver<'a> {
         false
     }
 
-    fn resolve_ref(&mut self, file_id: FileId, ref_idx: RefIdx) -> Resolution {
+    fn resolve_ref(
+        &self,
+        file_id: FileId,
+        ref_idx: RefIdx,
+        scratch: &mut ResolveScratch,
+    ) -> Resolution {
         let key = (file_id, ref_idx);
-        if let Some(cached) = self.ref_cache.get(&key) {
+        if let Some(cached) = scratch.ref_cache.get(&key) {
             return cached.clone();
         }
-        if !self.in_progress_refs.insert(key) {
+        if !scratch.in_progress_refs.insert(key) {
             return Resolution::Ambiguous {
                 reason: AmbiguityReason::UntypedReceiver,
                 candidates: SmallVec::new(),
             };
         }
-        let res = self.compute_ref(file_id, ref_idx);
-        self.in_progress_refs.remove(&key);
-        self.ref_cache.insert(key, res.clone());
+        let res = self.compute_ref(file_id, ref_idx, scratch);
+        scratch.in_progress_refs.remove(&key);
+        scratch.ref_cache.insert(key, res.clone());
         res
     }
 
-    fn compute_ref(&mut self, file_id: FileId, ref_idx: RefIdx) -> Resolution {
+    fn compute_ref(
+        &self,
+        file_id: FileId,
+        ref_idx: RefIdx,
+        scratch: &mut ResolveScratch,
+    ) -> Resolution {
         let ef = &self.files[file_id.index()];
         let lang = self.languages[ef.lang_idx].as_ref();
         let r = &ef.ir.references[ref_idx.index()];
@@ -733,7 +752,7 @@ impl<'a> Resolver<'a> {
                 let arity = r.arity;
                 let is_fallback = lang.transparent_member_wrappers().contains(&name.as_str())
                     || lang.is_universal_member(name.as_str());
-                let prev_ty = self.type_of_ref(file_id, prev_ref);
+                let prev_ty = self.type_of_ref(file_id, prev_ref, scratch);
                 let res = self.resolve_member_on_resolved_type(prev_ty, name.as_str(), arity);
                 if res.is_ambiguous() && is_fallback {
                     return Resolution::External;
@@ -745,7 +764,7 @@ impl<'a> Resolver<'a> {
                 let coll_ref = *coll_ref;
                 let name = r.name.clone();
                 let arity = r.arity;
-                let elem_ty = self.element_type_of_ref(file_id, coll_ref);
+                let elem_ty = self.element_type_of_ref(file_id, coll_ref, scratch);
                 let res = self.resolve_member_on_resolved_type(elem_ty, name.as_str(), arity);
                 if res.is_ambiguous() && lang.is_universal_member(name.as_str()) {
                     return Resolution::External;
@@ -773,7 +792,7 @@ impl<'a> Resolver<'a> {
                     let mut hits = SmallVec::new();
                     let mut saw_external = false;
                     for sid in syms {
-                        match self.type_of_symbol(sid) {
+                        match self.type_of_symbol(sid, scratch) {
                             ResolvedType::Project(tids) => {
                                 for tid in tids {
                                     hits.extend(self.lookup_member_on_type(tid, name.as_str(), arity));
@@ -801,7 +820,7 @@ impl<'a> Resolver<'a> {
                         let mut hits = SmallVec::new();
                         let mut saw_external = false;
                         for prop_id in inherited_props {
-                            match self.type_of_symbol(prop_id) {
+                            match self.type_of_symbol(prop_id, scratch) {
                                 ResolvedType::Project(tids) => {
                                     for tid in tids {
                                         let m = self.lookup_member_on_type(tid, name.as_str(), arity);
@@ -1117,7 +1136,12 @@ impl<'a> Resolver<'a> {
 
     /// Resolve the resulting value type of an expression reference, transparently unwrapping
     /// language-declared wrapper methods (e.g. `.unwrap()`, `.clone()`, `.iter()`, `.orElse()`).
-    fn type_of_ref(&mut self, file_id: FileId, ref_idx: RefIdx) -> ResolvedType {
+    fn type_of_ref(
+        &self,
+        file_id: FileId,
+        ref_idx: RefIdx,
+        scratch: &mut ResolveScratch,
+    ) -> ResolvedType {
         let ef = &self.files[file_id.index()];
         let lang = self.languages[ef.lang_idx].as_ref();
         let r = &ef.ir.references[ref_idx.index()];
@@ -1127,22 +1151,22 @@ impl<'a> Resolver<'a> {
             let recv = r.receiver.clone();
             // First try extracting an inner generic element type (e.g. `Option<Client>.unwrap()` -> `Client`),
             // then fall back to preserving the receiver's own type (e.g. `client.clone()` -> `Client`).
-            let unwrapped = self.element_type_of_receiver(file_id, &recv);
+            let unwrapped = self.element_type_of_receiver(file_id, &recv, scratch);
             if !matches!(unwrapped, ResolvedType::Unknown) {
                 return unwrapped;
             }
-            let same = self.type_of_receiver(file_id, &recv);
+            let same = self.type_of_receiver(file_id, &recv, scratch);
             if !matches!(same, ResolvedType::Unknown) {
                 return same;
             }
         }
 
-        match self.resolve_ref(file_id, ref_idx) {
+        match self.resolve_ref(file_id, ref_idx, scratch) {
             Resolution::Project(targets) => {
                 let mut tids = SmallVec::new();
                 let mut saw_ext = false;
                 for t in targets {
-                    match self.type_of_symbol(t) {
+                    match self.type_of_symbol(t, scratch) {
                         ResolvedType::Project(ts) => tids.extend(ts),
                         ResolvedType::External => saw_ext = true,
                         ResolvedType::Unknown => {}
@@ -1163,11 +1187,16 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    fn type_of_receiver(&mut self, file_id: FileId, recv: &Receiver) -> ResolvedType {
+    fn type_of_receiver(
+        &self,
+        file_id: FileId,
+        recv: &Receiver,
+        scratch: &mut ResolveScratch,
+    ) -> ResolvedType {
         match recv {
             Receiver::Type(ty) => self.resolve_type_expr(file_id, ty),
-            Receiver::ValueOf(inner) => self.type_of_ref(file_id, *inner),
-            Receiver::ElementOf(inner) => self.element_type_of_ref(file_id, *inner),
+            Receiver::ValueOf(inner) => self.type_of_ref(file_id, *inner, scratch),
+            Receiver::ElementOf(inner) => self.element_type_of_ref(file_id, *inner, scratch),
             Receiver::SelfType(Some(owner_decl)) => {
                 let sym = SymbolId::new(file_id, *owner_decl);
                 let tid = self.resolved_owner.get(&sym).copied().unwrap_or(sym);
@@ -1188,29 +1217,39 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    fn element_type_of_receiver(&mut self, file_id: FileId, recv: &Receiver) -> ResolvedType {
+    fn element_type_of_receiver(
+        &self,
+        file_id: FileId,
+        recv: &Receiver,
+        scratch: &mut ResolveScratch,
+    ) -> ResolvedType {
         match recv {
             Receiver::Type(ty) => self.resolve_element_of_type_expr(file_id, ty),
-            Receiver::ValueOf(inner) => self.element_type_of_ref(file_id, *inner),
-            Receiver::ElementOf(inner) => self.element_type_of_ref(file_id, *inner),
+            Receiver::ValueOf(inner) => self.element_type_of_ref(file_id, *inner, scratch),
+            Receiver::ElementOf(inner) => self.element_type_of_ref(file_id, *inner, scratch),
             _ => ResolvedType::Unknown,
         }
     }
 
     /// Resolve the element type yielded when iterating or unwrapping `coll_ref`
     /// (e.g. `Vec<GraphFile>` -> `GraphFile`, `Option<Client>` -> `Client`, `HashMap<K, V>` -> `V`).
-    fn element_type_of_ref(&mut self, file_id: FileId, coll_ref: RefIdx) -> ResolvedType {
+    fn element_type_of_ref(
+        &self,
+        file_id: FileId,
+        coll_ref: RefIdx,
+        scratch: &mut ResolveScratch,
+    ) -> ResolvedType {
         let ef = &self.files[file_id.index()];
         let lang = self.languages[ef.lang_idx].as_ref();
         let r = &ef.ir.references[coll_ref.index()];
         if lang.transparent_member_wrappers().contains(&r.name.as_str()) {
             let recv = r.receiver.clone();
-            let elem = self.element_type_of_receiver(file_id, &recv);
+            let elem = self.element_type_of_receiver(file_id, &recv, scratch);
             if !matches!(elem, ResolvedType::Unknown) {
                 return elem;
             }
         }
-        match self.resolve_ref(file_id, coll_ref) {
+        match self.resolve_ref(file_id, coll_ref, scratch) {
             Resolution::Project(targets) => {
                 let mut tids = SmallVec::new();
                 let mut saw_ext = false;
@@ -1311,7 +1350,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn resolve_member_on_type_expr(
-        &mut self,
+        &self,
         file_id: FileId,
         ty_expr: &TypeExpr,
         member_name: &str,
@@ -1354,16 +1393,16 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    fn type_of_symbol(&mut self, sid: SymbolId) -> ResolvedType {
-        if !self.in_progress_types.insert(sid) {
+    fn type_of_symbol(&self, sid: SymbolId, scratch: &mut ResolveScratch) -> ResolvedType {
+        if !scratch.in_progress_types.insert(sid) {
             return ResolvedType::Unknown;
         }
-        let res = self.compute_type_of_symbol(sid);
-        self.in_progress_types.remove(&sid);
+        let res = self.compute_type_of_symbol(sid, scratch);
+        scratch.in_progress_types.remove(&sid);
         res
     }
 
-    fn compute_type_of_symbol(&mut self, sid: SymbolId) -> ResolvedType {
+    fn compute_type_of_symbol(&self, sid: SymbolId, scratch: &mut ResolveScratch) -> ResolvedType {
         let ef = &self.files[sid.file.index()];
         let sym = &ef.ir.symbols[sid.index.index()];
 
@@ -1410,12 +1449,12 @@ impl<'a> Resolver<'a> {
         }
 
         if let Some(init_ref) = sym.init_ref {
-            match self.resolve_ref(sid.file, init_ref) {
+            match self.resolve_ref(sid.file, init_ref, scratch) {
                 Resolution::Project(targets) => {
                     let mut tids = SmallVec::new();
                     let mut saw_ext = false;
                     for t in targets {
-                        match self.type_of_symbol(t) {
+                        match self.type_of_symbol(t, scratch) {
                             ResolvedType::Project(ts) => tids.extend(ts),
                             ResolvedType::External => saw_ext = true,
                             ResolvedType::Unknown => {}
