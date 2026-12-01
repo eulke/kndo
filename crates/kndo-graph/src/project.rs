@@ -1,3 +1,6 @@
+use crate::cache::{
+    CacheCommitEntry, CacheConfig, CacheKey, CacheStats, DiskIrCache, IrCache,
+};
 use crate::graph::{compute_line_starts, CodeGraph};
 use crate::resolve::{assemble_and_resolve, ExtractedFile};
 use crate::source::FileSource;
@@ -6,6 +9,7 @@ use kndo_model::{
 };
 use kndo_syntax::{extract_file, Language, ManifestReader, SyntaxError};
 use rayon::prelude::*;
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -27,6 +31,7 @@ pub struct GraphBuilder<'a> {
     source: &'a dyn FileSource,
     languages: Vec<Box<dyn Language>>,
     manifest_readers: Vec<Box<dyn ManifestReader>>,
+    cache: CacheConfig,
 }
 
 impl<'a> GraphBuilder<'a> {
@@ -39,6 +44,24 @@ impl<'a> GraphBuilder<'a> {
             source,
             languages,
             manifest_readers,
+            cache: CacheConfig::Default,
+        }
+    }
+
+    pub fn with_cache(mut self, cache: CacheConfig) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    fn open_cache(&self) -> Option<Arc<dyn IrCache>> {
+        match &self.cache {
+            CacheConfig::Default => self
+                .source
+                .root_dir()
+                .map(|root| Arc::new(DiskIrCache::open(root.join(".kndo").join("cache"))) as Arc<dyn IrCache>),
+            CacheConfig::Disabled => None,
+            CacheConfig::Disk(dir) => Some(Arc::new(DiskIrCache::open(dir.clone()))),
+            CacheConfig::Custom(backend) => Some(Arc::clone(backend)),
         }
     }
 
@@ -104,31 +127,95 @@ impl<'a> GraphBuilder<'a> {
             }
         }
 
-        // 3. Extract every file in parallel (pure per-file work, zero cross-file state).
-        let extracted_res: Result<Vec<ExtractedFile>, GraphError> = work
+        // 3. Extract every file in parallel (pure per-file work, zero cross-file state),
+        //    reusing cached `FileIR` + `line_starts` whenever content & extractor fingerprint match.
+        type ExtractedWithCache = (ExtractedFile, Option<(CacheKey, bool)>);
+        let cache = self.open_cache();
+        let extracted_res: Result<Vec<ExtractedWithCache>, GraphError> = work
             .into_par_iter()
             .map(|(id, path, lang_idx)| {
                 let bytes = self.source.read_file(&path)?;
                 let lang = self.languages[lang_idx].as_ref();
+                let unit = assign_unit(&path, &units);
+
+                if let Some(ref cache) = cache {
+                    let fp = lang.extraction_fingerprint(&path);
+                    let key = CacheKey::compute(&fp, &path, &bytes);
+                    if let Some(cached) = cache.get(&key) {
+                        return Ok((
+                            ExtractedFile {
+                                id,
+                                path,
+                                lang_idx,
+                                unit,
+                                ir: cached.ir,
+                                line_starts: cached.line_starts,
+                            },
+                            Some((key, true)),
+                        ));
+                    }
+                    let ir = extract_file(lang, &path, &bytes)?;
+                    let line_starts = compute_line_starts(&bytes);
+                    return Ok((
+                        ExtractedFile {
+                            id,
+                            path,
+                            lang_idx,
+                            unit,
+                            ir,
+                            line_starts,
+                        },
+                        Some((key, false)),
+                    ));
+                }
+
                 let ir = extract_file(lang, &path, &bytes)?;
                 let line_starts = compute_line_starts(&bytes);
-                let unit = assign_unit(&path, &units);
-                Ok(ExtractedFile {
-                    id,
-                    path,
-                    lang_idx,
-                    unit,
-                    ir,
-                    line_starts,
-                })
+                Ok((
+                    ExtractedFile {
+                        id,
+                        path,
+                        lang_idx,
+                        unit,
+                        ir,
+                        line_starts,
+                    },
+                    None,
+                ))
             })
             .collect();
 
-        let mut extracted = extracted_res?;
-        extracted.sort_by_key(|f| f.id);
+        let mut extracted_with_meta = extracted_res?;
+        extracted_with_meta.sort_by_key(|(f, _)| f.id);
+
+        let mut cache_stats = CacheStats::default();
+        if let Some(ref cache) = cache {
+            let mut commit_entries = Vec::with_capacity(extracted_with_meta.len());
+            for (ef, meta) in &extracted_with_meta {
+                if let Some((key, hit)) = *meta {
+                    if hit {
+                        cache_stats.hits += 1;
+                    } else {
+                        cache_stats.misses += 1;
+                    }
+                    commit_entries.push(CacheCommitEntry {
+                        key,
+                        hit,
+                        ir: &ef.ir,
+                        line_starts: &ef.line_starts,
+                    });
+                }
+            }
+            cache.finish(&commit_entries, cache_stats.misses > 0);
+        } else {
+            cache_stats.misses = extracted_with_meta.len();
+        }
+
+        let extracted: Vec<ExtractedFile> =
+            extracted_with_meta.into_iter().map(|(f, _)| f).collect();
 
         // 4. Assemble and resolve cross-file references into `CodeGraph`.
-        Ok(assemble_and_resolve(
+        let mut graph = assemble_and_resolve(
             extracted,
             &all_paths,
             &self.languages,
@@ -136,7 +223,9 @@ impl<'a> GraphBuilder<'a> {
             &path_aliases,
             manifest_incomplete,
             &launched_paths,
-        ))
+        );
+        graph.cache_stats = cache_stats;
+        Ok(graph)
     }
 }
 

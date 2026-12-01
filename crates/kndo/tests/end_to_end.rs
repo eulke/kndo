@@ -429,3 +429,144 @@ fun main() {
         f.check == Check::UnusedDependency && f.subject.render().contains("org.unused:ghost")
     }));
 }
+
+#[test]
+fn disk_cache_warm_matches_no_cache_and_recovers_from_corruption() {
+    use kndo::{CacheConfig, DiskSource};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"cache-demo","private":true,"main":"src/index.ts"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/index.ts"),
+        "import { live } from './util';\nexport function main() { live(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/util.ts"),
+        "export function live() {}\nexport function dead() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/extra.ts"),
+        "export const ANSWER = 42;\n",
+    )
+    .unwrap();
+
+    // 1. Cold run populates `.kndo/cache/ir-v1.bin`.
+    let cold = Kndo::open(root).unwrap();
+    assert_eq!(cold.graph().cache_stats.hits, 0);
+    assert_eq!(cold.graph().cache_stats.misses, 3);
+    let cold_json = serde_json::to_string(&cold.check(CheckOptions::default())).unwrap();
+    assert!(root.join(".kndo/cache/ir-v1.bin").exists());
+
+    // 2. Warm run gets 100% hits and produces byte-identical JSON to cold AND `--no-cache`.
+    let warm = Kndo::open(root).unwrap();
+    assert_eq!(warm.graph().cache_stats.hits, 3);
+    assert_eq!(warm.graph().cache_stats.misses, 0);
+    let warm_json = serde_json::to_string(&warm.check(CheckOptions::default())).unwrap();
+
+    let no_cache = Kndo::builder()
+        .source(DiskSource::new(root).unwrap())
+        .no_cache()
+        .build()
+        .unwrap();
+    assert_eq!(no_cache.graph().cache_stats.hits, 0);
+    assert_eq!(no_cache.graph().cache_stats.misses, 3);
+    let no_cache_json = serde_json::to_string(&no_cache.check(CheckOptions::default())).unwrap();
+
+    assert_eq!(cold_json, warm_json);
+    assert_eq!(warm_json, no_cache_json);
+
+    // 3. Edit 1 file -> 2 hits, 1 miss, updated findings match `--no-cache` byte-for-byte.
+    std::fs::write(
+        root.join("src/index.ts"),
+        "import { live, dead } from './util';\nexport function main() { live(); dead(); }\n",
+    )
+    .unwrap();
+
+    let edited = Kndo::open(root).unwrap();
+    assert_eq!(edited.graph().cache_stats.hits, 2);
+    assert_eq!(edited.graph().cache_stats.misses, 1);
+    let edited_report = edited.check(CheckOptions::default());
+    assert!(
+        !edited_report
+            .findings
+            .iter()
+            .any(|f| f.subject.render() == "src/util.ts#dead"),
+        "dead() should now be live after edit"
+    );
+
+    let edited_no_cache = Kndo::builder()
+        .source(DiskSource::new(root).unwrap())
+        .cache(CacheConfig::Disabled)
+        .build()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_string(&edited_report).unwrap(),
+        serde_json::to_string(&edited_no_cache.check(CheckOptions::default())).unwrap()
+    );
+
+    // 4. Corrupt cache file -> falls back cleanly, matches `--no-cache`, and self-heals on disk.
+    std::fs::write(root.join(".kndo/cache/ir-v1.bin"), b"KNDOIR01corrupted-bytes").unwrap();
+    let recovered = Kndo::open(root).unwrap();
+    assert_eq!(recovered.graph().cache_stats.hits, 0);
+    assert_eq!(recovered.graph().cache_stats.misses, 3);
+    assert_eq!(
+        serde_json::to_string(&recovered.check(CheckOptions::default())).unwrap(),
+        serde_json::to_string(&edited_no_cache.check(CheckOptions::default())).unwrap()
+    );
+
+    let healed = Kndo::open(root).unwrap();
+    assert_eq!(healed.graph().cache_stats.hits, 3);
+    assert_eq!(healed.graph().cache_stats.misses, 0);
+}
+
+#[test]
+fn memory_cache_reuses_unchanged_files_for_embedded_clients() {
+    use kndo::{CacheConfig, MemoryIrCache, MemorySource};
+    use std::sync::Arc;
+
+    let mem_cache = Arc::new(MemoryIrCache::new());
+
+    let src1 = MemorySource::new()
+        .with_file("package.json", r#"{"name":"mem","private":true,"main":"src/a.ts"}"#)
+        .with_file("src/a.ts", "import { b } from './b'; export function main() { b(); }")
+        .with_file("src/b.ts", "export function b() {} export function unusedB() {}");
+
+    let ws1 = Kndo::builder()
+        .source(src1)
+        .cache(CacheConfig::Custom(mem_cache.clone()))
+        .build()
+        .unwrap();
+    assert_eq!(ws1.graph().cache_stats.hits, 0);
+    assert_eq!(ws1.graph().cache_stats.misses, 2);
+
+    // Change only `src/a.ts` -> `src/b.ts` must hit the in-memory cache!
+    let src2 = MemorySource::new()
+        .with_file("package.json", r#"{"name":"mem","private":true,"main":"src/a.ts"}"#)
+        .with_file(
+            "src/a.ts",
+            "import { b, unusedB } from './b'; export function main() { b(); unusedB(); }",
+        )
+        .with_file("src/b.ts", "export function b() {} export function unusedB() {}");
+
+    let ws2 = Kndo::builder()
+        .source(src2)
+        .cache(CacheConfig::Custom(mem_cache.clone()))
+        .build()
+        .unwrap();
+    assert_eq!(ws2.graph().cache_stats.hits, 1);
+    assert_eq!(ws2.graph().cache_stats.misses, 1);
+    assert!(
+        ws2.check(CheckOptions::default())
+            .findings
+            .iter()
+            .all(|f| !f.subject.render().contains("unusedB"))
+    );
+}

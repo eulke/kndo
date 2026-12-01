@@ -5,6 +5,7 @@ use kndo_model::{
     TypeExpr, TypeExprKind, UnitId, UnitSpec, Visibility,
 };
 use kndo_syntax::{Language, ResolveContext};
+use rayon::prelude::*;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -38,32 +39,59 @@ pub fn assemble_and_resolve(
 ) -> CodeGraph {
     let n = extracted.len();
     let mut path_to_file: BTreeMap<ProjectPath, FileId> = BTreeMap::new();
+    let mut fast_path_to_file: HashMap<&str, FileId> = HashMap::with_capacity(n);
     let mut dir_to_files: HashMap<String, Vec<FileId>> = HashMap::new();
+    let mut existing_dirs: HashSet<String> = HashSet::new();
     let existing_paths: HashSet<&ProjectPath> = all_paths.iter().collect();
     for ef in &extracted {
         path_to_file.insert(ef.path.clone(), ef.id);
+        fast_path_to_file.insert(ef.path.as_str(), ef.id);
+        let dir = ef.path.dir();
         dir_to_files
-            .entry(ef.path.dir().to_string())
+            .entry(dir.to_string())
             .or_default()
             .push(ef.id);
+        let mut cur = dir;
+        while !cur.is_empty() {
+            if !existing_dirs.insert(cur.to_string()) {
+                break;
+            }
+            cur = cur.rsplit_once('/').map_or("", |(parent, _)| parent);
+        }
     }
 
-    // --- Step 1: Resolve imports per file ---
-    let file_lookup = |p: &ProjectPath| path_to_file.get(p).copied();
+    // --- Step 1: Resolve imports per file in parallel ---
+    let file_lookup = |p: &ProjectPath| fast_path_to_file.get(p.as_str()).copied();
     let file_exists = |p: &ProjectPath| existing_paths.contains(p);
     let dir_files = |dir: &str| dir_to_files.get(dir).cloned().unwrap_or_default();
-    let ctx = ResolveContext::new(&file_lookup, &file_exists, &dir_files, &units, path_aliases);
+    let dir_exists = |dir: &str| existing_dirs.contains(dir);
+    let ctx = ResolveContext::new(
+        &file_lookup,
+        &file_exists,
+        &dir_files,
+        &dir_exists,
+        &units,
+        path_aliases,
+    );
 
-    let mut import_resolutions: Vec<Vec<ImportResolution>> = Vec::with_capacity(n);
+    let import_resolutions: Vec<Vec<ImportResolution>> = extracted
+        .par_iter()
+        .map(|ef| {
+            let lang = languages[ef.lang_idx].as_ref();
+            ef.ir
+                .imports
+                .iter()
+                .map(|imp| lang.resolve_import(&imp.specifier, &ef.path, &ctx))
+                .collect()
+        })
+        .collect();
+
     let mut file_imports: Vec<Vec<(FileId, ImportTiming)>> = vec![Vec::new(); n];
     let mut file_imported_by: Vec<Vec<FileId>> = vec![Vec::new(); n];
 
-    for ef in &extracted {
-        let lang = languages[ef.lang_idx].as_ref();
-        let mut res_list = Vec::with_capacity(ef.ir.imports.len());
-        for imp in &ef.ir.imports {
-            let res = lang.resolve_import(&imp.specifier, &ef.path, &ctx);
-            if let ImportResolution::Files(targets) = &res {
+    for (ef, res_list) in extracted.iter().zip(&import_resolutions) {
+        for (imp, res) in ef.ir.imports.iter().zip(res_list) {
+            if let ImportResolution::Files(targets) = res {
                 for &t in targets {
                     if t != ef.id {
                         file_imports[ef.id.index()].push((t, imp.timing));
@@ -71,9 +99,7 @@ pub fn assemble_and_resolve(
                     }
                 }
             }
-            res_list.push(res);
         }
-        import_resolutions.push(res_list);
     }
     for adj in &mut file_imports {
         adj.sort_by_key(|&(f, _)| f);
@@ -84,24 +110,45 @@ pub fn assemble_and_resolve(
         adj.dedup();
     }
 
-    // --- Step 2: Build namespace & symbol lookup tables ---
-    // Co-compiled namespace key (`Vec<SmolStr>`) -> all files in that namespace (e.g. Go package).
-    let mut ns_files: HashMap<Vec<SmolStr>, Vec<FileId>> = HashMap::new();
-    // (namespace_key, symbol_name) -> top-level SymbolIds across files in that namespace.
-    let mut ns_symbols: HashMap<(Vec<SmolStr>, SmolStr), SmallVec<[SymbolId; 1]>> = HashMap::new();
+    // --- Step 2: Build O(1) namespace, export, and top-level symbol lookup tables ---
+    let mut ns_symbols: HashMap<Vec<SmolStr>, HashMap<SmolStr, SmallVec<[SymbolId; 1]>>> =
+        HashMap::new();
+    let mut file_exports: Vec<HashMap<SmolStr, SmallVec<[SymbolId; 1]>>> = Vec::with_capacity(n);
+    let mut file_top_symbols: Vec<HashMap<SmolStr, SymbolId>> = Vec::with_capacity(n);
+    let mut file_has_reexports: Vec<bool> = Vec::with_capacity(n);
 
     for ef in &extracted {
-        if !ef.ir.namespace.is_empty() {
-            ns_files.entry(ef.ir.namespace.clone()).or_default().push(ef.id);
-            for (i, sym) in ef.ir.symbols.iter().enumerate() {
-                if sym.owner.is_none() && sym.owner_type.is_none() {
-                    ns_symbols
-                        .entry((ef.ir.namespace.clone(), sym.name.clone()))
-                        .or_default()
-                        .push(SymbolId::new(ef.id, DeclIdx(i as u32)));
+        let mut exports: HashMap<SmolStr, SmallVec<[SymbolId; 1]>> = HashMap::new();
+        let mut top_syms: HashMap<SmolStr, SymbolId> = HashMap::new();
+        let has_ns = !ef.ir.namespace.is_empty();
+        let ns_entry = if has_ns {
+            Some(ns_symbols.entry(ef.ir.namespace.clone()).or_default())
+        } else {
+            None
+        };
+        let mut ns_map = ns_entry;
+        for (i, sym) in ef.ir.symbols.iter().enumerate() {
+            if sym.owner.is_none() && sym.owner_type.is_none() {
+                let sid = SymbolId::new(ef.id, DeclIdx(i as u32));
+                top_syms.entry(sym.name.clone()).or_insert(sid);
+                if sym.visibility >= Visibility::Namespace {
+                    let export_name = sym.exported_as.as_ref().unwrap_or(&sym.name).clone();
+                    exports.entry(export_name).or_default().push(sid);
+                }
+                if let Some(ref mut nmap) = ns_map {
+                    nmap.entry(sym.name.clone()).or_default().push(sid);
                 }
             }
         }
+        let has_reexport = ef.ir.imports.iter().any(|imp| {
+            matches!(
+                imp.shape,
+                ImportShape::Reexport(_) | ImportShape::ReexportAll
+            )
+        });
+        file_exports.push(exports);
+        file_top_symbols.push(top_syms);
+        file_has_reexports.push(has_reexport);
     }
 
     let mut resolver = Resolver {
@@ -109,7 +156,11 @@ pub fn assemble_and_resolve(
         languages,
         import_resolutions: &import_resolutions,
         ns_symbols: &ns_symbols,
+        file_exports: &file_exports,
+        file_top_symbols: &file_top_symbols,
+        file_has_reexports: &file_has_reexports,
         type_members: HashMap::new(),
+        type_member_index: HashMap::new(),
         resolved_owner: HashMap::new(),
         supertypes: HashMap::new(),
         subtypes: HashMap::new(),
@@ -214,6 +265,7 @@ pub fn assemble_and_resolve(
         external_supertypes,
         language_rules,
         stats,
+        cache_stats: crate::cache::CacheStats::default(),
     }
 }
 
@@ -221,8 +273,12 @@ struct Resolver<'a> {
     files: &'a [ExtractedFile],
     languages: &'a [Box<dyn Language>],
     import_resolutions: &'a [Vec<ImportResolution>],
-    ns_symbols: &'a HashMap<(Vec<SmolStr>, SmolStr), SmallVec<[SymbolId; 1]>>,
+    ns_symbols: &'a HashMap<Vec<SmolStr>, HashMap<SmolStr, SmallVec<[SymbolId; 1]>>>,
+    file_exports: &'a [HashMap<SmolStr, SmallVec<[SymbolId; 1]>>],
+    file_top_symbols: &'a [HashMap<SmolStr, SymbolId>],
+    file_has_reexports: &'a [bool],
     type_members: HashMap<SymbolId, Vec<SymbolId>>,
+    type_member_index: HashMap<SymbolId, HashMap<SmolStr, SmallVec<[SymbolId; 1]>>>,
     resolved_owner: HashMap<SymbolId, SymbolId>,
     supertypes: HashMap<SymbolId, Vec<SymbolId>>,
     subtypes: HashMap<SymbolId, Vec<SymbolId>>,
@@ -241,11 +297,23 @@ impl<'a> Resolver<'a> {
                 if let Some(owner_decl) = sym.owner {
                     let owner_id = SymbolId::new(ef.id, owner_decl);
                     self.type_members.entry(owner_id).or_default().push(sid);
+                    self.type_member_index
+                        .entry(owner_id)
+                        .or_default()
+                        .entry(sym.name.clone())
+                        .or_default()
+                        .push(sid);
                 } else if let Some(owner_ty) = &sym.owner_type
                     && let ResolvedType::Project(owners) = self.resolve_type_expr(ef.id, owner_ty)
                 {
                     for owner_id in owners {
                         self.type_members.entry(owner_id).or_default().push(sid);
+                        self.type_member_index
+                            .entry(owner_id)
+                            .or_default()
+                            .entry(sym.name.clone())
+                            .or_default()
+                            .push(sid);
                         self.resolved_owner.entry(sid).or_insert(owner_id);
                     }
                 }
@@ -497,7 +565,10 @@ impl<'a> Resolver<'a> {
                 // 2. Co-compiled namespace symbol in another file.
                 if lang.co_compiles_namespace()
                     && !ef.ir.namespace.is_empty()
-                    && let Some(syms) = self.ns_symbols.get(&(ef.ir.namespace.clone(), qual.clone()))
+                    && let Some(syms) = self
+                        .ns_symbols
+                        .get(&ef.ir.namespace)
+                        .and_then(|m| m.get(qual.as_str()))
                 {
                     let syms = syms.clone();
                     let mut hits = SmallVec::new();
@@ -558,7 +629,8 @@ impl<'a> Resolver<'a> {
             && !ef.ir.namespace.is_empty()
             && let Some(syms) = self
                 .ns_symbols
-                .get(&(ef.ir.namespace.clone(), SmolStr::new(name)))
+                .get(&ef.ir.namespace)
+                .and_then(|m| m.get(name))
         {
             return Resolution::Project(syms.clone());
         }
@@ -576,7 +648,7 @@ impl<'a> Resolver<'a> {
                 match &self.import_resolutions[file_id.index()][i] {
                     ImportResolution::Files(targets) => {
                         for &t in targets {
-                            glob_hits.extend(self.resolve_export(t, name, &mut HashSet::new()));
+                            glob_hits.extend(self.resolve_export_fast(t, name));
                         }
                     }
                     ImportResolution::ExternalPackage(_)
@@ -622,7 +694,7 @@ impl<'a> Resolver<'a> {
             ImportResolution::Files(targets) => {
                 let mut hits = SmallVec::new();
                 for &t in targets {
-                    hits.extend(self.resolve_export(t, imported_name, &mut HashSet::new()));
+                    hits.extend(self.resolve_export_fast(t, imported_name));
                 }
                 if !hits.is_empty() {
                     hits.sort();
@@ -655,7 +727,7 @@ impl<'a> Resolver<'a> {
             ImportResolution::Files(targets) => {
                 let mut hits = SmallVec::new();
                 for &t in targets {
-                    hits.extend(self.resolve_export(t, member_name, &mut HashSet::new()));
+                    hits.extend(self.resolve_export_fast(t, member_name));
                 }
                 if !hits.is_empty() {
                     hits.sort();
@@ -678,6 +750,18 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// O(1) direct export lookup; allocates a cycle-guard set only when the file actually
+    /// declares barrel re-exports (`export { x } from` / `export * from`).
+    fn resolve_export_fast(&self, file_id: FileId, name: &str) -> SmallVec<[SymbolId; 1]> {
+        if let Some(hits) = self.file_exports[file_id.index()].get(name) {
+            return hits.clone();
+        }
+        if !self.file_has_reexports[file_id.index()] {
+            return SmallVec::new();
+        }
+        self.resolve_export(file_id, name, &mut HashSet::new())
+    }
+
     /// Look up an exported symbol in `file_id`, following `export { x } from` and `export * from`
     /// barrel chains with cycle protection.
     fn resolve_export(
@@ -689,23 +773,16 @@ impl<'a> Resolver<'a> {
         if !visited.insert(file_id) {
             return SmallVec::new();
         }
+        // 1. Direct top-level declarations in this file (O(1) pre-indexed).
+        if let Some(hits) = self.file_exports[file_id.index()].get(name) {
+            return hits.clone();
+        }
+        if !self.file_has_reexports[file_id.index()] {
+            return SmallVec::new();
+        }
+
         let ef = &self.files[file_id.index()];
         let mut out = SmallVec::new();
-
-        // 1. Direct top-level declarations in this file matching `exported_as` or `name`.
-        for (i, sym) in ef.ir.symbols.iter().enumerate() {
-            if sym.owner.is_some() || sym.owner_type.is_some() {
-                continue;
-            }
-            let matches_name = sym.exported_as.as_deref() == Some(name)
-                || (sym.exported_as.is_none() && sym.name == name);
-            if matches_name && sym.visibility >= Visibility::Namespace {
-                out.push(SymbolId::new(file_id, DeclIdx(i as u32)));
-            }
-        }
-        if !out.is_empty() {
-            return out;
-        }
 
         // 2. Follow explicit re-exports (`export { a as b } from './c'`) & barrel `export * from`.
         for (i, imp) in ef.ir.imports.iter().enumerate() {
@@ -885,11 +962,7 @@ impl<'a> Resolver<'a> {
                         ImportResolution::Files(targets) => {
                             let mut hits = SmallVec::new();
                             for &t in targets {
-                                hits.extend(self.resolve_export(
-                                    t,
-                                    ty.name.as_str(),
-                                    &mut HashSet::new(),
-                                ));
+                                hits.extend(self.resolve_export_fast(t, ty.name.as_str()));
                             }
                             if hits.is_empty() {
                                 ResolvedType::Unknown
@@ -915,13 +988,11 @@ impl<'a> Resolver<'a> {
             return ResolvedType::External;
         }
 
-        // 3. Same-file type declaration.
-        for (i, sym) in ef.ir.symbols.iter().enumerate() {
-            if sym.owner.is_none() && sym.owner_type.is_none() && sym.name == ty.name {
-                let mut v = SmallVec::new();
-                v.push(SymbolId::new(file_id, DeclIdx(i as u32)));
-                return ResolvedType::Project(v);
-            }
+        // 3. Same-file type declaration (O(1) pre-indexed).
+        if let Some(&sid) = self.file_top_symbols[file_id.index()].get(ty.name.as_str()) {
+            let mut v = SmallVec::new();
+            v.push(sid);
+            return ResolvedType::Project(v);
         }
 
         // 4. Imported type binding in this file.
@@ -933,11 +1004,7 @@ impl<'a> Resolver<'a> {
                     ImportResolution::Files(targets) => {
                         let mut hits = SmallVec::new();
                         for &t in targets {
-                            hits.extend(self.resolve_export(
-                                t,
-                                b.imported.as_str(),
-                                &mut HashSet::new(),
-                            ));
+                            hits.extend(self.resolve_export_fast(t, b.imported.as_str()));
                         }
                         if hits.is_empty() {
                             ResolvedType::Unknown
@@ -958,7 +1025,8 @@ impl<'a> Resolver<'a> {
             && !ef.ir.namespace.is_empty()
             && let Some(syms) = self
                 .ns_symbols
-                .get(&(ef.ir.namespace.clone(), ty.name.clone()))
+                .get(&ef.ir.namespace)
+                .and_then(|m| m.get(ty.name.as_str()))
         {
             return ResolvedType::Project(syms.clone());
         }
@@ -972,62 +1040,75 @@ impl<'a> Resolver<'a> {
         member_name: &str,
         arity: Option<u16>,
     ) -> SmallVec<[SymbolId; 1]> {
+        if let Some(direct) = self.lookup_direct_member(type_id, member_name, arity) {
+            return direct;
+        }
+        if !self.supertypes.contains_key(&type_id) {
+            return SmallVec::new();
+        }
         let mut visited = HashSet::new();
-        self.lookup_member_recursive(type_id, member_name, arity, &mut visited)
+        visited.insert(type_id);
+        self.lookup_inherited_member(type_id, member_name, arity, &mut visited)
     }
 
-    fn lookup_member_recursive(
+    fn lookup_direct_member(
+        &self,
+        type_id: SymbolId,
+        member_name: &str,
+        arity: Option<u16>,
+    ) -> Option<SmallVec<[SymbolId; 1]>> {
+        let direct = self
+            .type_member_index
+            .get(&type_id)
+            .and_then(|m| m.get(member_name))?;
+        if direct.is_empty() {
+            return None;
+        }
+        // Narrow overloads by argument count when multiple same-named callables exist.
+        if direct.len() > 1
+            && let Some(arg_count) = arity
+        {
+            let narrowed: SmallVec<[SymbolId; 1]> = direct
+                .iter()
+                .copied()
+                .filter(|&mid| {
+                    let sym = &self.files[mid.file.index()].ir.symbols[mid.index.index()];
+                    sym.params.len() as u16 == arg_count
+                })
+                .collect();
+            if !narrowed.is_empty() {
+                return Some(narrowed);
+            }
+        }
+        Some(direct.clone())
+    }
+
+    fn lookup_inherited_member(
         &self,
         type_id: SymbolId,
         member_name: &str,
         arity: Option<u16>,
         visited: &mut HashSet<SymbolId>,
     ) -> SmallVec<[SymbolId; 1]> {
-        if !visited.insert(type_id) {
+        let Some(supers) = self.supertypes.get(&type_id) else {
             return SmallVec::new();
-        }
-        let mut direct: SmallVec<[SymbolId; 1]> = SmallVec::new();
-        if let Some(members) = self.type_members.get(&type_id) {
-            for &mid in members {
-                let sym = &self.files[mid.file.index()].ir.symbols[mid.index.index()];
-                if sym.name == member_name {
-                    direct.push(mid);
-                }
+        };
+        let mut inherited = SmallVec::new();
+        for &sup in supers {
+            if !visited.insert(sup) {
+                continue;
+            }
+            if let Some(direct) = self.lookup_direct_member(sup, member_name, arity) {
+                inherited.extend(direct);
+            } else {
+                inherited.extend(self.lookup_inherited_member(sup, member_name, arity, visited));
             }
         }
-        if !direct.is_empty() {
-            // Narrow overloads by argument count when multiple same-named callables exist.
-            if direct.len() > 1
-                && let Some(arg_count) = arity
-            {
-                let narrowed: SmallVec<[SymbolId; 1]> = direct
-                    .iter()
-                    .copied()
-                    .filter(|&mid| {
-                        let sym = &self.files[mid.file.index()].ir.symbols[mid.index.index()];
-                        sym.params.len() as u16 == arg_count
-                    })
-                    .collect();
-                if !narrowed.is_empty() {
-                    return narrowed;
-                }
-            }
-            return direct;
+        if !inherited.is_empty() {
+            inherited.sort();
+            inherited.dedup();
         }
-
-        // Walk supertypes / embedded structs / interfaces.
-        if let Some(supers) = self.supertypes.get(&type_id) {
-            let mut inherited = SmallVec::new();
-            for &sup in supers {
-                inherited.extend(self.lookup_member_recursive(sup, member_name, arity, visited));
-            }
-            if !inherited.is_empty() {
-                inherited.sort();
-                inherited.dedup();
-                return inherited;
-            }
-        }
-        SmallVec::new()
+        inherited
     }
 
     fn has_external_supertype(&self, type_id: SymbolId) -> bool {

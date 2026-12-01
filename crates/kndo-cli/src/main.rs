@@ -2,13 +2,16 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use kndo::analyze::CheckOptions;
-use kndo::{format, Check, Kndo};
-use std::path::PathBuf;
+use kndo::{format, CacheConfig, Check, DiskSource, GitSource, Kndo, Workspace};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(name = "kndo", version, about = "Deterministic code graph & waste analysis")]
 struct Cli {
+    /// Bypass the incremental IR cache and re-extract every file from scratch
+    #[arg(long, global = true)]
+    no_cache: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -107,6 +110,7 @@ enum Command {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let no_cache = cli.no_cache;
     let cmd = cli.command.unwrap_or(Command::Check {
         path: PathBuf::from("."),
         diff: None,
@@ -116,7 +120,7 @@ fn main() -> ExitCode {
         only: None,
     });
 
-    match run(cmd) {
+    match run(cmd, no_cache) {
         Ok(has_findings) => {
             if has_findings {
                 ExitCode::from(1)
@@ -131,7 +135,35 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cmd: Command) -> Result<bool, String> {
+fn open_workspace(path: &Path, no_cache: bool) -> Result<Workspace, String> {
+    let src = DiskSource::new(path).map_err(|e| e.to_string())?;
+    let cache = if no_cache {
+        CacheConfig::Disabled
+    } else {
+        CacheConfig::Default
+    };
+    Kndo::builder()
+        .source(src)
+        .cache(cache)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn open_staged(path: &Path, no_cache: bool) -> Result<Workspace, String> {
+    let src = GitSource::staged(path);
+    let cache = if no_cache {
+        CacheConfig::Disabled
+    } else {
+        CacheConfig::Default
+    };
+    Kndo::builder()
+        .source(src)
+        .cache(cache)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
     match cmd {
         Command::Check {
             path,
@@ -143,9 +175,9 @@ fn run(cmd: Command) -> Result<bool, String> {
         } => {
             let opts = parse_check_options(only.as_deref())?;
             let ws = if staged {
-                Kndo::from_staged(&path).map_err(|e| e.to_string())?
+                open_staged(&path, no_cache)?
             } else {
-                Kndo::open(&path).map_err(|e| e.to_string())?
+                open_workspace(&path, no_cache)?
             };
             if let Some(base_ref) = diff {
                 let d = ws.diff_git(&base_ref, opts).map_err(|e| e.to_string())?;
@@ -177,7 +209,7 @@ fn run(cmd: Command) -> Result<bool, String> {
             Ok(!report.findings.is_empty())
         }
         Command::Health { path, format: fmt } => {
-            let ws = Kndo::open(&path).map_err(|e| e.to_string())?;
+            let ws = open_workspace(&path, no_cache)?;
             let health = ws.health();
             match fmt {
                 OutputFormat::Json => {
@@ -188,7 +220,7 @@ fn run(cmd: Command) -> Result<bool, String> {
             Ok(false)
         }
         Command::Baseline { path } => {
-            let ws = Kndo::open(&path).map_err(|e| e.to_string())?;
+            let ws = open_workspace(&path, no_cache)?;
             let saved = ws
                 .save_baseline(CheckOptions::default())
                 .map_err(|e| e.to_string())?;
@@ -202,7 +234,7 @@ fn run(cmd: Command) -> Result<bool, String> {
             limit,
             format: fmt,
         } => {
-            let ws = Kndo::open(&root).map_err(|e| e.to_string())?;
+            let ws = open_workspace(&root, no_cache)?;
             let hits = ws.find(&query, kind.as_deref(), limit);
             match fmt {
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&hits).unwrap()),
@@ -215,7 +247,7 @@ fn run(cmd: Command) -> Result<bool, String> {
             root,
             format: fmt,
         } => {
-            let ws = Kndo::open(&root).map_err(|e| e.to_string())?;
+            let ws = open_workspace(&root, no_cache)?;
             let desc = ws
                 .describe(&selector)
                 .ok_or_else(|| format!("not found: {selector}"))?;
@@ -230,7 +262,7 @@ fn run(cmd: Command) -> Result<bool, String> {
             root,
             format: fmt,
         } => {
-            let ws = Kndo::open(&root).map_err(|e| e.to_string())?;
+            let ws = open_workspace(&root, no_cache)?;
             let edges = ws
                 .uses(&selector)
                 .ok_or_else(|| format!("not found: {selector}"))?;
@@ -247,7 +279,7 @@ fn run(cmd: Command) -> Result<bool, String> {
             root,
             format: fmt,
         } => {
-            let ws = Kndo::open(&root).map_err(|e| e.to_string())?;
+            let ws = open_workspace(&root, no_cache)?;
             let edges = ws
                 .used_by(&selector)
                 .ok_or_else(|| format!("not found: {selector}"))?;
@@ -265,7 +297,7 @@ fn run(cmd: Command) -> Result<bool, String> {
             root,
             format: fmt,
         } => {
-            let ws = Kndo::open(&root).map_err(|e| e.to_string())?;
+            let ws = open_workspace(&root, no_cache)?;
             let path = ws
                 .trace(&from, &to)
                 .ok_or_else(|| format!("no path found from {from} to {to}"))?;
@@ -280,7 +312,7 @@ fn run(cmd: Command) -> Result<bool, String> {
             root,
             format: fmt,
         } => {
-            let ws = Kndo::open(&root).map_err(|e| e.to_string())?;
+            let ws = open_workspace(&root, no_cache)?;
             let res = ws
                 .impact(&selector)
                 .ok_or_else(|| format!("not found: {selector}"))?;

@@ -19,8 +19,8 @@ pub trait FileSource: Send + Sync {
     }
 }
 
-/// Universal VCS metadata directories always skipped regardless of active languages.
-const UNIVERSAL_IGNORED_DIRS: &[&str] = &[".git", ".hg", ".svn"];
+/// Universal VCS and tool metadata directories always skipped regardless of active languages.
+const UNIVERSAL_IGNORED_DIRS: &[&str] = &[".git", ".hg", ".svn", ".kndo"];
 
 /// Reads a directory tree from disk, respecting `.gitignore` and VCS ignores.
 /// Ecosystem-specific build/dependency directories (`node_modules`, `target`, `vendor`, etc.)

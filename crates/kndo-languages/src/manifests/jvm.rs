@@ -339,11 +339,17 @@ pub fn resolve_jvm_import(
     let is_wildcard = specifier.ends_with(".*");
     let rel_path = clean.replace('.', "/");
 
-    // Collect candidate JVM source roots: the importing file's inferred root first,
-    // plus every registered JVM unit's standard source directories.
+    // Collect candidate JVM source roots that actually exist in the project:
+    // the importing file's inferred root first, plus existing standard source directories.
+    let mut seen_roots = std::collections::HashSet::new();
     let mut roots: Vec<ProjectPath> = Vec::new();
+    let mut push_root = |r: ProjectPath| {
+        if (r.as_str().is_empty() || ctx.dir_exists(r.as_str())) && seen_roots.insert(r.clone()) {
+            roots.push(r);
+        }
+    };
     if let Some(inferred) = infer_jvm_src_root(from_file) {
-        roots.push(inferred);
+        push_root(inferred);
     }
     const STD_SUBS: &[&str] = &[
         "src/main/java",
@@ -363,16 +369,11 @@ pub fn resolve_jvm_import(
             } else {
                 unit.root_dir.join(sub)
             };
-            if !roots.contains(&r) {
-                roots.push(r);
-            }
+            push_root(r);
         }
     }
     for sub in STD_SUBS {
-        let r = ProjectPath::new(*sub);
-        if !roots.contains(&r) {
-            roots.push(r);
-        }
+        push_root(ProjectPath::new(*sub));
     }
 
     if is_wildcard {

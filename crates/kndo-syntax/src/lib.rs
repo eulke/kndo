@@ -35,18 +35,20 @@ pub enum SyntaxError {
 /// Read-only view of discovered project files and manifest metadata passed to
 /// `Language::resolve_import`.
 pub struct ResolveContext<'a> {
-    file_lookup: &'a dyn Fn(&ProjectPath) -> Option<FileId>,
-    file_exists_fn: &'a dyn Fn(&ProjectPath) -> bool,
-    dir_files: &'a dyn Fn(&str) -> Vec<FileId>,
+    file_lookup: &'a (dyn Fn(&ProjectPath) -> Option<FileId> + Sync),
+    file_exists_fn: &'a (dyn Fn(&ProjectPath) -> bool + Sync),
+    dir_files: &'a (dyn Fn(&str) -> Vec<FileId> + Sync),
+    dir_exists_fn: &'a (dyn Fn(&str) -> bool + Sync),
     pub units: &'a [UnitSpec],
     pub path_aliases: &'a [PathAlias],
 }
 
 impl<'a> ResolveContext<'a> {
     pub fn new(
-        file_lookup: &'a dyn Fn(&ProjectPath) -> Option<FileId>,
-        file_exists_fn: &'a dyn Fn(&ProjectPath) -> bool,
-        dir_files: &'a dyn Fn(&str) -> Vec<FileId>,
+        file_lookup: &'a (dyn Fn(&ProjectPath) -> Option<FileId> + Sync),
+        file_exists_fn: &'a (dyn Fn(&ProjectPath) -> bool + Sync),
+        dir_files: &'a (dyn Fn(&str) -> Vec<FileId> + Sync),
+        dir_exists_fn: &'a (dyn Fn(&str) -> bool + Sync),
         units: &'a [UnitSpec],
         path_aliases: &'a [PathAlias],
     ) -> Self {
@@ -54,6 +56,7 @@ impl<'a> ResolveContext<'a> {
             file_lookup,
             file_exists_fn,
             dir_files,
+            dir_exists_fn,
             units,
             path_aliases,
         }
@@ -70,6 +73,11 @@ impl<'a> ResolveContext<'a> {
 
     pub fn files_in_dir(&self, dir: &str) -> Vec<FileId> {
         (self.dir_files)(dir)
+    }
+
+    /// True if any discovered source file resides inside `dir` (recursively).
+    pub fn dir_exists(&self, dir: &str) -> bool {
+        (self.dir_exists_fn)(dir)
     }
 }
 
@@ -93,6 +101,29 @@ pub struct SyntaxProfile {
     pub super_keywords: &'static [&'static str],
     /// Blank / discard identifier names that never bind or reference a symbol.
     pub blank_idents: &'static [&'static str],
+}
+
+impl SyntaxProfile {
+    /// Deterministic BLAKE3 digest of all profile tables for incremental cache keying.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        for list in [
+            self.ident_kinds,
+            self.unwrap_expr_kinds,
+            self.type_receiver_kinds,
+            self.pruned_ref_kinds,
+            self.self_keywords,
+            self.super_keywords,
+            self.blank_idents,
+        ] {
+            h.update(&(list.len() as u64).to_le_bytes());
+            for item in list {
+                h.update(&(item.len() as u64).to_le_bytes());
+                h.update(item.as_bytes());
+            }
+        }
+        *h.finalize().as_bytes()
+    }
 }
 
 impl Default for SyntaxProfile {
@@ -204,6 +235,32 @@ pub trait Language: Send + Sync {
     /// Optional post-extraction hook for language-specific metadata (e.g. `//go:build`,
     /// TS `export { a as b }` aliases, method receiver links).
     fn post_extract(&self, _path: &ProjectPath, _source: &[u8], _root: Node<'_>, _ir: &mut FileIR) {
+    }
+
+    /// Optional version bump when a language changes its imperative extraction hooks
+    /// (`extract_imports`, `post_extract`, `parse_type_expr`, etc.) without changing `.scm` files.
+    fn extractor_version(&self) -> u32 {
+        0
+    }
+
+    /// Deterministic digest identifying this language's extraction behavior for `path`.
+    /// Any edit to `.scm` queries, `SyntaxProfile`, or `extractor_version` automatically
+    /// invalidates cached `FileIR` entries.
+    fn extraction_fingerprint(&self, path: &ProjectPath) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        let id = self.id();
+        h.update(&(id.len() as u64).to_le_bytes());
+        h.update(id.as_bytes());
+        h.update(&self.extractor_version().to_le_bytes());
+        h.update(&self.queries_for(path).source_hash);
+        h.update(&self.syntax_profile().fingerprint());
+        h.update(&[
+            u8::from(self.co_compiles_namespace()),
+            u8::from(self.structural_interfaces()),
+            u8::from(self.implicit_external_qualifiers()),
+            u8::from(self.is_test_file(path)),
+        ]);
+        *h.finalize().as_bytes()
     }
 }
 

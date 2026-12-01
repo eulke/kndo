@@ -73,16 +73,19 @@ impl Visibility {
 }
 
 /// Structured type expression captured directly from source syntax.
+///
+/// Note: IR types are persisted in positional binary format (`postcard`) for the
+/// incremental cache, so fields must NOT use `#[serde(skip_serializing_if = ...)]`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TypeExpr {
     /// Head type name (e.g. `User`, `Engine`, `Array`).
     pub name: SmolStr,
     /// Optional qualifier (e.g. `http` in `http.Request`, `pkg` in `pkg.Client`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub qualifier: Option<SmolStr>,
     /// Generic type arguments (e.g. `[User]` in `Promise<User>` or `Vec<User>`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub args: Vec<TypeExpr>,
     /// Structural wrapper kind (plain named type, slice/array, map, function return, etc.).
     #[serde(default)]
@@ -168,7 +171,7 @@ impl TypeExpr {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Param {
     pub name: SmolStr,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub ty: Option<TypeExpr>,
 }
 
@@ -177,7 +180,7 @@ pub struct Param {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Marker {
     pub name: SmolStr,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub args: Option<SmolStr>,
     pub span: Span,
 }
@@ -190,34 +193,34 @@ pub struct Symbol {
     pub kind: SymbolKind,
     pub visibility: Visibility,
     /// Enclosing declaration in the same file (class/struct/interface/namespace).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub owner: Option<DeclIdx>,
     /// Owner type name when declared outside the type body (e.g. Go receiver `(c *Context)`,
     /// Rust `impl Foo`, Swift `extension Foo`), which may live in another file of the package.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub owner_type: Option<TypeExpr>,
     /// Export alias when exported under a different name (`export default`, `export { a as b }`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub exported_as: Option<SmolStr>,
     pub span: Span,
     pub name_span: Span,
     /// Declared type for fields/vars/consts/type-aliases.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub declared_type: Option<TypeExpr>,
     /// Parameters for functions/methods/constructors.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub params: Vec<Param>,
     /// Declared return type for callables.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub return_type: Option<TypeExpr>,
     /// Generic type parameter names declared on this symbol (`<T, U>`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub type_params: Vec<SmolStr>,
     /// Initializer expression reference (e.g. `const api = createApi()` -> RefIdx of `createApi`),
     /// allowing the cross-file resolver to derive this symbol's type when not written explicitly.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub init_ref: Option<RefIdx>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub markers: Vec<Marker>,
     #[serde(default)]
     pub body_lines: u32,
@@ -327,17 +330,17 @@ pub struct Reference {
     pub name: SmolStr,
     pub kind: RefKind,
     /// The declaration whose body/signature contains this reference (`None` at top level).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub enclosing: Option<DeclIdx>,
     pub receiver: Receiver,
     /// Call argument count when `kind` is `Call` or `Construct` (used to narrow overloads).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub arity: Option<u16>,
     /// Set immediately during per-file pass if the reference resolved to a declaration in this same file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub local_target: Option<DeclIdx>,
     /// Set immediately if a bare name matched an explicit import binding in this file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub via_import: Option<ImportIdx>,
     pub span: Span,
 }
@@ -367,21 +370,21 @@ pub struct Suppression {
 pub struct FileIR {
     pub language: SmolStr,
     /// Package / namespace segments (e.g. `["github.com/gin-gonic/gin", "binding"]` or file path).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub namespace: Vec<SmolStr>,
     #[serde(default)]
     pub is_test_file: bool,
     #[serde(default)]
     pub is_generated: bool,
     /// Build constraints such as Go `//go:build` tags.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub build_tags: Vec<SmolStr>,
     pub symbols: Vec<Symbol>,
     pub relations: Vec<Relation>,
     pub imports: Vec<Import>,
     pub references: Vec<Reference>,
     pub unread: Vec<UnreadSpan>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub suppressions: Vec<Suppression>,
     /// Count of identifier references retired locally as local variables / parameters.
     pub locals_discarded: u32,

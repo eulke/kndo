@@ -11,7 +11,8 @@ pub use config::ProjectConfig;
 #[cfg(feature = "analyze")]
 pub use kndo_analyze as analyze;
 pub use kndo_graph::{
-    CodeGraph, DiskSource, EdgeView, FileSource, GitSource, GraphBuilder, GraphError, ImpactResult,
+    CacheConfig, CacheKey, CacheStats, CachedFile, CodeGraph, DiskIrCache, DiskSource, EdgeView,
+    FileSource, GitSource, GraphBuilder, GraphError, ImpactResult, IrCache, MemoryIrCache,
     MemorySource, NodeDescription, NodeRef, SearchHit,
 };
 pub use kndo_model::*;
@@ -83,6 +84,7 @@ pub struct WorkspaceBuilder {
     manifest_readers: Option<Vec<Box<dyn ManifestReader>>>,
     extra_languages: Vec<Box<dyn Language>>,
     extra_manifests: Vec<Box<dyn ManifestReader>>,
+    cache: CacheConfig,
     #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
     rule_packs: Vec<RulePack>,
 }
@@ -90,6 +92,18 @@ pub struct WorkspaceBuilder {
 impl WorkspaceBuilder {
     pub fn source(mut self, source: impl FileSource + 'static) -> Self {
         self.source = Some(Box::new(source));
+        self
+    }
+
+    /// Configure the incremental IR cache backend (`Default`, `Disabled`, `Disk`, or `Custom`).
+    pub fn cache(mut self, cache: CacheConfig) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// Disable the incremental IR cache for this build (forces full re-extraction).
+    pub fn no_cache(mut self) -> Self {
+        self.cache = CacheConfig::Disabled;
         self
     }
 
@@ -143,12 +157,16 @@ impl WorkspaceBuilder {
             .unwrap_or_else(kndo_languages::default_manifest_readers);
         manifest_readers.extend(self.extra_manifests);
 
-        let graph = GraphBuilder::new(source.as_ref(), languages, manifest_readers).build()?;
+        let cache_config = self.cache.clone();
+        let graph = GraphBuilder::new(source.as_ref(), languages, manifest_readers)
+            .with_cache(self.cache)
+            .build()?;
         let root_dir = source.root_dir().map(PathBuf::from);
 
         Ok(Workspace {
             root_dir,
             config,
+            cache_config,
             rule_packs: self.rule_packs,
             graph,
         })
@@ -162,6 +180,8 @@ impl WorkspaceBuilder {
 pub struct Workspace {
     root_dir: Option<PathBuf>,
     config: ProjectConfig,
+    #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
+    cache_config: CacheConfig,
     #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
     rule_packs: Vec<RulePack>,
     graph: CodeGraph,
@@ -239,7 +259,10 @@ impl Workspace {
         opts: analyze::CheckOptions,
     ) -> Result<DiffReport, KndoError> {
         let root = self.root_dir.as_deref().ok_or(KndoError::NoDiskRoot)?;
-        let base_ws = Kndo::from_git(root, base_ref)?;
+        let base_ws = Kndo::builder()
+            .source(GitSource::tree(root, base_ref))
+            .cache(self.cache_config.clone())
+            .build()?;
         let base_report = base_ws.check(analyze::CheckOptions {
             checks: opts.checks.clone(),
             rule_packs: opts.rule_packs.clone(),

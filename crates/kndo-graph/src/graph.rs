@@ -1,3 +1,4 @@
+use crate::cache::CacheStats;
 use kndo_model::{
     DeclIdx, FileId, FileIR, ImportResolution, ImportTiming, LineSpan, ManifestIncomplete,
     ProjectPath, RefIdx, Resolution, ResolutionStats, Span, Symbol, SymbolId, UnitId, UnitSpec,
@@ -73,6 +74,8 @@ pub struct CodeGraph {
     pub language_rules: Vec<kndo_model::Rule>,
     /// Aggregate resolution telemetry.
     pub stats: ResolutionStats,
+    /// Per-build incremental IR cache telemetry (never included in serialized reports).
+    pub cache_stats: CacheStats,
 }
 
 impl CodeGraph {

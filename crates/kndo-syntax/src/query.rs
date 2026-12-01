@@ -17,6 +17,9 @@ pub struct CompiledQueries {
     pub scopes: Query,
     pub symbols: Query,
     pub refs: Query,
+    /// Deterministic BLAKE3 digest of the raw `.scm` sources, used to auto-invalidate
+    /// incremental IR caches whenever any query changes.
+    pub source_hash: [u8; 32],
 
     // Pre-resolved capture indices for scopes.scm
     pub cap_scope: Option<u32>,
@@ -67,7 +70,15 @@ impl CompiledQueries {
             source,
         })?;
 
+        let mut hasher = blake3::Hasher::new();
+        for part in [src.scopes, src.symbols, src.refs] {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part.as_bytes());
+        }
+        let source_hash = *hasher.finalize().as_bytes();
+
         Ok(Self {
+            source_hash,
             cap_scope: scopes.capture_index_for_name("scope"),
             cap_bind_name: scopes.capture_index_for_name("bind.name"),
             cap_bind_type: scopes.capture_index_for_name("bind.type"),
