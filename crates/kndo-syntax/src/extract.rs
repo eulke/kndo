@@ -892,7 +892,7 @@ fn extract_references_into(
     let mut member_expr_spans: BTreeSet<Span> = BTreeSet::new();
 
     for (m_span, obj, nm) in raw_members {
-        if in_import(node_span(nm)) {
+        if in_import(node_span(nm)) || lang.is_non_ref_node(nm, source) {
             continue;
         }
         member_expr_spans.insert(m_span);
@@ -963,6 +963,7 @@ fn extract_references_into(
             && !claimed_name_spans.contains(&sp)
             && !bare_call_callee_spans.contains(&sp)
             && !is_non_ref_field(bn, &profile)
+            && !lang.is_non_ref_node(bn, source)
         {
             items.push(RawRef::Bare { name_node: bn });
         }

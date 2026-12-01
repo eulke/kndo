@@ -40,6 +40,7 @@
     (identifier) @bind.name
     (type)? @bind.type))
 
-; Generic type parameters
+; Generic type parameters (with optional upper bound `<T : Table>`)
 (type_parameter
-  (identifier) @bind.name)
+  (identifier) @bind.name
+  (type)? @bind.type)

@@ -65,7 +65,7 @@
   body: (class_body
     (property_declaration
       name: (pattern bound_identifier: (simple_identifier) @symbol.name)
-      (type_annotation type: (_) @symbol.type)?
+      (type_annotation)? @symbol.type
       value: (_)? @symbol.init) @symbol.node))
   (#set! kind "field"))
 
@@ -114,21 +114,21 @@
 ((class_body
   (property_declaration
     name: (pattern bound_identifier: (simple_identifier) @symbol.name)
-    (type_annotation type: (_) @symbol.type)?
+    (type_annotation)? @symbol.type
     value: (_)? @symbol.init) @symbol.node)
   (#set! kind "field"))
 
 ((enum_class_body
   (property_declaration
     name: (pattern bound_identifier: (simple_identifier) @symbol.name)
-    (type_annotation type: (_) @symbol.type)?
+    (type_annotation)? @symbol.type
     value: (_)? @symbol.init) @symbol.node)
   (#set! kind "field"))
 
 ((protocol_body
   (protocol_property_declaration
     name: (pattern bound_identifier: (simple_identifier) @symbol.name)
-    (type_annotation type: (_) @symbol.type)?) @symbol.node)
+    (type_annotation)? @symbol.type) @symbol.node)
   (#set! kind "field"))
 
 ((enum_entry
@@ -151,7 +151,7 @@
 ((source_file
   (property_declaration
     name: (pattern bound_identifier: (simple_identifier) @symbol.name)
-    (type_annotation type: (_) @symbol.type)?
+    (type_annotation)? @symbol.type
     value: (_)? @symbol.init) @symbol.node)
   (#set! kind "variable"))
 

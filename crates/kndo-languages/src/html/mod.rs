@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 use tree_sitter::Node;
 
-const HTML_EXTRACTOR_TAG: &[u8] = b"kndo-html-scanner-v1";
+const HTML_EXTRACTOR_TAG: &[u8] = b"kndo-html-scanner-v2";
 
 pub struct HtmlLanguage;
 
@@ -208,6 +208,8 @@ fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
         return ir;
     };
     let bytes = text.as_bytes();
+    let mut pending_class_refs: Vec<Reference> = Vec::new();
+    let mut has_style_or_script = false;
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -253,6 +255,7 @@ fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
 
         match tag_name.as_str() {
             "script" => {
+                has_style_or_script = true;
                 if let Some((src_val, _)) = find_attr(&attrs, "src") {
                     ir.imports.push(Import {
                         specifier: SmolStr::new(src_val),
@@ -279,7 +282,11 @@ fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
                     .map(|(v, _)| v.to_ascii_lowercase())
                     .unwrap_or_default();
                 if let Some((href, _)) = find_attr(&attrs, "href") {
-                    let shape = if rel.split_whitespace().any(|r| r == "stylesheet") {
+                    let is_stylesheet = rel.split_whitespace().any(|r| r == "stylesheet");
+                    if is_stylesheet {
+                        has_style_or_script = true;
+                    }
+                    let shape = if is_stylesheet {
                         ImportShape::Glob
                     } else {
                         ImportShape::SideEffect
@@ -293,6 +300,7 @@ fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
                 }
             }
             "style" if !self_closing => {
+                has_style_or_script = true;
                 let content_start = tag_end + 1;
                 if let Some(close_rel) = find_closing_tag_ci(&text[content_start..], "style") {
                     #[cfg(feature = "lang-css")]
@@ -317,7 +325,8 @@ fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
             _ => {}
         }
 
-        // Emit CSS class references from `class="btn primary"` on any element.
+        // Collect CSS class references from `class="btn primary"`; only emit when the HTML
+        // document links a stylesheet or script (avoids flooding headless doc fragments).
         if let Some((class_val, val_offset)) = find_attr(&attrs, "class") {
             let mut offset = 0usize;
             for tok in class_val.split_whitespace() {
@@ -325,7 +334,7 @@ fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
                     let abs_start = (val_offset + offset + pos) as u32;
                     let abs_end = abs_start + tok.len() as u32;
                     offset += pos + tok.len();
-                    ir.references.push(Reference {
+                    pending_class_refs.push(Reference {
                         name: SmolStr::new(tok),
                         kind: RefKind::Bare,
                         enclosing: None,
@@ -340,6 +349,10 @@ fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
         }
 
         i = tag_end + 1;
+    }
+
+    if has_style_or_script {
+        ir.references.extend(pending_class_refs);
     }
 
     ir

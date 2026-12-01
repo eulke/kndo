@@ -89,7 +89,15 @@ impl Language for PythonLanguage {
     }
 
     fn visibility_ladder(&self) -> &'static [Visibility] {
-        &[Visibility::Owner, Visibility::File, Visibility::Exported]
+        &[Visibility::Owner, Visibility::File, Visibility::Unit, Visibility::Exported]
+    }
+
+    fn extractor_version(&self) -> u32 {
+        1
+    }
+
+    fn transparent_member_wrappers(&self) -> &'static [&'static str] {
+        &["copy", "strip", "lstrip", "rstrip", "lower", "upper", "replace"]
     }
 
     fn ignored_dirs(&self) -> &'static [&'static str] {
@@ -326,9 +334,13 @@ impl Language for PythonLanguage {
         if name.starts_with("__") && is_inside_class(decl_node) {
             return Visibility::Owner;
         }
-        // Single leading underscore = PEP 8 module/class-private convention.
+        // Single leading underscore = PEP 8 internal convention (importable within the package).
         if name.starts_with('_') {
-            return Visibility::File;
+            return if is_inside_class(decl_node) {
+                Visibility::Owner
+            } else {
+                Visibility::Unit
+            };
         }
         Visibility::Exported
     }

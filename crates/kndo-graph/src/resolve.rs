@@ -715,7 +715,8 @@ impl<'a> Resolver<'a> {
                 let arity = r.arity;
                 let res = self.resolve_member_on_type_expr(file_id, &ty_expr, name.as_str(), arity);
                 if res.is_ambiguous()
-                    && lang.transparent_member_wrappers().contains(&name.as_str())
+                    && (lang.transparent_member_wrappers().contains(&name.as_str())
+                        || lang.is_universal_member(name.as_str()))
                 {
                     return Resolution::External;
                 }
@@ -726,10 +727,11 @@ impl<'a> Resolver<'a> {
                 let prev_ref = *prev_ref;
                 let name = r.name.clone();
                 let arity = r.arity;
-                let is_wrapper = lang.transparent_member_wrappers().contains(&name.as_str());
+                let is_fallback = lang.transparent_member_wrappers().contains(&name.as_str())
+                    || lang.is_universal_member(name.as_str());
                 let prev_ty = self.type_of_ref(file_id, prev_ref);
                 let res = self.resolve_member_on_resolved_type(prev_ty, name.as_str(), arity);
-                if res.is_ambiguous() && is_wrapper {
+                if res.is_ambiguous() && is_fallback {
                     return Resolution::External;
                 }
                 res
@@ -740,7 +742,11 @@ impl<'a> Resolver<'a> {
                 let name = r.name.clone();
                 let arity = r.arity;
                 let elem_ty = self.element_type_of_ref(file_id, coll_ref);
-                self.resolve_member_on_resolved_type(elem_ty, name.as_str(), arity)
+                let res = self.resolve_member_on_resolved_type(elem_ty, name.as_str(), arity);
+                if res.is_ambiguous() && lang.is_universal_member(name.as_str()) {
+                    return Resolution::External;
+                }
+                res
             }
 
             Receiver::Unbound(qual) => {
@@ -864,16 +870,24 @@ impl<'a> Resolver<'a> {
                         return Resolution::External;
                     }
                 }
+                if lang.is_universal_member(r.name.as_str()) {
+                    return Resolution::External;
+                }
                 Resolution::Ambiguous {
                     reason: AmbiguityReason::UntypedReceiver,
                     candidates: SmallVec::new(),
                 }
             }
 
-            Receiver::Unknown => Resolution::Ambiguous {
-                reason: AmbiguityReason::UntypedReceiver,
-                candidates: SmallVec::new(),
-            },
+            Receiver::Unknown => {
+                if lang.is_universal_member(r.name.as_str()) {
+                    return Resolution::External;
+                }
+                Resolution::Ambiguous {
+                    reason: AmbiguityReason::UntypedReceiver,
+                    candidates: SmallVec::new(),
+                }
+            }
         }
     }
 
@@ -1474,6 +1488,25 @@ impl<'a> Resolver<'a> {
             if lang.is_builtin_type(qual.as_str()) || lang.is_builtin_value(qual.as_str()) {
                 return ResolvedType::External;
             }
+            // Nested static/member type (`Outer.Inner`, e.g. `ImmutableList.Builder`, `Request.State`).
+            if !qual.contains('.') && !qual.contains("::") {
+                let outer_ty = TypeExpr::named(qual.clone());
+                match self.resolve_type_expr(file_id, &outer_ty) {
+                    ResolvedType::Project(outers) => {
+                        let mut hits = SmallVec::new();
+                        for outer_id in outers {
+                            hits.extend(self.lookup_member_on_type(outer_id, ty.name.as_str(), None));
+                        }
+                        if !hits.is_empty() {
+                            hits.sort();
+                            hits.dedup();
+                            return ResolvedType::Project(hits);
+                        }
+                    }
+                    ResolvedType::External => return ResolvedType::External,
+                    ResolvedType::Unknown => {}
+                }
+            }
             return ResolvedType::External;
         }
 
@@ -1482,11 +1515,21 @@ impl<'a> Resolver<'a> {
             return ResolvedType::External;
         }
 
-        // 3. Same-file type declaration (O(1) pre-indexed).
+        // 3. Same-file type declaration (top-level first, then nested inner types).
         if let Some(&sid) = self.file_top_symbols[file_id.index()].get(ty.name.as_str()) {
             let mut v = SmallVec::new();
             v.push(sid);
             return ResolvedType::Project(v);
+        }
+        if let Some(nested) = self.file_member_exports[file_id.index()].get(ty.name.as_str()) {
+            let nested_types: SmallVec<[SymbolId; 1]> = nested
+                .iter()
+                .copied()
+                .filter(|&sid| ef.ir.symbols[sid.index.index()].kind.is_type_like())
+                .collect();
+            if !nested_types.is_empty() {
+                return ResolvedType::Project(nested_types);
+            }
         }
 
         // 4. Imported type binding in this file.

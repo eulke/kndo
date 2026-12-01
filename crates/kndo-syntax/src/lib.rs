@@ -250,6 +250,19 @@ pub trait Language: Send + Sync {
         &[]
     }
 
+    /// Whether a member/method name exists universally on every value/object in this language
+    /// (e.g. root base-object methods like `toString`, `equals`, `hashCode`), resolving to
+    /// external when a project type does not explicitly override it.
+    fn is_universal_member(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Optional syntax-level filter returning `true` when a captured identifier node is a
+    /// syntactic keyword or intrinsic tag rather than a symbol reference.
+    fn is_non_ref_node(&self, _node: Node<'_>, _source: &[u8]) -> bool {
+        false
+    }
+
     /// Return unparsed syntactic regions (such as opaque token trees) to re-parse with
     /// the language's own grammar and merge into the file's references.
     fn embedded_fragments(&self, _root: Node<'_>, _source: &[u8]) -> Vec<EmbeddedFragment> {

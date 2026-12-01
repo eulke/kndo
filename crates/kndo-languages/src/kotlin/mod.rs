@@ -88,7 +88,37 @@ impl Language for KotlinLanguage {
     }
 
     fn transparent_member_wrappers(&self) -> &'static [&'static str] {
-        &["first", "last", "single", "iterator", "asSequence"]
+        &[
+            "first",
+            "last",
+            "single",
+            "iterator",
+            "asSequence",
+            "apply",
+            "also",
+            "let",
+            "run",
+            "takeIf",
+            "takeUnless",
+            "filter",
+            "filterNotNull",
+            "sorted",
+            "reversed",
+            "distinct",
+        ]
+    }
+
+    fn is_universal_member(&self, name: &str) -> bool {
+        matches!(name, "toString" | "equals" | "hashCode" | "javaClass")
+    }
+
+    fn is_non_ref_node(&self, node: Node<'_>, source: &[u8]) -> bool {
+        // `Foo::class` parses `class` as a member token on `Foo`, not a real symbol reference.
+        node_text(node, source) == "class"
+    }
+
+    fn extractor_version(&self) -> u32 {
+        1
     }
 
     fn is_test_file(&self, path: &ProjectPath) -> bool {
@@ -317,9 +347,23 @@ impl Language for KotlinLanguage {
         ]
     }
 
-    fn post_extract(&self, _path: &ProjectPath, source: &[u8], _root: Node<'_>, ir: &mut FileIR) {
+    fn post_extract(&self, _path: &ProjectPath, source: &[u8], root: Node<'_>, ir: &mut FileIR) {
         let src_str = std::str::from_utf8(source).unwrap_or("");
+        // Collect receiver types for Kotlin extension functions (`fun Receiver.foo()`)
+        // and extension properties (`val Receiver.bar`) keyed by declaration start byte.
+        let mut ext_receivers: std::collections::HashMap<u32, TypeExpr> =
+            std::collections::HashMap::new();
+        collect_kotlin_extension_receivers(root, source, &mut ext_receivers);
+
         for sym in &mut ir.symbols {
+            if sym.owner_type.is_none()
+                && let Some(recv_ty) = ext_receivers.get(&sym.span.start)
+            {
+                sym.owner_type = Some(recv_ty.clone());
+                if sym.kind == SymbolKind::Function {
+                    sym.kind = SymbolKind::Method;
+                }
+            }
             let slice = src_str
                 .get(sym.span.start as usize..sym.span.end as usize)
                 .unwrap_or("");
@@ -403,5 +447,75 @@ fn parse_kotlin_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
         }),
         "identifier" => Some(TypeExpr::named(node_text(node, source))),
         _ => None,
+    }
+}
+
+/// Detect Kotlin extension declarations (`fun Receiver.name(...)` and `val Receiver.name`)
+/// where a type node appears before the declaration's own identifier/variable.
+fn collect_kotlin_extension_receivers(
+    root: Node<'_>,
+    source: &[u8],
+    out: &mut std::collections::HashMap<u32, TypeExpr>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "function_declaration" => {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let name_start = name_node.start_byte();
+                    let mut c = node.walk();
+                    for ch in node.named_children(&mut c) {
+                        if ch.start_byte() >= name_start {
+                            break;
+                        }
+                        if matches!(ch.kind(), "type" | "user_type" | "nullable_type")
+                            && let Some(ty) = parse_kotlin_type(ch, source)
+                        {
+                            out.insert(node.start_byte() as u32, ty);
+                            break;
+                        }
+                    }
+                }
+            }
+            "property_declaration" => {
+                let mut var_start = None;
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if ch.kind() == "variable_declaration" {
+                        var_start = Some(ch.start_byte());
+                        break;
+                    }
+                }
+                if let Some(vs) = var_start {
+                    let mut c2 = node.walk();
+                    for ch in node.named_children(&mut c2) {
+                        if ch.start_byte() >= vs {
+                            break;
+                        }
+                        if matches!(ch.kind(), "type" | "user_type" | "nullable_type")
+                            && let Some(ty) = parse_kotlin_type(ch, source)
+                        {
+                            out.insert(node.start_byte() as u32, ty);
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            if matches!(
+                ch.kind(),
+                "class_declaration"
+                    | "object_declaration"
+                    | "class_body"
+                    | "companion_object"
+                    | "function_declaration"
+                    | "property_declaration"
+            ) {
+                stack.push(ch);
+            }
+        }
     }
 }

@@ -49,6 +49,8 @@
 (lambda_expression
   parameters: (identifier) @bind.name)
 
-; Generic type parameters
+; Generic type parameters (with optional `extends` bound, e.g. `<M extends Map>`)
 (type_parameter
-  (type_identifier) @bind.name)
+  (type_identifier) @bind.name
+  (type_bound
+    (_) @bind.type)?)

@@ -25,7 +25,7 @@
 ; Local `let`/`var` declarations (top-level / type-level Symbol declarations are auto-excluded)
 (property_declaration
   name: (pattern bound_identifier: (simple_identifier) @bind.name)
-  (type_annotation type: (_) @bind.type)?
+  (type_annotation)? @bind.type
   value: (_)? @bind.init)
 
 ; `for item in collection`

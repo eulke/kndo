@@ -39,6 +39,13 @@
 (array_pattern
   (identifier) @bind.name)
 
+; Rest & default-valued pattern binders: `const [a, ...args] = xs`, `function f(x = 1)`
+(rest_pattern
+  (identifier) @bind.name)
+
+(assignment_pattern
+  left: (identifier) @bind.name)
+
 ; For-of / for-in loop variable: `for (const item of items)`
 (for_in_statement
   left: (identifier) @bind.name
@@ -48,6 +55,7 @@
 (catch_clause
   parameter: (identifier) @bind.name)
 
-; Generic type parameters
+; Generic type parameters (with optional `extends` constraint)
 (type_parameter
-  name: (type_identifier) @bind.name)
+  name: (type_identifier) @bind.name
+  constraint: (constraint (_) @bind.type)?)

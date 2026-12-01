@@ -94,7 +94,7 @@ impl Language for TypeScriptLanguage {
                 "await_expression",
             ],
             type_receiver_kinds: &[],
-            pruned_ref_kinds: &[],
+            pruned_ref_kinds: &["jsx_closing_element"],
             self_keywords: &["this"],
             super_keywords: &["super"],
             blank_idents: &[],
@@ -119,6 +119,51 @@ impl Language for TypeScriptLanguage {
             || s.starts_with("__tests__/")
             || s.contains(".test.")
             || s.contains(".spec.")
+    }
+
+    fn extractor_version(&self) -> u32 {
+        1
+    }
+
+    fn transparent_member_wrappers(&self) -> &'static [&'static str] {
+        &[
+            "then",
+            "catch",
+            "finally",
+            "slice",
+            "trim",
+            "trimStart",
+            "trimEnd",
+            "replace",
+            "replaceAll",
+            "toLowerCase",
+            "toUpperCase",
+            "filter",
+            "concat",
+            "reverse",
+            "sort",
+        ]
+    }
+
+    fn is_universal_member(&self, name: &str) -> bool {
+        matches!(name, "toString" | "valueOf" | "hasOwnProperty")
+    }
+
+    fn is_non_ref_node(&self, node: Node<'_>, source: &[u8]) -> bool {
+        // Lowercase JSX tags (`<div>`, `<a>`, `<svg>`) are intrinsic DOM/SVG elements,
+        // never JS/TS symbol references; uppercase tags (`<MyComponent>`) are kept!
+        if let Some(parent) = node.parent()
+            && matches!(parent.kind(), "jsx_opening_element" | "jsx_self_closing_element")
+            && parent
+                .child_by_field_name("name")
+                .is_some_and(|n| n.id() == node.id())
+        {
+            return node_text(node, source)
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_lowercase);
+        }
+        false
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
@@ -167,6 +212,37 @@ impl Language for TypeScriptLanguage {
                 | "Number"
                 | "Boolean"
                 | "ImportMeta"
+                | "HTMLElement"
+                | "Element"
+                | "Document"
+                | "Window"
+                | "Event"
+                | "EventTarget"
+                | "Node"
+                | "AbortSignal"
+                | "AbortController"
+                | "Response"
+                | "Request"
+                | "Headers"
+                | "URLSearchParams"
+                | "ReadableStream"
+                | "WritableStream"
+                | "TransformStream"
+                | "PromiseLike"
+                | "Iterable"
+                | "AsyncIterable"
+                | "Iterator"
+                | "Generator"
+                | "ThisType"
+                | "PropertyKey"
+                | "ConstructorParameters"
+                | "InstanceType"
+                | "ArrayBuffer"
+                | "SharedArrayBuffer"
+                | "DataView"
+                | "Int8Array"
+                | "Int32Array"
+                | "Float64Array"
         )
     }
 
@@ -182,8 +258,48 @@ impl Language for TypeScriptLanguage {
                 | "console"
                 | "process"
                 | "globalThis"
+                | "global"
+                | "self"
                 | "window"
                 | "document"
+                | "navigator"
+                | "location"
+                | "history"
+                | "localStorage"
+                | "sessionStorage"
+                | "performance"
+                | "crypto"
+                | "getComputedStyle"
+                | "requestAnimationFrame"
+                | "cancelAnimationFrame"
+                | "structuredClone"
+                | "atob"
+                | "btoa"
+                | "AbortController"
+                | "AbortSignal"
+                | "Headers"
+                | "Request"
+                | "Response"
+                | "FormData"
+                | "Blob"
+                | "File"
+                | "ReadableStream"
+                | "WritableStream"
+                | "TransformStream"
+                | "TextEncoder"
+                | "TextDecoder"
+                | "WebSocket"
+                | "Worker"
+                | "MessageChannel"
+                | "BroadcastChannel"
+                | "MutationObserver"
+                | "IntersectionObserver"
+                | "ResizeObserver"
+                | "Event"
+                | "CustomEvent"
+                | "HTMLElement"
+                | "Element"
+                | "Node"
                 | "Math"
                 | "JSON"
                 | "Object"

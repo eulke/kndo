@@ -93,6 +93,17 @@ impl Language for JavaLanguage {
         &["orElse", "orElseThrow", "orElseGet", "get", "iterator", "stream"]
     }
 
+    fn is_universal_member(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "toString" | "equals" | "hashCode" | "getClass" | "notify" | "notifyAll" | "wait"
+        )
+    }
+
+    fn extractor_version(&self) -> u32 {
+        1
+    }
+
     fn is_test_file(&self, path: &ProjectPath) -> bool {
         let s = path.as_str();
         s.contains("/src/test/")
@@ -137,11 +148,26 @@ impl Language for JavaLanguage {
                 | "Exception"
                 | "RuntimeException"
                 | "Error"
+                | "AssertionError"
+                | "OutOfMemoryError"
+                | "StackOverflowError"
                 | "IllegalArgumentException"
                 | "IllegalStateException"
                 | "NullPointerException"
                 | "UnsupportedOperationException"
                 | "IndexOutOfBoundsException"
+                | "ArithmeticException"
+                | "ClassCastException"
+                | "NumberFormatException"
+                | "SecurityException"
+                | "Cloneable"
+                | "Process"
+                | "Runtime"
+                | "ClassLoader"
+                | "ThreadLocal"
+                | "InheritableThreadLocal"
+                | "StrictMath"
+                | "StackTraceElement"
                 | "CharSequence"
                 | "StringBuilder"
                 | "StringBuffer"
@@ -355,10 +381,18 @@ fn parse_java_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
             }
         }
         "scoped_type_identifier" => {
-            // `Map.Entry` or `java.util.List` -> last segment as name!
+            // Preserve `Outer.Inner` (e.g. `ImmutableList.Builder`, `Map.Entry`) when the
+            // penultimate segment starts with uppercase; flatten package prefixes (`java.util.List`).
             let txt = node_text(node, source);
-            let name = txt.rsplit('.').next().unwrap_or(txt);
-            Some(TypeExpr::named(name))
+            let mut parts = txt.rsplit('.');
+            let name = parts.next().unwrap_or(txt);
+            if let Some(prev) = parts.next()
+                && prev.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+            {
+                Some(TypeExpr::qualified(prev, name))
+            } else {
+                Some(TypeExpr::named(name))
+            }
         }
         "generic_type" => {
             let mut base = node.named_child(0).and_then(|n| parse_java_type(n, source))?;

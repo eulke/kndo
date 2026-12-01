@@ -111,7 +111,20 @@ impl Language for SwiftLanguage {
     }
 
     fn transparent_member_wrappers(&self) -> &'static [&'static str] {
-        &["first", "last", "get"]
+        &[
+            "first",
+            "last",
+            "get",
+            "filter",
+            "sorted",
+            "reversed",
+            "dropFirst",
+            "dropLast",
+        ]
+    }
+
+    fn extractor_version(&self) -> u32 {
+        1
     }
 
     fn is_test_file(&self, path: &ProjectPath) -> bool {
@@ -398,7 +411,7 @@ impl Language for SwiftLanguage {
         parse_swift_type(node, source)
     }
 
-    fn expr_type_hint(&self, node: Node<'_>, _source: &[u8]) -> Option<TypeExpr> {
+    fn expr_type_hint(&self, node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
         match node.kind() {
             "line_string_literal" | "multi_line_string_literal" => Some(TypeExpr::builtin("String")),
             "integer_literal" | "hex_literal" | "oct_literal" | "bin_literal" => {
@@ -418,6 +431,24 @@ impl Language for SwiftLanguage {
                 args: Vec::new(),
                 kind: TypeExprKind::Map,
             }),
+            // Swift constructors are `TypeName(...)` call expressions (uppercase callee).
+            "call_expression" => {
+                let callee = node.named_child(0)?;
+                match callee.kind() {
+                    "simple_identifier" => {
+                        let name = node_text(callee, source);
+                        if name.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
+                            Some(TypeExpr::named(name))
+                        } else {
+                            None
+                        }
+                    }
+                    "constructor_expression" => callee
+                        .named_child(0)
+                        .and_then(|t| parse_swift_type(t, source)),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -699,6 +730,29 @@ fn parse_swift_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
             .child_by_field_name("wrapped")
             .or_else(|| node.named_child(0))
             .and_then(|inner| parse_swift_type(inner, source)),
+        "existential_type" | "opaque_type" | "protocol_composition_type" => node
+            .named_child(0)
+            .and_then(|inner| parse_swift_type(inner, source)),
+        "tuple_type" => {
+            if node.named_child_count() == 1
+                && let Some(inner) = node
+                    .named_child(0)
+                    .and_then(|item| parse_swift_type(item, source))
+            {
+                return Some(inner);
+            }
+            Some(TypeExpr {
+                name: SmolStr::new_static("Tuple"),
+                qualifier: None,
+                args: Vec::new(),
+                kind: TypeExprKind::Tuple,
+            })
+        }
+        "tuple_type_item" => node
+            .child_by_field_name("element")
+            .or_else(|| node.child_by_field_name("type"))
+            .or_else(|| node.named_child(0))
+            .and_then(|inner| parse_swift_type(inner, source)),
         "array_type" => {
             let elem = node
                 .child_by_field_name("element")
@@ -736,12 +790,6 @@ fn parse_swift_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
             qualifier: None,
             args: Vec::new(),
             kind: TypeExprKind::Function,
-        }),
-        "tuple_type" => Some(TypeExpr {
-            name: SmolStr::new_static("Tuple"),
-            qualifier: None,
-            args: Vec::new(),
-            kind: TypeExprKind::Tuple,
         }),
         _ => {
             let mut c = node.walk();
