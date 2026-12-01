@@ -344,6 +344,79 @@ impl Language for GoLanguage {
                 },
                 effect: RuleEffect::TestRoot,
             },
+            // Standard Go stdlib interfaces dispatched structurally (encoding/json, fmt, io, http, sql, sort).
+            Rule {
+                id: SmolStr::new_static("go:stdlib-marshal-json"),
+                trigger: RuleTrigger::Name {
+                    pattern: SmolStr::new_static("MarshalJSON"),
+                    test_files_only: false,
+                },
+                effect: RuleEffect::Witness,
+            },
+            Rule {
+                id: SmolStr::new_static("go:stdlib-unmarshal-json"),
+                trigger: RuleTrigger::Name {
+                    pattern: SmolStr::new_static("UnmarshalJSON"),
+                    test_files_only: false,
+                },
+                effect: RuleEffect::Witness,
+            },
+            Rule {
+                id: SmolStr::new_static("go:stdlib-marshal-text"),
+                trigger: RuleTrigger::Name {
+                    pattern: SmolStr::new_static("MarshalText"),
+                    test_files_only: false,
+                },
+                effect: RuleEffect::Witness,
+            },
+            Rule {
+                id: SmolStr::new_static("go:stdlib-unmarshal-text"),
+                trigger: RuleTrigger::Name {
+                    pattern: SmolStr::new_static("UnmarshalText"),
+                    test_files_only: false,
+                },
+                effect: RuleEffect::Witness,
+            },
+            Rule {
+                id: SmolStr::new_static("go:stdlib-marshal-binary"),
+                trigger: RuleTrigger::Name {
+                    pattern: SmolStr::new_static("MarshalBinary"),
+                    test_files_only: false,
+                },
+                effect: RuleEffect::Witness,
+            },
+            Rule {
+                id: SmolStr::new_static("go:stdlib-unmarshal-binary"),
+                trigger: RuleTrigger::Name {
+                    pattern: SmolStr::new_static("UnmarshalBinary"),
+                    test_files_only: false,
+                },
+                effect: RuleEffect::Witness,
+            },
+            Rule {
+                id: SmolStr::new_static("go:stdlib-serve-http"),
+                trigger: RuleTrigger::Name {
+                    pattern: SmolStr::new_static("ServeHTTP"),
+                    test_files_only: false,
+                },
+                effect: RuleEffect::Witness,
+            },
+            Rule {
+                id: SmolStr::new_static("go:stdlib-stringer"),
+                trigger: RuleTrigger::Name {
+                    pattern: SmolStr::new_static("String"),
+                    test_files_only: false,
+                },
+                effect: RuleEffect::Witness,
+            },
+            Rule {
+                id: SmolStr::new_static("go:stdlib-error"),
+                trigger: RuleTrigger::Name {
+                    pattern: SmolStr::new_static("Error"),
+                    test_files_only: false,
+                },
+                effect: RuleEffect::Witness,
+            },
         ]
     }
 

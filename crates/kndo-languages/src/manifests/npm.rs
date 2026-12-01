@@ -73,8 +73,53 @@ fn parse_package_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
     if let Some(exports) = val.get("exports") {
         collect_string_paths(&root_dir, exports, &mut entries);
     }
+    // Map compiled build entrypoints (`dist/index.js`, `build/foo.mjs`) to their source-tree
+    // counterparts (`src/index.ts`, `src/foo.ts`, ...) so built packages aren't left rootless.
+    let mut mapped_src_entries: Vec<ProjectPath> = Vec::new();
+    for e in &entries {
+        let rel = if root_dir.as_str().is_empty() {
+            e.as_str()
+        } else {
+            e.as_str()
+                .strip_prefix(root_dir.as_str())
+                .and_then(|r| r.strip_prefix('/'))
+                .unwrap_or(e.as_str())
+        };
+        if let Some(after_dist) = rel
+            .strip_prefix("dist/")
+            .or_else(|| rel.strip_prefix("build/"))
+            .or_else(|| rel.strip_prefix("lib/"))
+        {
+            let stem = after_dist
+                .strip_suffix(".d.ts")
+                .or_else(|| after_dist.strip_suffix(".d.mts"))
+                .or_else(|| after_dist.strip_suffix(".d.cts"))
+                .or_else(|| after_dist.strip_suffix(".mjs"))
+                .or_else(|| after_dist.strip_suffix(".cjs"))
+                .or_else(|| after_dist.strip_suffix(".js"))
+                .unwrap_or(after_dist);
+            for ext in ["ts", "tsx", "js", "jsx", "mts", "mjs"] {
+                mapped_src_entries.push(root_dir.join(&format!("src/{stem}.{ext}")));
+            }
+        }
+    }
+    entries.extend(mapped_src_entries);
     entries.sort();
     entries.dedup();
+
+    // Parse Node subpath imports (`"imports": { "#alias": "./src/..." }`) as path aliases.
+    if let Some(imports_tbl) = val.get("imports").and_then(Value::as_object) {
+        for (key, target_val) in imports_tbl {
+            let mut targets = Vec::new();
+            collect_string_paths(&root_dir, target_val, &mut targets);
+            if !targets.is_empty() {
+                data.path_aliases.push(PathAlias {
+                    prefix: SmolStr::new(key.trim_end_matches('*')),
+                    targets,
+                });
+            }
+        }
+    }
 
     let mut dependencies = Vec::new();
     for (field, scope) in [

@@ -25,6 +25,8 @@ pub struct GraphFile {
     pub ir: FileIR,
     pub import_resolutions: Vec<ImportResolution>,
     pub ref_resolutions: Vec<Resolution>,
+    /// Whether load-time imports from this file can form runtime initialization cycles.
+    pub has_load_time_cycles: bool,
     /// Byte offsets of the start of each 1-based line (for fast Span -> LineSpan).
     pub line_starts: Vec<u32>,
 }

@@ -14,6 +14,7 @@ pub struct Liveness {
     symbol_colors: Vec<Vec<ReachColors>>,
     exempt: HashSet<SymbolId>,
     witnesses: HashSet<SymbolId>,
+    test_roots: HashSet<SymbolId>,
     /// Names appearing in unresolved/ambiguous references or `ERROR` unread spans.
     /// Kept separate so dead-code analysis degrades cleanly to silence ONLY where
     /// syntax was genuinely ambiguous — never for `External` or discarded locals.
@@ -45,6 +46,10 @@ impl Liveness {
         self.witnesses.contains(&sym)
     }
 
+    pub fn is_test_root(&self, sym: SymbolId) -> bool {
+        self.test_roots.contains(&sym)
+    }
+
     pub fn is_ambiguous_name(&self, name: &str) -> bool {
         self.ambiguous_names.contains(name)
     }
@@ -60,6 +65,7 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
         .collect();
     let mut exempt: HashSet<SymbolId> = HashSet::new();
     let mut witnesses: HashSet<SymbolId> = HashSet::new();
+    let mut test_roots: HashSet<SymbolId> = HashSet::new();
     let mut ambiguous_names: HashSet<SmolStr> = HashSet::new();
 
     let all_rules: Vec<&Rule> = graph
@@ -152,6 +158,7 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                             seed_file(f.id, ReachColors::PRODUCTION);
                         }
                         RuleEffect::TestRoot => {
+                            test_roots.insert(sid);
                             seed_sym(sid, ReachColors::TEST);
                             seed_file(f.id, ReachColors::TEST);
                         }
@@ -309,6 +316,7 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
         symbol_colors,
         exempt,
         witnesses,
+        test_roots,
         ambiguous_names,
     }
 }
@@ -347,9 +355,14 @@ fn rule_matches(graph: &CodeGraph, sid: SymbolId, rule: &Rule) -> bool {
             if *test_files_only && !f.ir.is_test_file {
                 return false;
             }
-            sym.owner.is_none()
-                && sym.owner_type.is_none()
-                && wildcard_match(pattern.as_str(), sym.name.as_str())
+            let top_level_only = matches!(
+                rule.effect,
+                RuleEffect::ProductionRoot | RuleEffect::TestRoot | RuleEffect::ToolingRoot
+            );
+            if top_level_only && (sym.owner.is_some() || sym.owner_type.is_some()) {
+                return false;
+            }
+            wildcard_match(pattern.as_str(), sym.name.as_str())
         }
         RuleTrigger::InheritsFrom { base, member } => {
             if let Some(m_pat) = member

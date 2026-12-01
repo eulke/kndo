@@ -221,6 +221,13 @@ pub trait Language: Send + Sync {
         &[]
     }
 
+    /// Whether load-time imports between files can form runtime initialization cycles
+    /// (e.g. ESM/CJS modules or Python imports). Compiled languages with unordered module
+    /// trees or class-level imports return `false`.
+    fn has_load_time_cycles(&self) -> bool {
+        false
+    }
+
     /// Whether files sharing the same `namespace` see each other without explicit imports.
     fn co_compiles_namespace(&self) -> bool {
         false

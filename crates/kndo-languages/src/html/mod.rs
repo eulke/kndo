@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 use tree_sitter::Node;
 
-const HTML_EXTRACTOR_TAG: &[u8] = b"kndo-html-scanner-v2";
+const HTML_EXTRACTOR_TAG: &[u8] = b"kndo-html-scanner-v3";
 
 pub struct HtmlLanguage;
 
@@ -121,7 +121,12 @@ impl Language for HtmlLanguage {
             .next()
             .unwrap_or("")
             .trim();
-        if clean.is_empty() || self.is_stdlib(clean) {
+        if clean.is_empty()
+            || self.is_stdlib(clean)
+            || clean.contains("{{")
+            || clean.contains("{%")
+            || clean.contains("${")
+        {
             return ImportResolution::Stdlib;
         }
 

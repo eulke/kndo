@@ -346,6 +346,14 @@ impl Language for JavaLanguage {
                 trigger: RuleTrigger::Marker(SmolStr::new_static("SuppressWarnings")),
                 effect: RuleEffect::Exempt,
             },
+            Rule {
+                id: SmolStr::new_static("java:serial-version-uid"),
+                trigger: RuleTrigger::Name {
+                    pattern: SmolStr::new_static("serialVersionUID"),
+                    test_files_only: false,
+                },
+                effect: RuleEffect::Exempt,
+            },
         ]
     }
 

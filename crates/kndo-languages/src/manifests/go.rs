@@ -42,6 +42,9 @@ fn parse_go_mod(path: &ProjectPath, text: &str) -> ManifestData {
     let mut in_replace = false;
 
     for raw_line in text.lines() {
+        let is_indirect = raw_line
+            .split_once("//")
+            .is_some_and(|(_, comment)| comment.split_whitespace().any(|w| w == "indirect"));
         let line = raw_line.split("//").next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
@@ -64,7 +67,7 @@ fn parse_go_mod(path: &ProjectPath, text: &str) -> ManifestData {
             continue;
         }
         if let Some(rest) = line.strip_prefix("require ") {
-            if let Some(dep) = parse_require_line(rest) {
+            if let Some(dep) = parse_require_line(rest, is_indirect) {
                 dependencies.push(dep);
             }
             continue;
@@ -76,7 +79,7 @@ fn parse_go_mod(path: &ProjectPath, text: &str) -> ManifestData {
             continue;
         }
         if in_require {
-            if let Some(dep) = parse_require_line(line) {
+            if let Some(dep) = parse_require_line(line, is_indirect) {
                 dependencies.push(dep);
             }
         } else if in_replace
@@ -108,7 +111,7 @@ fn parse_go_mod(path: &ProjectPath, text: &str) -> ManifestData {
     data
 }
 
-fn parse_require_line(line: &str) -> Option<DependencySpec> {
+fn parse_require_line(line: &str, is_indirect: bool) -> Option<DependencySpec> {
     let mut parts = line.split_whitespace();
     let name = parts.next()?.trim_matches('"');
     let version = parts.next().map(SmolStr::new);
@@ -119,7 +122,11 @@ fn parse_require_line(line: &str) -> Option<DependencySpec> {
         name: SmolStr::new(name),
         import_names: Vec::new(),
         version,
-        scope: DepScope::Runtime,
+        scope: if is_indirect {
+            DepScope::Ambient
+        } else {
+            DepScope::Runtime
+        },
         is_workspace_local: false,
     })
 }

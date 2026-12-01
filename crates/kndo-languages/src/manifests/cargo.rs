@@ -118,40 +118,60 @@ impl ManifestReader for CargoManifestReader {
         }
 
         let mut dependencies = Vec::new();
+        let mut collect_deps = |tbl: &toml::map::Map<String, Value>, base_scope: DepScope| {
+            for (key, val) in tbl {
+                let (version, is_local, pkg_override, is_optional) = match val {
+                    Value::String(v) => (Some(SmolStr::new(v)), false, None, false),
+                    Value::Table(t) => {
+                        let ver = t
+                            .get("version")
+                            .and_then(Value::as_str)
+                            .map(SmolStr::new);
+                        let local = t.contains_key("path")
+                            || t.get("workspace").and_then(Value::as_bool) == Some(true);
+                        let pkg_ovr = t.get("package").and_then(Value::as_str);
+                        let opt = t.get("optional").and_then(Value::as_bool) == Some(true);
+                        (ver, local, pkg_ovr, opt)
+                    }
+                    _ => (None, false, None, false),
+                };
+                let canonical = pkg_override.unwrap_or(key.as_str());
+                let import_ident = key.replace('-', "_");
+                let mut import_names = Vec::new();
+                if import_ident != canonical {
+                    import_names.push(SmolStr::new(import_ident));
+                }
+                let scope = if is_optional {
+                    DepScope::Optional
+                } else {
+                    base_scope
+                };
+                dependencies.push(DependencySpec {
+                    name: SmolStr::new(canonical),
+                    import_names,
+                    version,
+                    scope,
+                    is_workspace_local: is_local,
+                });
+            }
+        };
+
         for (section, scope) in [
             ("dependencies", DepScope::Runtime),
             ("dev-dependencies", DepScope::Dev),
             ("build-dependencies", DepScope::Build),
         ] {
             if let Some(tbl) = doc.get(section).and_then(Value::as_table) {
-                for (key, val) in tbl {
-                    let (version, is_local, pkg_override) = match val {
-                        Value::String(v) => (Some(SmolStr::new(v)), false, None),
-                        Value::Table(t) => {
-                            let ver = t
-                                .get("version")
-                                .and_then(Value::as_str)
-                                .map(SmolStr::new);
-                            let local = t.contains_key("path")
-                                || t.get("workspace").and_then(Value::as_bool) == Some(true);
-                            let pkg_ovr = t.get("package").and_then(Value::as_str);
-                            (ver, local, pkg_ovr)
-                        }
-                        _ => (None, false, None),
-                    };
-                    let canonical = pkg_override.unwrap_or(key.as_str());
-                    let import_ident = key.replace('-', "_");
-                    let mut import_names = Vec::new();
-                    if import_ident != canonical {
-                        import_names.push(SmolStr::new(import_ident));
+                collect_deps(tbl, scope);
+            }
+        }
+        // Platform-gated `[target.'cfg(...)'.dependencies]` (e.g. Windows/Unix-only crates).
+        if let Some(targets) = doc.get("target").and_then(Value::as_table) {
+            for target_tbl in targets.values().filter_map(Value::as_table) {
+                for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(tbl) = target_tbl.get(section).and_then(Value::as_table) {
+                        collect_deps(tbl, DepScope::Optional);
                     }
-                    dependencies.push(DependencySpec {
-                        name: SmolStr::new(canonical),
-                        import_names,
-                        version,
-                        scope,
-                        is_workspace_local: is_local,
-                    });
                 }
             }
         }

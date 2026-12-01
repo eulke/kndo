@@ -110,7 +110,7 @@ impl Language for RustLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        2
+        3
     }
 
     fn embedded_fragments(&self, root: Node<'_>, source: &[u8]) -> Vec<EmbeddedFragment> {
@@ -520,6 +520,16 @@ impl Language for RustLanguage {
                 trigger: RuleTrigger::Marker(SmolStr::new_static("allow(dead_code)")),
                 effect: RuleEffect::Exempt,
             },
+            Rule {
+                id: SmolStr::new_static("rust:serde-callback"),
+                trigger: RuleTrigger::Marker(SmolStr::new_static("rust:serde-callback")),
+                effect: RuleEffect::Exempt,
+            },
+            Rule {
+                id: SmolStr::new_static("rust:example-main"),
+                trigger: RuleTrigger::Marker(SmolStr::new_static("rust:example-main")),
+                effect: RuleEffect::ToolingRoot,
+            },
         ]
     }
 
@@ -530,6 +540,8 @@ impl Language for RustLanguage {
         collect_preceding_attributes(root, source, &mut attrs_by_item_start);
 
         let mut test_mod_spans = Vec::new();
+        let is_example = path.as_str().starts_with("examples/")
+            || path.as_str().contains("/examples/");
         for sym in &mut ir.symbols {
             if let Some(mks) = attrs_by_item_start.remove(&sym.span.start) {
                 let is_cfg_test = mks.iter().any(|m| m.name.contains("cfg(test)"));
@@ -541,29 +553,49 @@ impl Language for RustLanguage {
                 }
                 sym.markers.extend(mks);
             }
-            // Mark `fn main()` inside `main.rs`, `build.rs`, or `src/bin/*.rs` as production root.
+            // Mark `fn main()` inside `main.rs`, `build.rs`, `src/bin/*.rs`, or `examples/*.rs`.
             if sym.name == "main"
                 && sym.kind == SymbolKind::Function
                 && sym.owner.is_none()
-                && (path.file_name() == "main.rs"
-                    || path.file_name() == "build.rs"
-                    || path.as_str().contains("/bin/"))
             {
-                sym.markers.push(Marker {
-                    name: SmolStr::new_static("rust:main"),
-                    args: None,
-                    span: sym.name_span,
-                });
-            }
-        }
-        // Any function inside `#[cfg(test)] mod tests { ... }` gets test marker.
-        if !test_mod_spans.is_empty() {
-            for sym in &mut ir.symbols {
-                if test_mod_spans.iter().any(|sp| sp.encloses(sym.span) && *sp != sym.span)
-                    && sym.kind == SymbolKind::Function
+                if is_example {
+                    sym.markers.push(Marker {
+                        name: SmolStr::new_static("rust:example-main"),
+                        args: None,
+                        span: sym.name_span,
+                    });
+                } else if path.file_name() == "main.rs"
+                    || path.file_name() == "build.rs"
+                    || path.as_str().contains("/bin/")
                 {
                     sym.markers.push(Marker {
+                        name: SmolStr::new_static("rust:main"),
+                        args: None,
+                        span: sym.name_span,
+                    });
+                }
+            }
+        }
+        // Any symbol inside `#[cfg(test)] mod tests { ... }` gets test marker.
+        if !test_mod_spans.is_empty() {
+            for sym in &mut ir.symbols {
+                if test_mod_spans.iter().any(|sp| sp.encloses(sym.span) && *sp != sym.span) {
+                    sym.markers.push(Marker {
                         name: SmolStr::new_static("cfg(test)"),
+                        args: None,
+                        span: sym.name_span,
+                    });
+                }
+            }
+        }
+
+        // Mark functions/modules referenced by string name in `#[serde(... = "fn_name")]`.
+        let serde_callbacks = collect_serde_callback_names(source);
+        if !serde_callbacks.is_empty() {
+            for sym in &mut ir.symbols {
+                if serde_callbacks.iter().any(|cb| cb == sym.name.as_str()) {
+                    sym.markers.push(Marker {
+                        name: SmolStr::new_static("rust:serde-callback"),
                         args: None,
                         span: sym.name_span,
                     });
@@ -586,11 +618,24 @@ impl Language for RustLanguage {
         }
 
         // 2. Wire `impl Trait for Type` relations to same-file `Type` declarations so trait
-        //    methods are recognized as witnesses automatically!
+        //    methods are recognized as witnesses automatically, and cap trait-impl method
+        //    visibility at its same-file owner type's visibility (prevents false private-type-leak).
         let mut type_by_name: HashMap<SmolStr, DeclIdx> = HashMap::new();
+        let mut type_vis: HashMap<SmolStr, Visibility> = HashMap::new();
         for (i, sym) in ir.symbols.iter().enumerate() {
             if sym.kind.is_type_like() {
                 type_by_name.entry(sym.name.clone()).or_insert(DeclIdx(i as u32));
+                type_vis.entry(sym.name.clone()).or_insert(sym.visibility);
+            }
+        }
+        for sym in &mut ir.symbols {
+            if sym.kind == SymbolKind::Method
+                && sym.visibility == Visibility::Exported
+                && let Some(ot) = &sym.owner_type
+                && let Some(&ov) = type_vis.get(ot.name.as_str())
+                && ov < Visibility::Exported
+            {
+                sym.visibility = ov;
             }
         }
         collect_trait_impl_relations(root, source, &type_by_name, &mut ir.relations);
@@ -680,6 +725,10 @@ fn parse_rust_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
         }
         "higher_ranked_trait_bound" => node
             .child_by_field_name("type")
+            .and_then(|t| parse_rust_type(t, source)),
+        "dynamic_type" | "abstract_type" => node
+            .child_by_field_name("trait")
+            .or_else(|| node.named_child(0))
             .and_then(|t| parse_rust_type(t, source)),
         _ => None,
     }
@@ -1047,6 +1096,49 @@ fn leading_ident_then_closure_start(tt: Node<'_>, source: &[u8]) -> Option<usize
         }
     }
     None
+}
+
+/// Extract function/module names referenced via string literals in `#[serde(...)]` attributes
+/// such as `skip_serializing_if = "is_zero"`, `default = "default_fn"`, `serialize_with = "..."`.
+fn collect_serde_callback_names(source: &[u8]) -> Vec<SmolStr> {
+    let Ok(text) = std::str::from_utf8(source) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for key in [
+        "skip_serializing_if",
+        "deserialize_with",
+        "serialize_with",
+        "default",
+        "with",
+    ] {
+        let mut search = text;
+        while let Some(pos) = search.find(key) {
+            let after = &search[pos + key.len()..];
+            search = after;
+            let trimmed = after.trim_start();
+            let Some(after_eq) = trimmed.strip_prefix('=') else {
+                continue;
+            };
+            let after_eq = after_eq.trim_start();
+            let Some(after_quote) = after_eq.strip_prefix('"') else {
+                continue;
+            };
+            let Some(end_quote) = after_quote.find('"') else {
+                continue;
+            };
+            let val = &after_quote[..end_quote];
+            let name = val.rsplit("::").next().unwrap_or(val).trim();
+            if !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                out.push(SmolStr::new(name));
+            }
+        }
+    }
+    out
 }
 
 fn resolve_mod_path(

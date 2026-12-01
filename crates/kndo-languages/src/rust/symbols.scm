@@ -62,10 +62,19 @@
   name: (identifier) @symbol.name) @symbol.node
  (#set! kind "function"))
 
-; Struct fields
-((field_declaration
-  name: (field_identifier) @symbol.name
-  type: (_) @symbol.type) @symbol.node
+; Struct & union fields (enum struct-variant payload fields belong to the variant itself)
+((struct_item
+  body: (field_declaration_list
+    (field_declaration
+      name: (field_identifier) @symbol.name
+      type: (_) @symbol.type) @symbol.node))
+ (#set! kind "field"))
+
+((union_item
+  body: (field_declaration_list
+    (field_declaration
+      name: (field_identifier) @symbol.name
+      type: (_) @symbol.type) @symbol.node))
  (#set! kind "field"))
 
 ; Enum variants

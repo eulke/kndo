@@ -93,7 +93,11 @@ impl Language for PythonLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        1
+        2
+    }
+
+    fn has_load_time_cycles(&self) -> bool {
+        true
     }
 
     fn transparent_member_wrappers(&self) -> &'static [&'static str] {
@@ -411,6 +415,14 @@ impl Language for PythonLanguage {
             }
             let rel = rest.replace('.', "/");
             if let Some(fid) = probe_python_module(&base, &rel, ctx) {
+                let mut v = smallvec::SmallVec::new();
+                v.push(fid);
+                return ImportResolution::Files(v);
+            }
+            // Fallback: `from . import app` where `app` is a symbol defined/re-exported in `__init__.py`
+            // rather than a sibling `app.py` submodule.
+            let init_path = join_dir(&base, "__init__.py");
+            if let Some(fid) = ctx.file_id(&init_path) {
                 let mut v = smallvec::SmallVec::new();
                 v.push(fid);
                 return ImportResolution::Files(v);
@@ -958,14 +970,32 @@ fn collect_python_imports(
                 }
             }
             if !bindings.is_empty() {
-                // `from . import typing as ft` / `from . import cli`: bind sibling submodule as Namespace.
+                // `from . import typing as ft` vs `from . import Flask`:
+                // uppercase names are symbols from `__init__.py`; lowercase names may be sibling submodules.
                 if base_spec.bytes().all(|b| b == b'.') {
+                    let mut init_bindings = Vec::new();
                     for b in bindings {
+                        if b.imported
+                            .as_bytes()
+                            .first()
+                            .is_some_and(u8::is_ascii_uppercase)
+                        {
+                            init_bindings.push(b);
+                        } else {
+                            out.push(Import {
+                                specifier: SmolStr::new(format!("{base_spec}{}", b.imported)),
+                                shape: ImportShape::Namespace { local: b.local },
+                                timing: next_timing,
+                                span: b.span,
+                            });
+                        }
+                    }
+                    if !init_bindings.is_empty() {
                         out.push(Import {
-                            specifier: SmolStr::new(format!("{base_spec}{}", b.imported)),
-                            shape: ImportShape::Namespace { local: b.local },
+                            specifier: SmolStr::new(base_spec),
+                            shape: ImportShape::Bindings(init_bindings),
                             timing: next_timing,
-                            span: b.span,
+                            span,
                         });
                     }
                 } else {

@@ -301,14 +301,18 @@ pub fn assemble_and_resolve(
         .into_iter()
         .zip(import_resolutions)
         .zip(all_ref_resolutions)
-        .map(|((ef, imp_res), ref_res)| GraphFile {
-            id: ef.id,
-            path: ef.path,
-            unit: ef.unit,
-            ir: ef.ir,
-            import_resolutions: imp_res,
-            ref_resolutions: ref_res,
-            line_starts: ef.line_starts,
+        .map(|((ef, imp_res), ref_res)| {
+            let has_load_time_cycles = languages[ef.lang_idx].has_load_time_cycles();
+            GraphFile {
+                id: ef.id,
+                path: ef.path,
+                unit: ef.unit,
+                ir: ef.ir,
+                import_resolutions: imp_res,
+                ref_resolutions: ref_res,
+                has_load_time_cycles,
+                line_starts: ef.line_starts,
+            }
         })
         .collect();
 

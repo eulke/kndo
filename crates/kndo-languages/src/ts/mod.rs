@@ -122,7 +122,11 @@ impl Language for TypeScriptLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        1
+        2
+    }
+
+    fn has_load_time_cycles(&self) -> bool {
+        true
     }
 
     fn transparent_member_wrappers(&self) -> &'static [&'static str] {
@@ -543,11 +547,12 @@ impl Language for TypeScriptLanguage {
             return ImportResolution::Unresolved;
         }
 
-        // 2. tsconfig.json / jsconfig.json path aliases
+        // 2. tsconfig.json / jsconfig.json / package.json#imports path aliases
+        let clean_spec = specifier.split('?').next().unwrap_or(specifier);
         for alias in ctx.path_aliases {
             let matched = if let Some(prefix) = alias.prefix.strip_suffix('*') {
-                specifier.strip_prefix(prefix)
-            } else if specifier == alias.prefix.as_str() {
+                clean_spec.strip_prefix(prefix)
+            } else if clean_spec == alias.prefix.as_str() {
                 Some("")
             } else {
                 None
@@ -566,6 +571,10 @@ impl Language for TypeScriptLanguage {
                     }
                 }
             }
+        }
+        // Unresolved Node `#subpath` or bundler `virtual:` specifiers are not external npm deps.
+        if clean_spec.starts_with('#') || clean_spec.starts_with("virtual:") {
+            return ImportResolution::Stdlib;
         }
 
         // 3. Workspace package import (monorepo npm/pnpm package name)

@@ -701,6 +701,18 @@ fn extract_embedded_fragments(
         };
         let frag_root = tree.root_node();
         if frag_root.has_error() {
+            // DSL fragment (e.g. JSON or custom macro grammar) didn't parse as host syntax:
+            // conservatively record exact hits against known same-file or imported symbols so
+            // constants/functions used only inside DSL macros aren't flagged as dead code,
+            // without ever emitting unresolved/ambiguous tokens.
+            emit_dsl_known_symbol_hits(
+                inner_bytes,
+                host_inner.start,
+                top_symbols,
+                import_locals,
+                emitted_name_spans,
+                ir,
+            );
             continue;
         }
 
@@ -863,7 +875,6 @@ fn extract_references_into(
         if let Some(ty_cap) = queries.cap_ref_type
             && let Some(tn) = find_cap(m, ty_cap)
         {
-            claimed_name_spans.insert(node_span(tn));
             raw_types.push(tn);
             continue;
         }
@@ -951,6 +962,7 @@ fn extract_references_into(
             && mapped.is_some_and(|m| !binder_spans.contains(&m))
             && !claimed_name_spans.contains(&sp)
         {
+            claimed_name_spans.insert(sp);
             items.push(RawRef::Type { name_node: tn });
         }
     }
@@ -1197,7 +1209,28 @@ fn emit_bare_or_call(
                 .find(|(_, s)| s.owner == Some(owner_decl) && s.name == name)
                 .map(|(i, _)| DeclIdx(i as u32))
         });
-    let local_target = owner_member.or_else(|| top_symbols.get(name).copied());
+    // Also match local symbols (e.g. helper functions or type aliases) declared inside the
+    // enclosing callable/block span.
+    let nested_local_sym = if owner_member.is_none() {
+        enclosing.and_then(|enc| {
+            let enc_span = ir.symbols[enc.index()].span;
+            ir.symbols
+                .iter()
+                .enumerate()
+                .find(|(i, s)| {
+                    *i != enc.index()
+                        && s.name == name
+                        && enc_span.encloses(s.span)
+                        && s.span != enc_span
+                })
+                .map(|(i, _)| DeclIdx(i as u32))
+        })
+    } else {
+        None
+    };
+    let local_target = owner_member
+        .or(nested_local_sym)
+        .or_else(|| top_symbols.get(name).copied());
     let via_import = if local_target.is_none() {
         import_locals.get(name).map(|il| il.import_idx)
     } else {
@@ -1454,8 +1487,57 @@ fn count_named_children(node: Node<'_>) -> u16 {
     node.named_child_count() as u16
 }
 
-const MIN_DUPLICATE_LINES: u32 = 5;
-const MIN_DUPLICATE_NODES: u32 = 24;
+const MIN_DUPLICATE_LINES: u32 = 8;
+const MIN_DUPLICATE_NODES: u32 = 38;
+
+/// Scan a DSL fragment that could not be parsed as normal host syntax and record references
+/// ONLY for identifier tokens that match a known same-file symbol or explicit import binding.
+fn emit_dsl_known_symbol_hits(
+    inner: &[u8],
+    host_base: u32,
+    top_symbols: &HashMap<SmolStr, DeclIdx>,
+    import_locals: &HashMap<SmolStr, ImportLocal>,
+    emitted_name_spans: &mut BTreeSet<Span>,
+    ir: &mut FileIR,
+) {
+    let mut i = 0usize;
+    while i < inner.len() {
+        let b = inner[i];
+        // Skip string literals so quoted JSON keys don't falsely match symbol names.
+        if b == b'"' {
+            i += 1;
+            while i < inner.len() {
+                if inner[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if inner[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < inner.len() && (inner[i].is_ascii_alphanumeric() || inner[i] == b'_') {
+                i += 1;
+            }
+            if let Ok(ident) = std::str::from_utf8(&inner[start..i])
+                && (top_symbols.contains_key(ident) || import_locals.contains_key(ident))
+            {
+                let sp = Span::new(host_base + start as u32, host_base + i as u32);
+                if emitted_name_spans.insert(sp) {
+                    emit_bare_or_call(ir, top_symbols, import_locals, ident, RefKind::Bare, sp, None);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
 
 /// Single-pass walk over a callable AST node computing both:
 /// - an alpha-normalized structural fingerprint (Type-1 + Type-2 clone detection), and

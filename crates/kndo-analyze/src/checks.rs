@@ -2,8 +2,8 @@ use crate::liveness::Liveness;
 use kndo_graph::CodeGraph;
 use kndo_model::{
     Check, Confidence, DeclIdx, DepScope, FileId, Finding, ImportResolution, ImportTiming,
-    ProjectPath, PublishedSurface, ReachColors, Severity, Subject, SymbolId, SymbolKind,
-    Visibility,
+    ProjectPath, PublishedSurface, ReachColors, Receiver, Resolution, Severity, Subject, SymbolId,
+    SymbolKind, Visibility,
 };
 use smol_str::SmolStr;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -12,10 +12,23 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub fn unused(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
     let mut out = Vec::new();
     let has_any_live_file = graph.files.iter().any(|f| liveness.is_file_alive(f.id));
+    let live_namespaces: HashSet<&[SmolStr]> = graph
+        .files
+        .iter()
+        .filter(|f| liveness.is_file_alive(f.id) && !f.ir.namespace.is_empty())
+        .map(|f| f.ir.namespace.as_slice())
+        .collect();
 
     for f in &graph.files {
         // 1. Whole-file unused verdict (only when the project has at least one root).
+        //    Skip symbol-less package documentation files sharing a live namespace (e.g. `doc.go`).
         if has_any_live_file && !liveness.is_file_alive(f.id) {
+            if f.ir.symbols.is_empty()
+                && !f.ir.namespace.is_empty()
+                && live_namespaces.contains(f.ir.namespace.as_slice())
+            {
+                continue;
+            }
             out.push(Finding::new(
                 Check::Unused,
                 Severity::Warning,
@@ -122,7 +135,13 @@ pub fn test_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
         for (i, sym) in f.ir.symbols.iter().enumerate() {
             let sid = SymbolId::new(f.id, DeclIdx(i as u32));
             let sc = liveness.symbol_colors(sid);
-            if sc == ReachColors::TEST && !liveness.is_exempt(sid) {
+            // Symbols explicitly marked as test roots (e.g. `#[cfg(test)] mod tests { ... }`
+            // or `@Test` methods) are intentionally test code, not misplaced production code.
+            let is_explicit_test = liveness.is_test_root(sid)
+                || graph
+                    .symbol_owner(sid)
+                    .is_some_and(|o| liveness.is_test_root(o));
+            if sc == ReachColors::TEST && !liveness.is_exempt(sid) && !is_explicit_test {
                 let owner_name = graph
                     .symbol_owner(sid)
                     .map(|o| graph.symbol(o).name.clone());
@@ -242,16 +261,18 @@ pub fn cyclic(graph: &CodeGraph) -> Vec<Finding> {
         stack.push(v);
         on_stack[v] = true;
 
-        for &(w_id, timing) in &graph.file_imports[v] {
-            if timing != ImportTiming::Load {
-                continue;
-            }
-            let w = w_id.index();
-            if indices[w].is_none() {
-                strongconnect(w, graph, index, indices, lowlink, on_stack, stack, sccs);
-                lowlink[v] = lowlink[v].min(lowlink[w]);
-            } else if on_stack[w] {
-                lowlink[v] = lowlink[v].min(indices[w].unwrap());
+        if graph.file(FileId(v as u32)).has_load_time_cycles {
+            for &(w_id, timing) in &graph.file_imports[v] {
+                if timing != ImportTiming::Load || !graph.file(w_id).has_load_time_cycles {
+                    continue;
+                }
+                let w = w_id.index();
+                if indices[w].is_none() {
+                    strongconnect(w, graph, index, indices, lowlink, on_stack, stack, sccs);
+                    lowlink[v] = lowlink[v].min(lowlink[w]);
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(indices[w].unwrap());
+                }
             }
         }
 
@@ -317,7 +338,12 @@ pub fn unused_dependencies(graph: &CodeGraph) -> Vec<Finding> {
     for (u_idx, unit) in graph.units.iter().enumerate() {
         let used = unit_imported.get(&u_idx);
         for dep in &unit.dependencies {
-            if dep.is_workspace_local || matches!(dep.scope, DepScope::Build | DepScope::Ambient) {
+            if dep.is_workspace_local
+                || matches!(
+                    dep.scope,
+                    DepScope::Build | DepScope::Ambient | DepScope::Optional
+                )
+            {
                 continue;
             }
             let is_used = used.is_some_and(|set| {
@@ -385,6 +411,10 @@ pub fn unresolved_imports(graph: &CodeGraph) -> Vec<Finding> {
     let mut out = Vec::new();
     for f in &graph.files {
         for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
+            // Skip synthetic zero-span helper imports (not written in source).
+            if imp.span.start == imp.span.end {
+                continue;
+            }
             if matches!(res, ImportResolution::Unresolved) {
                 out.push(Finding::new(
                     Check::UnresolvedImport,
@@ -585,9 +615,31 @@ fn collect_unit_external_imports(graph: &CodeGraph) -> HashMap<usize, BTreeSet<S
         let Some(uid) = f.unit else {
             continue;
         };
+        let entry = map.entry(uid.index()).or_default();
         for res in &f.import_resolutions {
             if let ImportResolution::ExternalPackage(pkg) = res {
-                map.entry(uid.index()).or_default().insert(pkg.clone());
+                entry.insert(pkg.clone());
+            }
+        }
+        // Also count direct qualifier references to declared dependencies resolved via
+        // `implicit_dependency_roots` without an explicit import statement.
+        let unit = &graph.units[uid.index()];
+        for (r, res) in f.ir.references.iter().zip(&f.ref_resolutions) {
+            if !matches!(res, Resolution::External) {
+                continue;
+            }
+            let cand = match &r.receiver {
+                Receiver::Unbound(qual) => Some(qual.as_str()),
+                Receiver::None => Some(r.name.as_str()),
+                _ => None,
+            };
+            if let Some(pkg) = cand
+                && unit
+                    .dependencies
+                    .iter()
+                    .any(|d| d.matches_import(pkg, unit.subpackage_separator))
+            {
+                entry.insert(SmolStr::new(pkg));
             }
         }
     }
