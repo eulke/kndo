@@ -1,47 +1,163 @@
 name: CI
 
 on:
+  pull_request:
   push:
     branches: [main, "v3/**"]
-  pull_request:
+  # The release workflow calls this workflow directly as its gate so CI and
+  # release can never drift into checking different things.
+  workflow_call:
   workflow_dispatch:
 
+# Newer PR commits cancel superseded runs; a release calling this workflow is never cancelled.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  lint:
-    name: Clippy, Architecture Guard & Dogfood
+  ci:
+    name: Lint, Docs, Tests & Dogfood
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.0
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Architecture guard (zero language coupling in shared crates)
+        run: cargo test -p kndo --test architecture_guard --locked
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Rustdoc has no warnings
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+
+      - name: Check each crate compiles in isolation
+        run: |
+          for crate in kndo-model kndo-syntax kndo-languages kndo-graph kndo-analyze kndo kndo-cli kndo-mcp; do
+            echo "::group::cargo check -p $crate"
+            cargo check -p "$crate" --locked
+            echo "::endgroup::"
+          done
+
+      - name: Full workspace test suite
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - name: Dogfood kndo on itself (zero warnings/errors + clean dry-run fix)
+        run: |
+          cargo build --release --locked --bin kndo --bin kndo-mcp
+          ./target/release/kndo check . --fail-on warning
+          ./target/release/kndo fix . --dry-run
+
+  test-macos:
+    name: Test (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
+          toolchain: 1.98.0
       - uses: Swatinem/rust-cache@v2
-      - name: Architecture guard (zero language coupling in shared crates)
-        run: cargo test -p kndo --test architecture_guard
-      - name: Clippy (-D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Dogfood kndo on itself (zero warnings/errors)
-        run: cargo run --release --bin kndo -- check . --fail-on warning
+      - name: Full workspace test suite
+        run: cargo test --workspace --locked --no-fail-fast
 
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+  test-windows:
+    name: Test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.0
       - uses: Swatinem/rust-cache@v2
-      - name: Run full workspace test suite
-        run: cargo test --workspace
-      - name: Release build (kndo & kndo-mcp)
-        run: cargo build --release --bin kndo --bin kndo-mcp
+      - name: Full workspace test suite
+        run: cargo test --workspace --locked --no-fail-fast
+
+  # Static musl build + end-to-end installer verification on every PR so a broken
+  # release target or installer contract is caught before a tag is ever pushed.
+  musl-and-installer:
+    name: Static musl & install.sh verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.0
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-unknown-linux-musl
+
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build static musl binaries (kndo & kndo-mcp)
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl --bin kndo --bin kndo-mcp
+
+      - name: Verify static linking & report binary sizes
+        run: |
+          for bin in kndo kndo-mcp; do
+            p="target/x86_64-unknown-linux-musl/release/$bin"
+            file "$p"
+            ! ldd "$p" 2>&1 | grep -q "=>" || {
+              echo "::error::$bin linked against shared libraries — not a static musl binary"
+              exit 1
+            }
+            bytes=$(stat -c %s "$p")
+            echo "$bin (static musl, release): $((bytes / 1024 / 1024)) MiB ($bytes bytes)" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Verify install.sh end-to-end against locally built archive
+        run: |
+          set -eu
+          ver="0.0.0-ci"
+          target="x86_64-unknown-linux-musl"
+          stage="kndo-${ver}-${target}"
+          mkdir -p "dist-ci/$stage"
+          cp "target/$target/release/kndo" "target/$target/release/kndo-mcp" LICENSE NOTICE README.md "dist-ci/$stage/"
+          tar -C dist-ci -czf "dist-ci/${stage}.tar.gz" "$stage"
+          (cd dist-ci && sha256sum "${stage}.tar.gz" > checksums.txt)
+
+          python3 -m http.server 18765 --directory dist-ci >/dev/null 2>&1 &
+          srv_pid=$!
+          trap 'kill $srv_pid 2>/dev/null || true' EXIT
+          sleep 1
+
+          install_dir=$(mktemp -d)
+          KNDO_VERSION="v${ver}" \
+          KNDO_BASE_URL="http://127.0.0.1:18765" \
+          KNDO_INSTALL_DIR="$install_dir" \
+            sh ./install.sh
+
+          "$install_dir/kndo" --version
+          "$install_dir/kndo" packs | grep -q "nextjs"
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize"}' | "$install_dir/kndo-mcp" | grep -q "kndo-mcp"
+
+      - name: Validate Homebrew formula template renders valid Ruby
+        run: |
+          sed \
+            -e "s/{{VERSION}}/0.1.0/g" \
+            -e "s|{{SHA256:x86_64-unknown-linux-musl}}|0000000000000000000000000000000000000000000000000000000000000000|g" \
+            -e "s|{{SHA256:aarch64-unknown-linux-musl}}|0000000000000000000000000000000000000000000000000000000000000000|g" \
+            -e "s|{{SHA256:x86_64-apple-darwin}}|0000000000000000000000000000000000000000000000000000000000000000|g" \
+            -e "s|{{SHA256:aarch64-apple-darwin}}|0000000000000000000000000000000000000000000000000000000000000000|g" \
+            packaging/homebrew/kndo.rb.tmpl > /tmp/kndo.rb
+          ruby -c /tmp/kndo.rb

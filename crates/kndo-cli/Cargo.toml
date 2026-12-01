@@ -8,6 +8,7 @@ rust-version.workspace = true
 [[bin]]
 name = "kndo"
 path = "src/main.rs"
+doc = false
 
 [dependencies]
 clap.workspace = true

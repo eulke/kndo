@@ -1,91 +1,82 @@
 # kndo
 
-Deterministic, embeddable static code-graph and waste/health analysis engine for polyglot repositories.
+**kndo** is a fast, deterministic code-graph, dead-code analyzer, and syntax-verified autofixer for polyglot repositories.
 
-- **One unified `CodeGraph`** powering both code navigation (`find`, `describe`, `uses`, `used-by`, `trace`, `impact`) and waste/health analyses (`unused`, `internal-only`, `test-only`, `cyclic`, `unused-dependency`, `undeclared-dependency`, `unresolved-import`, `version-skew`, `private-type-leak`, `duplicate`, `untested`, `crap`).
-- **Real cross-file `SymbolId -> SymbolId` resolution** with explicit 3-way outcomes (`Project`, `External`, `Ambiguous`) — never falls back to fuzzy name-matching across the whole repo.
-- **Embeddable Rust library first (`kndo`)**, with thin `kndo-cli` and `kndo-mcp` frontends over the exact same `Workspace` API.
-- **Zero language coupling in shared crates:** `kndo-model`, `kndo-syntax`, `kndo-graph`, and `kndo-analyze` are 100% blind to specific languages, ecosystems, and grammar node kinds (enforced by [`architecture_guard.rs`](crates/kndo/tests/architecture_guard.rs)).
-- **Deterministic incremental IR cache** (`.kndo/cache/ir-v1.bin` or in-memory `MemoryIrCache`): warm runs are byte-identical to `--no-cache` runs and auto-invalidate whenever source files, `.scm` queries, or `SyntaxProfile` change.
+It builds one real cross-file `SymbolId -> SymbolId` graph across your codebase and uses it for everything: finding dead code, checking unused dependencies, breaking import cycles, navigating callers and blast radius, and deterministically fixing safe issues — locally, in CI, or inside AI coding agents via MCP.
 
----
-
-## Supported Languages & Manifests
-
-All languages are feature-gated (`default` enables all 9; embedders can select any subset via Cargo features):
-
-| Feature | Extensions | Manifest Reader | Key Resolution Capabilities |
-|---|---|---|---|
-| `lang-go` | `.go` | `go.mod`, `go.work` | Co-compiled packages, receiver methods across files, embedded structs, structural interfaces, `//go:build` |
-| `lang-ts` | `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs` | `package.json`, `tsconfig.json`, `jsconfig.json`, `pnpm-workspace.yaml` | Barrel re-exports (`export * from`), path aliases, monorepo workspaces, `import type` erasure, asset imports |
-| `lang-rust` | `.rs` | `Cargo.toml` (members, crates, targets) | `mod foo;` mounts, recursive `use`/`pub use` trees, `impl` methods & `Self`, `#[test]`/`#[cfg(test)]` |
-| `lang-java` | `.java` | `pom.xml`, `build.gradle(.kts)`, `settings.gradle(.kts)` | Co-compiled packages, inheritance/overrides, Maven/Gradle multi-module, cross-language Java↔Kotlin |
-| `lang-kotlin` | `.kt`, `.kts` | Shared `ecosystem-jvm` (`pom.xml`, Gradle) | Co-compiled packages, implicit owner members, `override`, cross-language Kotlin↔Java |
-| `lang-python` | `.py`, `.pyi` | `pyproject.toml` (PEP 621/Poetry/Hatch/PEP 735), `requirements*.txt`, `setup.cfg` | `__init__.py` barrels & `__all__`, `if TYPE_CHECKING:` (`TypeOnly`), `self.attr` in `__init__`, PEP 604 `X \| None`, PyPI↔import aliases |
-| `lang-swift` | `.swift` | `Package.swift` | Co-compiled Swift targets, out-of-body `extension` members, `@testable import`, `@main`, XCTest/`@Test` |
-| `lang-css` | `.css` | — | Custom properties (`--*`), `@keyframes`, `.class` selectors, `var()` & `animation` refs, `@import`/`url()` |
-| `lang-html` | `.html`, `.htm` | — | `<script src>`, `<link rel="stylesheet">`, `class="..."` -> CSS linking, embedded `<script>`/`<style>`, `index.html` roots |
+- **Real resolution, not name-guessing.** Every reference resolves to `Project`, `External`, or `Ambiguous`. When syntax is ambiguous, `kndo` degrades gracefully instead of reporting false positives.
+- **Deterministic & fast.** An incremental content-addressed IR cache (`.kndo/cache/ir-v1.bin`) makes warm runs take **12–90 ms** on typical repositories while staying byte-identical to `--no-cache`.
+- **Safe deterministic autofixes.** `kndo fix` previews unified diffs (`--dry-run`), separates `Safe` vs opt-in `--unsafe` edits, supports fixed-point `--cascade` cleanup, and re-parses every modified file with Tree-sitter before writing so it never leaves broken syntax on disk.
+- **Runs anywhere.** Ships as a single static CLI (`kndo`), a live-reloading stdio MCP server (`kndo-mcp`), and an embeddable Rust library (`kndo`) with zero daemon and zero cloud account.
 
 ---
 
-## Architecture (8 Crates)
+## Install
 
-```text
-kndo-model      Pure serializable IR, manifest, resolution, finding, and RulePack types (optional `schema`)
-kndo-syntax     Generic 4-pass Tree-sitter `.scm` extractor, SyntaxProfile, unread spans, kndo-ignore, cyclomatic & Type-2 clone fingerprint
-kndo-languages  Feature-gated `.scm` queries + semantic hooks, ecosystem ManifestReaders, built-in framework RulePacks
-kndo-graph      FileSource (Disk/Git/Memory), incremental IrCache (Disk/Memory), parallel extraction, O(1)-indexed cross-file resolver, CodeGraph queries
-kndo-analyze    Single-pass ReachColors liveness, 12 standalone pure checks, coverage ingestion (LCOV/GoCover/Cobertura/JaCoCo), Baseline & DiffReport
-kndo            Public embeddable facade (`Kndo`, `Workspace`, `WorkspaceBuilder`, `kndo.toml`, compact formatters, `rule_packs`)
-kndo-cli        Thin CLI binary (`kndo`)
-kndo-mcp        Thin stdio JSON-RPC MCP server (`kndo-mcp`) holding cached `Workspace`s
+### Homebrew (macOS & Linux)
+
+```sh
+brew install eulke/tap/kndo
+```
+
+Installs both `kndo` and `kndo-mcp`.
+
+### Shell installer (macOS & Linux, no Rust required)
+
+Downloads a precompiled release binary (static `musl` on Linux), verifies its SHA-256 checksum against `checksums.txt`, and installs `kndo` and `kndo-mcp` to `~/.local/bin` (override with `KNDO_INSTALL_DIR` or pin a version with `KNDO_VERSION=v0.1.0`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/eulke/kndo/main/install.sh | sh
+```
+
+### From source (Rust 1.98+)
+
+```sh
+git clone https://github.com/eulke/kndo.git
+cd kndo
+cargo build --release --bin kndo --bin kndo-mcp
+```
+
+### Embed as a Rust library
+
+Select only the languages and features you need:
+
+```toml
+[dependencies]
+kndo = { version = "0.1", default-features = false, features = ["analyze", "lang-ts", "lang-rust"] }
 ```
 
 ---
 
-## Quick Start (CLI)
+## Quickstart (60 seconds)
+
+**1. Initialize `kndo.toml` with auto-detected framework presets**
 
 ```sh
-# Generate a tailored `kndo.toml` with auto-detected framework presets
 kndo init .
+```
 
-# Explore the 36 built-in RulePack store presets (highlights auto-detected ones)
-kndo packs .
+`kndo` inspects your manifests and imports, matches them against its **36 built-in framework RulePacks** (`nextjs`, `react`, `vite`, `vitest`, `fastapi`, `django`, `spring`, `ktor`, `axum`, `swiftui`, ...), and writes a clean `kndo.toml`. Run `kndo packs .` anytime to browse the full catalog.
 
-# Run all checks on the current repository (uses `.kndo/cache/ir-v1.bin` automatically)
+**2. Analyze your repository**
+
+```sh
 kndo check .
+```
 
-# Fast PR / CI gate: check only files touched since `main`, probable+ confidence, fail on warnings/errors
-kndo check . --since main --min-confidence probable --fail-on warning
+**3. Preview and apply safe deterministic fixes**
 
-# Deterministic autofix (preview diff first, apply Safe fixes with Tree-sitter syntax guard, or cascade + unsafe)
-kndo fix . --dry-run
-kndo fix . --cascade
-kndo fix . -i
-kndo fix . --unsafe --cascade --since main
+```sh
+kndo fix . --dry-run      # inspect exact unified diffs without touching disk
+kndo fix .                # apply Safe fixes with Tree-sitter syntax verification
+kndo fix . -i             # confirm fix-by-fix interactively (y/n/a/q)
+kndo fix . --cascade      # clean newly orphaned code until fixed point
+```
 
-# Run a specific subset of checks, with framework presets and coverage reports
-kndo check . --only unused,cyclic,duplicate,untested,crap \
-  --preset fastapi \
-  --pack ./packs/my-company.toml \
-  --coverage coverage/lcov.info
+**4. Navigate your codebase from the same graph**
 
-# Compare against full git snapshot diff, staged index, or saved baseline
-kndo check . --diff main
-kndo check . --staged
-kndo baseline .
-kndo check . --baseline
-
-# Project health & resolution accuracy telemetry
-kndo health .
-
-# Bypass incremental cache (output is guaranteed byte-identical)
-kndo --no-cache check . --format json
-
-# Graph navigation over the exact same CodeGraph
+```sh
 kndo find Client --kind type
-kndo describe src/client.ts#Client.send
-kndo uses src/index.ts#main
 kndo used-by src/client.ts#Client.send
 kndo trace src/index.ts#main src/db.ts#Pool.query
 kndo impact src/client.ts#Client
@@ -93,87 +84,127 @@ kndo impact src/client.ts#Client
 
 ---
 
-## Embedding as a Rust Library
+## Commands at a Glance
 
-Install `kndo` with only the languages and features you need:
+| Command | What it does |
+|---|---|
+| `kndo init [PATH]` | Auto-detect frameworks and generate `kndo.toml` (`--dry-run`, `--force`) |
+| `kndo packs [PATH]` | Browse the 36 built-in RulePacks and highlight `[detected]` ones |
+| `kndo check [PATH]` | Run dead-code, cycle, dependency, duplicate, and coverage checks |
+| `kndo fix [PATH]` | Deterministically fix findings (`--dry-run`, `-i`, `--cascade`, `--unsafe`, `--since`) |
+| `kndo health [PATH]` | Summary of files, symbols, dead code, cycles, and resolution accuracy |
+| `kndo baseline [PATH]` | Snapshot current findings to `.kndo/baseline.json` for gradual adoption |
+| `kndo find <QUERY>` | Search files and symbols (`--kind`, `--limit`) |
+| `kndo describe <SEL>` | Inspect one file or symbol (`path`, `path#name`, `path#Owner.name`) |
+| `kndo uses <SEL>` | Direct outgoing dependencies of a file or symbol |
+| `kndo used-by <SEL>` | Direct incoming callers/references to a file or symbol |
+| `kndo trace <A> <B>` | Shortest dependency path between two files or symbols |
+| `kndo impact <SEL>` | Transitive blast radius of changing or deleting a file or symbol |
 
-```toml
-[dependencies]
-kndo = { version = "0.1", default-features = false, features = ["analyze", "lang-ts", "lang-rust"] }
-```
-
-Use both navigation queries and selective/standalone analyses over the same resolved graph:
-
-```rust
-use kndo::analyze::{self, CheckOptions, CoverageMap};
-use kndo::{CacheConfig, Check, Kndo, MemoryIrCache};
-use std::sync::Arc;
-
-// 1. Open from disk (or `Kndo::from_memory(...)`, `Kndo::from_git(...)`, `Kndo::from_staged(...)`)
-let ws = Kndo::open(".")?;
-
-// 2. Navigate the resolved CodeGraph
-let callers = ws.used_by("src/client.ts#Client.send");
-let blast = ws.impact("src/client.ts#Client");
-
-// 3. Run full or selective analyses, with presets, custom packs, or coverage
-let cov = CoverageMap::from_auto(&std::fs::read_to_string("lcov.info")?);
-let report = ws.check(
-    CheckOptions::only([Check::Unused, Check::Duplicate, Check::Crap])
-        .with_rule_pack(kndo::rule_packs::nextjs())
-        .with_coverage(cov),
-);
-
-// 4. Or call pure analysis functions directly on `&CodeGraph`
-let cycles = analyze::cyclic(ws.graph());
-let clones = analyze::duplicate(ws.graph());
-
-// 5. Editors / servers can reuse an in-memory cache across incremental edits
-let mem_cache = Arc::new(MemoryIrCache::new());
-let ws = Kndo::builder()
-    .source(kndo::MemorySource::new().with_file("src/a.ts", "export function main() {}"))
-    .cache(CacheConfig::Custom(mem_cache))
-    .build()?;
-```
+Full flag reference and recipes: **[docs/CLI.md](docs/CLI.md)**.
 
 ---
 
-## Configuration (`kndo.toml`)
+## Checks & Autofix Coverage
 
-`kndo.toml` is always read through `FileSource` (so disk, `--staged`, `--diff <ref>`, MCP, and `MemorySource` honor the exact same config):
+| Check | What it detects | `kndo fix` support |
+|---|---|---|
+| `unused` | Unreachable files, declarations, and CSS rules/tokens | **Safe** (files, undecorated symbols, CSS) · **Unsafe** (fields, enum variants, decorated) |
+| `internal-only` | Exported symbols only used inside their own file | **Safe** (TS/JS, Rust, Java, Kotlin, Swift) · **Unsafe** (Go package-wide unexport rename) |
+| `cyclic` | Load-time import cycles (excludes `import type` and lazy imports) | **Safe** when a cycle edge is used only in type positions (`import` → `import type`) |
+| `unused-dependency` | Declared dependencies never imported or invoked in scripts/tools/features | **Unsafe** (surgical removal in `package.json`, `Cargo.toml`, `pyproject.toml`, `requirements*.txt`) |
+| `private-type-leak` | Exported callables exposing private types in their signature | **Unsafe** (promotes leaked private type to public) |
+| `test-only` | Production code only reachable from test roots | Diagnostic |
+| `undeclared-dependency` | External packages imported in code but missing from manifest | Diagnostic |
+| `unresolved-import` | Imports matching no project file, stdlib, or external package | Diagnostic |
+| `version-skew` | Same external dependency pinned to conflicting versions across workspace | Diagnostic |
+| `duplicate` | Structurally identical callable bodies (alpha-normalized Type-1/Type-2 clones) | Diagnostic |
+| `untested` | Live production callables with 0% coverage (requires `--coverage`) | Diagnostic |
+| `crap` | Live callables with CRAP score $\ge$ threshold (requires `--coverage`) | Diagnostic |
+
+Details on safety levels, syntax guard, and cascade behavior: **[docs/AUTOFIX.md](docs/AUTOFIX.md)**.
+
+---
+
+## CI & Pull Request Gate
+
+Gate PRs in milliseconds without flagging legacy debt:
+
+```yaml
+- name: Run kndo on changed files
+  run: kndo check . --since origin/main --min-confidence probable --fail-on warning
+```
+
+Or use a full two-snapshot semantic diff (`kndo check . --diff origin/main`) or a saved baseline (`kndo baseline .` + `kndo check . --baseline`). Exit codes are standard: `0` clean, `1` threshold breached, `2` CLI/IO/config error.
+
+---
+
+## AI Coding Agents (MCP Server)
+
+`kndo-mcp` exposes the exact same `Workspace` over stdio JSON-RPC (`check`, `plan_fixes`, `apply_fixes`, `packs`, `health`, `find`, `describe`, `uses`, `used_by`, `trace`, `impact`) and **automatically reloads when files change on disk** using `DiskIrCache`.
+
+Add to Claude Code, Cursor, Codex, or any MCP client:
+
+```json
+{
+  "mcpServers": {
+    "kndo": {
+      "command": "kndo-mcp"
+    }
+  }
+}
+```
+
+Full setup & agent workflows: **[docs/MCP.md](docs/MCP.md)**.
+
+---
+
+## Supported Languages & Manifests
+
+All 9 languages are feature-gated (`default` enables all):
+
+| Language | Extensions | Manifests & Tooling Read |
+|---|---|---|
+| **TypeScript / JavaScript** | `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs` | `package.json` (`exports`, `bin`, `scripts`, tool configs), `tsconfig.json` (`paths`, `extends`, `types`), `pnpm-workspace.yaml` |
+| **Rust** | `.rs` | `Cargo.toml` (workspaces, custom targets, `[features]` `dep:*`, `mod` trees, macro fragments) |
+| **Go** | `.go` | `go.mod`, `go.work` (co-compiled packages, receivers, embedded structs, structural interfaces) |
+| **Python** | `.py`, `.pyi` | `pyproject.toml` (PEP 621/Poetry/Hatch/PEP 735, `[tool.*]`, `[build-system]`), `setup.cfg`, `requirements*.txt` |
+| **Java** | `.java` | `pom.xml`, `build.gradle(.kts)`, `settings.gradle(.kts)` (Maven/Gradle modules, Java↔Kotlin interop) |
+| **Kotlin** | `.kt`, `.kts` | Shared JVM manifests (`pom.xml`, Gradle), `build.gradle.kts` build roots, Kotlin↔Java interop |
+| **Swift** | `.swift` | `Package.swift`, `Package@swift-*.swift` (co-compiled targets, `extension` members, `@testable import`) |
+| **CSS** | `.css` | `--custom-properties`, `@keyframes`, `.class` selectors, `var()`/`animation`, `@import` |
+| **HTML** | `.html`, `.htm` | `<script src>`, `<link rel="stylesheet">`, `class="..."` → CSS linking, embedded `<script>`/`<style>` |
+
+---
+
+## Configuration & Ignores
+
+### `kndo.toml`
+
+Loaded through `FileSource`, so CLI, `--staged`, `--diff`, MCP, and embedded Rust consumers always honor the exact same config:
 
 ```toml
-# Built-in RulePack Store (36 presets — run `kndo packs` to list all & auto-detected)
+# Built-in RulePack Store (run `kndo packs` to list all 36 presets)
 presets = ["nextjs", "vitest", "prisma"]
 
-# Or auto-detect recommended store presets dynamically on every run:
+# Or auto-detect store presets dynamically on every run:
 # auto_presets = true
 
-# External RulePack files (.toml or .json) — local or installed via npm / git submodule / vendor
+# External composable RulePacks (.toml or .json) from local paths or npm/submodules
 pack_files = [
   "./packs/internal-jobs.toml",
-  "node_modules/@acme/kndo-pack-nestjs/kndo-pack.toml",
+  "node_modules/@acme/kndo-pack/kndo-pack.toml",
 ]
 
 [checks]
-disabled = ["internal-only"]
+disabled = ["version-skew"]
 crap_threshold = 30.0
-
-# Inline custom rules (composable via `extends = [...]`, see docs/RULE_PACKS.md)
-[[rules]]
-name = "my-app"
-extends = ["react"]
-
-[[rules.rules]]
-id = "my-app:webhook"
-effect = "production-root"
-[rules.rules.trigger]
-marker = "*WebhookHandler*"
 ```
 
-Exclude paths using standard `.gitignore` or a dedicated `.kndoignore` (gitignore syntax, including `!negation`). Binary files, symlink loops, and oversized bundles (> 2 MiB) are skipped automatically.
+### `.kndoignore` & inline suppressions
 
-Inline suppressions work in any language comment:
+- Exclude paths with `.gitignore` or a dedicated `.kndoignore` (standard gitignore syntax, including `!negation`). Binary files, symlink loops, and oversized bundles (> 2 MiB) are skipped automatically.
+- Suppress an individual declaration in any language comment:
 
 ```ts
 // kndo-ignore: unused
@@ -185,28 +216,15 @@ function suppressAllChecksOnNextLine() {}
 
 ---
 
-## Built-in Checks
+## Documentation
 
-| Check | Flag Name | Description |
-|---|---|---|
-| `Check::Unused` | `unused` | Unreachable files and declarations (respects `RulePack`s, witnesses, and published surfaces) |
-| `Check::InternalOnly` | `internal-only` | Exported symbols only referenced within their own file/unit |
-| `Check::TestOnly` | `test-only` | Production symbols only reachable from test roots |
-| `Check::Cyclic` | `cyclic` | Load-time file import cycles (excludes `TypeOnly` and `Lazy` imports) |
-| `Check::UnusedDependency` | `unused-dependency` | Runtime manifest dependencies never imported by any file in the unit |
-| `Check::UndeclaredDependency` | `undeclared-dependency` | External packages imported in code but missing from the unit's manifest |
-| `Check::UnresolvedImport` | `unresolved-import` | Imports that match no project file, stdlib module, or external package |
-| `Check::VersionSkew` | `version-skew` | Same external dependency pinned to conflicting versions across workspace units |
-| `Check::PrivateTypeLeak` | `private-type-leak` | Exported functions/signatures exposing non-exported types |
-| `Check::Duplicate` | `duplicate` | Structurally identical callable bodies (alpha-normalized Type-1 + Type-2 clones) |
-| `Check::Untested` | `untested` | Live production callables with 0% coverage (active when `--coverage` is supplied) |
-| `Check::Crap` | `crap` | Live production callables with CRAP score $C^2(1 - \text{cov})^3 + C \ge \text{threshold}$ |
+- **[Documentation Index](docs/README.md)** — Overview of all guides
+- **[CLI Reference & CI Recipes](docs/CLI.md)** — Every command, flag, coverage format, and CI workflow
+- **[Deterministic Autofix Guide](docs/AUTOFIX.md)** — `Safe` vs `Unsafe`, syntax guard, cascade, and interactive mode
+- **[MCP Server Guide](docs/MCP.md)** — Connecting AI agents (`kndo-mcp`) and live-reload workflows
+- **[RulePacks & Store Guide](docs/RULE_PACKS.md)** — All 36 built-in presets, `extends` composition, and authoring/publishing external packs
+- **[Contributing](CONTRIBUTING.md)** — Architecture, local verification, and release process
 
----
+## License
 
-## Extending `kndo`
-
-- **Framework & custom `RulePack`s** (authoring, publishing in another repository, and installing via TOML/JSON or Rust crate): see [`docs/RULE_PACKS.md`](docs/RULE_PACKS.md).
-- **Custom checks:** implement `kndo::analyze::CustomCheck` and register with `CheckOptions::with_custom_check(...)`.
-- **Custom languages & manifests:** implement `kndo::Language` (`.scm` queries or `extract_custom`) and `kndo::ManifestReader`, then register via `Kndo::builder().with_language(...).with_manifest_reader(...)`.
-- **MCP server:** run `kndo-mcp` over stdio exposing `check`, `plan_fixes`, `apply_fixes`, `packs`, `health`, `find`, `describe`, `uses`, `used_by`, `trace`, and `impact` with live incremental disk-change auto-reload backed by `DiskIrCache`.
+Licensed under the [Apache License, Version 2.0](LICENSE).
