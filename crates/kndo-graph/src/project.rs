@@ -110,6 +110,7 @@ impl<'a> GraphBuilder<'a> {
         // 4. Assemble and resolve cross-file references into `CodeGraph`.
         Ok(assemble_and_resolve(
             extracted,
+            &all_paths,
             &self.languages,
             units,
             &path_aliases,

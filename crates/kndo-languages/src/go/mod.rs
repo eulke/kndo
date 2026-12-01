@@ -61,6 +61,10 @@ impl Language for GoLanguage {
         true
     }
 
+    fn structural_interfaces(&self) -> bool {
+        true
+    }
+
     fn is_test_file(&self, path: &ProjectPath) -> bool {
         path.as_str().ends_with("_test.go")
     }
@@ -90,6 +94,7 @@ impl Language for GoLanguage {
                 | "uint32"
                 | "uint64"
                 | "uintptr"
+                | "map"
         )
     }
 

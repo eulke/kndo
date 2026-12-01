@@ -29,6 +29,7 @@ enum ResolvedType {
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_and_resolve(
     extracted: Vec<ExtractedFile>,
+    all_paths: &[ProjectPath],
     languages: &[Box<dyn Language>],
     units: Vec<UnitSpec>,
     path_aliases: &[kndo_model::PathAlias],
@@ -38,6 +39,7 @@ pub fn assemble_and_resolve(
     let n = extracted.len();
     let mut path_to_file: BTreeMap<ProjectPath, FileId> = BTreeMap::new();
     let mut dir_to_files: HashMap<String, Vec<FileId>> = HashMap::new();
+    let existing_paths: HashSet<&ProjectPath> = all_paths.iter().collect();
     for ef in &extracted {
         path_to_file.insert(ef.path.clone(), ef.id);
         dir_to_files
@@ -48,8 +50,9 @@ pub fn assemble_and_resolve(
 
     // --- Step 1: Resolve imports per file ---
     let file_lookup = |p: &ProjectPath| path_to_file.get(p).copied();
+    let file_exists = |p: &ProjectPath| existing_paths.contains(p);
     let dir_files = |dir: &str| dir_to_files.get(dir).cloned().unwrap_or_default();
-    let ctx = ResolveContext::new(&file_lookup, &dir_files, &units, path_aliases);
+    let ctx = ResolveContext::new(&file_lookup, &file_exists, &dir_files, &units, path_aliases);
 
     let mut import_resolutions: Vec<Vec<ImportResolution>> = Vec::with_capacity(n);
     let mut file_imports: Vec<Vec<(FileId, ImportTiming)>> = vec![Vec::new(); n];
@@ -272,6 +275,73 @@ impl<'a> Resolver<'a> {
                             .or_default()
                             .push(base_name);
                     }
+                }
+            }
+        }
+
+        // 3. Structural interface satisfaction (e.g. Go): any concrete type whose method set
+        //    covers all methods of a non-empty interface in the same language is wired as a subtype
+        //    so its implementing methods are recognized as witnesses.
+        let mut interfaces: Vec<(usize, SymbolId, Vec<SmolStr>)> = Vec::new();
+        let mut concrete_methods: Vec<(usize, SymbolId, HashSet<SmolStr>)> = Vec::new();
+
+        for ef in self.files {
+            let lang = self.languages[ef.lang_idx].as_ref();
+            if !lang.structural_interfaces() {
+                continue;
+            }
+            for (i, sym) in ef.ir.symbols.iter().enumerate() {
+                let sid = SymbolId::new(ef.id, DeclIdx(i as u32));
+                if sym.kind == kndo_model::SymbolKind::Interface {
+                    let reqs: Vec<SmolStr> = self
+                        .type_members
+                        .get(&sid)
+                        .map(|ms| {
+                            ms.iter()
+                                .map(|&m| {
+                                    self.files[m.file.index()].ir.symbols[m.index.index()]
+                                        .name
+                                        .clone()
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !reqs.is_empty() {
+                        interfaces.push((ef.lang_idx, sid, reqs));
+                    }
+                } else if sym.kind == kndo_model::SymbolKind::Type {
+                    let methods: HashSet<SmolStr> = self
+                        .type_members
+                        .get(&sid)
+                        .map(|ms| {
+                            ms.iter()
+                                .filter(|&&m| {
+                                    self.files[m.file.index()].ir.symbols[m.index.index()].kind
+                                        == kndo_model::SymbolKind::Method
+                                })
+                                .map(|&m| {
+                                    self.files[m.file.index()].ir.symbols[m.index.index()]
+                                        .name
+                                        .clone()
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !methods.is_empty() {
+                        concrete_methods.push((ef.lang_idx, sid, methods));
+                    }
+                }
+            }
+        }
+
+        for (c_lang, cid, c_methods) in &concrete_methods {
+            for (i_lang, iid, reqs) in &interfaces {
+                if c_lang == i_lang
+                    && cid != iid
+                    && reqs.iter().all(|req| c_methods.contains(req))
+                {
+                    self.supertypes.entry(*cid).or_default().push(*iid);
+                    self.subtypes.entry(*iid).or_default().push(*cid);
                 }
             }
         }
@@ -506,7 +576,9 @@ impl<'a> Resolver<'a> {
                             glob_hits.extend(self.resolve_export(t, name, &mut HashSet::new()));
                         }
                     }
-                    ImportResolution::ExternalPackage(_) | ImportResolution::Stdlib => {
+                    ImportResolution::ExternalPackage(_)
+                    | ImportResolution::Stdlib
+                    | ImportResolution::Asset => {
                         saw_external_glob = true;
                     }
                     ImportResolution::Unresolved => {}
@@ -560,7 +632,9 @@ impl<'a> Resolver<'a> {
                     }
                 }
             }
-            ImportResolution::ExternalPackage(_) | ImportResolution::Stdlib => Resolution::External,
+            ImportResolution::ExternalPackage(_)
+            | ImportResolution::Stdlib
+            | ImportResolution::Asset => Resolution::External,
             ImportResolution::Unresolved => Resolution::Ambiguous {
                 reason: AmbiguityReason::UnresolvedName,
                 candidates: SmallVec::new(),
@@ -591,7 +665,9 @@ impl<'a> Resolver<'a> {
                     }
                 }
             }
-            ImportResolution::ExternalPackage(_) | ImportResolution::Stdlib => Resolution::External,
+            ImportResolution::ExternalPackage(_)
+            | ImportResolution::Stdlib
+            | ImportResolution::Asset => Resolution::External,
             ImportResolution::Unresolved => Resolution::Ambiguous {
                 reason: AmbiguityReason::UnresolvedName,
                 candidates: SmallVec::new(),
@@ -662,6 +738,10 @@ impl<'a> Resolver<'a> {
         member_name: &str,
         arity: Option<u16>,
     ) -> Resolution {
+        // Array/slice types (`T[]`, `[]T`) carry builtin array methods (`.length`, `.map`, `.slice`, ...).
+        if ty_expr.kind == TypeExprKind::Array {
+            return Resolution::External;
+        }
         match self.resolve_type_expr(file_id, ty_expr) {
             ResolvedType::Project(type_ids) => {
                 let mut hits = SmallVec::new();
@@ -808,9 +888,9 @@ impl<'a> Resolver<'a> {
                                 ResolvedType::Project(hits)
                             }
                         }
-                        ImportResolution::ExternalPackage(_) | ImportResolution::Stdlib => {
-                            ResolvedType::External
-                        }
+                        ImportResolution::ExternalPackage(_)
+                        | ImportResolution::Stdlib
+                        | ImportResolution::Asset => ResolvedType::External,
                         ImportResolution::Unresolved => ResolvedType::Unknown,
                     };
                 }
@@ -856,9 +936,9 @@ impl<'a> Resolver<'a> {
                             ResolvedType::Project(hits)
                         }
                     }
-                    ImportResolution::ExternalPackage(_) | ImportResolution::Stdlib => {
-                        ResolvedType::External
-                    }
+                    ImportResolution::ExternalPackage(_)
+                    | ImportResolution::Stdlib
+                    | ImportResolution::Asset => ResolvedType::External,
                     ImportResolution::Unresolved => ResolvedType::Unknown,
                 };
             }

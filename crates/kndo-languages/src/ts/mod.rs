@@ -128,6 +128,7 @@ impl Language for TypeScriptLanguage {
                 | "String"
                 | "Number"
                 | "Boolean"
+                | "ImportMeta"
         )
     }
 
@@ -315,6 +316,8 @@ impl Language for TypeScriptLanguage {
             "string" | "template_string" => Some(TypeExpr::named("string")),
             "number" => Some(TypeExpr::named("number")),
             "true" | "false" => Some(TypeExpr::named("boolean")),
+            "regex" => Some(TypeExpr::named("RegExp")),
+            "meta_property" => Some(TypeExpr::named("ImportMeta")),
             "array" => Some(TypeExpr {
                 name: SmolStr::new_static("Array"),
                 qualifier: None,
@@ -366,12 +369,22 @@ impl Language for TypeScriptLanguage {
     ) -> ImportResolution {
         // 1. Relative import (`./foo`, `../bar`)
         if specifier.starts_with('.') {
+            // Strip Vite/bundler query suffixes like `?raw`, `?url`, `?worker`.
+            let clean_spec = specifier.split('?').next().unwrap_or(specifier);
             let base_dir = ProjectPath::new(from_file.dir());
-            let candidate = base_dir.join(specifier);
+            let candidate = base_dir.join(clean_spec);
             if let Some(fid) = probe_ts_file(&candidate, ctx) {
                 let mut v = SmallVec::new();
                 v.push(fid);
                 return ImportResolution::Files(v);
+            }
+            if ctx.file_exists(&candidate) {
+                return ImportResolution::Asset;
+            }
+            // Check `.json` extensionless import (`import pkg from './foo'` -> `./foo.json`).
+            let json_cand = ProjectPath::new(format!("{}.json", candidate.as_str()));
+            if ctx.file_exists(&json_cand) {
+                return ImportResolution::Asset;
             }
             return ImportResolution::Unresolved;
         }

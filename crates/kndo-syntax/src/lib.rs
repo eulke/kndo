@@ -36,6 +36,7 @@ pub enum SyntaxError {
 /// `Language::resolve_import`.
 pub struct ResolveContext<'a> {
     file_lookup: &'a dyn Fn(&ProjectPath) -> Option<FileId>,
+    file_exists_fn: &'a dyn Fn(&ProjectPath) -> bool,
     dir_files: &'a dyn Fn(&str) -> Vec<FileId>,
     pub units: &'a [UnitSpec],
     pub path_aliases: &'a [PathAlias],
@@ -44,12 +45,14 @@ pub struct ResolveContext<'a> {
 impl<'a> ResolveContext<'a> {
     pub fn new(
         file_lookup: &'a dyn Fn(&ProjectPath) -> Option<FileId>,
+        file_exists_fn: &'a dyn Fn(&ProjectPath) -> bool,
         dir_files: &'a dyn Fn(&str) -> Vec<FileId>,
         units: &'a [UnitSpec],
         path_aliases: &'a [PathAlias],
     ) -> Self {
         Self {
             file_lookup,
+            file_exists_fn,
             dir_files,
             units,
             path_aliases,
@@ -58,6 +61,11 @@ impl<'a> ResolveContext<'a> {
 
     pub fn file_id(&self, path: &ProjectPath) -> Option<FileId> {
         (self.file_lookup)(path)
+    }
+
+    /// True if `path` exists anywhere in the discovered project (including `.json`, `.css`, assets).
+    pub fn file_exists(&self, path: &ProjectPath) -> bool {
+        (self.file_exists_fn)(path)
     }
 
     pub fn files_in_dir(&self, dir: &str) -> Vec<FileId> {
@@ -85,6 +93,12 @@ pub trait Language: Send + Sync {
     /// Whether files sharing the same `namespace` see each other without explicit imports
     /// (true for Go packages; false for JS/TS/Rust/Python modules).
     fn co_compiles_namespace(&self) -> bool {
+        false
+    }
+
+    /// Whether interfaces are satisfied structurally by method-set superset rather than
+    /// explicit `implements` clauses (true for Go).
+    fn structural_interfaces(&self) -> bool {
         false
     }
 

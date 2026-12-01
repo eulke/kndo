@@ -22,12 +22,12 @@
   name: (identifier) @bind.name
   type: (_) @bind.type)
 
-; Short variable declarations: `x := expr`
+; Short variable declarations: `x := expr` and first variable of `x, err := call()`
 (short_var_declaration
-  left: (expression_list . (identifier) @bind.name .)
+  left: (expression_list . (identifier) @bind.name)
   right: (expression_list . (_) @bind.init .))
 
-; Multi-variable short declarations: `x, err := call()`
+; Remaining variables of multi-variable short declarations: `x, err := call()`
 (short_var_declaration
   left: (expression_list (identifier) @bind.name))
 

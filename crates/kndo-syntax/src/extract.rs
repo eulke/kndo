@@ -117,8 +117,9 @@ fn extract_symbols_and_relations(
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&queries.symbols, root, source);
 
-    // Deduplicate symbol captures by (name_span, kind) in source order.
-    let mut seen_symbols: BTreeMap<(Span, SymbolKind), usize> = BTreeMap::new();
+    // Deduplicate symbol captures by name_span (keeping the first/more-specific pattern,
+    // e.g. `interface` before generic `type_spec`).
+    let mut seen_symbols: BTreeMap<Span, usize> = BTreeMap::new();
     let mut pending_relations: Vec<(Span, RelationKind, TypeExpr, Span)> = Vec::new();
     // Attach parameters/type_params/markers matched in separate patterns by enclosing decl span.
     let mut extra_params: HashMap<Span, Vec<Param>> = HashMap::new();
@@ -209,7 +210,7 @@ fn extract_symbols_and_relations(
         let name_span = node_span(name_node);
         let decl_span = node_span(decl_node);
 
-        if seen_symbols.contains_key(&(name_span, kind)) {
+        if seen_symbols.contains_key(&name_span) {
             continue;
         }
 
@@ -239,7 +240,7 @@ fn extract_symbols_and_relations(
         let body_lines = (decl_node.end_position().row.saturating_sub(decl_node.start_position().row) + 1) as u32;
 
         let idx = ir.symbols.len();
-        seen_symbols.insert((name_span, kind), idx);
+        seen_symbols.insert(name_span, idx);
         if let Some(init) = init_node {
             sym_init_spans.insert(DeclIdx(idx as u32), node_span(init));
         }
@@ -535,6 +536,18 @@ fn extract_references(
             (find_cap(m, mn_cap), find_cap(m, obj_cap), find_cap(m, name_cap))
         {
             claimed_name_spans.insert(node_span(nm));
+            // If the receiver object is a namespace import alias (e.g. `fmt` in `fmt.Println`
+            // or `binding` in `binding.JSON`), claim its span so it isn't ALSO emitted as a
+            // spurious bare reference to a symbol named `binding`.
+            if is_simple_ident_kind(obj.kind()) {
+                let obj_txt = node_text(obj, source);
+                if import_locals
+                    .get(obj_txt)
+                    .is_some_and(|il| il.is_namespace)
+                {
+                    claimed_name_spans.insert(node_span(obj));
+                }
+            }
             raw_members.push((node_span(mn), obj, nm));
             continue;
         }
@@ -647,7 +660,7 @@ fn extract_references(
 
     for tn in raw_types {
         let sp = node_span(tn);
-        if !in_import(sp) && !binder_spans.contains(&sp) {
+        if !in_import(sp) && !binder_spans.contains(&sp) && !claimed_name_spans.contains(&sp) {
             items.push(RawRef::Type { name_node: tn });
         }
     }
@@ -915,6 +928,13 @@ fn classify_receiver(
         return Receiver::Type(ty);
     }
 
+    // 2b. Qualified type node used as receiver (e.g. Go `http.Server{Handler: h}`).
+    if matches!(obj.kind(), "qualified_type" | "generic_type" | "pointer_type")
+        && let Some(ty) = lang.parse_type_expr(obj, source)
+    {
+        return Receiver::Type(ty);
+    }
+
     // 3. Simple identifier receiver: check local scope -> import -> same-file symbol -> unbound.
     if is_simple_ident_kind(obj.kind()) {
         if let Some(binding) = resolve_local(scopes, obj_text, obj_span) {
@@ -1056,7 +1076,12 @@ fn count_named_children(node: Node<'_>) -> u16 {
 fn is_simple_ident_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "identifier" | "type_identifier" | "field_identifier" | "property_identifier" | "shorthand_property_identifier"
+        "identifier"
+            | "type_identifier"
+            | "package_identifier"
+            | "field_identifier"
+            | "property_identifier"
+            | "shorthand_property_identifier"
     )
 }
 

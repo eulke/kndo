@@ -64,11 +64,13 @@ impl Resolution {
 pub enum ImportResolution {
     /// Resolves to one or more files in the project (e.g. a TS file or a Go package directory).
     Files(SmallVec<[FileId; 1]>),
+    /// Resolves to an existing non-code project asset (`.json`, `.css`, `.svg`, etc.).
+    Asset,
     /// Resolves to an external package dependency (canonical package name).
     ExternalPackage(SmolStr),
     /// Resolves to the language's standard library.
     Stdlib,
-    /// Could not be resolved to a file, stdlib, or known package format.
+    /// Could not be resolved to a file, asset, stdlib, or known package format.
     Unresolved,
 }
 

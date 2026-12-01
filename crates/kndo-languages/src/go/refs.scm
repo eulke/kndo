@@ -3,6 +3,18 @@
   operand: (_) @ref.member.object
   field: (field_identifier) @ref.member.name) @ref.member.node
 
+; Package-qualified type references: `testing.T`, `http.Request`, `binding.Binding`
+(qualified_type
+  package: (package_identifier) @ref.member.object
+  name: (type_identifier) @ref.member.name) @ref.member.node
+
+; Struct composite literal field keys: `Param{Key: k, Value: v}` -> `Key` is a field of `Param`
+(composite_literal
+  type: (_) @ref.member.object
+  body: (literal_value
+    (keyed_element
+      key: (literal_element (identifier) @ref.member.name)))) @ref.member.node
+
 ; Calls
 (call_expression
   function: (_) @ref.call.callee

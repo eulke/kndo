@@ -43,6 +43,11 @@
   type: (_) @relation.target) @relation.node
  (#set! relation "embeds"))
 
+; Embedded interface types inside `interface { http.ResponseWriter }`
+((interface_type
+  (type_elem (_) @relation.target)) @relation.node
+ (#set! relation "embeds"))
+
 ; Interface method signatures
 ((method_elem
   name: (field_identifier) @symbol.name
