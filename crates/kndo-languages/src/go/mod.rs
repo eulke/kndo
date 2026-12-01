@@ -71,6 +71,7 @@ impl Language for GoLanguage {
             self_keywords: &[],
             super_keywords: &[],
             blank_idents: &["_"],
+            non_ref_fields: &[],
         }
     }
 

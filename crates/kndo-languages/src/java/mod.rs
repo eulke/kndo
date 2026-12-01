@@ -62,6 +62,7 @@ impl Language for JavaLanguage {
             self_keywords: &["this"],
             super_keywords: &["super"],
             blank_idents: &["_"],
+            non_ref_fields: &[],
         }
     }
 

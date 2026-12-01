@@ -9,6 +9,8 @@ pub mod go;
 pub mod java;
 #[cfg(feature = "lang-kotlin")]
 pub mod kotlin;
+#[cfg(feature = "lang-python")]
+pub mod python;
 #[cfg(feature = "lang-rust")]
 pub mod rust;
 #[cfg(feature = "lang-ts")]
@@ -26,6 +28,8 @@ pub fn default_languages() -> Vec<Box<dyn Language>> {
     langs.push(Box::new(java::JavaLanguage::new()));
     #[cfg(feature = "lang-kotlin")]
     langs.push(Box::new(kotlin::KotlinLanguage::new()));
+    #[cfg(feature = "lang-python")]
+    langs.push(Box::new(python::PythonLanguage::new()));
     #[cfg(feature = "lang-rust")]
     langs.push(Box::new(rust::RustLanguage::new()));
     #[cfg(feature = "lang-ts")]
@@ -45,5 +49,7 @@ pub fn default_manifest_readers() -> Vec<Box<dyn ManifestReader>> {
     readers.push(Box::new(manifests::cargo::CargoManifestReader));
     #[cfg(feature = "lang-ts")]
     readers.push(Box::new(manifests::npm::NpmManifestReader));
+    #[cfg(feature = "lang-python")]
+    readers.push(Box::new(manifests::python::PythonManifestReader));
     readers
 }

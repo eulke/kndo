@@ -101,6 +101,9 @@ pub struct SyntaxProfile {
     pub super_keywords: &'static [&'static str],
     /// Blank / discard identifier names that never bind or reference a symbol.
     pub blank_idents: &'static [&'static str],
+    /// `(parent_node_kind, field_name)` pairs whose child identifier is a syntactic label
+    /// (e.g. named call argument key) rather than a symbol reference.
+    pub non_ref_fields: &'static [(&'static str, &'static str)],
 }
 
 impl SyntaxProfile {
@@ -122,6 +125,13 @@ impl SyntaxProfile {
                 h.update(item.as_bytes());
             }
         }
+        h.update(&(self.non_ref_fields.len() as u64).to_le_bytes());
+        for &(p, f) in self.non_ref_fields {
+            h.update(&(p.len() as u64).to_le_bytes());
+            h.update(p.as_bytes());
+            h.update(&(f.len() as u64).to_le_bytes());
+            h.update(f.as_bytes());
+        }
         *h.finalize().as_bytes()
     }
 }
@@ -136,6 +146,7 @@ impl Default for SyntaxProfile {
             self_keywords: &[],
             super_keywords: &[],
             blank_idents: &["_"],
+            non_ref_fields: &[],
         }
     }
 }

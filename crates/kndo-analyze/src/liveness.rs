@@ -194,22 +194,30 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                     }
                 }
             }
-            // Side-effect & re-export imports propagate file liveness directly.
+            // Side-effect, re-export, mount, and barrel-file imports propagate file liveness directly.
             for (i, imp) in f.ir.imports.iter().enumerate() {
-                if matches!(
+                let always_live_edge = matches!(
                     imp.shape,
                     ImportShape::SideEffect
                         | ImportShape::Reexport(_)
                         | ImportShape::ReexportAll
                         | ImportShape::Mount
                         | ImportShape::Include
-                ) && let kndo_model::ImportResolution::Files(targets) = &f.import_resolutions[i]
-                {
+                );
+                if let kndo_model::ImportResolution::Files(targets) = &f.import_resolutions[i] {
                     for &t in targets {
-                        let added = color - file_colors[t.index()];
-                        if !added.is_empty() {
-                            file_colors[t.index()] |= added;
-                            file_queue.push_back((t, added));
+                        let target_is_barrel = graph.file(t).ir.imports.iter().any(|ti| {
+                            matches!(
+                                ti.shape,
+                                ImportShape::Reexport(_) | ImportShape::ReexportAll
+                            )
+                        });
+                        if always_live_edge || target_is_barrel {
+                            let added = color - file_colors[t.index()];
+                            if !added.is_empty() {
+                                file_colors[t.index()] |= added;
+                                file_queue.push_back((t, added));
+                            }
                         }
                     }
                 }

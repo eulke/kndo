@@ -677,6 +677,7 @@ fn extract_references(
             && !binder_spans.contains(&sp)
             && !claimed_name_spans.contains(&sp)
             && !bare_call_callee_spans.contains(&sp)
+            && !is_non_ref_field(bn, &profile)
         {
             items.push(RawRef::Bare { name_node: bn });
         }
@@ -1129,6 +1130,22 @@ fn count_named_children(node: Node<'_>) -> u16 {
 }
 
 #[inline]
+fn is_non_ref_field(node: Node<'_>, profile: &crate::SyntaxProfile) -> bool {
+    if profile.non_ref_fields.is_empty() {
+        return false;
+    }
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let pk = parent.kind();
+    profile.non_ref_fields.iter().any(|&(p, field)| {
+        p == pk
+            && parent
+                .child_by_field_name(field)
+                .is_some_and(|c| c.id() == node.id())
+    })
+}
+
 pub fn node_span(node: Node<'_>) -> Span {
     Span::new(node.start_byte() as u32, node.end_byte() as u32)
 }

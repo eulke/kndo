@@ -6,3 +6,5 @@ pub mod go;
 pub mod jvm;
 #[cfg(feature = "lang-ts")]
 pub mod npm;
+#[cfg(feature = "lang-python")]
+pub mod python;

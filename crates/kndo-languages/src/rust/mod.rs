@@ -68,6 +68,7 @@ impl Language for RustLanguage {
             self_keywords: &["self"],
             super_keywords: &[],
             blank_idents: &["_"],
+            non_ref_fields: &[],
         }
     }
 

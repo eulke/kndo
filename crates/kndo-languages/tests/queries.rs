@@ -1,6 +1,6 @@
 use kndo_languages::{
-    go::GoLanguage, java::JavaLanguage, kotlin::KotlinLanguage, manifests, rust::RustLanguage,
-    ts::TypeScriptLanguage,
+    go::GoLanguage, java::JavaLanguage, kotlin::KotlinLanguage, manifests, python::PythonLanguage,
+    rust::RustLanguage, ts::TypeScriptLanguage,
 };
 use kndo_model::{ProjectPath, Receiver, SymbolKind};
 use kndo_syntax::{extract_file, ManifestReader};
@@ -247,4 +247,50 @@ class Repo(val name: String) {
     let md = jvm.parse(&ProjectPath::new("pom.xml"), pom);
     assert_eq!(md.units.len(), 1);
     assert_eq!(md.units[0].dependencies.len(), 1);
+}
+
+#[test]
+fn python_queries_compile_and_extract() {
+    let py = PythonLanguage::new();
+    let src = br#"
+from .client import Client
+
+class Service:
+    def run(self, client: Client) -> None:
+        helper = 42
+        print(helper, timeout=10)
+        client.send()
+
+    def _dead_method(self) -> None:
+        pass
+
+def helper() -> None:
+    pass
+"#;
+    let ir = extract_file(&py, &ProjectPath::new("src/app/service.py"), src).unwrap();
+    // Local `helper` shadows module function `helper` and kwarg `timeout` is not a ref.
+    assert!(ir.references.iter().all(|r| r.name != "helper"));
+    assert!(ir.references.iter().all(|r| r.name != "timeout"));
+
+    // `client.send()` must carry Receiver::Type(Client) from typed parameter!
+    let send_ref = ir.references.iter().find(|r| r.name == "send").expect("send ref");
+    assert!(
+        matches!(&send_ref.receiver, Receiver::Type(t) if t.name == "Client"),
+        "expected Receiver::Type(Client), got {:?}",
+        send_ref.receiver
+    );
+
+    let reader = manifests::python::PythonManifestReader;
+    let pyproject = br#"
+[build-system]
+requires = ["hatchling"]
+
+[project]
+name = "demo"
+dependencies = ["werkzeug>=3.1", "PyYAML>=6.0"]
+"#;
+    let md = reader.parse(&ProjectPath::new("pyproject.toml"), pyproject);
+    assert_eq!(md.units.len(), 1);
+    assert_eq!(md.units[0].dependencies.len(), 2);
+    assert!(md.units[0].dependencies[1].matches_import("yaml", Some('.')));
 }

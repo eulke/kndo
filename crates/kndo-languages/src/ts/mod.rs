@@ -93,6 +93,7 @@ impl Language for TypeScriptLanguage {
             self_keywords: &["this"],
             super_keywords: &["super"],
             blank_idents: &[],
+            non_ref_fields: &[],
         }
     }
 

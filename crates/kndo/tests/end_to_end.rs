@@ -570,3 +570,92 @@ fn memory_cache_reuses_unchanged_files_for_embedded_clients() {
             .all(|f| !f.subject.render().contains("unusedB"))
     );
 }
+
+#[test]
+fn python_barrels_types_shadowing_and_dead_code() {
+    let ws = Kndo::from_memory([
+        (
+            "pyproject.toml",
+            br#"[project]
+name = "myapp"
+dependencies = ["requests>=2.31", "PyYAML>=6.0"]
+
+[project.scripts]
+myapp = "myapp.cli:main"
+"#
+            .as_slice(),
+        ),
+        (
+            "src/myapp/__init__.py",
+            b"from .client import Client\n__all__ = ['Client']\n".as_slice(),
+        ),
+        (
+            "src/myapp/client.py",
+            br#"import requests
+
+class Client:
+    def __init__(self) -> None:
+        pass
+
+    def send(self) -> None:
+        requests.get("https://example.com")
+
+    def _unused_private(self) -> None:
+        pass
+"#
+            .as_slice(),
+        ),
+        (
+            "src/myapp/cli.py",
+            br#"from myapp import Client
+
+def _dead_helper() -> None:
+    pass
+
+def main() -> None:
+    _dead_helper = 1
+    print(_dead_helper)
+    c: Client = Client()
+    c.send()
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // `c.send()` in cli.py must resolve through `src/myapp/__init__.py` barrel straight to `client.py#Client.send`!
+    let callers = ws
+        .used_by("src/myapp/client.py#Client.send")
+        .expect("Client.send");
+    assert_eq!(callers.len(), 1, "expected caller of Client.send, got {callers:?}");
+    assert_eq!(callers[0].from, "src/myapp/cli.py#main");
+
+    let report = ws.check(CheckOptions::default());
+    let unused: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+
+    assert!(
+        unused.iter().any(|s| s == "src/myapp/cli.py#_dead_helper"),
+        "_dead_helper must be unused (local shadowed it); got {unused:?}"
+    );
+    assert!(
+        unused
+            .iter()
+            .any(|s| s == "src/myapp/client.py#Client._unused_private"),
+        "_unused_private must be unused; got {unused:?}"
+    );
+    assert!(!unused.iter().any(|s| s.contains("send")));
+    assert!(!unused.iter().any(|s| s.contains("__init__")));
+
+    // Unused dependency `PyYAML` flagged, used `requests` NOT flagged!
+    assert!(report.findings.iter().any(|f| {
+        f.check == Check::UnusedDependency && f.subject.render().contains("PyYAML")
+    }));
+    assert!(!report.findings.iter().any(|f| {
+        f.check == Check::UnusedDependency && f.subject.render().contains("requests")
+    }));
+}
