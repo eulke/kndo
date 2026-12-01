@@ -1,4 +1,7 @@
-use kndo_languages::{go::GoLanguage, manifests, rust::RustLanguage, ts::TypeScriptLanguage};
+use kndo_languages::{
+    go::GoLanguage, java::JavaLanguage, kotlin::KotlinLanguage, manifests, rust::RustLanguage,
+    ts::TypeScriptLanguage,
+};
 use kndo_model::{ProjectPath, Receiver, SymbolKind};
 use kndo_syntax::{extract_file, ManifestReader};
 
@@ -192,4 +195,56 @@ fn helper() {}
 
     // `mod client;` must produce a Mount import.
     assert!(ir.imports.iter().any(|i| i.specifier == "mod:client"));
+}
+
+#[test]
+fn java_and_kotlin_queries_compile_and_extract() {
+    let java = JavaLanguage::new();
+    let j_src = br#"
+package com.acme;
+
+import com.acme.Client;
+
+public class Service {
+    private Client client;
+    public void run() {
+        int helper = 7;
+        System.out.println(helper);
+        this.client.send();
+        Client fresh = new Client();
+        fresh.close();
+    }
+    private void helper() {}
+}
+"#;
+    let jir = extract_file(&java, &ProjectPath::new("src/main/java/com/acme/Service.java"), j_src)
+        .unwrap();
+    assert!(jir.references.iter().all(|r| r.name != "helper"));
+    let close_ref = jir.references.iter().find(|r| r.name == "close").expect("close ref");
+    assert!(matches!(&close_ref.receiver, Receiver::Type(t) if t.name == "Client"));
+
+    let kt = KotlinLanguage::new();
+    let k_src = br#"
+package com.acme
+
+class Repo(val name: String) {
+    fun fetch(): String {
+        val secret = 1
+        println(secret)
+        return this.name
+    }
+    private fun secret() {}
+}
+"#;
+    let kir = extract_file(&kt, &ProjectPath::new("src/main/kotlin/com/acme/Repo.kt"), k_src)
+        .unwrap();
+    assert!(kir.references.iter().all(|r| r.name != "secret"));
+    assert!(kir.symbols.iter().any(|s| s.name == "fetch" && s.kind == SymbolKind::Method));
+
+    let jvm = manifests::jvm::JvmManifestReader;
+    let pom = br#"<project><groupId>com.acme</groupId><artifactId>app</artifactId>
+<dependencies><dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>2.0.0</version></dependency></dependencies></project>"#;
+    let md = jvm.parse(&ProjectPath::new("pom.xml"), pom);
+    assert_eq!(md.units.len(), 1);
+    assert_eq!(md.units[0].dependencies.len(), 1);
 }

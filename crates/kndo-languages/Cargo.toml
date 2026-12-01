@@ -6,8 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["lang-go", "lang-rust", "lang-ts"]
+default = ["lang-go", "lang-java", "lang-kotlin", "lang-rust", "lang-ts"]
+ecosystem-jvm = []
 lang-go = ["dep:tree-sitter-go"]
+lang-java = ["dep:tree-sitter-java", "ecosystem-jvm"]
+lang-kotlin = ["dep:tree-sitter-kotlin-ng", "ecosystem-jvm"]
 lang-rust = ["dep:tree-sitter-rust"]
 lang-ts = ["dep:tree-sitter-typescript"]
 
@@ -21,5 +24,7 @@ smol_str.workspace = true
 toml.workspace = true
 tree-sitter.workspace = true
 tree-sitter-go = { workspace = true, optional = true }
+tree-sitter-java = { workspace = true, optional = true }
+tree-sitter-kotlin-ng = { workspace = true, optional = true }
 tree-sitter-rust = { workspace = true, optional = true }
 tree-sitter-typescript = { workspace = true, optional = true }

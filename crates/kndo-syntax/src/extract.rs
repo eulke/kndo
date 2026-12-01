@@ -891,7 +891,18 @@ fn emit_bare_or_call(
     arity: Option<u16>,
 ) -> RefIdx {
     let enclosing = find_enclosing_symbol(&ir.symbols, span);
-    let local_target = top_symbols.get(name).copied();
+    // Check enclosing owner's members first (implicit `this.field` / `this.method()` in OOP languages),
+    // then top-level file symbols, then explicit import bindings.
+    let owner_member = enclosing
+        .and_then(|enc| ir.symbols[enc.index()].owner.or(Some(enc)))
+        .and_then(|owner_decl| {
+            ir.symbols
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.owner == Some(owner_decl) && s.name == name)
+                .map(|(i, _)| DeclIdx(i as u32))
+        });
+    let local_target = owner_member.or_else(|| top_symbols.get(name).copied());
     let via_import = if local_target.is_none() {
         import_locals.get(name).map(|il| il.import_idx)
     } else {
@@ -963,6 +974,20 @@ fn classify_receiver(
                 return Receiver::ValueOf(init_ref);
             }
             return Receiver::Unknown;
+        }
+        // Check enclosing owner's fields/members (implicit `this.field.foo()`).
+        if let Some(owner_decl) = enclosing.and_then(|enc| ir.symbols[enc.index()].owner.or(Some(enc)))
+            && let Some(member) = ir
+                .symbols
+                .iter()
+                .find(|s| s.owner == Some(owner_decl) && s.name == obj_text)
+        {
+            if let Some(ty) = &member.declared_type {
+                return Receiver::Type(ty.clone());
+            }
+            if let Some(&prev_ref) = expr_ref_by_span.get(&obj_span) {
+                return Receiver::ValueOf(prev_ref);
+            }
         }
         if let Some(imp) = import_locals.get(obj_text) {
             if imp.is_namespace {

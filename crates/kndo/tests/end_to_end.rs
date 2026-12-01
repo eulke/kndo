@@ -357,3 +357,75 @@ impl Client {
         f.check == Check::UnusedDependency && f.subject.render().contains("unused_crate")
     }));
 }
+
+#[test]
+fn jvm_java_and_kotlin_cross_language_resolution_and_dead_code() {
+    let ws = Kndo::from_memory([
+        (
+            "build.gradle.kts",
+            b"dependencies {\n  implementation(\"org.unused:ghost:1.0.0\")\n}\n".as_slice(),
+        ),
+        (
+            "src/main/java/com/acme/Client.java",
+            br#"package com.acme;
+
+public class Client {
+    public String send() {
+        return "ok";
+    }
+    private void deadPrivate() {}
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/main/kotlin/com/acme/App.kt",
+            br#"package com.acme
+
+class App(private val client: Client) {
+    fun run() {
+        val deadPrivate = 1
+        println(deadPrivate)
+        client.send()
+    }
+    private fun deadKotlin() {}
+}
+
+fun main() {
+    val app = App(Client())
+    app.run()
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // Kotlin `client.send()` resolves across languages straight to Java `Client.send`!
+    let callers = ws
+        .used_by("src/main/java/com/acme/Client.java#Client.send")
+        .expect("Client.send");
+    assert_eq!(callers.len(), 1, "expected Kotlin caller of Java Client.send, got {callers:?}");
+    assert_eq!(callers[0].from, "src/main/kotlin/com/acme/App.kt#App.run");
+
+    let report = ws.check(CheckOptions::default());
+    let unused: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+
+    assert!(
+        unused.iter().any(|s| s == "src/main/java/com/acme/Client.java#Client.deadPrivate"),
+        "Java deadPrivate must be unused; got {unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "src/main/kotlin/com/acme/App.kt#App.deadKotlin"),
+        "Kotlin deadKotlin must be unused; got {unused:?}"
+    );
+    assert!(!unused.iter().any(|s| s.contains("send")));
+    assert!(report.findings.iter().any(|f| {
+        f.check == Check::UnusedDependency && f.subject.render().contains("org.unused:ghost")
+    }));
+}

@@ -5,6 +5,10 @@ pub mod manifests;
 
 #[cfg(feature = "lang-go")]
 pub mod go;
+#[cfg(feature = "lang-java")]
+pub mod java;
+#[cfg(feature = "lang-kotlin")]
+pub mod kotlin;
 #[cfg(feature = "lang-rust")]
 pub mod rust;
 #[cfg(feature = "lang-ts")]
@@ -18,6 +22,10 @@ pub fn default_languages() -> Vec<Box<dyn Language>> {
     let mut langs: Vec<Box<dyn Language>> = Vec::new();
     #[cfg(feature = "lang-go")]
     langs.push(Box::new(go::GoLanguage::new()));
+    #[cfg(feature = "lang-java")]
+    langs.push(Box::new(java::JavaLanguage::new()));
+    #[cfg(feature = "lang-kotlin")]
+    langs.push(Box::new(kotlin::KotlinLanguage::new()));
     #[cfg(feature = "lang-rust")]
     langs.push(Box::new(rust::RustLanguage::new()));
     #[cfg(feature = "lang-ts")]
@@ -31,6 +39,8 @@ pub fn default_manifest_readers() -> Vec<Box<dyn ManifestReader>> {
     let mut readers: Vec<Box<dyn ManifestReader>> = Vec::new();
     #[cfg(feature = "lang-go")]
     readers.push(Box::new(manifests::go::GoManifestReader));
+    #[cfg(feature = "ecosystem-jvm")]
+    readers.push(Box::new(manifests::jvm::JvmManifestReader));
     #[cfg(feature = "lang-rust")]
     readers.push(Box::new(manifests::cargo::CargoManifestReader));
     #[cfg(feature = "lang-ts")]
