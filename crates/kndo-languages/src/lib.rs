@@ -3,8 +3,12 @@
 
 pub mod manifests;
 
+#[cfg(feature = "lang-css")]
+pub mod css;
 #[cfg(feature = "lang-go")]
 pub mod go;
+#[cfg(feature = "lang-html")]
+pub mod html;
 #[cfg(feature = "lang-java")]
 pub mod java;
 #[cfg(feature = "lang-kotlin")]
@@ -24,8 +28,12 @@ use kndo_syntax::{Language, ManifestReader};
 #[allow(clippy::vec_init_then_push)]
 pub fn default_languages() -> Vec<Box<dyn Language>> {
     let mut langs: Vec<Box<dyn Language>> = Vec::new();
+    #[cfg(feature = "lang-css")]
+    langs.push(Box::new(css::CssLanguage::new()));
     #[cfg(feature = "lang-go")]
     langs.push(Box::new(go::GoLanguage::new()));
+    #[cfg(feature = "lang-html")]
+    langs.push(Box::new(html::HtmlLanguage::new()));
     #[cfg(feature = "lang-java")]
     langs.push(Box::new(java::JavaLanguage::new()));
     #[cfg(feature = "lang-kotlin")]
@@ -42,7 +50,7 @@ pub fn default_languages() -> Vec<Box<dyn Language>> {
 }
 
 /// All enabled built-in ecosystem manifest readers in deterministic order.
-#[allow(clippy::vec_init_then_push)]
+#[allow(clippy::vec_init_then_push, unused_mut)]
 pub fn default_manifest_readers() -> Vec<Box<dyn ManifestReader>> {
     let mut readers: Vec<Box<dyn ManifestReader>> = Vec::new();
     #[cfg(feature = "lang-go")]

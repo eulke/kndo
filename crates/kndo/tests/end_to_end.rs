@@ -751,3 +751,93 @@ private func deadHelper() {}
         f.check == Check::UnusedDependency && f.subject.render().contains("UnusedKit")
     }));
 }
+
+#[test]
+fn html_css_and_ts_cross_language_graph_and_dead_styles() {
+    let ws = Kndo::from_memory([
+        (
+            "index.html",
+            br#"<!doctype html>
+<html>
+  <head><link rel="stylesheet" href="./styles/app.css"></head>
+  <body>
+    <button class="btn">Click</button>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
+"#
+            .as_slice(),
+        ),
+        (
+            "styles/tokens.css",
+            br#":root {
+  --brand: #0055ff;
+  --dead-token: #999;
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "styles/app.css",
+            br#"@import "./tokens.css";
+@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+@keyframes deadSpin { from { opacity: 0; } to { opacity: 1; } }
+
+.btn {
+  color: var(--brand);
+  animation: fadeIn 200ms linear;
+}
+.unused-card {
+  display: block;
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "styles/orphan.css",
+            b".orphan { color: red; }\n".as_slice(),
+        ),
+        (
+            "src/main.ts",
+            b"export function boot() { console.log('hi'); }\nboot();\n".as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // `index.html` links directly to `styles/app.css#btn`, and `styles/app.css` uses `styles/tokens.css#--brand`!
+    let btn_users = ws.used_by("styles/app.css#btn").expect("btn symbol");
+    assert_eq!(btn_users.len(), 1, "expected index.html using .btn, got {btn_users:?}");
+    assert_eq!(btn_users[0].from, "index.html");
+
+    let token_users = ws
+        .used_by("styles/tokens.css#--brand")
+        .expect("--brand token");
+    assert_eq!(token_users.len(), 1, "expected app.css using --brand, got {token_users:?}");
+    assert_eq!(token_users[0].from, "styles/app.css");
+
+    let report = ws.check(CheckOptions::default());
+    let unused: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+
+    assert!(
+        unused.iter().any(|s| s == "styles/orphan.css"),
+        "orphan.css must be unused; got {unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "styles/tokens.css#--dead-token"),
+        "--dead-token must be unused; got {unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "styles/app.css#deadSpin"),
+        "deadSpin keyframe must be unused; got {unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "styles/app.css#unused-card"),
+        ".unused-card must be unused; got {unused:?}"
+    );
+    assert!(!unused.iter().any(|s| s.ends_with("#btn") || s.ends_with("#--brand") || s.ends_with("#fadeIn") || s == "src/main.ts"));
+}

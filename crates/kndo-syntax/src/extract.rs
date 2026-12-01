@@ -38,6 +38,9 @@ pub fn extract_file(
     path: &ProjectPath,
     source: &[u8],
 ) -> Result<FileIR, SyntaxError> {
+    if let Some(custom) = lang.extract_custom(path, source) {
+        return custom;
+    }
     let grammar = lang.grammar_for(path);
     let mut parser = Parser::new();
     parser.set_language(&grammar)?;

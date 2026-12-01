@@ -167,11 +167,25 @@ pub trait Language: Send + Sync {
     /// File extensions claimed by this language (without leading dot).
     fn extensions(&self) -> &'static [&'static str];
 
-    /// Tree-sitter grammar to parse `path`.
-    fn grammar_for(&self, path: &ProjectPath) -> tree_sitter::Language;
+    /// Tree-sitter grammar to parse `path` (not called if `extract_custom` returns `Some`).
+    fn grammar_for(&self, _path: &ProjectPath) -> tree_sitter::Language {
+        unimplemented!("Language::grammar_for must be implemented unless extract_custom is provided")
+    }
 
-    /// Compiled & grammar-validated `.scm` queries for `path`.
-    fn queries_for(&self, path: &ProjectPath) -> &CompiledQueries;
+    /// Compiled & grammar-validated `.scm` queries for `path` (not called if `extract_custom` returns `Some`).
+    fn queries_for(&self, _path: &ProjectPath) -> &CompiledQueries {
+        unimplemented!("Language::queries_for must be implemented unless extract_custom is provided")
+    }
+
+    /// Optional custom extractor for markup/non-Tree-sitter formats.
+    /// Returning `Some(...)` bypasses the default Tree-sitter `.scm` pipeline.
+    fn extract_custom(
+        &self,
+        _path: &ProjectPath,
+        _source: &[u8],
+    ) -> Option<Result<FileIR, SyntaxError>> {
+        None
+    }
 
     /// Declarative grammar node kinds and keywords for generic extraction.
     fn syntax_profile(&self) -> SyntaxProfile;

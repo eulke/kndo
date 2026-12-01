@@ -1,6 +1,7 @@
 use kndo_languages::{
-    go::GoLanguage, java::JavaLanguage, kotlin::KotlinLanguage, manifests, python::PythonLanguage,
-    rust::RustLanguage, swift::SwiftLanguage, ts::TypeScriptLanguage,
+    css::CssLanguage, go::GoLanguage, html::HtmlLanguage, java::JavaLanguage,
+    kotlin::KotlinLanguage, manifests, python::PythonLanguage, rust::RustLanguage,
+    swift::SwiftLanguage, ts::TypeScriptLanguage,
 };
 use kndo_model::{ProjectPath, Receiver, SymbolKind};
 use kndo_syntax::{extract_file, ManifestReader};
@@ -345,4 +346,42 @@ let package = Package(
     assert_eq!(md.units.len(), 2);
     assert_eq!(md.units[0].name.as_str(), "Net");
     assert_eq!(md.units[0].dependencies.len(), 1);
+}
+
+#[test]
+fn css_and_html_queries_extract_tokens_classes_and_links() {
+    let css = CssLanguage::new();
+    let css_src = br#"
+@import "./tokens.css";
+:root { --local-gap: 8px; }
+@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+.btn {
+    color: var(--brand);
+    gap: var(--local-gap);
+    animation: fadeIn 0.2s ease-in;
+}
+"#;
+    let cir = extract_file(&css, &ProjectPath::new("src/styles.css"), css_src).unwrap();
+    assert!(cir.imports.iter().any(|i| i.specifier == "./tokens.css"));
+    assert!(cir.symbols.iter().any(|s| s.name == "--local-gap"));
+    assert!(cir.symbols.iter().any(|s| s.name == "fadeIn"));
+    assert!(cir.symbols.iter().any(|s| s.name == "btn"));
+    assert!(cir.references.iter().any(|r| r.name == "--brand"));
+    assert!(cir.references.iter().any(|r| r.name == "fadeIn"));
+
+    let html = HtmlLanguage::new();
+    let html_src = br#"<!doctype html>
+<html>
+<head><link rel="stylesheet" href="./styles.css"></head>
+<body>
+  <button class="btn primary">Go</button>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
+"#;
+    let hir = extract_file(&html, &ProjectPath::new("index.html"), html_src).unwrap();
+    assert!(hir.imports.iter().any(|i| i.specifier == "./styles.css"));
+    assert!(hir.imports.iter().any(|i| i.specifier == "/src/main.ts"));
+    assert!(hir.references.iter().any(|r| r.name == "btn"));
+    assert!(hir.references.iter().any(|r| r.name == "primary"));
 }
