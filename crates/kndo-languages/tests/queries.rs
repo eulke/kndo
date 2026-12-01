@@ -475,3 +475,69 @@ fn css_and_html_queries_extract_tokens_classes_and_links() {
     assert!(hir.references.iter().any(|r| r.name == "btn"));
     assert!(hir.references.iter().any(|r| r.name == "primary"));
 }
+
+#[test]
+fn unified_builtin_catalogs_load_and_cover_all_languages() {
+    use kndo_languages::builtins;
+
+    // Every language loads through the exact same declarative `BuiltinCatalog` format.
+    for (expected_lang, cat) in [
+        ("css", builtins::css()),
+        ("go", builtins::go()),
+        ("html", builtins::html()),
+        ("java", builtins::java()),
+        ("kotlin", builtins::kotlin()),
+        ("python", builtins::python()),
+        ("rust", builtins::rust()),
+        ("swift", builtins::swift()),
+        ("ts", builtins::ts()),
+    ] {
+        let meta = cat.meta();
+        assert_eq!(meta.language, expected_lang);
+        assert!(!meta.source.is_empty(), "{expected_lang} missing source");
+        assert!(
+            !meta.toolchain_version.is_empty(),
+            "{expected_lang} missing toolchain_version"
+        );
+    }
+
+    assert!(builtins::python().has_type("ValueError"));
+    assert!(builtins::python().has_value("len"));
+    assert!(builtins::python().has_stdlib("asyncio.tasks"));
+    assert!(builtins::python().has_stdlib("tomllib"));
+
+    assert!(builtins::ts().has_type("Promise"));
+    assert!(builtins::ts().has_value("console"));
+    assert!(builtins::ts().has_stdlib("node:fs"));
+    assert!(builtins::ts().has_stdlib("fs/promises"));
+    assert!(builtins::ts().has_universal_member("toString"));
+
+    assert!(builtins::rust().has_type("Vec"));
+    assert!(builtins::rust().has_type("Future"));
+    assert!(builtins::rust().has_value("println"));
+    assert!(builtins::rust().has_stdlib("std::collections::HashMap"));
+
+    assert!(builtins::go().has_type("error"));
+    assert!(builtins::go().has_value("make"));
+    assert!(builtins::go().has_stdlib("net/http"));
+    assert!(!builtins::go().has_stdlib("github.com/gin-gonic/gin"));
+
+    assert!(builtins::java().has_type("String"));
+    assert!(builtins::java().has_stdlib("java.util.List"));
+    assert!(builtins::java().has_universal_member("hashCode"));
+
+    assert!(builtins::kotlin().has_type("Any"));
+    assert!(builtins::kotlin().has_stdlib("kotlin.collections"));
+    assert!(builtins::kotlin().has_universal_member("equals"));
+
+    assert!(builtins::swift().has_type("String"));
+    assert!(builtins::swift().has_value("print"));
+    assert!(builtins::swift().has_stdlib("Foundation"));
+
+    assert!(builtins::css().has_value("inherit"));
+    assert!(builtins::css().has_value("ease-in-out"));
+    assert!(builtins::css().has_stdlib("https://example.com/a.css"));
+
+    assert!(builtins::html().has_stdlib("https://example.com"));
+    assert!(builtins::html().has_stdlib("mailto:test@example.com"));
+}

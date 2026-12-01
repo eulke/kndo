@@ -104,66 +104,15 @@ impl Language for GoLanguage {
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
-        matches!(
-            name,
-            "any"
-                | "bool"
-                | "byte"
-                | "comparable"
-                | "complex64"
-                | "complex128"
-                | "error"
-                | "float32"
-                | "float64"
-                | "int"
-                | "int8"
-                | "int16"
-                | "int32"
-                | "int64"
-                | "rune"
-                | "string"
-                | "uint"
-                | "uint8"
-                | "uint16"
-                | "uint32"
-                | "uint64"
-                | "uintptr"
-                | "map"
-        )
+        crate::builtins::go().has_type(name)
     }
 
     fn is_builtin_value(&self, name: &str) -> bool {
-        matches!(
-            name,
-            "true"
-                | "false"
-                | "iota"
-                | "nil"
-                | "append"
-                | "cap"
-                | "clear"
-                | "close"
-                | "complex"
-                | "copy"
-                | "delete"
-                | "imag"
-                | "len"
-                | "make"
-                | "max"
-                | "min"
-                | "new"
-                | "panic"
-                | "print"
-                | "println"
-                | "real"
-                | "recover"
-        )
+        crate::builtins::go().has_value(name)
     }
 
     fn is_stdlib(&self, specifier: &str) -> bool {
-        // In Go, standard library packages have no dot in the first path segment (`fmt`, `net/http`).
-        let first = specifier.split('/').next().unwrap_or("");
-        !first.is_empty() && !first.contains('.') && !specifier.starts_with('.')
+        crate::builtins::go().has_stdlib(specifier)
     }
 
     fn namespace_for(&self, path: &ProjectPath, source: &[u8], root: Node<'_>) -> Vec<SmolStr> {

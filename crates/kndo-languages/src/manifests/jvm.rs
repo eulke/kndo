@@ -363,6 +363,7 @@ pub fn resolve_jvm_import(
     specifier: &str,
     from_file: &ProjectPath,
     ctx: &kndo_syntax::ResolveContext<'_>,
+    is_stdlib: impl Fn(&str) -> bool,
 ) -> kndo_model::ImportResolution {
     use kndo_model::ImportResolution;
     use smallvec::SmallVec;
@@ -372,8 +373,8 @@ pub fn resolve_jvm_import(
         return ImportResolution::Unresolved;
     }
 
-    // Standard JDK / Kotlin stdlib prefixes
-    if is_jvm_stdlib(clean) {
+    // Standard JDK / Kotlin stdlib prefixes (from the unified BuiltinCatalog)
+    if is_stdlib(clean) {
         return ImportResolution::Stdlib;
     }
 
@@ -477,17 +478,6 @@ pub fn resolve_jvm_import(
     // External Maven/Gradle package prefix (first 2-3 segments, e.g. `org.junit` / `com.google.common`).
     let pkg = clean.rsplit_once('.').map_or(clean, |(pkg, _)| pkg);
     ImportResolution::ExternalPackage(SmolStr::new(pkg))
-}
-
-pub fn is_jvm_stdlib(spec: &str) -> bool {
-    spec.starts_with("java.")
-        || spec.starts_with("javax.")
-        || spec.starts_with("jdk.")
-        || spec.starts_with("sun.")
-        || spec.starts_with("kotlin.")
-        || spec.starts_with("kotlinx.stdlib.")
-        || spec == "java"
-        || spec == "kotlin"
 }
 
 fn infer_jvm_src_root(from_file: &ProjectPath) -> Option<ProjectPath> {
