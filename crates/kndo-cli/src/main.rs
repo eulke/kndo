@@ -269,6 +269,30 @@ fn main() -> ExitCode {
     }
 }
 
+/// Write to stdout, treating `BrokenPipe` (e.g. `kndo packs | grep -q ...` or
+/// `kndo check | head -n 5`) as a clean early exit instead of panicking.
+fn write_stdout(s: &str) -> Result<(), String> {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(s.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(format!("failed writing to stdout: {e}")),
+    }
+}
+
+fn write_stdout_line(s: &str) -> Result<(), String> {
+    let mut out = std::io::stdout().lock();
+    match out
+        .write_all(s.as_bytes())
+        .and_then(|()| out.write_all(b"\n"))
+        .and_then(|()| out.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(format!("failed writing to stdout: {e}")),
+    }
+}
+
 fn open_workspace(path: &Path, no_cache: bool) -> Result<Workspace, String> {
     let src = DiskSource::new(path).map_err(|e| e.to_string())?;
     let cache = if no_cache {
@@ -356,9 +380,9 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                     .retain(|f| kndo::confidence_rank(f.confidence) >= min_conf_rank);
                 match fmt {
                     OutputFormat::Json => {
-                        println!("{}", serde_json::to_string_pretty(&d).unwrap());
+                        write_stdout_line(&serde_json::to_string_pretty(&d).unwrap())?;
                     }
-                    OutputFormat::Text => print!("{}", format::render_diff_compact(&d)),
+                    OutputFormat::Text => write_stdout(&format::render_diff_compact(&d))?,
                 }
                 return Ok(kndo::should_fail_findings(&d.added, fail_sev));
             }
@@ -368,9 +392,9 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                     .retain(|f| kndo::confidence_rank(f.confidence) >= min_conf_rank);
                 match fmt {
                     OutputFormat::Json => {
-                        println!("{}", serde_json::to_string_pretty(&d).unwrap());
+                        write_stdout_line(&serde_json::to_string_pretty(&d).unwrap())?;
                     }
-                    OutputFormat::Text => print!("{}", format::render_diff_compact(&d)),
+                    OutputFormat::Text => write_stdout(&format::render_diff_compact(&d))?,
                 }
                 return Ok(kndo::should_fail_findings(&d.added, fail_sev));
             }
@@ -386,9 +410,9 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             }
             match fmt {
                 OutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    write_stdout_line(&serde_json::to_string_pretty(&report).unwrap())?;
                 }
-                OutputFormat::Text => print!("{}", format::render_report_compact(&report)),
+                OutputFormat::Text => write_stdout(&format::render_report_compact(&report))?,
             }
             Ok(kndo::should_fail_findings(&report.findings, fail_sev))
         }
@@ -492,9 +516,9 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
 
             match fmt {
                 OutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(&outcome).unwrap());
+                    write_stdout_line(&serde_json::to_string_pretty(&outcome).unwrap())?;
                 }
-                OutputFormat::Text => print!("{}", format::render_fix_outcome_compact(&outcome)),
+                OutputFormat::Text => write_stdout(&format::render_fix_outcome_compact(&outcome))?,
             }
             Ok(false)
         }
@@ -508,7 +532,7 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             let toml_text = render_init_toml(&detected);
             let target = path.join("kndo.toml");
             if dry_run {
-                print!("{toml_text}");
+                write_stdout(&toml_text)?;
                 return Ok(false);
             }
             if target.exists() && !force {
@@ -518,7 +542,7 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 ));
             }
             std::fs::write(&target, toml_text).map_err(|e| e.to_string())?;
-            println!(
+            write_stdout_line(&format!(
                 "wrote {} (detected presets: {})",
                 target.display(),
                 if detected.is_empty() {
@@ -526,7 +550,7 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 } else {
                     detected.join(", ")
                 }
-            );
+            ))?;
             Ok(false)
         }
         Command::Packs {
@@ -557,11 +581,11 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                             })
                         })
                         .collect();
-                    println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                    write_stdout_line(&serde_json::to_string_pretty(&payload).unwrap())?;
                 }
                 OutputFormat::Text => {
                     if catalog.is_empty() {
-                        println!("no matching packs");
+                        write_stdout_line("no matching packs")?;
                     } else {
                         for p in &catalog {
                             let tag = if detected_set.contains(p.name.as_str()) {
@@ -574,10 +598,10 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                             } else {
                                 format!(" (extends: {})", p.extends.join(", "))
                             };
-                            println!(
+                            write_stdout_line(&format!(
                                 "{:<12} {:<8} {:>2} rules{}{} — {}",
                                 p.name, p.ecosystem, p.rule_count, tag, ext, p.description
-                            );
+                            ))?;
                         }
                     }
                 }
@@ -589,9 +613,9 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             let health = ws.health();
             match fmt {
                 OutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(&health).unwrap());
+                    write_stdout_line(&serde_json::to_string_pretty(&health).unwrap())?;
                 }
-                OutputFormat::Text => print!("{}", format::render_health_compact(&health)),
+                OutputFormat::Text => write_stdout(&format::render_health_compact(&health))?,
             }
             Ok(false)
         }
@@ -600,7 +624,7 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             let saved = ws
                 .save_baseline(CheckOptions::default())
                 .map_err(|e| e.to_string())?;
-            println!("saved baseline to {}", saved.display());
+            write_stdout_line(&format!("saved baseline to {}", saved.display()))?;
             Ok(false)
         }
         Command::Find {
@@ -613,8 +637,10 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             let ws = open_workspace(&root, no_cache)?;
             let hits = ws.find(&query, kind.as_deref(), limit);
             match fmt {
-                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&hits).unwrap()),
-                OutputFormat::Text => print!("{}", format::render_hits_compact(&hits)),
+                OutputFormat::Json => {
+                    write_stdout_line(&serde_json::to_string_pretty(&hits).unwrap())?;
+                }
+                OutputFormat::Text => write_stdout(&format::render_hits_compact(&hits))?,
             }
             Ok(false)
         }
@@ -628,8 +654,10 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 .describe(&selector)
                 .ok_or_else(|| format!("not found: {selector}"))?;
             match fmt {
-                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&desc).unwrap()),
-                OutputFormat::Text => print!("{}", format::render_description_compact(&desc)),
+                OutputFormat::Json => {
+                    write_stdout_line(&serde_json::to_string_pretty(&desc).unwrap())?;
+                }
+                OutputFormat::Text => write_stdout(&format::render_description_compact(&desc))?,
             }
             Ok(false)
         }
@@ -644,9 +672,9 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 .ok_or_else(|| format!("not found: {selector}"))?;
             match fmt {
                 OutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(&edges).unwrap());
+                    write_stdout_line(&serde_json::to_string_pretty(&edges).unwrap())?;
                 }
-                OutputFormat::Text => print!("{}", format::render_edges_compact(&edges)),
+                OutputFormat::Text => write_stdout(&format::render_edges_compact(&edges))?,
             }
             Ok(false)
         }
@@ -661,9 +689,9 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 .ok_or_else(|| format!("not found: {selector}"))?;
             match fmt {
                 OutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(&edges).unwrap());
+                    write_stdout_line(&serde_json::to_string_pretty(&edges).unwrap())?;
                 }
-                OutputFormat::Text => print!("{}", format::render_edges_compact(&edges)),
+                OutputFormat::Text => write_stdout(&format::render_edges_compact(&edges))?,
             }
             Ok(false)
         }
@@ -678,8 +706,10 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 .trace(&from, &to)
                 .ok_or_else(|| format!("no path found from {from} to {to}"))?;
             match fmt {
-                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&path).unwrap()),
-                OutputFormat::Text => println!("{}", path.join(" -> ")),
+                OutputFormat::Json => {
+                    write_stdout_line(&serde_json::to_string_pretty(&path).unwrap())?;
+                }
+                OutputFormat::Text => write_stdout_line(&path.join(" -> "))?,
             }
             Ok(false)
         }
@@ -693,8 +723,10 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 .impact(&selector)
                 .ok_or_else(|| format!("not found: {selector}"))?;
             match fmt {
-                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&res).unwrap()),
-                OutputFormat::Text => print!("{}", format::render_impact_compact(&res)),
+                OutputFormat::Json => {
+                    write_stdout_line(&serde_json::to_string_pretty(&res).unwrap())?;
+                }
+                OutputFormat::Text => write_stdout(&format::render_impact_compact(&res))?,
             }
             Ok(false)
         }
