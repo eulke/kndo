@@ -46,10 +46,21 @@
   type: (_) @symbol.type) @symbol.node
  (#set! kind "type"))
 
-; Traits
+; Traits & trait associated types
 ((trait_item
   name: (type_identifier) @symbol.name) @symbol.node
  (#set! kind "interface"))
+
+((trait_item
+  body: (declaration_list
+    (associated_type
+      name: (type_identifier) @symbol.name) @symbol.node))
+ (#set! kind "type"))
+
+; Declarative macros (`macro_rules! foo { ... }`)
+((macro_definition
+  name: (identifier) @symbol.name) @symbol.node
+ (#set! kind "function"))
 
 ; Struct fields
 ((field_declaration

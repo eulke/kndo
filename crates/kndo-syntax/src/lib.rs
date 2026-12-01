@@ -11,8 +11,8 @@ pub use extract::extract_file;
 pub use query::{CompiledQueries, QuerySetSource};
 
 use kndo_model::{
-    FileId, FileIR, Import, ImportResolution, ManifestData, PathAlias, ProjectPath, Rule, TypeExpr,
-    UnitSpec, Visibility,
+    FileId, FileIR, Import, ImportResolution, ManifestData, PathAlias, ProjectPath, Rule, Span,
+    TypeExpr, UnitSpec, Visibility,
 };
 use smol_str::SmolStr;
 use thiserror::Error;
@@ -167,6 +167,20 @@ impl Default for SyntaxProfile {
     }
 }
 
+/// An unparsed code region inside a syntax tree (e.g. an opaque token tree or embedded
+/// expression) that a language wants re-parsed with its own grammar inside the enclosing
+/// file's symbol, import, and lexical scope context.
+#[derive(Debug, Clone, Copy)]
+pub struct EmbeddedFragment {
+    /// Byte range inside the host file's source to re-parse verbatim.
+    pub inner_span: Span,
+    /// Synthetic wrapper prefix prepended before `source[inner_span]` so the grammar parses it
+    /// as valid statements or expressions.
+    pub prefix: &'static str,
+    /// Synthetic wrapper suffix appended after `source[inner_span]`.
+    pub suffix: &'static str,
+}
+
 /// Language definition: declarative `.scm` queries + minimal semantic hooks.
 pub trait Language: Send + Sync {
     /// Stable lowercase identifier.
@@ -224,10 +238,22 @@ pub trait Language: Send + Sync {
         false
     }
 
+    /// Whether dependencies declared in the enclosing unit's manifest can be referenced
+    /// directly by qualifier name without an explicit import statement.
+    fn implicit_dependency_roots(&self) -> bool {
+        false
+    }
+
     /// Member/method names that transparently return either their receiver type or its first
     /// generic element type (`args[0]`), e.g. wrapper unwrapping or iterator adapters.
     fn transparent_member_wrappers(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// Return unparsed syntactic regions (such as opaque token trees) to re-parse with
+    /// the language's own grammar and merge into the file's references.
+    fn embedded_fragments(&self, _root: Node<'_>, _source: &[u8]) -> Vec<EmbeddedFragment> {
+        Vec::new()
     }
 
     /// Whether a file path is a test file by language convention (e.g. `*_test.go`, `*.test.ts`).

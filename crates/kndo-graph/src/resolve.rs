@@ -166,6 +166,50 @@ pub fn assemble_and_resolve(
         file_has_reexports.push(has_reexport);
     }
 
+    // Pre-index unit external dependency import names & workspace unit entry files
+    // for languages that allow direct qualifier references to declared dependencies.
+    let mut workspace_unit_entries: HashMap<SmolStr, SmallVec<[FileId; 2]>> = HashMap::new();
+    let mut unit_ext_deps: Vec<HashSet<SmolStr>> = Vec::with_capacity(units.len());
+    for u in &units {
+        let mut entry_fids: SmallVec<[FileId; 2]> = SmallVec::new();
+        for ep in &u.entries {
+            if let Some(&fid) = fast_path_to_file.get(ep.as_str())
+                && !entry_fids.contains(&fid)
+            {
+                entry_fids.push(fid);
+            }
+        }
+        if !entry_fids.is_empty() {
+            workspace_unit_entries
+                .entry(u.name.clone())
+                .or_default()
+                .extend(entry_fids.iter().copied());
+            if let Some(mp) = &u.module_path
+                && mp != &u.name
+            {
+                workspace_unit_entries
+                    .entry(mp.clone())
+                    .or_default()
+                    .extend(entry_fids.iter().copied());
+            }
+        }
+        let mut ext_names: HashSet<SmolStr> = HashSet::new();
+        for dep in &u.dependencies {
+            let is_ws_crate = workspace_unit_entries.contains_key(dep.name.as_str())
+                || dep
+                    .import_names
+                    .iter()
+                    .any(|a| workspace_unit_entries.contains_key(a.as_str()));
+            if !is_ws_crate {
+                ext_names.insert(dep.name.clone());
+                for alias in &dep.import_names {
+                    ext_names.insert(alias.clone());
+                }
+            }
+        }
+        unit_ext_deps.push(ext_names);
+    }
+
     let mut resolver = Resolver {
         files: &extracted,
         languages,
@@ -175,6 +219,8 @@ pub fn assemble_and_resolve(
         file_member_exports: &file_member_exports,
         file_top_symbols: &file_top_symbols,
         file_has_reexports: &file_has_reexports,
+        workspace_unit_entries: &workspace_unit_entries,
+        unit_ext_deps: &unit_ext_deps,
         type_members: HashMap::new(),
         type_member_index: HashMap::new(),
         resolved_owner: HashMap::new(),
@@ -296,6 +342,8 @@ struct Resolver<'a> {
     file_member_exports: &'a [HashMap<SmolStr, SmallVec<[SymbolId; 1]>>],
     file_top_symbols: &'a [HashMap<SmolStr, SymbolId>],
     file_has_reexports: &'a [bool],
+    workspace_unit_entries: &'a HashMap<SmolStr, SmallVec<[FileId; 2]>>,
+    unit_ext_deps: &'a [HashSet<SmolStr>],
     type_members: HashMap<SymbolId, Vec<SymbolId>>,
     type_member_index: HashMap<SymbolId, HashMap<SmolStr, SmallVec<[SymbolId; 1]>>>,
     resolved_owner: HashMap<SymbolId, SymbolId>,
@@ -770,7 +818,27 @@ impl<'a> Resolver<'a> {
                         return Resolution::External;
                     }
                 }
-                // 4. Languages where external imports can introduce qualifiers not derivable
+                // 4. Languages where declared dependencies can be referenced directly as
+                //    top-level path qualifiers without an explicit import statement.
+                if lang.implicit_dependency_roots() {
+                    if let Some(entries) = self.workspace_unit_entries.get(qual.as_str()) {
+                        let mut hits = SmallVec::new();
+                        for &entry_fid in entries {
+                            hits.extend(self.resolve_export_fast(entry_fid, name.as_str()));
+                        }
+                        if !hits.is_empty() {
+                            hits.sort();
+                            hits.dedup();
+                            return Resolution::Project(hits);
+                        }
+                    }
+                    if let Some(uid) = ef.unit
+                        && self.unit_ext_deps[uid.index()].contains(qual.as_str())
+                    {
+                        return Resolution::External;
+                    }
+                }
+                // 5. Languages where external imports can introduce qualifiers not derivable
                 //    from the import path spelling (declared via `implicit_external_qualifiers`).
                 if lang.implicit_external_qualifiers() {
                     let has_external_imp = self.import_resolutions[file_id.index()]
@@ -860,6 +928,18 @@ impl<'a> Resolver<'a> {
         }
         if saw_external_glob {
             return Resolution::External;
+        }
+
+        // 4. Direct references to declared dependency root qualifiers (e.g. `dep::item`).
+        if lang.implicit_dependency_roots() {
+            if self.workspace_unit_entries.contains_key(name) {
+                return Resolution::External;
+            }
+            if let Some(uid) = ef.unit
+                && self.unit_ext_deps[uid.index()].contains(name)
+            {
+                return Resolution::External;
+            }
         }
 
         Resolution::Ambiguous {
@@ -1378,6 +1458,19 @@ impl<'a> Resolver<'a> {
                     };
                 }
             }
+            if lang.implicit_dependency_roots()
+                && let Some(entries) = self.workspace_unit_entries.get(qual.as_str())
+            {
+                let mut hits = SmallVec::new();
+                for &entry_fid in entries {
+                    hits.extend(self.resolve_export_fast(entry_fid, ty.name.as_str()));
+                }
+                if !hits.is_empty() {
+                    hits.sort();
+                    hits.dedup();
+                    return ResolvedType::Project(hits);
+                }
+            }
             if lang.is_builtin_type(qual.as_str()) || lang.is_builtin_value(qual.as_str()) {
                 return ResolvedType::External;
             }
@@ -1430,6 +1523,35 @@ impl<'a> Resolver<'a> {
                 .and_then(|m| m.get(ty.name.as_str()))
         {
             return ResolvedType::Project(syms.clone());
+        }
+
+        // 6. Glob-imported types (`use super::*;`, `import pkg.*;`).
+        let mut saw_external_glob = false;
+        let mut glob_hits = SmallVec::new();
+        for (i, imp) in ef.ir.imports.iter().enumerate() {
+            if matches!(imp.shape, ImportShape::Glob) {
+                match &self.import_resolutions[file_id.index()][i] {
+                    ImportResolution::Files(targets) => {
+                        for &t in targets {
+                            glob_hits.extend(self.resolve_export_fast(t, ty.name.as_str()));
+                        }
+                    }
+                    ImportResolution::ExternalPackage(_)
+                    | ImportResolution::Stdlib
+                    | ImportResolution::Asset => {
+                        saw_external_glob = true;
+                    }
+                    ImportResolution::Unresolved => {}
+                }
+            }
+        }
+        if !glob_hits.is_empty() {
+            glob_hits.sort();
+            glob_hits.dedup();
+            return ResolvedType::Project(glob_hits);
+        }
+        if saw_external_glob {
+            return ResolvedType::External;
         }
 
         ResolvedType::Unknown

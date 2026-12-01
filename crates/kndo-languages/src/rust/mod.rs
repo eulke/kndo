@@ -1,10 +1,12 @@
 use kndo_model::{
     DeclIdx, FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming, Marker,
-    ProjectPath, Relation, RelationKind, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr,
+    ProjectPath, Relation, RelationKind, Rule, RuleEffect, RuleTrigger, Span, SymbolKind, TypeExpr,
     TypeExprKind, Visibility,
 };
 use kndo_syntax::extract::{node_span, node_text};
-use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
+use kndo_syntax::{
+    CompiledQueries, EmbeddedFragment, Language, QuerySetSource, ResolveContext, SyntaxProfile,
+};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::collections::HashMap;
@@ -73,7 +75,13 @@ impl Language for RustLanguage {
                 "await_expression",
             ],
             type_receiver_kinds: &["scoped_type_identifier", "generic_type"],
-            pruned_ref_kinds: &["attribute_item", "inner_attribute_item", "lifetime"],
+            pruned_ref_kinds: &[
+                "attribute_item",
+                "inner_attribute_item",
+                "lifetime",
+                "token_tree",
+                "macro_rule",
+            ],
             self_keywords: &["self"],
             super_keywords: &[],
             blank_idents: &["_"],
@@ -95,6 +103,20 @@ impl Language for RustLanguage {
             || s.contains("/tests/")
             || s.starts_with("benches/")
             || s.contains("/benches/")
+    }
+
+    fn implicit_dependency_roots(&self) -> bool {
+        true
+    }
+
+    fn extractor_version(&self) -> u32 {
+        2
+    }
+
+    fn embedded_fragments(&self, root: Node<'_>, source: &[u8]) -> Vec<EmbeddedFragment> {
+        let mut out = Vec::new();
+        collect_macro_fragments(root, source, &mut out);
+        out
     }
 
     fn transparent_member_wrappers(&self) -> &'static [&'static str] {
@@ -265,9 +287,17 @@ impl Language for RustLanguage {
         _name: &str,
         source: &[u8],
     ) -> Visibility {
-        // Trait methods and enum variants inherit their parent's reach.
-        if matches!(decl_node.kind(), "enum_variant" | "function_signature_item") {
+        // Trait methods, associated types, and enum variants inherit their parent's reach.
+        if matches!(
+            decl_node.kind(),
+            "enum_variant" | "function_signature_item" | "associated_type"
+        ) {
             return Visibility::Exported;
+        }
+        // Declarative macros (`macro_rules!`) are visible across their crate via `#[macro_use]`
+        // or `pub(crate) use`, even without a `pub` keyword (`#[macro_export]` upgrades to Exported).
+        if decl_node.kind() == "macro_definition" {
+            return Visibility::Unit;
         }
         // Check `visibility_modifier` child (`pub`, `pub(crate)`, `pub(super)`, `pub(in ...)`).
         let mut cursor = decl_node.walk();
@@ -356,16 +386,27 @@ impl Language for RustLanguage {
             return ImportResolution::Stdlib;
         }
 
-        // 3. `crate::...` -> resolve inside enclosing Cargo unit's `src/` root
+        // 3. `crate::...` -> resolve inside enclosing Cargo target's source root
         if head == "crate" {
             let src_root = find_crate_src_root(from_file, ctx);
+            // Implicit `#[macro_use] mod macros;` crate-wide macro visibility
+            if segments.get(1) == Some(&"__macro_use__") {
+                for cand in ["macros.rs", "macros/mod.rs"] {
+                    if let Some(fid) = ctx.file_id(&src_root.join(cand)) {
+                        let mut v = SmallVec::new();
+                        v.push(fid);
+                        return ImportResolution::Files(v);
+                    }
+                }
+                return ImportResolution::Unresolved;
+            }
             if let Some(fid) = resolve_mod_path(&src_root, &segments[1..], ctx) {
                 let mut v = SmallVec::new();
                 v.push(fid);
                 return ImportResolution::Files(v);
             }
-            // Fall back to crate root (`src/lib.rs` or `src/main.rs`) for root re-exports!
-            for root_file in ["lib.rs", "main.rs"] {
+            // Fall back to crate root (`lib.rs`, `main.rs`, `tests.rs`, `mod.rs`) for root re-exports!
+            for root_file in ["lib.rs", "main.rs", "tests.rs", "mod.rs"] {
                 if let Some(fid) = ctx.file_id(&src_root.join(root_file)) {
                     let mut v = SmallVec::new();
                     v.push(fid);
@@ -430,6 +471,13 @@ impl Language for RustLanguage {
                 .as_deref()
                 .unwrap_or(unit.name.as_str());
             if head == crate_ident || head == unit.name.as_str() {
+                for src_root in &unit.source_roots {
+                    if let Some(fid) = resolve_mod_path(src_root, &segments[1..], ctx) {
+                        let mut v = SmallVec::new();
+                        v.push(fid);
+                        return ImportResolution::Files(v);
+                    }
+                }
                 let src_root = unit.root_dir.join("src");
                 if let Some(fid) = resolve_mod_path(&src_root, &segments[1..], ctx) {
                     let mut v = SmallVec::new();
@@ -488,6 +536,9 @@ impl Language for RustLanguage {
                 if is_cfg_test && sym.kind == SymbolKind::Module {
                     test_mod_spans.push(sym.span);
                 }
+                if mks.iter().any(|m| m.name == "macro_export") {
+                    sym.visibility = Visibility::Exported;
+                }
                 sym.markers.extend(mks);
             }
             // Mark `fn main()` inside `main.rs`, `build.rs`, or `src/bin/*.rs` as production root.
@@ -516,6 +567,20 @@ impl Language for RustLanguage {
                         args: None,
                         span: sym.name_span,
                     });
+                }
+            }
+        }
+
+        // In Rust, private items in a module that mounts child submodules (`mod foo;`) are
+        // visible to all descendant submodules via `use super::*` or `use crate::...`.
+        let mounts_children = ir
+            .imports
+            .iter()
+            .any(|imp| matches!(imp.shape, ImportShape::Mount));
+        if mounts_children {
+            for sym in &mut ir.symbols {
+                if sym.visibility == Visibility::File {
+                    sym.visibility = Visibility::Namespace;
                 }
             }
         }
@@ -601,25 +666,58 @@ fn parse_rust_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
             args: Vec::new(),
             kind: TypeExprKind::Function,
         }),
+        "trait_bounds" => {
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                if ch.kind() == "lifetime" {
+                    continue;
+                }
+                if let Some(t) = parse_rust_type(ch, source) {
+                    return Some(t);
+                }
+            }
+            None
+        }
+        "higher_ranked_trait_bound" => node
+            .child_by_field_name("type")
+            .and_then(|t| parse_rust_type(t, source)),
         _ => None,
     }
 }
 
 fn collect_rust_imports(root: Node<'_>, source: &[u8], out: &mut Vec<Import>) {
     let mut stack = vec![root];
+    let mut has_macro_call = false;
     while let Some(node) = stack.pop() {
         match node.kind() {
+            "macro_invocation" => {
+                has_macro_call = true;
+                continue;
+            }
+            "macro_definition" => {
+                continue;
+            }
             "mod_item" => {
                 // External module file mount: `mod foo;` (has NO `body:` declaration_list).
                 if node.child_by_field_name("body").is_none()
                     && let Some(name) = node.child_by_field_name("name")
                 {
                     let mod_name = node_text(name, source);
+                    let spec = SmolStr::new(format!("mod:{mod_name}"));
+                    let span = node_span(node);
                     out.push(Import {
-                        specifier: SmolStr::new(format!("mod:{mod_name}")),
+                        specifier: spec.clone(),
                         shape: ImportShape::Mount,
                         timing: ImportTiming::Load,
-                        span: node_span(node),
+                        span,
+                    });
+                    out.push(Import {
+                        specifier: spec,
+                        shape: ImportShape::Namespace {
+                            local: SmolStr::new(mod_name),
+                        },
+                        timing: ImportTiming::Load,
+                        span,
                     });
                     continue;
                 }
@@ -700,6 +798,14 @@ fn collect_rust_imports(root: Node<'_>, source: &[u8], out: &mut Vec<Import>) {
         for ch in children.into_iter().rev() {
             stack.push(ch);
         }
+    }
+    if has_macro_call {
+        out.push(Import {
+            specifier: SmolStr::new_static("crate::__macro_use__"),
+            shape: ImportShape::Glob,
+            timing: ImportTiming::Load,
+            span: Span::new(0, 0),
+        });
     }
 }
 
@@ -799,7 +905,7 @@ fn current_mod_dir(from_file: &ProjectPath) -> ProjectPath {
 
 fn find_crate_src_root(from_file: &ProjectPath, ctx: &ResolveContext<'_>) -> ProjectPath {
     let p = from_file.as_str();
-    let mut best: Option<&ProjectPath> = None;
+    let mut best_unit: Option<&kndo_model::UnitSpec> = None;
     for u in ctx.units {
         if u.ecosystem != "cargo" {
             continue;
@@ -808,14 +914,139 @@ fn find_crate_src_root(from_file: &ProjectPath, ctx: &ResolveContext<'_>) -> Pro
         let inside = r.is_empty()
             || p == r
             || (p.starts_with(r) && p.as_bytes().get(r.len()) == Some(&b'/'));
-        if inside && best.is_none_or(|b| r.len() >= b.as_str().len()) {
-            best = Some(&u.root_dir);
+        if inside && best_unit.is_none_or(|b| r.len() >= b.root_dir.as_str().len()) {
+            best_unit = Some(u);
         }
     }
-    match best {
-        Some(root) => root.join("src"),
-        None => ProjectPath::new("src"),
+    if let Some(unit) = best_unit {
+        // Match the most specific Cargo target source root (`[[bin]]`, `[lib]`, `[[test]]`,
+        // `[[bench]]`, `[[example]]`) containing `from_file` (e.g. `crates/core/` or `tests/`).
+        let mut best_sr: Option<&ProjectPath> = None;
+        for sr in &unit.source_roots {
+            let s = sr.as_str();
+            let inside = s.is_empty()
+                || p == s
+                || (p.starts_with(s) && p.as_bytes().get(s.len()) == Some(&b'/'));
+            if inside && best_sr.is_none_or(|b| s.len() >= b.as_str().len()) {
+                best_sr = Some(sr);
+            }
+        }
+        if let Some(sr) = best_sr {
+            return sr.clone();
+        }
+        return unit.root_dir.join("src");
     }
+    ProjectPath::new("src")
+}
+
+/// Collect `token_tree` interiors of `macro_invocation` nodes so `kndo-syntax` can re-parse
+/// normal Rust expressions/closures/blocks inside macros (`assert!`, `assert_eq!`, `println!`,
+/// `rgtest!`, etc.) while cleanly skipping `macro_rules!` templates and custom DSLs.
+fn collect_macro_fragments(root: Node<'_>, source: &[u8], out: &mut Vec<EmbeddedFragment>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "macro_definition" | "macro_rule" => continue,
+            "macro_invocation" => {
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if ch.kind() == "token_tree" {
+                        if let Some(frag) = macro_token_tree_fragment(ch, source) {
+                            out.push(frag);
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let mut c = node.walk();
+        let children: Vec<Node<'_>> = node.named_children(&mut c).collect();
+        for ch in children.into_iter().rev() {
+            stack.push(ch);
+        }
+    }
+}
+
+fn macro_token_tree_fragment(tt: Node<'_>, source: &[u8]) -> Option<EmbeddedFragment> {
+    let start = tt.start_byte();
+    let end = tt.end_byte();
+    if end <= start + 2 || end > source.len() {
+        return None;
+    }
+    let open = source[start];
+    let inner_start = start + 1;
+    let inner_end = end - 1;
+    let inner = source.get(inner_start..inner_end)?;
+    if inner.iter().all(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+
+    match open {
+        b'(' => {
+            // Test-harness closure macros like `rgtest!(test_name, |dir: Dir, cmd: Cmd| { ... })`:
+            // skip the leading synthetic test identifier and parse the closure directly!
+            if let Some(closure_start) = leading_ident_then_closure_start(tt, source)
+                && closure_start < inner_end
+            {
+                return Some(EmbeddedFragment {
+                    inner_span: Span::new(closure_start as u32, inner_end as u32),
+                    prefix: "fn __kndo__() { ",
+                    suffix: "; }",
+                });
+            }
+            Some(EmbeddedFragment {
+                inner_span: Span::new(inner_start as u32, inner_end as u32),
+                prefix: "fn __kndo__() { (",
+                suffix: "); }",
+            })
+        }
+        b'[' => Some(EmbeddedFragment {
+            inner_span: Span::new(inner_start as u32, inner_end as u32),
+            prefix: "fn __kndo__() { [",
+            suffix: "]; }",
+        }),
+        b'{' => Some(EmbeddedFragment {
+            inner_span: Span::new(inner_start as u32, inner_end as u32),
+            prefix: "fn __kndo__() { {",
+            suffix: "}; }",
+        }),
+        _ => None,
+    }
+}
+
+/// Detect `(ident, [move] |...| ...)` inside a macro `token_tree` and return the byte offset
+/// where the closure begins, so synthetic test names aren't emitted as unresolved identifiers.
+fn leading_ident_then_closure_start(tt: Node<'_>, source: &[u8]) -> Option<usize> {
+    let mut c = tt.walk();
+    let mut kids = tt.children(&mut c);
+    // Skip opening `(`
+    let first_tok = kids.next()?;
+    if node_text(first_tok, source) != "(" {
+        return None;
+    }
+    let ident = kids.next()?;
+    if ident.kind() != "identifier" {
+        return None;
+    }
+    let comma = kids.next()?;
+    if node_text(comma, source) != "," {
+        return None;
+    }
+    let next = kids.next()?;
+    let next_txt = node_text(next, source);
+    if next_txt == "|" || next_txt == "||" {
+        return Some(next.start_byte());
+    }
+    if next_txt == "move" {
+        let after_move = kids.next()?;
+        let am_txt = node_text(after_move, source);
+        if am_txt == "|" || am_txt == "||" {
+            return Some(next.start_byte());
+        }
+    }
+    None
 }
 
 fn resolve_mod_path(

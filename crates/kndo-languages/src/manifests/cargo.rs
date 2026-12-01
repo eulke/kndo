@@ -56,28 +56,59 @@ impl ManifestReader for CargoManifestReader {
         };
 
         let mut entries: Vec<ProjectPath> = Vec::new();
+        let mut source_roots: Vec<ProjectPath> = Vec::new();
+        let mut push_source_root = |entry_path: &ProjectPath| {
+            let dir = ProjectPath::new(entry_path.dir());
+            if !source_roots.contains(&dir) {
+                source_roots.push(dir);
+            }
+        };
         let mut has_lib = false;
         let mut has_bin = false;
 
         if let Some(lib) = doc.get("lib").and_then(Value::as_table) {
             has_lib = true;
             let p = lib.get("path").and_then(Value::as_str).unwrap_or("src/lib.rs");
-            entries.push(root_dir.join(p));
+            let ep = root_dir.join(p);
+            push_source_root(&ep);
+            entries.push(ep);
         } else {
-            entries.push(root_dir.join("src/lib.rs"));
+            let ep = root_dir.join("src/lib.rs");
+            push_source_root(&ep);
+            entries.push(ep);
         }
 
         if let Some(bins) = doc.get("bin").and_then(Value::as_array) {
             for bin in bins.iter().filter_map(Value::as_table) {
                 has_bin = true;
                 if let Some(p) = bin.get("path").and_then(Value::as_str) {
-                    entries.push(root_dir.join(p));
+                    let ep = root_dir.join(p);
+                    push_source_root(&ep);
+                    entries.push(ep);
                 } else if let Some(name) = bin.get("name").and_then(Value::as_str) {
-                    entries.push(root_dir.join(&format!("src/bin/{name}.rs")));
+                    let ep = root_dir.join(&format!("src/bin/{name}.rs"));
+                    push_source_root(&ep);
+                    entries.push(ep);
                 }
             }
         } else {
-            entries.push(root_dir.join("src/main.rs"));
+            let ep = root_dir.join("src/main.rs");
+            push_source_root(&ep);
+            entries.push(ep);
+        }
+
+        // Custom `[[test]]`, `[[bench]]`, `[[example]]` targets define their own `crate::`
+        // root directories (e.g. `[[test]] path = "tests/tests.rs"`), without becoming
+        // production entrypoints.
+        for section in ["test", "bench", "example"] {
+            if let Some(targets) = doc.get(section).and_then(Value::as_array) {
+                for target in targets.iter().filter_map(Value::as_table) {
+                    if let Some(p) = target.get("path").and_then(Value::as_str) {
+                        let ep = root_dir.join(p);
+                        push_source_root(&ep);
+                    }
+                }
+            }
         }
 
         if let Some(build_script) = pkg.get("build").and_then(Value::as_str) {
@@ -136,7 +167,7 @@ impl ManifestReader for CargoManifestReader {
             ecosystem: SmolStr::new_static("cargo"),
             kind,
             root_dir,
-            source_roots: Vec::new(),
+            source_roots,
             excludes: vec![SmolStr::new_static("target")],
             entries,
             published,

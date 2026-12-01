@@ -35,6 +35,32 @@ struct ImportLocal {
     is_namespace: bool,
 }
 
+/// Maps byte spans inside a parsed buffer back to byte spans in the original host file.
+#[derive(Debug, Clone, Copy)]
+struct SpanMap {
+    buf_start: u32,
+    buf_end: u32,
+    host_start: u32,
+}
+
+impl SpanMap {
+    const IDENTITY: Self = Self {
+        buf_start: 0,
+        buf_end: u32::MAX,
+        host_start: 0,
+    };
+
+    fn map(self, sp: Span) -> Option<Span> {
+        if sp.start < self.buf_start || sp.end > self.buf_end {
+            return None;
+        }
+        Some(Span::new(
+            self.host_start + (sp.start - self.buf_start),
+            self.host_start + (sp.end - self.buf_start),
+        ))
+    }
+}
+
 /// Parse `source` and run the generic 4-pass `.scm` extractor to build a self-contained `FileIR`.
 pub fn extract_file(
     lang: &dyn Language,
@@ -82,18 +108,52 @@ pub fn extract_file(
     let import_locals = index_import_locals(&ir.imports, &mut binder_spans);
 
     // --- PASS 3: Lexical Scopes & Local Bindings (scopes.scm) ---
-    let scopes = extract_scopes(lang, source, root, queries, &ir, &mut binder_spans);
+    let mut next_local_id: u32 = 0;
+    let scopes = extract_scopes(
+        lang,
+        source,
+        root,
+        queries,
+        &ir,
+        &mut binder_spans,
+        &mut next_local_id,
+    );
 
     // --- PASS 4: References & Structured Receivers (refs.scm) ---
-    let expr_ref_by_span = extract_references(
+    let mut expr_ref_by_span: HashMap<Span, RefIdx> = HashMap::new();
+    let mut emitted_name_spans: BTreeSet<Span> = BTreeSet::new();
+    let top_symbols = index_top_symbols(&ir);
+    extract_references_into(
         lang,
         source,
         root,
         queries,
         &scopes,
         &import_locals,
+        &top_symbols,
         &binder_spans,
+        SpanMap::IDENTITY,
+        &mut expr_ref_by_span,
+        &mut emitted_name_spans,
         &mut ir,
+    );
+
+    // --- PASS 4b: Optional embedded fragments (e.g. re-parsing opaque macro token trees) ---
+    extract_embedded_fragments(
+        lang,
+        &mut parser,
+        source,
+        root,
+        queries,
+        &scopes,
+        &import_locals,
+        &top_symbols,
+        SpanMap::IDENTITY,
+        &mut next_local_id,
+        &mut expr_ref_by_span,
+        &mut emitted_name_spans,
+        &mut ir,
+        0,
     );
 
     // Link symbol initializers (`const api = createApi()` -> `init_ref`)
@@ -390,20 +450,69 @@ fn extract_scopes(
     queries: &crate::CompiledQueries,
     ir: &FileIR,
     binder_spans: &mut BTreeSet<Span>,
+    next_local_id: &mut u32,
 ) -> Vec<Scope> {
     let mut raw_scopes: BTreeSet<Span> = BTreeSet::new();
     raw_scopes.insert(node_span(root));
 
     let mut raw_bindings: Vec<LocalBinding> = Vec::new();
+    collect_scopes_and_bindings(
+        lang,
+        source,
+        root,
+        queries,
+        ir,
+        SpanMap::IDENTITY,
+        binder_spans,
+        &mut raw_scopes,
+        &mut raw_bindings,
+    );
 
+    // Build scope tree sorted widest-first so parent is always an earlier index.
+    let mut scope_spans: Vec<Span> = raw_scopes.into_iter().collect();
+    scope_spans.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
+
+    let mut scopes: Vec<Scope> = Vec::with_capacity(scope_spans.len());
+    for sp in scope_spans {
+        let mut parent = None;
+        for (i, existing) in scopes.iter().enumerate().rev() {
+            if existing.span.encloses(sp) && existing.span != sp {
+                parent = Some(i);
+                break;
+            }
+        }
+        scopes.push(Scope {
+            span: sp,
+            parent,
+            bindings: Vec::new(),
+        });
+    }
+
+    attach_bindings_to_scopes(raw_bindings, &mut scopes, next_local_id);
+    scopes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_scopes_and_bindings(
+    lang: &dyn Language,
+    source: &[u8],
+    root: Node<'_>,
+    queries: &crate::CompiledQueries,
+    ir: &FileIR,
+    span_map: SpanMap,
+    binder_spans: &mut BTreeSet<Span>,
+    raw_scopes: &mut BTreeSet<Span>,
+    raw_bindings: &mut Vec<LocalBinding>,
+) {
     let profile = lang.syntax_profile();
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&queries.scopes, root, source);
     while let Some(m) = matches.next() {
         if let Some(sc_cap) = queries.cap_scope
             && let Some(sc) = find_cap(m, sc_cap)
+            && let Some(mapped) = span_map.map(node_span(sc))
         {
-            raw_scopes.insert(node_span(sc));
+            raw_scopes.insert(mapped);
         }
         if let Some(bn_cap) = queries.cap_bind_name
             && let Some(bn) = find_cap(m, bn_cap)
@@ -412,7 +521,9 @@ fn extract_scopes(
             if name.is_empty() || profile.blank_idents.contains(&name) {
                 continue;
             }
-            let name_span = node_span(bn);
+            let Some(name_span) = span_map.map(node_span(bn)) else {
+                continue;
+            };
             // Don't treat a file-level / type-level declared Symbol as a local binding!
             if ir.symbols.iter().any(|s| s.name_span == name_span) {
                 continue;
@@ -449,34 +560,20 @@ fn extract_scopes(
                 name: SmolStr::new(name),
                 name_span,
                 declared_type,
-                init_span: init_node.map(node_span),
-                iter_span: iter_node.map(node_span),
+                init_span: init_node.and_then(|n| span_map.map(node_span(n))),
+                iter_span: iter_node.and_then(|n| span_map.map(node_span(n))),
                 iter_ident,
                 decl_start: name_span.start,
             });
         }
     }
+}
 
-    // Build scope tree sorted widest-first so parent is always an earlier index.
-    let mut scope_spans: Vec<Span> = raw_scopes.into_iter().collect();
-    scope_spans.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
-
-    let mut scopes: Vec<Scope> = Vec::with_capacity(scope_spans.len());
-    for sp in scope_spans {
-        let mut parent = None;
-        for (i, existing) in scopes.iter().enumerate().rev() {
-            if existing.span.encloses(sp) && existing.span != sp {
-                parent = Some(i);
-                break;
-            }
-        }
-        scopes.push(Scope {
-            span: sp,
-            parent,
-            bindings: Vec::new(),
-        });
-    }
-
+fn attach_bindings_to_scopes(
+    mut raw_bindings: Vec<LocalBinding>,
+    scopes: &mut [Scope],
+    next_local_id: &mut u32,
+) {
     // Deduplicate bindings by name_span, preferring matches that carry a type, initializer, or iterable.
     raw_bindings.sort_by_key(|b| {
         (
@@ -489,14 +586,23 @@ fn extract_scopes(
     });
     raw_bindings.dedup_by_key(|b| b.name_span);
 
-    for (idx, mut binding) in raw_bindings.into_iter().enumerate() {
-        binding.local_id = idx as u32;
-        if let Some(scope_idx) = innermost_scope(&scopes, binding.name_span) {
+    for mut binding in raw_bindings {
+        binding.local_id = *next_local_id;
+        *next_local_id += 1;
+        if let Some(scope_idx) = innermost_scope(scopes, binding.name_span) {
+            // If a later constraint in the same scope (e.g. a `where` bound) attaches a type
+            // to an earlier untyped binding with the same name, backfill it so earlier uses
+            // in the signature (such as return types) see the bound too!
+            if let Some(ty) = &binding.declared_type {
+                for prev in &mut scopes[scope_idx].bindings {
+                    if prev.name == binding.name && prev.declared_type.is_none() {
+                        prev.declared_type = Some(ty.clone());
+                    }
+                }
+            }
             scopes[scope_idx].bindings.push(binding);
         }
     }
-
-    scopes
 }
 
 #[derive(Debug)]
@@ -539,17 +645,152 @@ impl<'t> RawRef<'t> {
     }
 }
 
+fn index_top_symbols(ir: &FileIR) -> HashMap<SmolStr, DeclIdx> {
+    let mut top_symbols: HashMap<SmolStr, DeclIdx> = HashMap::new();
+    for (i, sym) in ir.symbols.iter().enumerate() {
+        if sym.owner.is_none() && sym.owner_type.is_none() {
+            top_symbols.entry(sym.name.clone()).or_insert(DeclIdx(i as u32));
+        }
+    }
+    top_symbols
+}
+
+const MAX_FRAGMENT_DEPTH: u8 = 3;
+
 #[allow(clippy::too_many_arguments)]
-fn extract_references(
+fn extract_embedded_fragments(
+    lang: &dyn Language,
+    parser: &mut Parser,
+    source: &[u8],
+    root: Node<'_>,
+    queries: &crate::CompiledQueries,
+    outer_scopes: &[Scope],
+    import_locals: &HashMap<SmolStr, ImportLocal>,
+    top_symbols: &HashMap<SmolStr, DeclIdx>,
+    parent_map: SpanMap,
+    next_local_id: &mut u32,
+    expr_ref_by_span: &mut HashMap<Span, RefIdx>,
+    emitted_name_spans: &mut BTreeSet<Span>,
+    ir: &mut FileIR,
+    depth: u8,
+) {
+    if depth >= MAX_FRAGMENT_DEPTH {
+        return;
+    }
+    let fragments = lang.embedded_fragments(root, source);
+    if fragments.is_empty() {
+        return;
+    }
+    for frag in fragments {
+        let s = frag.inner_span.start as usize;
+        let e = frag.inner_span.end as usize;
+        if s >= e || e > source.len() {
+            continue;
+        }
+        let Some(host_inner) = parent_map.map(frag.inner_span) else {
+            continue;
+        };
+        let inner_bytes = &source[s..e];
+        let mut buf = Vec::with_capacity(frag.prefix.len() + inner_bytes.len() + frag.suffix.len());
+        buf.extend_from_slice(frag.prefix.as_bytes());
+        buf.extend_from_slice(inner_bytes);
+        buf.extend_from_slice(frag.suffix.as_bytes());
+
+        let Some(tree) = parser.parse(&buf, None) else {
+            continue;
+        };
+        let frag_root = tree.root_node();
+        if frag_root.has_error() {
+            continue;
+        }
+
+        let child_map = SpanMap {
+            buf_start: frag.prefix.len() as u32,
+            buf_end: (frag.prefix.len() + inner_bytes.len()) as u32,
+            host_start: host_inner.start,
+        };
+
+        let mut frag_binders: BTreeSet<Span> = BTreeSet::new();
+        let mut raw_scopes: BTreeSet<Span> = BTreeSet::new();
+        let mut raw_bindings: Vec<LocalBinding> = Vec::new();
+        collect_scopes_and_bindings(
+            lang,
+            &buf,
+            frag_root,
+            queries,
+            ir,
+            child_map,
+            &mut frag_binders,
+            &mut raw_scopes,
+            &mut raw_bindings,
+        );
+
+        // Extend outer scopes with fragment-local scopes anchored under their enclosing outer scope.
+        let mut combined_scopes = outer_scopes.to_vec();
+        let mut frag_scope_spans: Vec<Span> = raw_scopes.into_iter().collect();
+        frag_scope_spans.sort_by_key(|sp| (sp.start, std::cmp::Reverse(sp.end)));
+        for sp in frag_scope_spans {
+            if combined_scopes.iter().any(|existing| existing.span == sp) {
+                continue;
+            }
+            let parent = innermost_scope(&combined_scopes, sp);
+            combined_scopes.push(Scope {
+                span: sp,
+                parent,
+                bindings: Vec::new(),
+            });
+        }
+        attach_bindings_to_scopes(raw_bindings, &mut combined_scopes, next_local_id);
+
+        extract_references_into(
+            lang,
+            &buf,
+            frag_root,
+            queries,
+            &combined_scopes,
+            import_locals,
+            top_symbols,
+            &frag_binders,
+            child_map,
+            expr_ref_by_span,
+            emitted_name_spans,
+            ir,
+        );
+
+        extract_embedded_fragments(
+            lang,
+            parser,
+            &buf,
+            frag_root,
+            queries,
+            &combined_scopes,
+            import_locals,
+            top_symbols,
+            child_map,
+            next_local_id,
+            expr_ref_by_span,
+            emitted_name_spans,
+            ir,
+            depth + 1,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_references_into(
     lang: &dyn Language,
     source: &[u8],
     root: Node<'_>,
     queries: &crate::CompiledQueries,
     scopes: &[Scope],
     import_locals: &HashMap<SmolStr, ImportLocal>,
+    top_symbols: &HashMap<SmolStr, DeclIdx>,
     binder_spans: &BTreeSet<Span>,
+    span_map: SpanMap,
+    expr_ref_by_span: &mut HashMap<Span, RefIdx>,
+    emitted_name_spans: &mut BTreeSet<Span>,
     ir: &mut FileIR,
-) -> HashMap<Span, RefIdx> {
+) {
     let profile = lang.syntax_profile();
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&queries.refs, root, source);
@@ -636,7 +877,11 @@ fn extract_references(
 
     // Also skip any identifier sitting strictly inside an import statement or pruned subtree
     // declared by the language's `SyntaxProfile`.
-    let mut skip_spans: Vec<Span> = ir.imports.iter().map(|i| i.span).collect();
+    let mut skip_spans: Vec<Span> = if span_map.buf_start == 0 && span_map.buf_end == u32::MAX {
+        ir.imports.iter().map(|i| i.span).collect()
+    } else {
+        Vec::new()
+    };
     if !profile.pruned_ref_kinds.is_empty() {
         collect_node_spans_of_kinds(root, profile.pruned_ref_kinds, &mut skip_spans);
     }
@@ -701,15 +946,20 @@ fn extract_references(
 
     for tn in raw_types {
         let sp = node_span(tn);
-        if !in_import(sp) && !binder_spans.contains(&sp) && !claimed_name_spans.contains(&sp) {
+        let mapped = span_map.map(sp);
+        if !in_import(sp)
+            && mapped.is_some_and(|m| !binder_spans.contains(&m))
+            && !claimed_name_spans.contains(&sp)
+        {
             items.push(RawRef::Type { name_node: tn });
         }
     }
 
     for bn in raw_bares {
         let sp = node_span(bn);
+        let mapped = span_map.map(sp);
         if !in_import(sp)
-            && !binder_spans.contains(&sp)
+            && mapped.is_some_and(|m| !binder_spans.contains(&m))
             && !claimed_name_spans.contains(&sp)
             && !bare_call_callee_spans.contains(&sp)
             && !is_non_ref_field(bn, &profile)
@@ -720,21 +970,12 @@ fn extract_references(
 
     items.sort_by_key(RawRef::sort_key);
 
-    // Pre-index top-level / file symbols by name for O(1) same-file binding.
-    let mut top_symbols: HashMap<SmolStr, DeclIdx> = HashMap::new();
-    for (i, sym) in ir.symbols.iter().enumerate() {
-        if sym.owner.is_none() && sym.owner_type.is_none() {
-            top_symbols.entry(sym.name.clone()).or_insert(DeclIdx(i as u32));
-        }
-    }
-
-    let mut expr_ref_by_span: HashMap<Span, RefIdx> = HashMap::new();
-    let mut emitted_name_spans: BTreeSet<Span> = BTreeSet::new();
-
     for item in items {
         match item {
             RawRef::Bare { name_node } => {
-                let sp = node_span(name_node);
+                let Some(sp) = span_map.map(node_span(name_node)) else {
+                    continue;
+                };
                 if !emitted_name_spans.insert(sp) {
                     continue;
                 }
@@ -752,7 +993,7 @@ fn extract_references(
                 }
                 let ref_idx = emit_bare_or_call(
                     ir,
-                    &top_symbols,
+                    top_symbols,
                     import_locals,
                     name,
                     RefKind::Bare,
@@ -762,7 +1003,9 @@ fn extract_references(
                 expr_ref_by_span.insert(sp, ref_idx);
             }
             RawRef::Type { name_node } => {
-                let sp = node_span(name_node);
+                let Some(sp) = span_map.map(node_span(name_node)) else {
+                    continue;
+                };
                 if !emitted_name_spans.insert(sp) {
                     continue;
                 }
@@ -779,7 +1022,7 @@ fn extract_references(
                 }
                 let ref_idx = emit_bare_or_call(
                     ir,
-                    &top_symbols,
+                    top_symbols,
                     import_locals,
                     name,
                     RefKind::Type,
@@ -793,7 +1036,9 @@ fn extract_references(
                 callee_node,
                 arity,
             } => {
-                let sp = node_span(callee_node);
+                let Some(sp) = span_map.map(node_span(callee_node)) else {
+                    continue;
+                };
                 if !emitted_name_spans.insert(sp) {
                     continue;
                 }
@@ -811,7 +1056,7 @@ fn extract_references(
                 }
                 let ref_idx = emit_bare_or_call(
                     ir,
-                    &top_symbols,
+                    top_symbols,
                     import_locals,
                     name,
                     RefKind::Call,
@@ -819,14 +1064,18 @@ fn extract_references(
                     arity,
                 );
                 expr_ref_by_span.insert(sp, ref_idx);
-                expr_ref_by_span.insert(expr_span, ref_idx);
+                if let Some(mapped_expr) = span_map.map(expr_span) {
+                    expr_ref_by_span.insert(mapped_expr, ref_idx);
+                }
             }
             RawRef::Construct {
                 expr_span,
                 type_node,
                 arity,
             } => {
-                let sp = node_span(type_node);
+                let Some(sp) = span_map.map(node_span(type_node)) else {
+                    continue;
+                };
                 if !emitted_name_spans.insert(sp) {
                     continue;
                 }
@@ -850,11 +1099,13 @@ fn extract_references(
                             via_import: None,
                             span: sp,
                         });
-                        expr_ref_by_span.insert(expr_span, ref_idx);
+                        if let Some(mapped_expr) = span_map.map(expr_span) {
+                            expr_ref_by_span.insert(mapped_expr, ref_idx);
+                        }
                     } else if !ty.name.is_empty() {
                         let ref_idx = emit_bare_or_call(
                             ir,
-                            &top_symbols,
+                            top_symbols,
                             import_locals,
                             ty.name.as_str(),
                             RefKind::Construct,
@@ -862,7 +1113,9 @@ fn extract_references(
                             arity,
                         );
                         expr_ref_by_span.insert(sp, ref_idx);
-                        expr_ref_by_span.insert(expr_span, ref_idx);
+                        if let Some(mapped_expr) = span_map.map(expr_span) {
+                            expr_ref_by_span.insert(mapped_expr, ref_idx);
+                        }
                     }
                 }
             }
@@ -873,7 +1126,9 @@ fn extract_references(
                 is_call,
                 arity,
             } => {
-                let name_span = node_span(name_node);
+                let Some(name_span) = span_map.map(node_span(name_node)) else {
+                    continue;
+                };
                 if !emitted_name_spans.insert(name_span) {
                     continue;
                 }
@@ -890,8 +1145,9 @@ fn extract_references(
                     enclosing,
                     scopes,
                     import_locals,
-                    &top_symbols,
-                    &expr_ref_by_span,
+                    top_symbols,
+                    expr_ref_by_span,
+                    span_map,
                     ir,
                 );
                 let ref_idx = RefIdx(ir.references.len() as u32);
@@ -906,15 +1162,17 @@ fn extract_references(
                     span: name_span,
                 });
                 // Map both the member node span and the outer call span (if called) so chains link!
-                if let Some(parent) = name_node.parent() {
-                    expr_ref_by_span.insert(node_span(parent), ref_idx);
+                if let Some(parent) = name_node.parent()
+                    && let Some(mapped_parent) = span_map.map(node_span(parent))
+                {
+                    expr_ref_by_span.insert(mapped_parent, ref_idx);
                 }
-                expr_ref_by_span.insert(expr_span, ref_idx);
+                if let Some(mapped_expr) = span_map.map(expr_span) {
+                    expr_ref_by_span.insert(mapped_expr, ref_idx);
+                }
             }
         }
     }
-
-    expr_ref_by_span
 }
 
 fn emit_bare_or_call(
@@ -969,11 +1227,12 @@ fn classify_receiver(
     import_locals: &HashMap<SmolStr, ImportLocal>,
     top_symbols: &HashMap<SmolStr, DeclIdx>,
     expr_ref_by_span: &HashMap<Span, RefIdx>,
+    span_map: SpanMap,
     ir: &FileIR,
 ) -> Receiver {
     // Unwrap transparent wrapper expressions declared by the language's SyntaxProfile.
     let obj = unwrap_parens(object, profile.unwrap_expr_kinds);
-    let obj_span = node_span(obj);
+    let obj_span = span_map.map(node_span(obj));
     let obj_text = node_text(obj, source);
 
     // 1. Self / super keywords declared by the language.
@@ -1000,8 +1259,18 @@ fn classify_receiver(
 
     // 3. Simple identifier receiver: check local scope -> import -> same-file symbol -> unbound.
     if profile.ident_kinds.contains(&obj.kind()) {
-        if let Some(binding) = resolve_local(scopes, obj_text, obj_span) {
+        if let Some(sp) = obj_span
+            && let Some(binding) = resolve_local(scopes, obj_text, sp)
+        {
             if let Some(ty) = &binding.declared_type {
+                // One-hop generic type parameter substitution: if `x: T` and `T: SomeTrait`
+                // is bound in an enclosing scope, resolve members against `SomeTrait`.
+                if ty.qualifier.is_none()
+                    && let Some(tp_bind) = resolve_local(scopes, ty.name.as_str(), sp)
+                    && let Some(bound_ty) = &tp_bind.declared_type
+                {
+                    return Receiver::Type(bound_ty.clone());
+                }
                 return Receiver::Type(ty.clone());
             }
             if let Some(init_sp) = binding.init_span
@@ -1033,7 +1302,9 @@ fn classify_receiver(
             if let Some(ty) = &member.declared_type {
                 return Receiver::Type(ty.clone());
             }
-            if let Some(&prev_ref) = expr_ref_by_span.get(&obj_span) {
+            if let Some(sp) = obj_span
+                && let Some(&prev_ref) = expr_ref_by_span.get(&sp)
+            {
                 return Receiver::ValueOf(prev_ref);
             }
         }
@@ -1041,7 +1312,9 @@ fn classify_receiver(
             if imp.is_namespace {
                 return Receiver::Namespace(imp.import_idx);
             }
-            if let Some(&prev_ref) = expr_ref_by_span.get(&obj_span) {
+            if let Some(sp) = obj_span
+                && let Some(&prev_ref) = expr_ref_by_span.get(&sp)
+            {
                 return Receiver::ValueOf(prev_ref);
             }
             return Receiver::Namespace(imp.import_idx);
@@ -1054,7 +1327,9 @@ fn classify_receiver(
             if let Some(ty) = &sym.declared_type {
                 return Receiver::Type(ty.clone());
             }
-            if let Some(&prev_ref) = expr_ref_by_span.get(&obj_span) {
+            if let Some(sp) = obj_span
+                && let Some(&prev_ref) = expr_ref_by_span.get(&sp)
+            {
                 return Receiver::ValueOf(prev_ref);
             }
         }
@@ -1062,7 +1337,9 @@ fn classify_receiver(
     }
 
     // 4. Chained expression (`a.b().c` or `getUser().name`): receiver is the previous reference!
-    if let Some(&prev_ref) = expr_ref_by_span.get(&obj_span) {
+    if let Some(sp) = obj_span
+        && let Some(&prev_ref) = expr_ref_by_span.get(&sp)
+    {
         return Receiver::ValueOf(prev_ref);
     }
 

@@ -1196,3 +1196,136 @@ fn main() {
         "expected both `for it in &h.items` and `find_item().unwrap()` to resolve to Item.render, got {render_callers:?}"
     );
 }
+
+#[test]
+fn rust_custom_bin_root_macro_fragments_generic_bounds_and_direct_deps() {
+    let ws = Kndo::from_memory([
+        (
+            "Cargo.toml",
+            br#"[package]
+name = "custom-rg"
+publish = false
+
+[[bin]]
+name = "crg"
+path = "crates/core/main.rs"
+
+[dependencies]
+log = "0.4"
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/core/macros.rs",
+            br#"macro_rules! harness {
+    ($name:ident, $body:expr) => { $body };
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/core/flags/mod.rs",
+            br#"pub mod defs;
+
+enum Category {
+    Search,
+}
+
+pub trait Worker {
+    type Output;
+    fn run(&self) -> Self::Output;
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/core/flags/defs.rs",
+            br#"use crate::flags::{Category, Worker};
+
+pub fn helper_in_macro() -> i32 {
+    let _ = Category::Search;
+    42
+}
+
+pub fn execute<W: Worker>(w: W) -> W::Output {
+    log::debug!("running worker");
+    assert_eq!(helper_in_macro(), 42);
+    w.run()
+}
+
+pub fn unused_dead_fn() {}
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/core/main.rs",
+            br#"#[macro_use]
+mod macros;
+mod flags;
+
+use crate::flags::defs::execute;
+
+struct Runner;
+impl flags::Worker for Runner {
+    type Output = i32;
+    fn run(&self) -> i32 { 1 }
+}
+
+harness!(smoke_test, |r: Runner| {
+    let _ = execute(r);
+});
+
+fn main() {
+    let _ = execute(Runner);
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    // 1. Function called ONLY inside `assert_eq!(...)` is traced cleanly via EmbeddedFragment!
+    let helper_callers = ws
+        .used_by("crates/core/flags/defs.rs#helper_in_macro")
+        .expect("helper_in_macro");
+    assert_eq!(helper_callers.len(), 1);
+    assert_eq!(helper_callers[0].from, "crates/core/flags/defs.rs#execute");
+
+    // 2. Generic bound `<W: Worker>` resolves `w.run()` and `W::Output` to the trait!
+    let run_callers = ws
+        .used_by("crates/core/flags/mod.rs#Worker.run")
+        .expect("Worker.run");
+    assert_eq!(run_callers.len(), 1);
+    assert_eq!(run_callers[0].from, "crates/core/flags/defs.rs#execute");
+
+    // 3. `harness!` resolves to `crates/core/macros.rs#harness` and its closure body traces `execute`!
+    let harness_callers = ws
+        .used_by("crates/core/macros.rs#harness")
+        .expect("harness macro");
+    assert_eq!(harness_callers.len(), 1);
+
+    // 4. Private parent-module `enum Category` resolves from child `flags/defs.rs`, and
+    //    `log::debug!` resolves via `implicit_dependency_roots` -> ZERO ambiguous refs!
+    let ambig: Vec<String> = ws
+        .graph()
+        .files
+        .iter()
+        .flat_map(|f| {
+            f.ref_resolutions.iter().enumerate().filter_map(move |(i, res)| {
+                if res.is_ambiguous() {
+                    let r = &f.ir.references[i];
+                    Some(format!("{}:{} {} ({:?})", f.path, f.line_of(r.span.start), r.name, r.receiver))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+    assert!(ambig.is_empty(), "expected 0 ambiguous refs, got: {ambig:?}");
+
+    // 5. Real unused function is still flagged while macro-called helper is alive.
+    let report = ws.check(CheckOptions::only([Check::Unused]));
+    let names: Vec<String> = report.findings.iter().map(|f| f.subject.render()).collect();
+    assert!(names.iter().any(|n| n.ends_with("#unused_dead_fn")));
+    assert!(!names.iter().any(|n| n.ends_with("#helper_in_macro")));
+}

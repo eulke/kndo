@@ -76,6 +76,11 @@
     pattern: (identifier) @bind.name
     type: (_)? @bind.type))
 
-; Generic type parameters
+; Generic type parameters (with optional trait bounds, e.g. `<S: Serializer>`, `<M: Matcher>`)
 (type_parameter
-  name: (type_identifier) @bind.name)
+  name: (type_identifier) @bind.name
+  bounds: (trait_bounds)? @bind.type)
+
+(where_predicate
+  left: (type_identifier) @bind.name
+  bounds: (trait_bounds) @bind.type)
