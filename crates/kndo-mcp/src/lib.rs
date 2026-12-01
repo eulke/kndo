@@ -6,8 +6,10 @@
 //! always query live code without restarting the server.
 
 use kndo::analyze::CheckOptions;
-use kndo::{format, rule_packs, Check, Confidence, DiskSource, FileSource, FixOptions, Kndo, Workspace};
-use serde_json::{json, Value};
+use kndo::{
+    Check, Confidence, DiskSource, FileSource, FixOptions, Kndo, Workspace, format, rule_packs,
+};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -54,7 +56,10 @@ impl McpServer {
 
     fn call_tool(&mut self, params: &Value) -> Result<Value, (i64, String)> {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
         let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
 
         match name {
@@ -186,7 +191,10 @@ impl McpServer {
                     Ok(w) => w,
                     Err(e) => return Ok(tool_text(e, true)),
                 };
-                Ok(tool_text(format::render_health_compact(&ws.health()), false))
+                Ok(tool_text(
+                    format::render_health_compact(&ws.health()),
+                    false,
+                ))
             }
             "find" => {
                 let query = args.get("query").and_then(Value::as_str).unwrap_or("");

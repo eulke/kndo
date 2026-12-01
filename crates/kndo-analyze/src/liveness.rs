@@ -385,7 +385,9 @@ fn rule_matches(graph: &CodeGraph, sid: SymbolId, rule: &Rule) -> bool {
             }
             let type_id = graph.symbol_owner(sid).unwrap_or(sid);
             if let Some(exts) = graph.external_supertypes.get(&type_id)
-                && exts.iter().any(|e| wildcard_match(base.as_str(), e.as_str()))
+                && exts
+                    .iter()
+                    .any(|e| wildcard_match(base.as_str(), e.as_str()))
             {
                 return true;
             }

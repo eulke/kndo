@@ -2,8 +2,8 @@
 
 use kndo::analyze::CheckOptions;
 use kndo::{
-    rule_packs, CacheConfig, Check, Confidence, DiskSource, Kndo, ProjectPath, Rule, RuleEffect,
-    RulePack, RuleTrigger, Severity,
+    CacheConfig, Check, Confidence, DiskSource, Kndo, ProjectPath, Rule, RuleEffect, RulePack,
+    RuleTrigger, Severity, rule_packs,
 };
 use smol_str::SmolStr;
 use std::collections::HashSet;
@@ -63,7 +63,9 @@ fn binary_oversized_and_invalid_utf8_files_are_safely_skipped() {
         .filter_map(|f| f.subject.path().map(|p| p.as_str().to_string()))
         .collect();
     assert!(
-        !paths.iter().any(|p| p.contains("huge.min.js") || p.contains("blob.ts")),
+        !paths
+            .iter()
+            .any(|p| p.contains("huge.min.js") || p.contains("blob.ts")),
         "binary/oversized files should be skipped cleanly, got: {paths:?}"
     );
 }
@@ -93,11 +95,7 @@ fn symlink_directory_loop_terminates_cleanly() {
 #[test]
 fn gitignore_and_kndoignore_work_without_git_dir() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join(".gitignore"),
-        "ignored_by_git/\n",
-    )
-    .unwrap();
+    std::fs::write(dir.path().join(".gitignore"), "ignored_by_git/\n").unwrap();
     std::fs::write(
         dir.path().join(".kndoignore"),
         "generated/*\n!generated/keep.ts\n",
@@ -134,9 +132,18 @@ fn gitignore_and_kndoignore_work_without_git_dir() {
         .unwrap();
     let files: HashSet<&str> = ws.graph().files.iter().map(|f| f.path.as_str()).collect();
     assert!(files.contains("src/index.ts"), "files: {files:?}");
-    assert!(files.contains("generated/keep.ts"), "negated file should stay: {files:?}");
-    assert!(!files.contains("ignored_by_git/skip.ts"), "gitignore must apply without .git");
-    assert!(!files.contains("generated/drop.ts"), "kndoignore must exclude generated/");
+    assert!(
+        files.contains("generated/keep.ts"),
+        "negated file should stay: {files:?}"
+    );
+    assert!(
+        !files.contains("ignored_by_git/skip.ts"),
+        "gitignore must apply without .git"
+    );
+    assert!(
+        !files.contains("generated/drop.ts"),
+        "kndoignore must exclude generated/"
+    );
 }
 
 #[test]
@@ -234,10 +241,26 @@ fn rule_pack_extends_handles_diamonds_cycles_and_file_paths() {
     let expanded = rule_packs::expand_packs(vec![pack_a, pack_b, pack_c, pack_d]);
     let names: Vec<&str> = expanded.iter().map(|p| p.name.as_str()).collect();
     // `d` and `react` (pulled transitively via `nextjs`) each appear exactly once, and cycle terminates.
-    assert_eq!(names.iter().filter(|&&n| n == "d").count(), 1, "names: {names:?}");
-    assert_eq!(names.iter().filter(|&&n| n == "react").count(), 1, "names: {names:?}");
-    assert_eq!(names.iter().filter(|&&n| n == "nextjs").count(), 1, "names: {names:?}");
-    assert_eq!(names.iter().filter(|&&n| n == "a").count(), 1, "names: {names:?}");
+    assert_eq!(
+        names.iter().filter(|&&n| n == "d").count(),
+        1,
+        "names: {names:?}"
+    );
+    assert_eq!(
+        names.iter().filter(|&&n| n == "react").count(),
+        1,
+        "names: {names:?}"
+    );
+    assert_eq!(
+        names.iter().filter(|&&n| n == "nextjs").count(),
+        1,
+        "names: {names:?}"
+    );
+    assert_eq!(
+        names.iter().filter(|&&n| n == "a").count(),
+        1,
+        "names: {names:?}"
+    );
 
     // Verify `FilePath` trigger keeps config files alive via `vite` preset.
     let ws = Kndo::from_memory([
@@ -296,13 +319,22 @@ fn manifest_tool_invocations_prevent_false_unused_deps_across_ecosystems() {
             _ => None,
         })
         .collect();
-    assert!(!unused_pkgs.contains("typescript"), "tsc script should satisfy typescript");
-    assert!(!unused_pkgs.contains("eslint"), "eslint script should satisfy eslint");
+    assert!(
+        !unused_pkgs.contains("typescript"),
+        "tsc script should satisfy typescript"
+    );
+    assert!(
+        !unused_pkgs.contains("eslint"),
+        "eslint script should satisfy eslint"
+    );
     assert!(
         !unused_pkgs.contains("@tsconfig/node20"),
         "tsconfig extends should satisfy @tsconfig/node20"
     );
-    assert!(unused_pkgs.contains("left-pad"), "real unused runtime dep must be reported");
+    assert!(
+        unused_pkgs.contains("left-pad"),
+        "real unused runtime dep must be reported"
+    );
     assert!(
         unused_pkgs.contains("unused-dev-tool"),
         "uninvoked dev dep still reported at Possible confidence"
@@ -353,9 +385,18 @@ strict = true
             _ => None,
         })
         .collect();
-    assert!(!py_unused.contains("ruff"), "[tool.ruff] should satisfy ruff");
-    assert!(!py_unused.contains("mypy"), "[tool.mypy] should satisfy mypy");
-    assert!(!py_unused.contains("requests"), "imported runtime dep must be used");
+    assert!(
+        !py_unused.contains("ruff"),
+        "[tool.ruff] should satisfy ruff"
+    );
+    assert!(
+        !py_unused.contains("mypy"),
+        "[tool.mypy] should satisfy mypy"
+    );
+    assert!(
+        !py_unused.contains("requests"),
+        "imported runtime dep must be used"
+    );
     assert!(py_ws.detect_presets().contains(&"pytest"));
 }
 
@@ -413,14 +454,25 @@ fn git_since_filtering_and_fail_on_thresholds_work() {
 
     kndo::filter_report_by_paths(&mut report, &changed);
     assert!(!report.findings.is_empty());
-    assert!(report
-        .findings
-        .iter()
-        .all(|f| f.subject.path() == Some(&ProjectPath::new("src/new_dead.ts"))));
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.subject.path() == Some(&ProjectPath::new("src/new_dead.ts")))
+    );
 
     // Fail-on threshold checks: `Unused` is Warning, so Error passes while Warning/Info fail.
     assert!(!kndo::should_fail_findings(&report.findings, None));
-    assert!(!kndo::should_fail_findings(&report.findings, Some(Severity::Error)));
-    assert!(kndo::should_fail_findings(&report.findings, Some(Severity::Warning)));
-    assert!(kndo::should_fail_findings(&report.findings, Some(Severity::Info)));
+    assert!(!kndo::should_fail_findings(
+        &report.findings,
+        Some(Severity::Error)
+    ));
+    assert!(kndo::should_fail_findings(
+        &report.findings,
+        Some(Severity::Warning)
+    ));
+    assert!(kndo::should_fail_findings(
+        &report.findings,
+        Some(Severity::Info)
+    ));
 }

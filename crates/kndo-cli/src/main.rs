@@ -3,8 +3,8 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use kndo::analyze::{CheckOptions, CoverageMap};
 use kndo::{
-    format, rule_packs, CacheConfig, Check, Confidence, DiskSource, FixOptions, GitSource, Kndo,
-    Severity, Workspace,
+    CacheConfig, Check, Confidence, DiskSource, FixOptions, GitSource, Kndo, Severity, Workspace,
+    format, rule_packs,
 };
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
@@ -12,7 +12,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(name = "kndo", version, about = "Deterministic code graph & waste analysis")]
+#[command(
+    name = "kndo",
+    version,
+    about = "Deterministic code graph & waste analysis"
+)]
 struct Cli {
     /// Bypass the incremental IR cache and re-extract every file from scratch
     #[arg(long, global = true)]
@@ -376,7 +380,8 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 let root = ws
                     .root_dir()
                     .ok_or_else(|| "--since requires a disk-backed git repository".to_string())?;
-                let changed = kndo::git_changed_files(root, since_ref).map_err(|e| e.to_string())?;
+                let changed =
+                    kndo::git_changed_files(root, since_ref).map_err(|e| e.to_string())?;
                 kndo::filter_report_by_paths(&mut report, &changed);
             }
             match fmt {

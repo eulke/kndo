@@ -299,12 +299,15 @@ fn extract_symbols_and_relations(
 
         // If declared_type is missing, see if initializer gives an immediate syntactic hint
         // (e.g. `const svc = new UserService()` or `var c = &Config{}`).
-        let declared_type = declared_type.or_else(|| {
-            init_node.and_then(|init| lang.expr_type_hint(init, source))
-        });
+        let declared_type =
+            declared_type.or_else(|| init_node.and_then(|init| lang.expr_type_hint(init, source)));
 
         let visibility = lang.symbol_visibility(path, decl_node, name, source);
-        let body_lines = (decl_node.end_position().row.saturating_sub(decl_node.start_position().row) + 1) as u32;
+        let body_lines = (decl_node
+            .end_position()
+            .row
+            .saturating_sub(decl_node.start_position().row)
+            + 1) as u32;
 
         let idx = ir.symbols.len();
         seen_symbols.insert(name_span, idx);
@@ -342,7 +345,13 @@ fn extract_symbols_and_relations(
 
     // Sort symbols deterministically by (span.start, name_span.start, kind) and remap init_spans.
     let mut order: Vec<usize> = (0..ir.symbols.len()).collect();
-    order.sort_by_key(|&i| (ir.symbols[i].span.start, ir.symbols[i].name_span.start, ir.symbols[i].kind));
+    order.sort_by_key(|&i| {
+        (
+            ir.symbols[i].span.start,
+            ir.symbols[i].name_span.start,
+            ir.symbols[i].kind,
+        )
+    });
 
     let mut old_to_new = vec![0usize; ir.symbols.len()];
     for (new_idx, &old_idx) in order.iter().enumerate() {
@@ -636,8 +645,16 @@ impl<'t> RawRef<'t> {
     fn sort_key(&self) -> (u32, u32, u8) {
         // Process smaller/inner expressions BEFORE outer enclosing chains (`a` -> `a.b` -> `a.b().c`).
         match self {
-            Self::Bare { name_node } => (name_node.end_byte() as u32, name_node.start_byte() as u32, 0),
-            Self::Type { name_node } => (name_node.end_byte() as u32, name_node.start_byte() as u32, 1),
+            Self::Bare { name_node } => (
+                name_node.end_byte() as u32,
+                name_node.start_byte() as u32,
+                0,
+            ),
+            Self::Type { name_node } => (
+                name_node.end_byte() as u32,
+                name_node.start_byte() as u32,
+                1,
+            ),
             Self::Construct { expr_span, .. } => (expr_span.end, expr_span.start, 2),
             Self::Call { expr_span, .. } => (expr_span.end, expr_span.start, 3),
             Self::Member { expr_span, .. } => (expr_span.end, expr_span.start, 4),
@@ -649,7 +666,9 @@ fn index_top_symbols(ir: &FileIR) -> HashMap<SmolStr, DeclIdx> {
     let mut top_symbols: HashMap<SmolStr, DeclIdx> = HashMap::new();
     for (i, sym) in ir.symbols.iter().enumerate() {
         if sym.owner.is_none() && sym.owner_type.is_none() {
-            top_symbols.entry(sym.name.clone()).or_insert(DeclIdx(i as u32));
+            top_symbols
+                .entry(sym.name.clone())
+                .or_insert(DeclIdx(i as u32));
         }
     }
     top_symbols
@@ -823,18 +842,17 @@ fn extract_references_into(
             queries.cap_ref_member_node,
             queries.cap_ref_member_object,
             queries.cap_ref_member_name,
-        ) && let (Some(mn), Some(obj), Some(nm)) =
-            (find_cap(m, mn_cap), find_cap(m, obj_cap), find_cap(m, name_cap))
-        {
+        ) && let (Some(mn), Some(obj), Some(nm)) = (
+            find_cap(m, mn_cap),
+            find_cap(m, obj_cap),
+            find_cap(m, name_cap),
+        ) {
             claimed_name_spans.insert(node_span(nm));
             // If the receiver object is a namespace import alias, claim its span so it isn't
             // ALSO emitted as a spurious bare reference to a symbol inside that namespace.
             if profile.ident_kinds.contains(&obj.kind()) {
                 let obj_txt = node_text(obj, source);
-                if import_locals
-                    .get(obj_txt)
-                    .is_some_and(|il| il.is_namespace)
-                {
+                if import_locals.get(obj_txt).is_some_and(|il| il.is_namespace) {
                     claimed_name_spans.insert(node_span(obj));
                 }
             }
@@ -842,9 +860,10 @@ fn extract_references_into(
             continue;
         }
 
-        if let (Some(cn_cap), Some(ty_cap)) =
-            (queries.cap_ref_construct_node, queries.cap_ref_construct_type)
-            && let (Some(cn), Some(tn)) = (find_cap(m, cn_cap), find_cap(m, ty_cap))
+        if let (Some(cn_cap), Some(ty_cap)) = (
+            queries.cap_ref_construct_node,
+            queries.cap_ref_construct_type,
+        ) && let (Some(cn), Some(tn)) = (find_cap(m, cn_cap), find_cap(m, ty_cap))
         {
             let arity = queries
                 .cap_ref_construct_args
@@ -1166,7 +1185,11 @@ fn extract_references_into(
                 let ref_idx = RefIdx(ir.references.len() as u32);
                 ir.references.push(Reference {
                     name: SmolStr::new(name),
-                    kind: if is_call { RefKind::Call } else { RefKind::Member },
+                    kind: if is_call {
+                        RefKind::Call
+                    } else {
+                        RefKind::Member
+                    },
                     enclosing,
                     receiver,
                     arity,
@@ -1327,7 +1350,8 @@ fn classify_receiver(
             return Receiver::UntypedLocal(binding.local_id);
         }
         // Check enclosing owner's fields/members (implicit `this.field.foo()`).
-        if let Some(owner_decl) = enclosing.and_then(|enc| ir.symbols[enc.index()].owner.or(Some(enc)))
+        if let Some(owner_decl) =
+            enclosing.and_then(|enc| ir.symbols[enc.index()].owner.or(Some(enc)))
             && let Some(member) = ir
                 .symbols
                 .iter()
@@ -1530,7 +1554,15 @@ fn emit_dsl_known_symbol_hits(
             {
                 let sp = Span::new(host_base + start as u32, host_base + i as u32);
                 if emitted_name_spans.insert(sp) {
-                    emit_bare_or_call(ir, top_symbols, import_locals, ident, RefKind::Bare, sp, None);
+                    emit_bare_or_call(
+                        ir,
+                        top_symbols,
+                        import_locals,
+                        ident,
+                        RefKind::Bare,
+                        sp,
+                        None,
+                    );
                 }
             }
         } else {

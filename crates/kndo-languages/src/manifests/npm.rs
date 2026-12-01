@@ -309,12 +309,12 @@ fn parse_package_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
         }
     }
 
-    let kind = if val.get("bin").is_some() && val.get("main").is_none() && val.get("exports").is_none()
-    {
-        UnitKind::Executable
-    } else {
-        UnitKind::Library
-    };
+    let kind =
+        if val.get("bin").is_some() && val.get("main").is_none() && val.get("exports").is_none() {
+            UnitKind::Executable
+        } else {
+            UnitKind::Library
+        };
 
     let published_surface = if entries.is_empty() {
         PublishedSurface::AllExports
@@ -453,9 +453,7 @@ fn parse_pnpm_workspace(content: &[u8]) -> ManifestData {
             in_packages = trimmed == "packages:";
             continue;
         }
-        if in_packages
-            && let Some(item) = trimmed.strip_prefix('-')
-        {
+        if in_packages && let Some(item) = trimmed.strip_prefix('-') {
             let clean = item.trim().trim_matches(|c| c == '\'' || c == '"');
             if !clean.is_empty() && !clean.starts_with('!') {
                 data.workspace_members.push(SmolStr::new(clean));

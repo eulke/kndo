@@ -44,7 +44,10 @@ fn mcp_initialize_list_and_query_hold_same_workspace() {
         )
         .unwrap();
     let text = check["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("unusedFn"), "expected unusedFn in MCP check output:\n{text}");
+    assert!(
+        text.contains("unusedFn"),
+        "expected unusedFn in MCP check output:\n{text}"
+    );
 
     let used_by = server
         .handle_line(
@@ -56,7 +59,10 @@ fn mcp_initialize_list_and_query_hold_same_workspace() {
         )
         .unwrap();
     let ub_text = used_by["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(ub_text.contains("src/index.ts#main"), "expected caller in MCP used_by:\n{ub_text}");
+    assert!(
+        ub_text.contains("src/index.ts#main"),
+        "expected caller in MCP used_by:\n{ub_text}"
+    );
 
     // Modify disk file and verify live incremental reload picks up the new symbol immediately.
     std::fs::write(
@@ -132,7 +138,9 @@ fn mcp_initialize_list_and_query_hold_same_workspace() {
             .to_string(),
         )
         .unwrap();
-    let after_text = after_check["result"]["content"][0]["text"].as_str().unwrap();
+    let after_text = after_check["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
     assert!(
         !after_text.contains("brandNewLiveSymbol"),
         "expected brandNewLiveSymbol to be gone after apply_fixes:\n{after_text}"

@@ -1,6 +1,6 @@
 use crate::graph::{CodeGraph, GraphFile, ResolvedEdge};
 use kndo_model::{
-    AmbiguityReason, DeclIdx, FileId, FileIR, ImportResolution, ImportShape, ImportTiming,
+    AmbiguityReason, DeclIdx, FileIR, FileId, ImportResolution, ImportShape, ImportTiming,
     ManifestIncomplete, ProjectPath, Receiver, RefIdx, Resolution, ResolutionStats, Rule, SymbolId,
     TypeExpr, TypeExprKind, UnitId, UnitSpec, Visibility,
 };
@@ -48,10 +48,7 @@ pub fn assemble_and_resolve(
         path_to_file.insert(ef.path.clone(), ef.id);
         fast_path_to_file.insert(ef.path.as_str(), ef.id);
         let dir = ef.path.dir();
-        dir_to_files
-            .entry(dir.to_string())
-            .or_default()
-            .push(ef.id);
+        dir_to_files.entry(dir.to_string()).or_default().push(ef.id);
         let mut cur = dir;
         while !cur.is_empty() {
             existing_dirs.insert(cur.to_string());
@@ -296,10 +293,7 @@ pub fn assemble_and_resolve(
         .filter_map(|p| path_to_file.get(p).copied())
         .collect();
 
-    let language_rules: Vec<Rule> = languages
-        .iter()
-        .flat_map(|l| l.built_in_rules())
-        .collect();
+    let language_rules: Vec<Rule> = languages.iter().flat_map(|l| l.built_in_rules()).collect();
 
     let files: Vec<GraphFile> = extracted
         .into_iter()
@@ -485,9 +479,7 @@ impl<'a> Resolver<'a> {
 
         for (c_lang, cid, c_methods) in &concrete_methods {
             for (i_lang, iid, reqs) in &interfaces {
-                if c_lang == i_lang
-                    && cid != iid
-                    && reqs.iter().all(|req| c_methods.contains(req))
+                if c_lang == i_lang && cid != iid && reqs.iter().all(|req| c_methods.contains(req))
                 {
                     self.supertypes.entry(*cid).or_default().push(*iid);
                     self.subtypes.entry(*iid).or_default().push(*cid);
@@ -693,7 +685,11 @@ impl<'a> Resolver<'a> {
                 if let Some(owner_decl) = owner_opt {
                     let owner_sym = SymbolId::new(file_id, *owner_decl);
                     // For out-of-body methods (Go/Rust/Swift), redirect to the resolved owner type.
-                    let type_id = self.resolved_owner.get(&owner_sym).copied().unwrap_or(owner_sym);
+                    let type_id = self
+                        .resolved_owner
+                        .get(&owner_sym)
+                        .copied()
+                        .unwrap_or(owner_sym);
                     let members = self.lookup_member_on_type(type_id, r.name.as_str(), r.arity);
                     if !members.is_empty() {
                         return Resolution::Project(members);
@@ -711,7 +707,11 @@ impl<'a> Resolver<'a> {
             Receiver::SuperType(owner_opt) => {
                 if let Some(owner_decl) = owner_opt {
                     let owner_sym = SymbolId::new(file_id, *owner_decl);
-                    let type_id = self.resolved_owner.get(&owner_sym).copied().unwrap_or(owner_sym);
+                    let type_id = self
+                        .resolved_owner
+                        .get(&owner_sym)
+                        .copied()
+                        .unwrap_or(owner_sym);
                     let supers = self.supertypes.get(&type_id).cloned().unwrap_or_default();
                     let mut hits = SmallVec::new();
                     for sup in supers {
@@ -795,7 +795,11 @@ impl<'a> Resolver<'a> {
                         match self.type_of_symbol(sid, scratch) {
                             ResolvedType::Project(tids) => {
                                 for tid in tids {
-                                    hits.extend(self.lookup_member_on_type(tid, name.as_str(), arity));
+                                    hits.extend(self.lookup_member_on_type(
+                                        tid,
+                                        name.as_str(),
+                                        arity,
+                                    ));
                                 }
                             }
                             ResolvedType::External => saw_external = true,
@@ -814,8 +818,7 @@ impl<'a> Resolver<'a> {
                 // 3. Implicit `this.`/`self.` property inherited from a supertype
                 //    (e.g. `eventMonitor.request(...)` inside a subclass).
                 if let Some(owner_id) = self.enclosing_owner_type(file_id, r.enclosing) {
-                    let inherited_props =
-                        self.lookup_member_on_type(owner_id, qual.as_str(), None);
+                    let inherited_props = self.lookup_member_on_type(owner_id, qual.as_str(), None);
                     if !inherited_props.is_empty() {
                         let mut hits = SmallVec::new();
                         let mut saw_external = false;
@@ -823,7 +826,8 @@ impl<'a> Resolver<'a> {
                             match self.type_of_symbol(prop_id, scratch) {
                                 ResolvedType::Project(tids) => {
                                     for tid in tids {
-                                        let m = self.lookup_member_on_type(tid, name.as_str(), arity);
+                                        let m =
+                                            self.lookup_member_on_type(tid, name.as_str(), arity);
                                         if !m.is_empty() {
                                             hits.extend(m);
                                         } else if self.has_external_supertype(tid) {
@@ -1079,7 +1083,11 @@ impl<'a> Resolver<'a> {
         SmallVec::new()
     }
 
-    fn enclosing_owner_type(&self, file_id: FileId, enclosing: Option<DeclIdx>) -> Option<SymbolId> {
+    fn enclosing_owner_type(
+        &self,
+        file_id: FileId,
+        enclosing: Option<DeclIdx>,
+    ) -> Option<SymbolId> {
         let enc_decl = enclosing?;
         let enc_sid = SymbolId::new(file_id, enc_decl);
         if let Some(&ext_owner) = self.resolved_owner.get(&enc_sid) {
@@ -1145,7 +1153,9 @@ impl<'a> Resolver<'a> {
         let ef = &self.files[file_id.index()];
         let lang = self.languages[ef.lang_idx].as_ref();
         let r = &ef.ir.references[ref_idx.index()];
-        let is_wrapper = lang.transparent_member_wrappers().contains(&r.name.as_str());
+        let is_wrapper = lang
+            .transparent_member_wrappers()
+            .contains(&r.name.as_str());
 
         if is_wrapper {
             let recv = r.receiver.clone();
@@ -1242,7 +1252,10 @@ impl<'a> Resolver<'a> {
         let ef = &self.files[file_id.index()];
         let lang = self.languages[ef.lang_idx].as_ref();
         let r = &ef.ir.references[coll_ref.index()];
-        if lang.transparent_member_wrappers().contains(&r.name.as_str()) {
+        if lang
+            .transparent_member_wrappers()
+            .contains(&r.name.as_str())
+        {
             let recv = r.receiver.clone();
             let elem = self.element_type_of_receiver(file_id, &recv, scratch);
             if !matches!(elem, ResolvedType::Unknown) {
@@ -1538,7 +1551,11 @@ impl<'a> Resolver<'a> {
                     ResolvedType::Project(outers) => {
                         let mut hits = SmallVec::new();
                         for outer_id in outers {
-                            hits.extend(self.lookup_member_on_type(outer_id, ty.name.as_str(), None));
+                            hits.extend(self.lookup_member_on_type(
+                                outer_id,
+                                ty.name.as_str(),
+                                None,
+                            ));
                         }
                         if !hits.is_empty() {
                             hits.sort();

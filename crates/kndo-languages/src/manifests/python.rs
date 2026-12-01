@@ -117,8 +117,7 @@ fn remove_pyproject_dep(
             in_dep_area = sec == "project"
                 || sec == "project.optional-dependencies"
                 || sec == "dependency-groups"
-                || sec.starts_with("tool.poetry.")
-                    && sec.ends_with("dependencies");
+                || sec.starts_with("tool.poetry.") && sec.ends_with("dependencies");
             continue;
         }
         if !in_dep_area || trimmed.is_empty() || trimmed.starts_with('#') {
@@ -130,20 +129,17 @@ fn remove_pyproject_dep(
         let matches_pep508 = ((uncomma.starts_with('"') && uncomma.ends_with('"'))
             || (uncomma.starts_with('\'') && uncomma.ends_with('\'')))
             && uncomma.len() >= 2
-            && parse_pep508_dep(&uncomma[1..uncomma.len() - 1], DepScope::Runtime).is_some_and(
-                |d| d.name.to_ascii_lowercase().replace('-', "_") == target,
-            );
+            && parse_pep508_dep(&uncomma[1..uncomma.len() - 1], DepScope::Runtime)
+                .is_some_and(|d| d.name.to_ascii_lowercase().replace('-', "_") == target);
         // Case 2: Poetry key (`requests = "^2.0"`).
-        let matches_poetry = trimmed
-            .split_once('=')
-            .is_some_and(|(lhs, _)| {
-                lhs.trim()
-                    .trim_matches('"')
-                    .trim_matches('\'')
-                    .to_ascii_lowercase()
-                    .replace('-', "_")
-                    == target
-            });
+        let matches_poetry = trimmed.split_once('=').is_some_and(|(lhs, _)| {
+            lhs.trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase()
+                .replace('-', "_")
+                == target
+        });
 
         if matches_pep508 || matches_poetry {
             let mut candidate = String::with_capacity(text.len());
@@ -543,7 +539,9 @@ fn parse_pep508_dep(spec: &str, scope: DepScope) -> Option<DependencySpec> {
     }
     let rest = before_marker[name_end..].trim();
     let version = rest
-        .trim_start_matches(|c: char| c == '[' || c == ']' || c.is_ascii_alphanumeric() || c == ',' || c == '-' || c == '_')
+        .trim_start_matches(|c: char| {
+            c == '[' || c == ']' || c.is_ascii_alphanumeric() || c == ',' || c == '-' || c == '_'
+        })
         .trim();
     let version = (!version.is_empty()).then(|| SmolStr::new(version));
     Some(make_python_dep(pkg, version, scope))

@@ -231,7 +231,10 @@ fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
             break;
         }
         // Skip doctype / closing tags
-        if i + 1 >= bytes.len() || bytes[i + 1] == b'/' || bytes[i + 1] == b'!' || bytes[i + 1] == b'?'
+        if i + 1 >= bytes.len()
+            || bytes[i + 1] == b'/'
+            || bytes[i + 1] == b'!'
+            || bytes[i + 1] == b'?'
         {
             i += 1;
             continue;
@@ -240,7 +243,9 @@ fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
         let tag_start = i;
         let name_start = i + 1;
         let mut p = name_start;
-        while p < bytes.len() && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'-' || bytes[p] == b':') {
+        while p < bytes.len()
+            && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'-' || bytes[p] == b':')
+        {
             p += 1;
         }
         if p == name_start {

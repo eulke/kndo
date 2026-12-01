@@ -60,8 +60,9 @@ impl Language for TypeScriptLanguage {
     fn queries_for(&self, path: &ProjectPath) -> &CompiledQueries {
         if Self::is_tsx(path) {
             self.tsx_queries.get_or_init(|| {
-                CompiledQueries::compile(&self.grammar_for(path), TS_QUERIES)
-                    .expect("built-in TSX .scm queries must match tree-sitter-typescript TSX grammar")
+                CompiledQueries::compile(&self.grammar_for(path), TS_QUERIES).expect(
+                    "built-in TSX .scm queries must match tree-sitter-typescript TSX grammar",
+                )
             })
         } else {
             self.ts_queries.get_or_init(|| {
@@ -125,7 +126,10 @@ impl Language for TypeScriptLanguage {
         2
     }
 
-    fn propose_symbol_fix(&self, req: &kndo_syntax::SymbolFixRequest<'_>) -> Option<kndo_model::Fix> {
+    fn propose_symbol_fix(
+        &self,
+        req: &kndo_syntax::SymbolFixRequest<'_>,
+    ) -> Option<kndo_model::Fix> {
         use crate::fix_helpers::*;
         match req.finding.check {
             kndo_model::Check::Unused => propose_delete_symbol(
@@ -141,7 +145,8 @@ impl Language for TypeScriptLanguage {
                 let src = std::str::from_utf8(req.source).ok()?;
                 let decl_start = req.symbol.span.start as usize;
                 let line_start = src[..decl_start].rfind('\n').map_or(0, |i| i + 1);
-                let header = &src[line_start..req.symbol.name_span.start.max(req.symbol.span.start) as usize];
+                let header = &src
+                    [line_start..req.symbol.name_span.start.max(req.symbol.span.start) as usize];
                 if find_whole_token(header, "default").is_some() {
                     return None;
                 }
@@ -153,9 +158,7 @@ impl Language for TypeScriptLanguage {
                     kndo_model::FixSafety::Safe,
                 )
             }
-            kndo_model::Check::PrivateTypeLeak => {
-                propose_promote_visibility(req, &[], "export ")
-            }
+            kndo_model::Check::PrivateTypeLeak => propose_promote_visibility(req, &[], "export "),
             _ => None,
         }
     }
@@ -167,7 +170,11 @@ impl Language for TypeScriptLanguage {
         let src = std::str::from_utf8(req.source).ok()?;
         let start = req.import.span.start as usize;
         let end = req.import.span.end as usize;
-        if start >= end || end > src.len() || !src.is_char_boundary(start) || !src.is_char_boundary(end) {
+        if start >= end
+            || end > src.len()
+            || !src.is_char_boundary(start)
+            || !src.is_char_boundary(end)
+        {
             return None;
         }
         let stmt = &src[start..end];
@@ -232,7 +239,10 @@ impl Language for TypeScriptLanguage {
         // Lowercase JSX tags (`<div>`, `<a>`, `<svg>`) are intrinsic DOM/SVG elements,
         // never JS/TS symbol references; uppercase tags (`<MyComponent>`) are kept!
         if let Some(parent) = node.parent()
-            && matches!(parent.kind(), "jsx_opening_element" | "jsx_self_closing_element")
+            && matches!(
+                parent.kind(),
+                "jsx_opening_element" | "jsx_self_closing_element"
+            )
             && parent
                 .child_by_field_name("name")
                 .is_some_and(|n| n.id() == node.id())
@@ -543,9 +553,9 @@ impl Language for TypeScriptLanguage {
             "new_expression" => node
                 .child_by_field_name("constructor")
                 .and_then(|c| parse_ts_expr_type_name(c, source)),
-            "as_expression" | "satisfies_expression" => node
-                .named_child(1)
-                .and_then(|t| parse_ts_type(t, source)),
+            "as_expression" | "satisfies_expression" => {
+                node.named_child(1).and_then(|t| parse_ts_type(t, source))
+            }
             "string" | "template_string" => Some(TypeExpr::named("string")),
             "number" => Some(TypeExpr::named("number")),
             "true" | "false" => Some(TypeExpr::named("boolean")),
@@ -963,12 +973,12 @@ fn parse_reexport_statement(node: Node<'_>, source: &[u8]) -> Option<Import> {
                 }
                 if let Some(name_node) = spec_node.child_by_field_name("name") {
                     let imported = SmolStr::new(node_text(name_node, source));
-                    let (local, span) =
-                        if let Some(alias) = spec_node.child_by_field_name("alias") {
-                            (SmolStr::new(node_text(alias, source)), node_span(alias))
-                        } else {
-                            (imported.clone(), node_span(name_node))
-                        };
+                    let (local, span) = if let Some(alias) = spec_node.child_by_field_name("alias")
+                    {
+                        (SmolStr::new(node_text(alias, source)), node_span(alias))
+                    } else {
+                        (imported.clone(), node_span(name_node))
+                    };
                     bindings.push(ImportBinding {
                         imported,
                         local,

@@ -78,19 +78,36 @@ export function makeB(cfg: AConfig): number {
         dry.applied
     );
     assert!(dry.unified_diff.contains("import type { AConfig }"));
-    assert!(dir.path().join("src/orphan.ts").exists(), "dry-run must not delete files");
+    assert!(
+        dir.path().join("src/orphan.ts").exists(),
+        "dry-run must not delete files"
+    );
 
     // 2. Apply safe fixes for real.
     let applied = ws.apply_fixes(&FixOptions::default(), false).unwrap();
     assert!(!applied.dry_run);
-    assert!(applied.skipped.is_empty(), "unexpected skips: {:?}", applied.skipped);
-    assert!(!dir.path().join("src/orphan.ts").exists(), "orphan.ts should be deleted");
+    assert!(
+        applied.skipped.is_empty(),
+        "unexpected skips: {:?}",
+        applied.skipped
+    );
+    assert!(
+        !dir.path().join("src/orphan.ts").exists(),
+        "orphan.ts should be deleted"
+    );
 
     let a_after = std::fs::read_to_string(dir.path().join("src/a.ts")).unwrap();
-    assert!(!a_after.contains("deadFn"), "deadFn should be removed:\n{a_after}");
-    assert!(!a_after.contains("Dead doc comment"), "JSDoc should be removed:\n{a_after}");
     assert!(
-        a_after.contains("function localHelper()") && !a_after.contains("export function localHelper()"),
+        !a_after.contains("deadFn"),
+        "deadFn should be removed:\n{a_after}"
+    );
+    assert!(
+        !a_after.contains("Dead doc comment"),
+        "JSDoc should be removed:\n{a_after}"
+    );
+    assert!(
+        a_after.contains("function localHelper()")
+            && !a_after.contains("export function localHelper()"),
         "internal-only export should be stripped:\n{a_after}"
     );
 
@@ -183,8 +200,14 @@ fn dead_helper() -> i32 {
     );
 
     let util_after = std::fs::read_to_string(dir.path().join("src/util.rs")).unwrap();
-    assert!(!util_after.contains("dead_helper"), "dead_helper should be deleted:\n{util_after}");
-    assert!(!util_after.contains("Dead helper doc"), "doc comment should be deleted:\n{util_after}");
+    assert!(
+        !util_after.contains("dead_helper"),
+        "dead_helper should be deleted:\n{util_after}"
+    );
+    assert!(
+        !util_after.contains("Dead helper doc"),
+        "doc comment should be deleted:\n{util_after}"
+    );
     assert!(
         util_after.contains("fn file_only()") && !util_after.contains("pub fn file_only()"),
         "file-only pub should become private:\n{util_after}"
@@ -231,9 +254,18 @@ fn go_unexport_rename_and_css_dead_style_deletion() {
         .unwrap();
     assert!(!go_outcome.applied.is_empty());
     let main_after = std::fs::read_to_string(go_dir.path().join("main.go")).unwrap();
-    assert!(main_after.contains("_ = compute()"), "Go call site should be renamed:\n{main_after}");
-    assert!(main_after.contains("func compute()"), "Go decl should be renamed:\n{main_after}");
-    assert!(!main_after.contains("DeadGo"), "DeadGo should be deleted:\n{main_after}");
+    assert!(
+        main_after.contains("_ = compute()"),
+        "Go call site should be renamed:\n{main_after}"
+    );
+    assert!(
+        main_after.contains("func compute()"),
+        "Go decl should be renamed:\n{main_after}"
+    );
+    assert!(
+        !main_after.contains("DeadGo"),
+        "DeadGo should be deleted:\n{main_after}"
+    );
 
     // 2. CSS dead styles deleted cleanly.
     let css_dir = tempfile::tempdir().unwrap();
@@ -255,9 +287,18 @@ fn go_unexport_rename_and_css_dead_style_deletion() {
     let css_outcome = css_ws.apply_fixes(&FixOptions::default(), false).unwrap();
     assert!(css_outcome.applied.len() >= 2);
     let css_after = std::fs::read_to_string(css_dir.path().join("app.css")).unwrap();
-    assert!(css_after.contains(".btn"), "live .btn must remain:\n{css_after}");
-    assert!(!css_after.contains(".dead-btn"), ".dead-btn should be deleted:\n{css_after}");
-    assert!(!css_after.contains("deadSpin"), "deadSpin should be deleted:\n{css_after}");
+    assert!(
+        css_after.contains(".btn"),
+        "live .btn must remain:\n{css_after}"
+    );
+    assert!(
+        !css_after.contains(".dead-btn"),
+        ".dead-btn should be deleted:\n{css_after}"
+    );
+    assert!(
+        !css_after.contains("deadSpin"),
+        "deadSpin should be deleted:\n{css_after}"
+    );
 }
 
 #[test]
@@ -302,8 +343,14 @@ fn manifest_unused_dep_removal_preserves_valid_json_and_toml() {
         .unwrap();
     assert_eq!(npm_out.applied.len(), 1);
     let pkg_after = std::fs::read_to_string(npm_dir.path().join("package.json")).unwrap();
-    assert!(!pkg_after.contains("left-pad"), "left-pad must be removed:\n{pkg_after}");
-    assert!(pkg_after.contains("\"chalk\""), "chalk must remain:\n{pkg_after}");
+    assert!(
+        !pkg_after.contains("left-pad"),
+        "left-pad must be removed:\n{pkg_after}"
+    );
+    assert!(
+        pkg_after.contains("\"chalk\""),
+        "chalk must remain:\n{pkg_after}"
+    );
     assert!(
         serde_json::from_str::<serde_json::Value>(&pkg_after).is_ok(),
         "package.json must stay valid JSON (no dangling comma):\n{pkg_after}"
@@ -402,7 +449,10 @@ fn cascade_fixed_point_cleans_dead_file_then_newly_unused_dependency() {
         "expected cascade to run >= 2 iterations, got {}",
         outcome.iterations
     );
-    assert!(!dir.path().join("src/orphan.ts").exists(), "orphan.ts should be deleted in round 1");
+    assert!(
+        !dir.path().join("src/orphan.ts").exists(),
+        "orphan.ts should be deleted in round 1"
+    );
     let pkg_after = std::fs::read_to_string(dir.path().join("package.json")).unwrap();
     assert!(
         !pkg_after.contains("left-pad"),
@@ -452,7 +502,10 @@ fn syntax_guard_rejects_broken_edit_and_preserves_file_intact() {
     };
 
     let outcome = ws.apply_selected_fixes(&[bad_fix], false).unwrap();
-    assert!(outcome.applied.is_empty(), "broken edit must not be applied");
+    assert!(
+        outcome.applied.is_empty(),
+        "broken edit must not be applied"
+    );
     assert_eq!(outcome.skipped.len(), 1);
     assert!(
         outcome.skipped[0].reason.contains("syntax guard"),
@@ -460,5 +513,8 @@ fn syntax_guard_rejects_broken_edit_and_preserves_file_intact() {
         outcome.skipped[0]
     );
     let on_disk = std::fs::read_to_string(dir.path().join("src/index.ts")).unwrap();
-    assert_eq!(on_disk, original, "disk file must remain untouched on syntax guard rejection");
+    assert_eq!(
+        on_disk, original,
+        "disk file must remain untouched on syntax guard rejection"
+    );
 }

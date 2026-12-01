@@ -82,9 +82,7 @@ fn parse_go_mod(path: &ProjectPath, text: &str) -> ManifestData {
             if let Some(dep) = parse_require_line(line, is_indirect) {
                 dependencies.push(dep);
             }
-        } else if in_replace
-            && let Some(alias) = parse_replace_line(&root_dir, line)
-        {
+        } else if in_replace && let Some(alias) = parse_replace_line(&root_dir, line) {
             data.path_aliases.push(alias);
         }
     }

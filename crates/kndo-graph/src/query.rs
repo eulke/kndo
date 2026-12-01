@@ -124,14 +124,13 @@ impl CodeGraph {
         match self.resolve_selector(selector)? {
             NodeRef::File(fid) => {
                 let f = self.file(fid);
-                let members: Vec<String> = f
-                    .ir
-                    .symbols
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.owner.is_none())
-                    .map(|(i, _)| self.format_symbol(SymbolId::new(fid, DeclIdx(i as u32))))
-                    .collect();
+                let members: Vec<String> =
+                    f.ir.symbols
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| s.owner.is_none())
+                        .map(|(i, _)| self.format_symbol(SymbolId::new(fid, DeclIdx(i as u32))))
+                        .collect();
                 Some(NodeDescription {
                     selector: f.path.to_string(),
                     kind: "file".to_string(),

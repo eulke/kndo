@@ -89,14 +89,22 @@ impl Language for PythonLanguage {
     }
 
     fn visibility_ladder(&self) -> &'static [Visibility] {
-        &[Visibility::Owner, Visibility::File, Visibility::Unit, Visibility::Exported]
+        &[
+            Visibility::Owner,
+            Visibility::File,
+            Visibility::Unit,
+            Visibility::Exported,
+        ]
     }
 
     fn extractor_version(&self) -> u32 {
         2
     }
 
-    fn propose_symbol_fix(&self, req: &kndo_syntax::SymbolFixRequest<'_>) -> Option<kndo_model::Fix> {
+    fn propose_symbol_fix(
+        &self,
+        req: &kndo_syntax::SymbolFixRequest<'_>,
+    ) -> Option<kndo_model::Fix> {
         use crate::fix_helpers::*;
         match req.finding.check {
             kndo_model::Check::Unused => propose_delete_symbol(
@@ -116,7 +124,9 @@ impl Language for PythonLanguage {
     }
 
     fn transparent_member_wrappers(&self) -> &'static [&'static str] {
-        &["copy", "strip", "lstrip", "rstrip", "lower", "upper", "replace"]
+        &[
+            "copy", "strip", "lstrip", "rstrip", "lower", "upper", "replace",
+        ]
     }
 
     fn ignored_dirs(&self) -> &'static [&'static str] {
@@ -417,7 +427,9 @@ impl Language for PythonLanguage {
             let mut base = from_file.dir().to_string();
             // 1 dot = current package dir; each additional dot ascends one parent dir.
             for _ in 1..dots {
-                base = base.rsplit_once('/').map_or(String::new(), |(p, _)| p.to_string());
+                base = base
+                    .rsplit_once('/')
+                    .map_or(String::new(), |(p, _)| p.to_string());
             }
             if rest.is_empty() {
                 let init_path = join_dir(&base, "__init__.py");

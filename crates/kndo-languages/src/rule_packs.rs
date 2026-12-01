@@ -70,7 +70,9 @@ pub fn catalog() -> Vec<PackSummary> {
         .filter_map(|name| by_name(name))
         .map(|p| PackSummary {
             name: p.name,
-            ecosystem: p.ecosystem.unwrap_or_else(|| SmolStr::new_static("generic")),
+            ecosystem: p
+                .ecosystem
+                .unwrap_or_else(|| SmolStr::new_static("generic")),
             description: p.description.unwrap_or_default(),
             extends: p.extends,
             rule_count: p.rules.len(),
@@ -218,20 +220,14 @@ pub fn detect_recommended_presets(
         ),
         ("nuxt", has_exact("nuxt")),
         ("vue", !has_exact("nuxt") && has_exact("vue")),
-        (
-            "svelte",
-            has_exact("svelte") || has_exact("@sveltejs/kit"),
-        ),
+        ("svelte", has_exact("svelte") || has_exact("@sveltejs/kit")),
         ("angular", has_exact("@angular/core")),
         (
             "nestjs",
             has_exact("@nestjs/core") || has_exact("@nestjs/common"),
         ),
         ("express", has_exact("express")),
-        (
-            "prisma",
-            has_exact("prisma") || has_exact("@prisma/client"),
-        ),
+        ("prisma", has_exact("prisma") || has_exact("@prisma/client")),
         ("astro", has_exact("astro")),
         // Python
         ("fastapi", has_exact("fastapi")),
@@ -247,10 +243,7 @@ pub fn detect_recommended_presets(
         ("spring", has_prefix("org.springframework")),
         ("ktor", has_prefix("io.ktor")),
         ("quarkus", has_prefix("io.quarkus")),
-        (
-            "junit",
-            has_prefix("org.junit") || has_prefix("junit:"),
-        ),
+        ("junit", has_prefix("org.junit") || has_prefix("junit:")),
         (
             "android",
             has_prefix("androidx.") || has_prefix("com.android."),
@@ -258,10 +251,7 @@ pub fn detect_recommended_presets(
         // Rust
         ("axum", has_exact("axum")),
         ("actix", has_exact("actix-web") || has_exact("actix_web")),
-        (
-            "tokio",
-            !has_exact("axum") && has_exact("tokio"),
-        ),
+        ("tokio", !has_exact("axum") && has_exact("tokio")),
         ("clap", has_exact("clap")),
         ("serde", has_exact("serde")),
         // Go
@@ -917,13 +907,7 @@ pub fn serde() -> RulePack {
 // --- Go Packs ---
 
 pub fn gin() -> RulePack {
-    pack(
-        "gin",
-        "go",
-        "Gin web framework conventions",
-        &[],
-        vec![],
-    )
+    pack("gin", "go", "Gin web framework conventions", &[], vec![])
 }
 
 pub fn cobra() -> RulePack {

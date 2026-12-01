@@ -59,7 +59,12 @@ impl Language for CssLanguage {
 
     fn syntax_profile(&self) -> SyntaxProfile {
         SyntaxProfile {
-            ident_kinds: &["plain_value", "property_name", "class_name", "keyframes_name"],
+            ident_kinds: &[
+                "plain_value",
+                "property_name",
+                "class_name",
+                "keyframes_name",
+            ],
             unwrap_expr_kinds: &[],
             type_receiver_kinds: &[],
             pruned_ref_kinds: &["comment"],
@@ -206,7 +211,10 @@ impl Language for CssLanguage {
         collect_css_animation_refs(root, source, ir);
     }
 
-    fn propose_symbol_fix(&self, req: &kndo_syntax::SymbolFixRequest<'_>) -> Option<kndo_model::Fix> {
+    fn propose_symbol_fix(
+        &self,
+        req: &kndo_syntax::SymbolFixRequest<'_>,
+    ) -> Option<kndo_model::Fix> {
         use crate::fix_helpers::*;
         if req.finding.check != kndo_model::Check::Unused {
             return None;
@@ -217,12 +225,10 @@ impl Language for CssLanguage {
             let mut parser = tree_sitter::Parser::new();
             parser.set_language(&self.grammar_for(req.path)).ok()?;
             let tree = parser.parse(req.source, None)?;
-            let node = tree
-                .root_node()
-                .descendant_for_byte_range(
-                    req.symbol.span.start as usize,
-                    req.symbol.span.end as usize,
-                )?;
+            let node = tree.root_node().descendant_for_byte_range(
+                req.symbol.span.start as usize,
+                req.symbol.span.end as usize,
+            )?;
             let mut cur = node;
             let mut rule_span = None;
             while let Some(parent) = cur.parent() {

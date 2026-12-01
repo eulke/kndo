@@ -127,7 +127,10 @@ impl Language for SwiftLanguage {
         1
     }
 
-    fn propose_symbol_fix(&self, req: &kndo_syntax::SymbolFixRequest<'_>) -> Option<kndo_model::Fix> {
+    fn propose_symbol_fix(
+        &self,
+        req: &kndo_syntax::SymbolFixRequest<'_>,
+    ) -> Option<kndo_model::Fix> {
         use crate::fix_helpers::*;
         match req.finding.check {
             kndo_model::Check::Unused => propose_delete_symbol(
@@ -381,10 +384,7 @@ impl Language for SwiftLanguage {
         // Standard SPM layout: `Sources/<Target>/...` or `Tests/<Target>/...`
         let segs: Vec<&str> = s.split('/').collect();
         for (i, &seg) in segs.iter().enumerate() {
-            if seg == "Sources"
-                && i + 1 < segs.len()
-                && !segs[i + 1].ends_with(".swift")
-            {
+            if seg == "Sources" && i + 1 < segs.len() && !segs[i + 1].ends_with(".swift") {
                 return vec![SmolStr::new(segs[i + 1])];
             }
             if seg == "Tests" {
@@ -444,7 +444,9 @@ impl Language for SwiftLanguage {
 
     fn expr_type_hint(&self, node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
         match node.kind() {
-            "line_string_literal" | "multi_line_string_literal" => Some(TypeExpr::builtin("String")),
+            "line_string_literal" | "multi_line_string_literal" => {
+                Some(TypeExpr::builtin("String"))
+            }
             "integer_literal" | "hex_literal" | "oct_literal" | "bin_literal" => {
                 Some(TypeExpr::builtin("Int"))
             }
@@ -629,9 +631,7 @@ impl Language for SwiftLanguage {
                     span: sym.name_span,
                 });
             }
-            if sym.name == "main"
-                && sym.owner.is_some_and(|o| main_owners[o.index()])
-            {
+            if sym.name == "main" && sym.owner.is_some_and(|o| main_owners[o.index()]) {
                 sym.markers.push(Marker {
                     name: SmolStr::new_static("swift:main_entry"),
                     args: None,
@@ -656,9 +656,7 @@ impl Language for SwiftLanguage {
                     span: sym.name_span,
                 });
             }
-            if sym.kind == SymbolKind::Variable
-                && header.split_whitespace().any(|w| w == "let")
-            {
+            if sym.kind == SymbolKind::Variable && header.split_whitespace().any(|w| w == "let") {
                 sym.kind = SymbolKind::Constant;
             }
         }
@@ -855,7 +853,10 @@ fn collect_swift_imports(node: Node<'_>, source: &[u8], out: &mut Vec<Import>) {
     }
     let mut c = node.walk();
     for ch in node.named_children(&mut c) {
-        if !matches!(ch.kind(), "function_body" | "class_body" | "enum_class_body") {
+        if !matches!(
+            ch.kind(),
+            "function_body" | "class_body" | "enum_class_body"
+        ) {
             collect_swift_imports(ch, source, out);
         }
     }

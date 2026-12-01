@@ -9,7 +9,7 @@ pub mod config;
 pub mod fix;
 pub mod format;
 
-pub use config::{parse_rule_pack, ProjectConfig};
+pub use config::{ProjectConfig, parse_rule_pack};
 #[cfg(feature = "analyze")]
 pub use fix::FixOptions;
 #[cfg(feature = "analyze")]
@@ -59,7 +59,9 @@ impl Kndo {
     }
 
     /// Open a pure in-memory project (zero disk IO).
-    pub fn from_memory<P, B>(entries: impl IntoIterator<Item = (P, B)>) -> Result<Workspace, KndoError>
+    pub fn from_memory<P, B>(
+        entries: impl IntoIterator<Item = (P, B)>,
+    ) -> Result<Workspace, KndoError>
     where
         P: Into<ProjectPath>,
         B: Into<Vec<u8>>,
@@ -438,10 +440,7 @@ pub fn filter_report_by_confidence(report: &mut Report, min: Confidence) {
 }
 
 /// Retain only findings touching one of `paths`, updating `report.counts`.
-pub fn filter_report_by_paths(
-    report: &mut Report,
-    paths: &std::collections::HashSet<ProjectPath>,
-) {
+pub fn filter_report_by_paths(report: &mut Report, paths: &std::collections::HashSet<ProjectPath>) {
     report.findings.retain(|f| match &f.subject {
         Subject::Cycle { files } => files.iter().any(|p| paths.contains(p)),
         other => other.path().is_some_and(|p| paths.contains(p)),

@@ -12,11 +12,11 @@ pub mod coverage;
 pub mod liveness;
 pub mod runner;
 
-pub use baseline::{diff_baseline, diff_reports, Baseline};
+pub use baseline::{Baseline, diff_baseline, diff_reports};
 pub use checks::{
     cyclic, duplicate, internal_only, private_type_leak, test_only, undeclared_dependencies,
     unresolved_imports, unused, unused_dependencies, version_skew,
 };
-pub use coverage::{crap, untested, CoverageMap, DEFAULT_CRAP_THRESHOLD};
-pub use liveness::{compute_liveness, Liveness};
-pub use runner::{compute_health, run_checks, CheckOptions, CustomCheck};
+pub use coverage::{CoverageMap, DEFAULT_CRAP_THRESHOLD, crap, untested};
+pub use liveness::{Liveness, compute_liveness};
+pub use runner::{CheckOptions, CustomCheck, compute_health, run_checks};

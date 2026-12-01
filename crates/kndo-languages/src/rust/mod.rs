@@ -113,7 +113,10 @@ impl Language for RustLanguage {
         4
     }
 
-    fn propose_symbol_fix(&self, req: &kndo_syntax::SymbolFixRequest<'_>) -> Option<kndo_model::Fix> {
+    fn propose_symbol_fix(
+        &self,
+        req: &kndo_syntax::SymbolFixRequest<'_>,
+    ) -> Option<kndo_model::Fix> {
         use crate::fix_helpers::*;
         match req.finding.check {
             kndo_model::Check::Unused => propose_delete_symbol(
@@ -498,10 +501,7 @@ impl Language for RustLanguage {
             if unit.ecosystem != "cargo" {
                 continue;
             }
-            let crate_ident = unit
-                .module_path
-                .as_deref()
-                .unwrap_or(unit.name.as_str());
+            let crate_ident = unit.module_path.as_deref().unwrap_or(unit.name.as_str());
             if head == crate_ident || head == unit.name.as_str() {
                 for src_root in &unit.source_roots {
                     if let Some(fid) = resolve_mod_path(src_root, &segments[1..], ctx) {
@@ -572,8 +572,8 @@ impl Language for RustLanguage {
         collect_preceding_attributes(root, source, &mut attrs_by_item_start);
 
         let mut test_mod_spans = Vec::new();
-        let is_example = path.as_str().starts_with("examples/")
-            || path.as_str().contains("/examples/");
+        let is_example =
+            path.as_str().starts_with("examples/") || path.as_str().contains("/examples/");
         for sym in &mut ir.symbols {
             if let Some(mks) = attrs_by_item_start.remove(&sym.span.start) {
                 let is_cfg_test = mks.iter().any(|m| m.name.contains("cfg(test)"));
@@ -586,10 +586,7 @@ impl Language for RustLanguage {
                 sym.markers.extend(mks);
             }
             // Mark `fn main()` inside `main.rs`, `build.rs`, `src/bin/*.rs`, or `examples/*.rs`.
-            if sym.name == "main"
-                && sym.kind == SymbolKind::Function
-                && sym.owner.is_none()
-            {
+            if sym.name == "main" && sym.kind == SymbolKind::Function && sym.owner.is_none() {
                 if is_example {
                     sym.markers.push(Marker {
                         name: SmolStr::new_static("rust:example-main"),
@@ -611,7 +608,10 @@ impl Language for RustLanguage {
         // Any symbol inside `#[cfg(test)] mod tests { ... }` gets test marker.
         if !test_mod_spans.is_empty() {
             for sym in &mut ir.symbols {
-                if test_mod_spans.iter().any(|sp| sp.encloses(sym.span) && *sp != sym.span) {
+                if test_mod_spans
+                    .iter()
+                    .any(|sp| sp.encloses(sym.span) && *sp != sym.span)
+                {
                     sym.markers.push(Marker {
                         name: SmolStr::new_static("cfg(test)"),
                         args: None,
@@ -656,7 +656,9 @@ impl Language for RustLanguage {
         let mut type_vis: HashMap<SmolStr, Visibility> = HashMap::new();
         for (i, sym) in ir.symbols.iter().enumerate() {
             if sym.kind.is_type_like() {
-                type_by_name.entry(sym.name.clone()).or_insert(DeclIdx(i as u32));
+                type_by_name
+                    .entry(sym.name.clone())
+                    .or_insert(DeclIdx(i as u32));
                 type_vis.entry(sym.name.clone()).or_insert(sym.visibility);
             }
         }
@@ -827,9 +829,8 @@ fn collect_rust_imports(root: Node<'_>, source: &[u8], out: &mut Vec<Import>) {
                             None => (full_path.clone(), full_path.clone()),
                         };
                         let local = alias.unwrap_or_else(|| item.clone());
-                        if let Some(entry) = grouped
-                            .iter_mut()
-                            .find(|(m, _, g)| !*g && *m == mod_path)
+                        if let Some(entry) =
+                            grouped.iter_mut().find(|(m, _, g)| !*g && *m == mod_path)
                         {
                             entry.1.push(ImportBinding {
                                 imported: SmolStr::new(item),
@@ -1161,11 +1162,7 @@ fn collect_serde_callback_names(source: &[u8]) -> Vec<SmolStr> {
             };
             let val = &after_quote[..end_quote];
             let name = val.rsplit("::").next().unwrap_or(val).trim();
-            if !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
+            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 out.push(SmolStr::new(name));
             }
         }
@@ -1232,7 +1229,10 @@ fn collect_preceding_attributes(
                         .or_default()
                         .append(&mut pending_attrs);
                 }
-                if matches!(ch.kind(), "mod_item" | "impl_item" | "trait_item" | "declaration_list") {
+                if matches!(
+                    ch.kind(),
+                    "mod_item" | "impl_item" | "trait_item" | "declaration_list"
+                ) {
                     stack.push(*ch);
                 }
             }

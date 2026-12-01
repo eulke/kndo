@@ -107,7 +107,11 @@ pub fn render_description_compact(d: &NodeDescription) -> String {
     if let Some(l) = d.lines {
         let _ = writeln!(out, "  lines: {}-{}", l.start, l.end);
     }
-    let _ = writeln!(out, "  uses: {}, used_by: {}", d.uses_count, d.used_by_count);
+    let _ = writeln!(
+        out,
+        "  uses: {}, used_by: {}",
+        d.uses_count, d.used_by_count
+    );
     if !d.supertypes.is_empty() {
         let _ = writeln!(out, "  supertypes: {}", d.supertypes.join(", "));
     }

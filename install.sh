@@ -9,11 +9,12 @@
 # Environment overrides:
 #   KNDO_VERSION      pin a release tag (e.g. "v0.1.0"); default: latest release
 #   KNDO_INSTALL_DIR  install directory; default: "$HOME/.local/bin"
+#   KNDO_REPOSITORY   GitHub repository ("owner/name"); default: "eulke/kndo"
 #   KNDO_BASE_URL     download archive & checksums.txt from a custom mirror / local HTTP server
-#                     (requires KNDO_VERSION; exercised on every CI run).
+#                     (requires KNDO_VERSION).
 set -eu
 
-REPO="eulke/kndo"
+REPO="${KNDO_REPOSITORY:-eulke/kndo}"
 INSTALL_DIR="${KNDO_INSTALL_DIR:-$HOME/.local/bin}"
 
 log() { printf '%s\n' "$*" >&2; }
@@ -72,7 +73,7 @@ curl -fsSL -o "$WORK_DIR/checksums.txt" "$BASE_URL/checksums.txt" \
     || die "download failed: $BASE_URL/checksums.txt"
 
 verify_checksum() {
-    expected=$(grep " ${ARCHIVE}\$" "$WORK_DIR/checksums.txt" | awk '{print $1}')
+    expected=$(grep "  *${ARCHIVE}\$" "$WORK_DIR/checksums.txt" | awk '{print $1}')
     [ -n "$expected" ] || die "no checksum entry found for $ARCHIVE in checksums.txt"
 
     if command -v sha256sum >/dev/null 2>&1; then
@@ -86,8 +87,8 @@ verify_checksum() {
     [ "$expected" = "$actual" ] || die "checksum mismatch for $ARCHIVE — aborting, nothing installed (expected $expected, got $actual)"
 }
 
-log "kndo: verifying SHA-256 checksum…"
 verify_checksum
+printf 'downloaded and verified: %s (%s)\n' "$ARCHIVE" "$TAG"
 
 mkdir -p "$INSTALL_DIR"
 tar -xzf "$WORK_DIR/$ARCHIVE" -C "$WORK_DIR" --strip-components=1

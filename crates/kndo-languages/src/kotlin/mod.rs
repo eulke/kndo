@@ -80,7 +80,12 @@ impl Language for KotlinLanguage {
     }
 
     fn visibility_ladder(&self) -> &'static [Visibility] {
-        &[Visibility::Owner, Visibility::File, Visibility::Unit, Visibility::Exported]
+        &[
+            Visibility::Owner,
+            Visibility::File,
+            Visibility::Unit,
+            Visibility::Exported,
+        ]
     }
 
     fn co_compiles_namespace(&self) -> bool {
@@ -121,7 +126,10 @@ impl Language for KotlinLanguage {
         1
     }
 
-    fn propose_symbol_fix(&self, req: &kndo_syntax::SymbolFixRequest<'_>) -> Option<kndo_model::Fix> {
+    fn propose_symbol_fix(
+        &self,
+        req: &kndo_syntax::SymbolFixRequest<'_>,
+    ) -> Option<kndo_model::Fix> {
         use crate::fix_helpers::*;
         match req.finding.check {
             kndo_model::Check::Unused => propose_delete_symbol(
@@ -137,7 +145,10 @@ impl Language for KotlinLanguage {
                     Some(Visibility::File) => "private",
                     _ => "internal",
                 };
-                let title = format!("narrow visibility of `{}` to `{target_kw}`", req.symbol.name);
+                let title = format!(
+                    "narrow visibility of `{}` to `{target_kw}`",
+                    req.symbol.name
+                );
                 propose_replace_header_keyword(
                     req,
                     &["public"],
@@ -158,7 +169,10 @@ impl Language for KotlinLanguage {
                 req,
                 &["private", "internal"],
                 "",
-                format!("promote leaked private type `{}` to public", req.symbol.name),
+                format!(
+                    "promote leaked private type `{}` to public",
+                    req.symbol.name
+                ),
                 kndo_model::FixSafety::Unsafe,
             ),
             _ => None,
@@ -413,10 +427,7 @@ impl Language for KotlinLanguage {
                 .unwrap_or("");
             // Distinguish `interface Foo` from `class Foo` cleanly.
             if sym.kind == SymbolKind::Type
-                && slice
-                    .split_whitespace()
-                    .take(4)
-                    .any(|w| w == "interface")
+                && slice.split_whitespace().take(4).any(|w| w == "interface")
             {
                 sym.kind = SymbolKind::Interface;
             }
@@ -425,11 +436,7 @@ impl Language for KotlinLanguage {
                 sym.kind = SymbolKind::Method;
             }
             // `override fun` / `override val` is an explicit Kotlin witness.
-            if slice
-                .split_whitespace()
-                .take(4)
-                .any(|w| w == "override")
-            {
+            if slice.split_whitespace().take(4).any(|w| w == "override") {
                 sym.markers.push(Marker {
                     name: SmolStr::new_static("kotlin:override"),
                     args: None,
@@ -456,9 +463,9 @@ impl Language for KotlinLanguage {
 
 fn parse_kotlin_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
     match node.kind() {
-        "type" | "nullable_type" | "parenthesized_type" => {
-            node.named_child(0).and_then(|c| parse_kotlin_type(c, source))
-        }
+        "type" | "nullable_type" | "parenthesized_type" => node
+            .named_child(0)
+            .and_then(|c| parse_kotlin_type(c, source)),
         "user_type" => {
             let mut ident: Option<&str> = None;
             let mut args = Vec::new();
@@ -482,7 +489,9 @@ fn parse_kotlin_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
             ty.args = args;
             Some(ty)
         }
-        "type_projection" => node.named_child(0).and_then(|c| parse_kotlin_type(c, source)),
+        "type_projection" => node
+            .named_child(0)
+            .and_then(|c| parse_kotlin_type(c, source)),
         "function_type" => Some(TypeExpr {
             name: SmolStr::new_static("Function"),
             qualifier: None,

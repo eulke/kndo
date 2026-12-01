@@ -42,7 +42,10 @@ pub fn unused(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
                     path: f.path.clone(),
                 },
                 None,
-                format!("file `{}` is never imported or reached from any entry", f.path),
+                format!(
+                    "file `{}` is never imported or reached from any entry",
+                    f.path
+                ),
             ));
             // Don't flood with per-symbol findings inside an already-unused file.
             continue;
@@ -61,9 +64,7 @@ pub fn unused(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
             let nth = *nth_entry;
             *nth_entry += 1;
 
-            if liveness.is_symbol_alive(sid)
-                || liveness.is_exempt(sid)
-                || liveness.is_witness(sid)
+            if liveness.is_symbol_alive(sid) || liveness.is_exempt(sid) || liveness.is_witness(sid)
             {
                 continue;
             }
@@ -174,17 +175,13 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
         if f.ir.is_test_file || f.ir.is_generated {
             continue;
         }
-        let is_entry = f.unit.is_some_and(|u| {
-            graph.units[u.index()]
-                .entries
-                .iter()
-                .any(|e| e == &f.path)
-        });
+        let is_entry = f
+            .unit
+            .is_some_and(|u| graph.units[u.index()].entries.iter().any(|e| e == &f.path));
         // Never advise narrowing exports on a published unit's public surface.
         let on_published_surface = f.unit.is_some_and(|u| {
             let unit = &graph.units[u.index()];
-            unit.published
-                && (unit.published_surface == PublishedSurface::AllExports || is_entry)
+            unit.published && (unit.published_surface == PublishedSurface::AllExports || is_entry)
         });
         if on_published_surface {
             continue;
@@ -389,7 +386,9 @@ pub fn unused_dependencies(graph: &CodeGraph) -> Vec<Finding> {
 
             let is_used = check_unit(u_idx)
                 || (dep.scope == DepScope::Dev
-                    && descendant_units.iter().any(|&child_idx| check_unit(child_idx)));
+                    && descendant_units
+                        .iter()
+                        .any(|&child_idx| check_unit(child_idx)));
             if !is_used {
                 // Dev dependencies not found in imports or manifest scripts may still be
                 // invoked manually or from external CI, so classify them as Possible.
@@ -481,7 +480,10 @@ pub fn unresolved_imports(graph: &CodeGraph) -> Vec<Finding> {
                         specifier: imp.specifier.clone(),
                     },
                     Some(f.line_span(imp.span)),
-                    format!("import `{}` in `{}` could not be resolved", imp.specifier, f.path),
+                    format!(
+                        "import `{}` in `{}` could not be resolved",
+                        imp.specifier, f.path
+                    ),
                 ));
             }
         }
@@ -524,7 +526,10 @@ pub fn version_skew(graph: &CodeGraph) -> Vec<Finding> {
                     package: pkg.clone(),
                 },
                 None,
-                format!("package `{pkg}` has multiple versions across workspace: {}", summary.join(" vs ")),
+                format!(
+                    "package `{pkg}` has multiple versions across workspace: {}",
+                    summary.join(" vs ")
+                ),
             ));
         }
     }
@@ -539,13 +544,12 @@ pub fn private_type_leak(graph: &CodeGraph) -> Vec<Finding> {
         if f.ir.is_test_file || f.ir.is_generated {
             continue;
         }
-        let private_types: HashSet<&str> = f
-            .ir
-            .symbols
-            .iter()
-            .filter(|s| s.kind.is_type_like() && s.visibility < Visibility::Exported)
-            .map(|s| s.name.as_str())
-            .collect();
+        let private_types: HashSet<&str> =
+            f.ir.symbols
+                .iter()
+                .filter(|s| s.kind.is_type_like() && s.visibility < Visibility::Exported)
+                .map(|s| s.name.as_str())
+                .collect();
         if private_types.is_empty() {
             continue;
         }

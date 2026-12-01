@@ -68,7 +68,10 @@ impl ManifestReader for CargoManifestReader {
 
         if let Some(lib) = doc.get("lib").and_then(Value::as_table) {
             has_lib = true;
-            let p = lib.get("path").and_then(Value::as_str).unwrap_or("src/lib.rs");
+            let p = lib
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("src/lib.rs");
             let ep = root_dir.join(p);
             push_source_root(&ep);
             entries.push(ep);
@@ -123,10 +126,7 @@ impl ManifestReader for CargoManifestReader {
                 let (version, is_local, pkg_override, is_optional) = match val {
                     Value::String(v) => (Some(SmolStr::new(v)), false, None, false),
                     Value::Table(t) => {
-                        let ver = t
-                            .get("version")
-                            .and_then(Value::as_str)
-                            .map(SmolStr::new);
+                        let ver = t.get("version").and_then(Value::as_str).map(SmolStr::new);
                         let local = t.contains_key("path")
                             || t.get("workspace").and_then(Value::as_bool) == Some(true);
                         let pkg_ovr = t.get("package").and_then(Value::as_str);

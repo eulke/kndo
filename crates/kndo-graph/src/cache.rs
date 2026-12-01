@@ -265,9 +265,10 @@ impl IrCache for DiskIrCache {
             return;
         }
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = self
-            .dir
-            .join(format!(".{CACHE_FILENAME}.tmp.{}.{seq}", std::process::id()));
+        let tmp_path = self.dir.join(format!(
+            ".{CACHE_FILENAME}.tmp.{}.{seq}",
+            std::process::id()
+        ));
         if std::fs::write(&tmp_path, &out).is_err() {
             let _ = std::fs::remove_file(&tmp_path);
             return;

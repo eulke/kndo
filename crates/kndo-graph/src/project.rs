@@ -1,13 +1,9 @@
-use crate::cache::{
-    CacheCommitEntry, CacheConfig, CacheKey, CacheStats, DiskIrCache, IrCache,
-};
-use crate::graph::{compute_line_starts, CodeGraph};
-use crate::resolve::{assemble_and_resolve, ExtractedFile};
+use crate::cache::{CacheCommitEntry, CacheConfig, CacheKey, CacheStats, DiskIrCache, IrCache};
+use crate::graph::{CodeGraph, compute_line_starts};
+use crate::resolve::{ExtractedFile, assemble_and_resolve};
 use crate::source::{FileSource, MAX_SOURCE_FILE_BYTES};
-use kndo_model::{
-    FileId, ManifestIncomplete, PathAlias, ProjectPath, UnitId, UnitSpec,
-};
-use kndo_syntax::{extract_file, Language, ManifestReader, SyntaxError};
+use kndo_model::{FileId, ManifestIncomplete, PathAlias, ProjectPath, UnitId, UnitSpec};
+use kndo_syntax::{Language, ManifestReader, SyntaxError, extract_file};
 use rayon::prelude::*;
 use std::sync::Arc;
 use thiserror::Error;
@@ -62,10 +58,9 @@ impl<'a> GraphBuilder<'a> {
 
     fn open_cache(&self) -> Option<Arc<dyn IrCache>> {
         match &self.cache {
-            CacheConfig::Default => self
-                .source
-                .root_dir()
-                .map(|root| Arc::new(DiskIrCache::open(root.join(".kndo").join("cache"))) as Arc<dyn IrCache>),
+            CacheConfig::Default => self.source.root_dir().map(|root| {
+                Arc::new(DiskIrCache::open(root.join(".kndo").join("cache"))) as Arc<dyn IrCache>
+            }),
             CacheConfig::Disabled => None,
             CacheConfig::Disk(dir) => Some(Arc::new(DiskIrCache::open(dir.clone()))),
             CacheConfig::Custom(backend) => Some(Arc::clone(backend)),
@@ -121,7 +116,9 @@ impl<'a> GraphBuilder<'a> {
                 }
             }
         }
-        units.sort_by(|a, b| (a.root_dir.as_str(), a.name.as_str()).cmp(&(b.root_dir.as_str(), b.name.as_str())));
+        units.sort_by(|a, b| {
+            (a.root_dir.as_str(), a.name.as_str()).cmp(&(b.root_dir.as_str(), b.name.as_str()))
+        });
         for (dir, tool) in manifest_tools {
             let probe = if dir.as_str().is_empty() {
                 ProjectPath::new("__manifest__")

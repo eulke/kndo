@@ -11,7 +11,7 @@ pub use extract::extract_file;
 pub use query::{CompiledQueries, QuerySetSource};
 
 use kndo_model::{
-    FileId, FileIR, Finding, Fix, Import, ImportResolution, ManifestData, PathAlias, ProjectPath,
+    FileIR, FileId, Finding, Fix, Import, ImportResolution, ManifestData, PathAlias, ProjectPath,
     Rule, Span, Symbol, TextEdit, TypeExpr, UnitSpec, Visibility,
 };
 use smol_str::SmolStr;
@@ -215,12 +215,16 @@ pub trait Language: Send + Sync {
 
     /// Tree-sitter grammar to parse `path` (not called if `extract_custom` returns `Some`).
     fn grammar_for(&self, _path: &ProjectPath) -> tree_sitter::Language {
-        unimplemented!("Language::grammar_for must be implemented unless extract_custom is provided")
+        unimplemented!(
+            "Language::grammar_for must be implemented unless extract_custom is provided"
+        )
     }
 
     /// Compiled & grammar-validated `.scm` queries for `path` (not called if `extract_custom` returns `Some`).
     fn queries_for(&self, _path: &ProjectPath) -> &CompiledQueries {
-        unimplemented!("Language::queries_for must be implemented unless extract_custom is provided")
+        unimplemented!(
+            "Language::queries_for must be implemented unless extract_custom is provided"
+        )
     }
 
     /// Optional custom extractor for markup/non-Tree-sitter formats.

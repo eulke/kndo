@@ -2,14 +2,30 @@ name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main, "v3/**"]
-  # The release workflow calls this workflow directly as its gate so CI and
-  # release can never drift into checking different things.
+  # The release workflow calls this one on `main` for two reasons, and no
+  # other: to publish, with `release`, which builds every target and leaves
+  # the lint and the tests to the pull request that was held to them, on the
+  # same tree; and, without it, to run everything once after a change of
+  # the dependencies, so `main` saves the build caches every pull request
+  # restores.
   workflow_call:
-  workflow_dispatch:
+    inputs:
+      release:
+        description: Build every release target and upload each one's archive; run no lint and no test.
+        type: boolean
+        default: false
+      version:
+        description: The version the archives are named for, read only with `release`.
+        type: string
+        default: ""
 
-# Newer PR commits cancel superseded runs; a release calling this workflow is never cancelled.
+# Every checkout leaves no token in `.git/config`: no job pushes with git,
+# and a token there travels with any step that reads or uploads the tree.
+permissions:
+  contents: read
+
+# A newer commit supersedes an earlier PR check. A reusable release check
+# uses its caller's ref and never cancels the release that called it.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -17,37 +33,44 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+# Every step runs under `bash -eo pipefail`, so a failing command anywhere
+# in a pipe fails the step.
 defaults:
   run:
     shell: bash
 
 jobs:
-  ci:
-    name: Lint, Docs, Tests & Dogfood
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  # A run that publishes skips this job and both test jobs: the branch rule
+  # merges a pull request only when it is up to date with `main` and its
+  # checks pass, so the commit a release builds is a tree they already held.
+  lint:
+    if: ${{ !inputs.release }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
-          toolchain: 1.98.0
-          components: rustfmt, clippy
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - uses: Swatinem/rust-cache@v2
+      - name: fmt
+        run: cargo fmt --all -- --check
 
-      - name: Architecture guard (zero language coupling in shared crates)
-        run: cargo test -p kndo --test architecture_guard --locked
-
-      - name: Clippy (-D warnings)
+      - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Rustdoc has no warnings
+      - name: architecture guard (zero language coupling in shared crates)
+        run: cargo test -p kndo --test architecture_guard --locked
+
+      - name: rustdoc has no warnings
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
-      - name: Check each crate compiles in isolation
+      - name: check each crate in isolation
         run: |
           for crate in kndo-model kndo-syntax kndo-languages kndo-graph kndo-analyze kndo kndo-cli kndo-mcp; do
             echo "::group::cargo check -p $crate"
@@ -55,109 +78,214 @@ jobs:
             echo "::endgroup::"
           done
 
-      - name: Full workspace test suite
-        run: cargo test --workspace --locked --no-fail-fast
-
-      - name: Dogfood kndo on itself (zero warnings/errors + clean dry-run fix)
+      - name: scripts and Homebrew formula generator hold together
         run: |
-          cargo build --release --locked --bin kndo --bin kndo-mcp
-          ./target/release/kndo check . --fail-on warning
-          ./target/release/kndo fix . --dry-run
+          sh -n install.sh
+          bash -n scripts/render-homebrew-formula.sh
+          tmp_sums="$(mktemp)"
+          trap 'rm -f "$tmp_sums" /tmp/kndo.rb' EXIT
+          zero="0000000000000000000000000000000000000000000000000000000000000000"
+          cat > "$tmp_sums" <<EOF
+          $zero  kndo-0.1.0-aarch64-apple-darwin.tar.gz
+          $zero  kndo-0.1.0-x86_64-apple-darwin.tar.gz
+          $zero  kndo-0.1.0-aarch64-unknown-linux-musl.tar.gz
+          $zero  kndo-0.1.0-x86_64-unknown-linux-musl.tar.gz
+          EOF
+          ./scripts/render-homebrew-formula.sh 0.1.0 "$tmp_sums" > /tmp/kndo.rb
+          ruby -c /tmp/kndo.rb
 
-  test-macos:
-    name: Test (macOS)
-    runs-on: macos-latest
-    timeout-minutes: 30
+  test:
+    if: ${{ !inputs.release }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-26, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          toolchain: 1.98.0
-      - uses: Swatinem/rust-cache@v2
-      - name: Full workspace test suite
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: test (workspace)
         run: cargo test --workspace --locked --no-fail-fast
 
-  test-windows:
-    name: Test (Windows)
-    runs-on: windows-latest
-    timeout-minutes: 30
+  # The release profile is not the debug one: verify optimized code compiles
+  # and passes the core integration suite without overflow-check differences.
+  test-release:
+    if: ${{ !inputs.release }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          toolchain: 1.98.0
-      - uses: Swatinem/rust-cache@v2
-      - name: Full workspace test suite
-        run: cargo test --workspace --locked --no-fail-fast
+          persist-credentials: false
 
-  # Static musl build + end-to-end installer verification on every PR so a broken
-  # release target or installer contract is caught before a tag is ever pushed.
-  musl-and-installer:
-    name: Static musl & install.sh verification
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: test (release profile)
+        run: cargo test --release --locked -p kndo
+
+  # The one recipe that builds release binaries (`kndo` and `kndo-mcp`). A pull
+  # request builds and checks the static Linux x86_64 binaries; a release builds
+  # all four targets natively and uploads each archive for `release.yml` to publish.
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON(inputs.release && '[
+          {"target": "x86_64-unknown-linux-musl", "os": "ubuntu-26.04"},
+          {"target": "aarch64-unknown-linux-musl", "os": "ubuntu-26.04-arm"},
+          {"target": "x86_64-apple-darwin", "os": "macos-26"},
+          {"target": "aarch64-apple-darwin", "os": "macos-26"}
+          ]' || '[
+          {"target": "x86_64-unknown-linux-musl", "os": "ubuntu-26.04"}
+          ]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ startsWith(matrix.os, 'macos') && 30 || 20 }}
+    env:
+      TARGET: ${{ matrix.target }}
+      KNDO: target/${{ matrix.target }}/release/kndo
+      KNDO_MCP: target/${{ matrix.target }}/release/kndo-mcp
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          toolchain: 1.98.0
-          targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: x86_64-unknown-linux-musl
+          persist-credentials: false
 
-      - name: Install musl-tools
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          target: ${{ matrix.target }}
+          cache-key: ${{ matrix.target }}
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: install musl-tools
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Build static musl binaries (kndo & kndo-mcp)
-        run: cargo build --release --locked --target x86_64-unknown-linux-musl --bin kndo --bin kndo-mcp
+      - name: build (release)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo build --release --locked --target "$TARGET" --bin kndo --bin kndo-mcp
 
-      - name: Verify static linking & report binary sizes
+      - name: verify static linking
+        if: runner.os == 'Linux'
         run: |
-          for bin in kndo kndo-mcp; do
-            p="target/x86_64-unknown-linux-musl/release/$bin"
-            file "$p"
-            ! ldd "$p" 2>&1 | grep -q "=>" || {
+          for bin in "$KNDO" "$KNDO_MCP"; do
+            file "$bin"
+            ! ldd "$bin" 2>&1 | grep -q "=>" || {
               echo "::error::$bin linked against shared libraries — not a static musl binary"
               exit 1
             }
-            bytes=$(stat -c %s "$p")
-            echo "$bin (static musl, release): $((bytes / 1024 / 1024)) MiB ($bytes bytes)" | tee -a "$GITHUB_STEP_SUMMARY"
           done
 
-      - name: Verify install.sh end-to-end against locally built archive
+      - name: verify macOS binaries
+        if: runner.os == 'macOS'
         run: |
-          set -eu
-          ver="0.0.0-ci"
-          target="x86_64-unknown-linux-musl"
-          stage="kndo-${ver}-${target}"
-          mkdir -p "dist-ci/$stage"
-          cp "target/$target/release/kndo" "target/$target/release/kndo-mcp" LICENSE NOTICE README.md "dist-ci/$stage/"
-          tar -C dist-ci -czf "dist-ci/${stage}.tar.gz" "$stage"
-          (cd dist-ci && sha256sum "${stage}.tar.gz" > checksums.txt)
+          case "$TARGET" in
+            aarch64-apple-darwin) expected_arch="arm64" ;;
+            x86_64-apple-darwin) expected_arch="x86_64" ;;
+            *)
+              echo "::error::unexpected macOS target $TARGET"
+              exit 1
+              ;;
+          esac
+          for bin in "$KNDO" "$KNDO_MCP"; do
+            info="$(file "$bin")"
+            echo "$info"
+            if ! grep -q "$expected_arch" <<< "$info"; then
+              echo "::error::$bin is not $expected_arch ($info)"
+              exit 1
+            fi
+            libs="$(otool -L "$bin" | tail -n +2 | awk '{ print $1 }')"
+            echo "$libs"
+            bad="$(grep -Ev '^(/usr/lib/|/System/Library/)' <<< "$libs" || true)"
+            if [ -n "$bad" ]; then
+              echo "::error::$bin linked non-system macOS libraries: $bad"
+              exit 1
+            fi
+          done
 
-          python3 -m http.server 18765 --directory dist-ci >/dev/null 2>&1 &
-          srv_pid=$!
-          trap 'kill $srv_pid 2>/dev/null || true' EXIT
-          sleep 1
-
-          install_dir=$(mktemp -d)
-          KNDO_VERSION="v${ver}" \
-          KNDO_BASE_URL="http://127.0.0.1:18765" \
-          KNDO_INSTALL_DIR="$install_dir" \
-            sh ./install.sh
-
-          "$install_dir/kndo" --version
-          "$install_dir/kndo" packs | grep -q "nextjs"
-          echo '{"jsonrpc":"2.0","id":1,"method":"initialize"}' | "$install_dir/kndo-mcp" | grep -q "kndo-mcp"
-
-      - name: Validate Homebrew formula template renders valid Ruby
+      - name: start in a clean Alpine container
+        if: runner.os == 'Linux'
         run: |
-          sed \
-            -e "s/{{VERSION}}/0.1.0/g" \
-            -e "s|{{SHA256:x86_64-unknown-linux-musl}}|0000000000000000000000000000000000000000000000000000000000000000|g" \
-            -e "s|{{SHA256:aarch64-unknown-linux-musl}}|0000000000000000000000000000000000000000000000000000000000000000|g" \
-            -e "s|{{SHA256:x86_64-apple-darwin}}|0000000000000000000000000000000000000000000000000000000000000000|g" \
-            -e "s|{{SHA256:aarch64-apple-darwin}}|0000000000000000000000000000000000000000000000000000000000000000|g" \
-            packaging/homebrew/kndo.rb.tmpl > /tmp/kndo.rb
-          ruby -c /tmp/kndo.rb
+          docker run --rm -v "$PWD/$KNDO:/kndo:ro" alpine:3.20 /kndo --version
+          docker run --rm -v "$PWD/$KNDO:/kndo:ro" alpine:3.20 /kndo packs | grep -q "nextjs"
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
+            | docker run --rm -i -v "$PWD/$KNDO_MCP:/kndo-mcp:ro" alpine:3.20 /kndo-mcp \
+            | grep -q "kndo-mcp"
+
+      - name: start on the runner
+        if: runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
+        run: |
+          "$KNDO" --version
+          "$KNDO" packs | grep -q "nextjs"
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize"}' | "$KNDO_MCP" | grep -q "kndo-mcp"
+
+      - name: report binary sizes
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          for bin in "$KNDO" "$KNDO_MCP"; do
+            bytes=$(stat -c %s "$bin")
+            echo "$(basename "$bin") (static musl, release): $((bytes / 1024 / 1024)) MiB ($bytes bytes)" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: dogfood kndo on itself
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          "$KNDO" check . --fail-on warning
+          "$KNDO" fix . --dry-run
+
+      - name: package
+        if: inputs.release
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          stage="kndo-${VERSION}-${TARGET}"
+          mkdir "$stage"
+          cp "$KNDO" "$KNDO_MCP" LICENSE NOTICE README.md "$stage/"
+          tar czf "${stage}.tar.gz" "$stage"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.release
+        with:
+          name: kndo-${{ matrix.target }}
+          path: kndo-*.tar.gz
+          if-no-files-found: error
+
+  # The one check a branch rule requires. It names no matrix leg, so adding
+  # a platform or target never leaves branch protection waiting on a renamed check.
+  ok:
+    if: always()
+    needs: [lint, test, test-release, package]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: every job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          PUBLISHES: ${{ inputs.release || false }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e --argjson publishes "$PUBLISHES" '
+            all(to_entries[];
+              .value.result == "success"
+              or ($publishes and .value.result == "skipped" and (.key | IN("lint", "test", "test-release"))))
+          ' <<< "$NEEDS" > /dev/null

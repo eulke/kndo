@@ -6,8 +6,8 @@
 
 use crate::analyze::CheckOptions;
 use crate::{
-    filter_report_by_confidence, filter_report_by_paths, CacheConfig, DiskSource, Kndo, KndoError,
-    Workspace,
+    CacheConfig, DiskSource, Kndo, KndoError, Workspace, filter_report_by_confidence,
+    filter_report_by_paths,
 };
 use kndo_model::{
     Check, Confidence, DeclIdx, FileOp, Finding, Fix, FixOutcome, FixSafety, ImportResolution,
@@ -72,7 +72,15 @@ pub fn plan_fixes(ws: &Workspace, opts: &FixOptions) -> Result<Vec<Fix>, KndoErr
             (Check::Unused, Subject::File { path }) => {
                 plan_delete_file(ws, finding, path, opts.delete_files)
             }
-            (Check::Unused, Subject::Symbol { path, owner, name, nth }) => {
+            (
+                Check::Unused,
+                Subject::Symbol {
+                    path,
+                    owner,
+                    name,
+                    nth,
+                },
+            ) => {
                 if finding.confidence != Confidence::Certain {
                     None
                 } else {
@@ -88,7 +96,15 @@ pub fn plan_fixes(ws: &Workspace, opts: &FixOptions) -> Result<Vec<Fix>, KndoErr
                     )
                 }
             }
-            (Check::InternalOnly, Subject::Symbol { path, owner, name, nth }) => {
+            (
+                Check::InternalOnly,
+                Subject::Symbol {
+                    path,
+                    owner,
+                    name,
+                    nth,
+                },
+            ) => {
                 let target_vis = infer_internal_target_visibility(
                     ws,
                     path,
@@ -107,18 +123,24 @@ pub fn plan_fixes(ws: &Workspace, opts: &FixOptions) -> Result<Vec<Fix>, KndoErr
                     &mut source_cache,
                 )
             }
-            (Check::PrivateTypeLeak, Subject::Symbol { path, owner, name, nth }) => {
-                plan_private_type_leak_fix(
-                    ws,
-                    finding,
+            (
+                Check::PrivateTypeLeak,
+                Subject::Symbol {
                     path,
-                    owner.as_deref(),
-                    name.as_str(),
-                    *nth,
-                    &mut promoted_types,
-                    &mut source_cache,
-                )
-            }
+                    owner,
+                    name,
+                    nth,
+                },
+            ) => plan_private_type_leak_fix(
+                ws,
+                finding,
+                path,
+                owner.as_deref(),
+                name.as_str(),
+                *nth,
+                &mut promoted_types,
+                &mut source_cache,
+            ),
             (Check::Cyclic, Subject::Cycle { files }) => {
                 plan_cycle_type_import_fix(ws, finding, files, &mut source_cache)
             }
@@ -524,12 +546,9 @@ fn plan_private_type_leak_fix(
     let file_symbol_names: Vec<SmolStr> = file.ir.symbols.iter().map(|s| s.name.clone()).collect();
 
     for tname in leaked_names {
-        let Some(t_sym) = file
-            .ir
-            .symbols
-            .iter()
-            .find(|s| s.kind.is_type_like() && s.visibility < Visibility::Exported && s.name == tname)
-        else {
+        let Some(t_sym) = file.ir.symbols.iter().find(|s| {
+            s.kind.is_type_like() && s.visibility < Visibility::Exported && s.name == tname
+        }) else {
             continue;
         };
         if !promoted_types.insert((path.clone(), t_sym.name.clone())) {
@@ -594,7 +613,12 @@ fn plan_cycle_type_import_fix(
         // Member accesses like `cfg.id` on a typed parameter do not require a runtime import.
         let mut refs_to_target = 0usize;
         let mut all_type_only = true;
-        for (r, res) in from_file.ir.references.iter().zip(&from_file.ref_resolutions) {
+        for (r, res) in from_file
+            .ir
+            .references
+            .iter()
+            .zip(&from_file.ref_resolutions)
+        {
             if r.span.start >= import.span.start && r.span.end <= import.span.end {
                 continue;
             }
@@ -680,7 +704,10 @@ fn find_symbol(
             continue;
         }
         let sid = SymbolId::new(f.id, DeclIdx(i as u32));
-        let sym_owner = ws.graph.symbol_owner(sid).map(|o| ws.graph.symbol(o).name.as_str());
+        let sym_owner = ws
+            .graph
+            .symbol_owner(sid)
+            .map(|o| ws.graph.symbol(o).name.as_str());
         if sym_owner != owner {
             continue;
         }
@@ -727,7 +754,12 @@ fn spans_overlap(a: Span, b: Span) -> bool {
 
 fn apply_edits_to_bytes(orig: &[u8], edits: &[TextEdit]) -> Option<Vec<u8>> {
     let mut sorted: Vec<&TextEdit> = edits.iter().collect();
-    sorted.sort_by(|a, b| b.span.start.cmp(&a.span.start).then(b.span.end.cmp(&a.span.end)));
+    sorted.sort_by(|a, b| {
+        b.span
+            .start
+            .cmp(&a.span.start)
+            .then(b.span.end.cmp(&a.span.end))
+    });
     let mut buf = orig.to_vec();
     for edit in sorted {
         let s = edit.span.start as usize;
@@ -761,12 +793,10 @@ fn clone_check_options(opts: &CheckOptions) -> CheckOptions {
 
 fn rebuild_disk_workspace(root: &Path, prev: &Workspace) -> Result<Workspace, KndoError> {
     let src = DiskSource::new(root)?;
-    let mut builder = Kndo::builder()
-        .source(src)
-        .cache(match &prev.cache_config {
-            CacheConfig::Disabled => CacheConfig::Disabled,
-            other => other.clone(),
-        });
+    let mut builder = Kndo::builder().source(src).cache(match &prev.cache_config {
+        CacheConfig::Disabled => CacheConfig::Disabled,
+        other => other.clone(),
+    });
     for pack in &prev.rule_packs {
         builder = builder.with_rule_pack(pack.clone());
     }

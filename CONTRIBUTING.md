@@ -32,7 +32,8 @@ The Rust toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`1
 Run the same checks CI runs before opening a pull request:
 
 ```sh
-# 1. Architecture guard (zero language coupling in shared crates)
+# 1. Formatting & architecture guard
+cargo fmt --all -- --check
 cargo test -p kndo --test architecture_guard
 
 # 2. Full workspace test suite (end-to-end, autofix, hardening, queries, MCP)
@@ -53,7 +54,7 @@ cargo run --release --bin kndo -- fix . --dry-run
 
 ## Commits & Pull Requests
 
-- Use [Conventional Commits](https://www.conventionalcommits.org/): `<type>(<scope>): <subject>` (e.g. `feat(rust): ...`, `fix(analyze): ...`, `docs(cli): ...`). Release notes are generated automatically from commit history via [`cliff.toml`](cliff.toml).
+- Use [Conventional Commits](https://www.conventionalcommits.org/): `<type>(<scope>): <subject>` (e.g. `feat(rust): ...`, `fix(analyze): ...`, `docs(cli): ...`).
 - Keep PRs focused and include targeted tests in `crates/kndo/tests/` (`end_to_end.rs`, `autofix.rs`, `hardening.rs`) or `crates/kndo-languages/tests/queries.rs`.
 - When changing a language's extraction hooks (outside `.scm` files), bump `Language::extractor_version()` so cached `.kndo/cache/ir-v1.bin` entries invalidate automatically.
 
@@ -61,9 +62,12 @@ cargo run --release --bin kndo -- fix . --dry-run
 
 ## Release Process
 
-Releases are fully automated from a single `vX.Y.Z` git tag via [`.github/workflows/release.yml`](.github/workflows/release.yml):
+Releases follow the exact same PR-driven flow as Yunta — **no manual tags** and no external changelog generator:
 
-1. Runs `.github/workflows/ci.yml` as a mandatory gate (`workflow_call`).
-2. Builds release archives (`kndo` + `kndo-mcp`) across 4 targets (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin`) and verifies each binary in a clean container/runner.
-3. Publishes the GitHub Release with `checksums.txt` and `git-cliff` release notes.
-4. Renders [`packaging/homebrew/kndo.rb.tmpl`](packaging/homebrew/kndo.rb.tmpl) with exact SHA-256 hashes and pushes `Formula/kndo.rb` to `eulke/homebrew-tap` (using `secrets.HOMEBREW_TAP_TOKEN`).
+1. Open a pull request that bumps `version` under `[workspace.package]` in [`Cargo.toml`](Cargo.toml) (`X.Y.Z`) and merge it into `main` once CI (`ok`) is green.
+2. [`.github/workflows/release.yml`](.github/workflows/release.yml) runs on every push to `main`:
+   - `plan` checks whether GitHub already has a release for `v<version>`. If it does, nothing is published (CI only runs to refresh `main`'s build caches when `Cargo.toml`, `Cargo.lock`, or `rust-toolchain.toml` changed).
+   - If `v<version>` does not exist yet, `release.yml` invokes [`.github/workflows/ci.yml`](.github/workflows/ci.yml) with `release: true` to natively build and verify all 4 targets (`x86_64`/`aarch64` Linux static `musl` + `x86_64`/`aarch64` macOS), skipping redundant lint/test jobs already held on the PR.
+   - `release` computes `checksums.txt`, signs build provenance attestations (`actions/attest`), and publishes GitHub Release `v<version>` with GitHub's native release notes (`generate_release_notes: true`), creating the tag at the exact built commit.
+   - `update-tap` renders `Formula/kndo.rb` via [`scripts/render-homebrew-formula.sh`](scripts/render-homebrew-formula.sh), verifies `brew style`, `brew audit --strict`, `brew install`, and `brew test` on macOS, and publishes the formula to `eulke/homebrew-tap` via a short-lived GitHub App token (`HOMEBREW_TAP_APP_CLIENT_ID` / `HOMEBREW_TAP_APP_PRIVATE_KEY`).
+   - `install` verifies [`install.sh`](install.sh) end-to-end against the published release on Linux and macOS.

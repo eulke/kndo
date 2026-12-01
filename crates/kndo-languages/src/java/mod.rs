@@ -82,7 +82,11 @@ impl Language for JavaLanguage {
     }
 
     fn visibility_ladder(&self) -> &'static [Visibility] {
-        &[Visibility::Owner, Visibility::Namespace, Visibility::Exported]
+        &[
+            Visibility::Owner,
+            Visibility::Namespace,
+            Visibility::Exported,
+        ]
     }
 
     fn co_compiles_namespace(&self) -> bool {
@@ -90,7 +94,14 @@ impl Language for JavaLanguage {
     }
 
     fn transparent_member_wrappers(&self) -> &'static [&'static str] {
-        &["orElse", "orElseThrow", "orElseGet", "get", "iterator", "stream"]
+        &[
+            "orElse",
+            "orElseThrow",
+            "orElseGet",
+            "get",
+            "iterator",
+            "stream",
+        ]
     }
 
     fn is_universal_member(&self, name: &str) -> bool {
@@ -104,7 +115,10 @@ impl Language for JavaLanguage {
         1
     }
 
-    fn propose_symbol_fix(&self, req: &kndo_syntax::SymbolFixRequest<'_>) -> Option<kndo_model::Fix> {
+    fn propose_symbol_fix(
+        &self,
+        req: &kndo_syntax::SymbolFixRequest<'_>,
+    ) -> Option<kndo_model::Fix> {
         use crate::fix_helpers::*;
         match req.finding.check {
             kndo_model::Check::Unused => propose_delete_symbol(
@@ -119,7 +133,10 @@ impl Language for JavaLanguage {
                 req,
                 &["public"],
                 "",
-                format!("narrow `{}` from `public` to package-private", req.symbol.name),
+                format!(
+                    "narrow `{}` from `public` to package-private",
+                    req.symbol.name
+                ),
                 kndo_model::FixSafety::Safe,
             ),
             kndo_model::Check::PrivateTypeLeak => {
@@ -209,8 +226,21 @@ impl Language for JavaLanguage {
     fn is_builtin_value(&self, name: &str) -> bool {
         matches!(
             name,
-            "true" | "false" | "null" | "System" | "Math" | "String" | "Object" | "Integer"
-                | "Long" | "Double" | "Boolean" | "Class" | "Thread" | "Runtime" | "Objects"
+            "true"
+                | "false"
+                | "null"
+                | "System"
+                | "Math"
+                | "String"
+                | "Object"
+                | "Integer"
+                | "Long"
+                | "Double"
+                | "Boolean"
+                | "Class"
+                | "Thread"
+                | "Runtime"
+                | "Objects"
         )
     }
 
@@ -428,7 +458,9 @@ fn parse_java_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
             }
         }
         "generic_type" => {
-            let mut base = node.named_child(0).and_then(|n| parse_java_type(n, source))?;
+            let mut base = node
+                .named_child(0)
+                .and_then(|n| parse_java_type(n, source))?;
             if let Some(args) = node.named_child(1)
                 && args.kind() == "type_arguments"
             {

@@ -4,7 +4,7 @@ use kndo_languages::{
     swift::SwiftLanguage, ts::TypeScriptLanguage,
 };
 use kndo_model::{ProjectPath, Receiver, SymbolKind};
-use kndo_syntax::{extract_file, ManifestReader};
+use kndo_syntax::{ManifestReader, extract_file};
 
 #[test]
 fn go_queries_compile_and_extract_scopes_and_receivers() {
@@ -38,12 +38,27 @@ func Run() {
     let ir = extract_file(&lang, &ProjectPath::new("app/main.go"), src).unwrap();
 
     // `helper := 42; fmt.Println(helper)` MUST discard local `helper` and NOT emit a ref to `func helper`!
-    assert!(ir.locals_discarded >= 2, "expected locals discarded, got {}", ir.locals_discarded);
-    let helper_refs: Vec<_> = ir.references.iter().filter(|r| r.name == "helper").collect();
-    assert!(helper_refs.is_empty(), "local variable shadowed helper() must not emit ref: {helper_refs:?}");
+    assert!(
+        ir.locals_discarded >= 2,
+        "expected locals discarded, got {}",
+        ir.locals_discarded
+    );
+    let helper_refs: Vec<_> = ir
+        .references
+        .iter()
+        .filter(|r| r.name == "helper")
+        .collect();
+    assert!(
+        helper_refs.is_empty(),
+        "local variable shadowed helper() must not emit ref: {helper_refs:?}"
+    );
 
     // `u.Greet()` must carry a structured ValueOf receiver pointing to `NewUser`!
-    let greet_ref = ir.references.iter().find(|r| r.name == "Greet").expect("Greet ref");
+    let greet_ref = ir
+        .references
+        .iter()
+        .find(|r| r.name == "Greet")
+        .expect("Greet ref");
     assert!(
         matches!(greet_ref.receiver, Receiver::ValueOf(_)),
         "expected ValueOf receiver for u.Greet(), got {:?}",
@@ -51,7 +66,11 @@ func Run() {
     );
 
     // `fmt.Println(...)` must carry Receiver::Namespace(0)!
-    let println_ref = ir.references.iter().find(|r| r.name == "Println").expect("Println ref");
+    let println_ref = ir
+        .references
+        .iter()
+        .find(|r| r.name == "Println")
+        .expect("Println ref");
     assert!(
         matches!(println_ref.receiver, Receiver::Namespace(_)),
         "expected Namespace receiver for fmt.Println, got {:?}",
@@ -59,9 +78,16 @@ func Run() {
     );
 
     // Method `Greet` must be declared with owner_type `User`!
-    let greet_sym = ir.symbols.iter().find(|s| s.name == "Greet").expect("Greet symbol");
+    let greet_sym = ir
+        .symbols
+        .iter()
+        .find(|s| s.name == "Greet")
+        .expect("Greet symbol");
     assert_eq!(greet_sym.kind, SymbolKind::Method);
-    assert_eq!(greet_sym.owner_type.as_ref().map(|t| t.name.as_str()), Some("User"));
+    assert_eq!(
+        greet_sym.owner_type.as_ref().map(|t| t.name.as_str()),
+        Some("User")
+    );
 }
 
 #[test]
@@ -89,11 +115,22 @@ function secret() {}
     let ir = extract_file(&lang, &ProjectPath::new("src/service.ts"), src).unwrap();
 
     // Local `secret` must not emit a reference to `function secret()`!
-    let secret_refs: Vec<_> = ir.references.iter().filter(|r| r.name == "secret").collect();
-    assert!(secret_refs.is_empty(), "local `secret` must not reference dead function: {secret_refs:?}");
+    let secret_refs: Vec<_> = ir
+        .references
+        .iter()
+        .filter(|r| r.name == "secret")
+        .collect();
+    assert!(
+        secret_refs.is_empty(),
+        "local `secret` must not reference dead function: {secret_refs:?}"
+    );
 
     // `fresh.close()` must carry Receiver::Type(Client) from `new Client()`!
-    let close_ref = ir.references.iter().find(|r| r.name == "close").expect("close ref");
+    let close_ref = ir
+        .references
+        .iter()
+        .find(|r| r.name == "close")
+        .expect("close ref");
     assert!(
         matches!(&close_ref.receiver, Receiver::Type(t) if t.name == "Client"),
         "expected Type(Client) receiver for fresh.close(), got {:?}",
@@ -101,7 +138,11 @@ function secret() {}
     );
 
     // `this.client.send()` must chain via ValueOf!
-    let send_ref = ir.references.iter().find(|r| r.name == "send").expect("send ref");
+    let send_ref = ir
+        .references
+        .iter()
+        .find(|r| r.name == "send")
+        .expect("send ref");
     assert!(
         matches!(send_ref.receiver, Receiver::ValueOf(_)),
         "expected ValueOf receiver for this.client.send(), got {:?}",
@@ -117,10 +158,14 @@ function secret() {}
 #[test]
 fn manifests_parse_go_and_npm() {
     let go = manifests::go::GoManifestReader;
-    let go_mod = b"module github.com/acme/demo\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n)\n";
+    let go_mod =
+        b"module github.com/acme/demo\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n)\n";
     let md = go.parse(&ProjectPath::new("go.mod"), go_mod);
     assert_eq!(md.units.len(), 1);
-    assert_eq!(md.units[0].module_path.as_deref(), Some("github.com/acme/demo"));
+    assert_eq!(
+        md.units[0].module_path.as_deref(),
+        Some("github.com/acme/demo")
+    );
     assert_eq!(md.units[0].dependencies.len(), 1);
 
     let npm = manifests::npm::NpmManifestReader;
@@ -178,16 +223,34 @@ fn helper() {}
     let ir = extract_file(&lang, &ProjectPath::new("src/lib.rs"), src).unwrap();
 
     // Local `helper` must be discarded and NOT reference dead `fn helper()`.
-    let helper_refs: Vec<_> = ir.references.iter().filter(|r| r.name == "helper").collect();
-    assert!(helper_refs.is_empty(), "local `helper` shadowed dead fn: {helper_refs:?}");
+    let helper_refs: Vec<_> = ir
+        .references
+        .iter()
+        .filter(|r| r.name == "helper")
+        .collect();
+    assert!(
+        helper_refs.is_empty(),
+        "local `helper` shadowed dead fn: {helper_refs:?}"
+    );
 
     // `Runner::run` must be a Method with owner_type `Runner`.
-    let run_sym = ir.symbols.iter().find(|s| s.name == "run").expect("run symbol");
+    let run_sym = ir
+        .symbols
+        .iter()
+        .find(|s| s.name == "run")
+        .expect("run symbol");
     assert_eq!(run_sym.kind, SymbolKind::Method);
-    assert_eq!(run_sym.owner_type.as_ref().map(|t| t.name.as_str()), Some("Runner"));
+    assert_eq!(
+        run_sym.owner_type.as_ref().map(|t| t.name.as_str()),
+        Some("Runner")
+    );
 
     // `fresh.close()` must chain via ValueOf to `Client::new()`.
-    let close_ref = ir.references.iter().find(|r| r.name == "close").expect("close ref");
+    let close_ref = ir
+        .references
+        .iter()
+        .find(|r| r.name == "close")
+        .expect("close ref");
     assert!(
         matches!(close_ref.receiver, Receiver::ValueOf(_)),
         "expected ValueOf receiver for fresh.close(), got {:?}",
@@ -218,10 +281,18 @@ public class Service {
     private void helper() {}
 }
 "#;
-    let jir = extract_file(&java, &ProjectPath::new("src/main/java/com/acme/Service.java"), j_src)
-        .unwrap();
+    let jir = extract_file(
+        &java,
+        &ProjectPath::new("src/main/java/com/acme/Service.java"),
+        j_src,
+    )
+    .unwrap();
     assert!(jir.references.iter().all(|r| r.name != "helper"));
-    let close_ref = jir.references.iter().find(|r| r.name == "close").expect("close ref");
+    let close_ref = jir
+        .references
+        .iter()
+        .find(|r| r.name == "close")
+        .expect("close ref");
     assert!(matches!(&close_ref.receiver, Receiver::Type(t) if t.name == "Client"));
 
     let kt = KotlinLanguage::new();
@@ -237,10 +308,18 @@ class Repo(val name: String) {
     private fun secret() {}
 }
 "#;
-    let kir = extract_file(&kt, &ProjectPath::new("src/main/kotlin/com/acme/Repo.kt"), k_src)
-        .unwrap();
+    let kir = extract_file(
+        &kt,
+        &ProjectPath::new("src/main/kotlin/com/acme/Repo.kt"),
+        k_src,
+    )
+    .unwrap();
     assert!(kir.references.iter().all(|r| r.name != "secret"));
-    assert!(kir.symbols.iter().any(|s| s.name == "fetch" && s.kind == SymbolKind::Method));
+    assert!(
+        kir.symbols
+            .iter()
+            .any(|s| s.name == "fetch" && s.kind == SymbolKind::Method)
+    );
 
     let jvm = manifests::jvm::JvmManifestReader;
     let pom = br#"<project><groupId>com.acme</groupId><artifactId>app</artifactId>
@@ -274,7 +353,11 @@ def helper() -> None:
     assert!(ir.references.iter().all(|r| r.name != "timeout"));
 
     // `client.send()` must carry Receiver::Type(Client) from typed parameter!
-    let send_ref = ir.references.iter().find(|r| r.name == "send").expect("send ref");
+    let send_ref = ir
+        .references
+        .iter()
+        .find(|r| r.name == "send")
+        .expect("send ref");
     assert!(
         matches!(&send_ref.receiver, Receiver::Type(t) if t.name == "Client"),
         "expected Receiver::Type(Client), got {:?}",
@@ -324,9 +407,16 @@ extension Client {
     assert!(ir.references.iter().all(|r| r.name != "to"));
 
     // Extension method `ping` has owner_type `Client`.
-    let ping = ir.symbols.iter().find(|s| s.name == "ping").expect("ping symbol");
+    let ping = ir
+        .symbols
+        .iter()
+        .find(|s| s.name == "ping")
+        .expect("ping symbol");
     assert_eq!(ping.kind, SymbolKind::Method);
-    assert_eq!(ping.owner_type.as_ref().map(|t| t.name.as_str()), Some("Client"));
+    assert_eq!(
+        ping.owner_type.as_ref().map(|t| t.name.as_str()),
+        Some("Client")
+    );
 
     let reader = manifests::swift::SwiftManifestReader;
     let pkg = br#"

@@ -1,6 +1,6 @@
 use crate::cache::CacheStats;
 use kndo_model::{
-    DeclIdx, FileId, FileIR, ImportResolution, ImportTiming, LineSpan, ManifestIncomplete,
+    DeclIdx, FileIR, FileId, ImportResolution, ImportTiming, LineSpan, ManifestIncomplete,
     ProjectPath, RefIdx, Resolution, ResolutionStats, Span, Symbol, SymbolId, UnitId, UnitSpec,
 };
 use smol_str::SmolStr;
@@ -97,9 +97,7 @@ impl CodeGraph {
         if let Some(&ext_owner) = self.resolved_owner.get(&id) {
             return Some(ext_owner);
         }
-        self.symbol(id)
-            .owner
-            .map(|o| SymbolId::new(id.file, o))
+        self.symbol(id).owner.map(|o| SymbolId::new(id.file, o))
     }
 
     pub fn all_symbols(&self) -> impl Iterator<Item = (SymbolId, &Symbol)> {

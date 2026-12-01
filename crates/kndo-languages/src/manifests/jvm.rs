@@ -89,7 +89,9 @@ fn parse_pom_xml(path: &ProjectPath, text: &str) -> ManifestData {
     if let Some(deps_block) = extract_tag(&clean, "dependencies") {
         for dep_xml in extract_all_tags(deps_block, "dependency") {
             let dep_g = extract_tag(dep_xml, "groupId").map(str::trim).unwrap_or("");
-            let dep_a = extract_tag(dep_xml, "artifactId").map(str::trim).unwrap_or("");
+            let dep_a = extract_tag(dep_xml, "artifactId")
+                .map(str::trim)
+                .unwrap_or("");
             if dep_g.is_empty() && dep_a.is_empty() {
                 continue;
             }
@@ -473,9 +475,7 @@ pub fn resolve_jvm_import(
     }
 
     // External Maven/Gradle package prefix (first 2-3 segments, e.g. `org.junit` / `com.google.common`).
-    let pkg = clean
-        .rsplit_once('.')
-        .map_or(clean, |(pkg, _)| pkg);
+    let pkg = clean.rsplit_once('.').map_or(clean, |(pkg, _)| pkg);
     ImportResolution::ExternalPackage(SmolStr::new(pkg))
 }
 

@@ -19,8 +19,7 @@ impl ManifestReader for SwiftManifestReader {
 
     fn claims(&self, path: &ProjectPath) -> bool {
         let name = path.file_name();
-        name == "Package.swift"
-            || (name.starts_with("Package@swift-") && name.ends_with(".swift"))
+        name == "Package.swift" || (name.starts_with("Package@swift-") && name.ends_with(".swift"))
     }
 
     fn parse(&self, path: &ProjectPath, content: &[u8]) -> ManifestData {

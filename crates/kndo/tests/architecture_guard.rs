@@ -4,12 +4,7 @@
 
 use std::path::PathBuf;
 
-const AGNOSTIC_CRATES: &[&str] = &[
-    "kndo-model",
-    "kndo-syntax",
-    "kndo-graph",
-    "kndo-analyze",
-];
+const AGNOSTIC_CRATES: &[&str] = &["kndo-model", "kndo-syntax", "kndo-graph", "kndo-analyze"];
 
 const FORBIDDEN_LITERALS: &[&str] = &[
     // Language & ecosystem names

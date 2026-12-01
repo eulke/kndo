@@ -253,10 +253,8 @@ impl Language for GoLanguage {
                     .and_then(|r| r.strip_prefix('/'))
                 {
                     let target_dir = unit.root_dir.join(rest);
-                    let files: SmallVec<[_; 1]> = ctx
-                        .files_in_dir(target_dir.as_str())
-                        .into_iter()
-                        .collect();
+                    let files: SmallVec<[_; 1]> =
+                        ctx.files_in_dir(target_dir.as_str()).into_iter().collect();
                     if !files.is_empty() {
                         return ImportResolution::Files(files);
                     }
@@ -297,7 +295,10 @@ impl Language for GoLanguage {
         }
     }
 
-    fn propose_symbol_fix(&self, req: &kndo_syntax::SymbolFixRequest<'_>) -> Option<kndo_model::Fix> {
+    fn propose_symbol_fix(
+        &self,
+        req: &kndo_syntax::SymbolFixRequest<'_>,
+    ) -> Option<kndo_model::Fix> {
         use crate::fix_helpers::*;
         match req.finding.check {
             kndo_model::Check::Unused => propose_delete_symbol(
@@ -348,7 +349,11 @@ impl Language for GoLanguage {
                 ) {
                     return None;
                 }
-                if req.file_symbol_names.iter().any(|s| s.as_str() == lower_name) {
+                if req
+                    .file_symbol_names
+                    .iter()
+                    .any(|s| s.as_str() == lower_name)
+                {
                     return None;
                 }
                 let mut ops = vec![kndo_model::FileOp::Edit(kndo_model::TextEdit {
@@ -626,7 +631,9 @@ fn collect_import_specs(node: Node<'_>, source: &[u8], out: &mut Vec<Import>) {
             if spec.is_empty() {
                 continue;
             }
-            let alias = cur.child_by_field_name("name").map(|n| node_text(n, source));
+            let alias = cur
+                .child_by_field_name("name")
+                .map(|n| node_text(n, source));
             let shape = match alias {
                 Some("_") => ImportShape::SideEffect,
                 Some(".") => ImportShape::Glob,

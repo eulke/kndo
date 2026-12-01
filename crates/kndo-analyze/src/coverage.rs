@@ -3,7 +3,9 @@
 
 use crate::liveness::Liveness;
 use kndo_graph::CodeGraph;
-use kndo_model::{Check, Confidence, DeclIdx, Finding, ProjectPath, ReachColors, Severity, Subject, SymbolId};
+use kndo_model::{
+    Check, Confidence, DeclIdx, Finding, ProjectPath, ReachColors, Severity, Subject, SymbolId,
+};
 use std::collections::BTreeMap;
 
 /// Default CRAP score threshold (`C^2 * (1 - cov)^3 + C >= 30.0`).
@@ -81,7 +83,8 @@ impl CoverageMap {
             {
                 let mut parts = da.split(',');
                 if let (Some(ln_s), Some(hits_s)) = (parts.next(), parts.next())
-                    && let (Ok(ln), Ok(hits)) = (ln_s.trim().parse::<u32>(), hits_s.trim().parse::<u64>())
+                    && let (Ok(ln), Ok(hits)) =
+                        (ln_s.trim().parse::<u32>(), hits_s.trim().parse::<u64>())
                 {
                     map.record_line(path.clone(), ln, hits);
                 }
@@ -248,7 +251,9 @@ pub fn untested(graph: &CodeGraph, liveness: &Liveness, coverage: &CoverageMap) 
             }
             let sid = SymbolId::new(f.id, DeclIdx(i as u32));
             if liveness.is_exempt(sid)
-                || !liveness.symbol_colors(sid).contains(ReachColors::PRODUCTION)
+                || !liveness
+                    .symbol_colors(sid)
+                    .contains(ReachColors::PRODUCTION)
             {
                 continue;
             }
@@ -303,7 +308,9 @@ pub fn crap(
             }
             let sid = SymbolId::new(f.id, DeclIdx(i as u32));
             if liveness.is_exempt(sid)
-                || !liveness.symbol_colors(sid).contains(ReachColors::PRODUCTION)
+                || !liveness
+                    .symbol_colors(sid)
+                    .contains(ReachColors::PRODUCTION)
             {
                 continue;
             }

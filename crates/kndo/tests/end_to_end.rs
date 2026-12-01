@@ -6,7 +6,8 @@ fn go_cross_file_type_resolution_and_dead_code() {
     let ws = Kndo::from_memory([
         (
             "go.mod",
-            b"module github.com/acme/demo\n\nrequire (\n\tgithub.com/unused/pkg v1.0.0\n)\n".as_slice(),
+            b"module github.com/acme/demo\n\nrequire (\n\tgithub.com/unused/pkg v1.0.0\n)\n"
+                .as_slice(),
         ),
         (
             "cmd/main.go",
@@ -60,19 +61,33 @@ func (u *User) unusedSecret() string {
     .unwrap();
 
     // 1. Cross-file resolution: `u.Greet()` in cmd/main.go resolves to `user/methods.go#User.Greet`!
-    let callers = ws.used_by("user/methods.go#User.Greet").expect("User.Greet symbol");
-    assert_eq!(callers.len(), 1, "expected exactly 1 caller for User.Greet, got {callers:?}");
+    let callers = ws
+        .used_by("user/methods.go#User.Greet")
+        .expect("User.Greet symbol");
+    assert_eq!(
+        callers.len(),
+        1,
+        "expected exactly 1 caller for User.Greet, got {callers:?}"
+    );
     assert_eq!(callers[0].from, "cmd/main.go#main");
 
     // 2. Impact analysis over real symbol edges: changing `User.Name` affects `User.Greet` and `main`!
-    let impact = ws.impact("user/user.go#User.Name").expect("User.Name impact");
+    let impact = ws
+        .impact("user/user.go#User.Name")
+        .expect("User.Name impact");
     assert!(
-        impact.affected_symbols.iter().any(|s| s == "user/methods.go#User.Greet"),
+        impact
+            .affected_symbols
+            .iter()
+            .any(|s| s == "user/methods.go#User.Greet"),
         "expected User.Greet in impact, got {:?}",
         impact.affected_symbols
     );
     assert!(
-        impact.affected_symbols.iter().any(|s| s == "cmd/main.go#main"),
+        impact
+            .affected_symbols
+            .iter()
+            .any(|s| s == "cmd/main.go#main"),
         "expected cmd/main.go#main in transitive impact, got {:?}",
         impact.affected_symbols
     );
@@ -94,7 +109,9 @@ func (u *User) unusedSecret() string {
         "deadHelper shadowed by local MUST be unused; got {unused_syms:?}"
     );
     assert!(
-        unused_syms.iter().any(|s| s == "user/methods.go#User.unusedSecret"),
+        unused_syms
+            .iter()
+            .any(|s| s == "user/methods.go#User.unusedSecret"),
         "unusedSecret MUST be unused; got {unused_syms:?}"
     );
     assert!(
@@ -109,7 +126,9 @@ func (u *User) unusedSecret() string {
         .map(|f| f.subject.render())
         .collect();
     assert!(
-        unused_deps.iter().any(|s| s.contains("github.com/unused/pkg")),
+        unused_deps
+            .iter()
+            .any(|s| s.contains("github.com/unused/pkg")),
         "expected unused-dependency for github.com/unused/pkg; got {unused_deps:?}"
     );
 }
@@ -190,7 +209,9 @@ export function localOnlyHelper(): void {}
     .unwrap();
 
     // 1. Barrel + tsconfig `@/api` alias resolution!
-    let send_callers = ws.used_by("src/api/client.ts#Client.send").expect("Client.send");
+    let send_callers = ws
+        .used_by("src/api/client.ts#Client.send")
+        .expect("Client.send");
     assert_eq!(send_callers.len(), 1);
     assert_eq!(send_callers[0].from, "src/index.ts#start");
 
@@ -204,14 +225,17 @@ export function localOnlyHelper(): void {}
     }));
 
     // Dead method detected (and live `send` NOT flagged):
-    assert!(report
-        .findings
-        .iter()
-        .any(|f| f.check == Check::Unused && f.subject.render() == "src/api/client.ts#Client.deadMethod"));
-    assert!(!report
-        .findings
-        .iter()
-        .any(|f| f.check == Check::Unused && f.subject.render() == "src/api/client.ts#Client.send"));
+    assert!(
+        report.findings.iter().any(|f| f.check == Check::Unused
+            && f.subject.render() == "src/api/client.ts#Client.deadMethod")
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.check == Check::Unused
+                && f.subject.render() == "src/api/client.ts#Client.send")
+    );
 
     // `localOnlyHelper` is exported in a private package and only used in `client.ts` -> `internal-only`!
     assert!(report.findings.iter().any(|f| {
@@ -222,12 +246,17 @@ export function localOnlyHelper(): void {}
     assert!(report.findings.iter().any(|f| f.check == Check::Cyclic));
 
     // Unused dependency `lodash` detected, used `zod` NOT flagged:
-    assert!(report.findings.iter().any(|f| {
-        f.check == Check::UnusedDependency && f.subject.render().contains("lodash")
-    }));
-    assert!(!report.findings.iter().any(|f| {
-        f.check == Check::UnusedDependency && f.subject.render().contains("zod")
-    }));
+    assert!(
+        report.findings.iter().any(|f| {
+            f.check == Check::UnusedDependency && f.subject.render().contains("lodash")
+        })
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| { f.check == Check::UnusedDependency && f.subject.render().contains("zod") })
+    );
 
     // 3. Embedded client calling standalone pure analysis functions directly on `&CodeGraph`!
     let graph = ws.graph();
@@ -235,16 +264,21 @@ export function localOnlyHelper(): void {}
     assert_eq!(cycles_only.len(), 1);
 
     let selective = ws.check(CheckOptions::only([Check::Cyclic, Check::UnusedDependency]));
-    assert!(selective
-        .findings
-        .iter()
-        .all(|f| matches!(f.check, Check::Cyclic | Check::UnusedDependency)));
+    assert!(
+        selective
+            .findings
+            .iter()
+            .all(|f| matches!(f.check, Check::Cyclic | Check::UnusedDependency))
+    );
 }
 
 #[test]
 fn inline_suppression_and_config_work_through_file_source() {
     let ws = Kndo::from_memory([
-        ("kndo.toml", b"[checks]\ndisabled = [\"internal-only\"]\n".as_slice()),
+        (
+            "kndo.toml",
+            b"[checks]\ndisabled = [\"internal-only\"]\n".as_slice(),
+        ),
         (
             "package.json",
             br#"{"name":"cfg-test","private":true,"main":"src/index.ts"}"#.as_slice(),
@@ -264,15 +298,24 @@ function realDead() {}
 
     let report = ws.check(CheckOptions::default());
     assert_eq!(report.suppressed, 1);
-    assert!(!report.findings.iter().any(|f| f.check == Check::InternalOnly));
-    assert!(!report
-        .findings
-        .iter()
-        .any(|f| f.subject.render().contains("suppressedDead")));
-    assert!(report
-        .findings
-        .iter()
-        .any(|f| f.subject.render().contains("realDead")));
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.check == Check::InternalOnly)
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.subject.render().contains("suppressedDead"))
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.subject.render().contains("realDead"))
+    );
 }
 
 #[test]
@@ -329,8 +372,14 @@ impl Client {
     .unwrap();
 
     // `c.send()` in src/main.rs resolves through `Client::new() -> Client` to `src/client.rs#Client.send`!
-    let callers = ws.used_by("src/client.rs#Client.send").expect("Client.send");
-    assert_eq!(callers.len(), 1, "expected 1 caller for Client.send, got {callers:?}");
+    let callers = ws
+        .used_by("src/client.rs#Client.send")
+        .expect("Client.send");
+    assert_eq!(
+        callers.len(),
+        1,
+        "expected 1 caller for Client.send, got {callers:?}"
+    );
     assert_eq!(callers[0].from, "src/main.rs#main");
 
     let report = ws.check(CheckOptions::default());
@@ -346,7 +395,9 @@ impl Client {
         "dead_helper shadowed by local must be unused; got {unused:?}"
     );
     assert!(
-        unused.iter().any(|s| s == "src/client.rs#Client.dead_method"),
+        unused
+            .iter()
+            .any(|s| s == "src/client.rs#Client.dead_method"),
         "Client.dead_method must be unused; got {unused:?}"
     );
     assert!(
@@ -405,7 +456,11 @@ fun main() {
     let callers = ws
         .used_by("src/main/java/com/acme/Client.java#Client.send")
         .expect("Client.send");
-    assert_eq!(callers.len(), 1, "expected Kotlin caller of Java Client.send, got {callers:?}");
+    assert_eq!(
+        callers.len(),
+        1,
+        "expected Kotlin caller of Java Client.send, got {callers:?}"
+    );
     assert_eq!(callers[0].from, "src/main/kotlin/com/acme/App.kt#App.run");
 
     let report = ws.check(CheckOptions::default());
@@ -417,11 +472,15 @@ fun main() {
         .collect();
 
     assert!(
-        unused.iter().any(|s| s == "src/main/java/com/acme/Client.java#Client.deadPrivate"),
+        unused
+            .iter()
+            .any(|s| s == "src/main/java/com/acme/Client.java#Client.deadPrivate"),
         "Java deadPrivate must be unused; got {unused:?}"
     );
     assert!(
-        unused.iter().any(|s| s == "src/main/kotlin/com/acme/App.kt#App.deadKotlin"),
+        unused
+            .iter()
+            .any(|s| s == "src/main/kotlin/com/acme/App.kt#App.deadKotlin"),
         "Kotlin deadKotlin must be unused; got {unused:?}"
     );
     assert!(!unused.iter().any(|s| s.contains("send")));
@@ -452,11 +511,7 @@ fn disk_cache_warm_matches_no_cache_and_recovers_from_corruption() {
         "export function live() {}\nexport function dead() {}\n",
     )
     .unwrap();
-    std::fs::write(
-        root.join("src/extra.ts"),
-        "export const ANSWER = 42;\n",
-    )
-    .unwrap();
+    std::fs::write(root.join("src/extra.ts"), "export const ANSWER = 42;\n").unwrap();
 
     // 1. Cold run populates `.kndo/cache/ir-v1.bin`.
     let cold = Kndo::open(root).unwrap();
@@ -513,7 +568,11 @@ fn disk_cache_warm_matches_no_cache_and_recovers_from_corruption() {
     );
 
     // 4. Corrupt cache file -> falls back cleanly, matches `--no-cache`, and self-heals on disk.
-    std::fs::write(root.join(".kndo/cache/ir-v1.bin"), b"KNDOIR01corrupted-bytes").unwrap();
+    std::fs::write(
+        root.join(".kndo/cache/ir-v1.bin"),
+        b"KNDOIR01corrupted-bytes",
+    )
+    .unwrap();
     let recovered = Kndo::open(root).unwrap();
     assert_eq!(recovered.graph().cache_stats.hits, 0);
     assert_eq!(recovered.graph().cache_stats.misses, 3);
@@ -535,9 +594,18 @@ fn memory_cache_reuses_unchanged_files_for_embedded_clients() {
     let mem_cache = Arc::new(MemoryIrCache::new());
 
     let src1 = MemorySource::new()
-        .with_file("package.json", r#"{"name":"mem","private":true,"main":"src/a.ts"}"#)
-        .with_file("src/a.ts", "import { b } from './b'; export function main() { b(); }")
-        .with_file("src/b.ts", "export function b() {} export function unusedB() {}");
+        .with_file(
+            "package.json",
+            r#"{"name":"mem","private":true,"main":"src/a.ts"}"#,
+        )
+        .with_file(
+            "src/a.ts",
+            "import { b } from './b'; export function main() { b(); }",
+        )
+        .with_file(
+            "src/b.ts",
+            "export function b() {} export function unusedB() {}",
+        );
 
     let ws1 = Kndo::builder()
         .source(src1)
@@ -549,12 +617,18 @@ fn memory_cache_reuses_unchanged_files_for_embedded_clients() {
 
     // Change only `src/a.ts` -> `src/b.ts` must hit the in-memory cache!
     let src2 = MemorySource::new()
-        .with_file("package.json", r#"{"name":"mem","private":true,"main":"src/a.ts"}"#)
+        .with_file(
+            "package.json",
+            r#"{"name":"mem","private":true,"main":"src/a.ts"}"#,
+        )
         .with_file(
             "src/a.ts",
             "import { b, unusedB } from './b'; export function main() { b(); unusedB(); }",
         )
-        .with_file("src/b.ts", "export function b() {} export function unusedB() {}");
+        .with_file(
+            "src/b.ts",
+            "export function b() {} export function unusedB() {}",
+        );
 
     let ws2 = Kndo::builder()
         .source(src2)
@@ -627,7 +701,11 @@ def main() -> None:
     let callers = ws
         .used_by("src/myapp/client.py#Client.send")
         .expect("Client.send");
-    assert_eq!(callers.len(), 1, "expected caller of Client.send, got {callers:?}");
+    assert_eq!(
+        callers.len(),
+        1,
+        "expected caller of Client.send, got {callers:?}"
+    );
     assert_eq!(callers[0].from, "src/myapp/cli.py#main");
 
     let report = ws.check(CheckOptions::default());
@@ -652,9 +730,11 @@ def main() -> None:
     assert!(!unused.iter().any(|s| s.contains("__init__")));
 
     // Unused dependency `PyYAML` flagged, used `requests` NOT flagged!
-    assert!(report.findings.iter().any(|f| {
-        f.check == Check::UnusedDependency && f.subject.render().contains("PyYAML")
-    }));
+    assert!(
+        report.findings.iter().any(|f| {
+            f.check == Check::UnusedDependency && f.subject.render().contains("PyYAML")
+        })
+    );
     assert!(!report.findings.iter().any(|f| {
         f.check == Check::UnusedDependency && f.subject.render().contains("requests")
     }));
@@ -721,14 +801,25 @@ private func deadHelper() {}
     let ping_callers = ws
         .used_by("Sources/App/Client+Ping.swift#Client.ping")
         .expect("Client.ping");
-    assert_eq!(ping_callers.len(), 1, "expected caller of Client.ping, got {ping_callers:?}");
+    assert_eq!(
+        ping_callers.len(),
+        1,
+        "expected caller of Client.ping, got {ping_callers:?}"
+    );
     assert_eq!(ping_callers[0].from, "Sources/App/Main.swift#AppMain.main");
 
     let send_callers = ws
         .used_by("Sources/App/Client.swift#Client.send")
         .expect("Client.send");
-    assert_eq!(send_callers.len(), 1, "expected caller of Client.send, got {send_callers:?}");
-    assert_eq!(send_callers[0].from, "Sources/App/Client+Ping.swift#Client.ping");
+    assert_eq!(
+        send_callers.len(),
+        1,
+        "expected caller of Client.send, got {send_callers:?}"
+    );
+    assert_eq!(
+        send_callers[0].from,
+        "Sources/App/Client+Ping.swift#Client.ping"
+    );
 
     let report = ws.check(CheckOptions::default());
     let unused: Vec<_> = report
@@ -739,14 +830,22 @@ private func deadHelper() {}
         .collect();
 
     assert!(
-        unused.iter().any(|s| s == "Sources/App/Client.swift#Client.deadPrivate"),
+        unused
+            .iter()
+            .any(|s| s == "Sources/App/Client.swift#Client.deadPrivate"),
         "deadPrivate must be unused; got {unused:?}"
     );
     assert!(
-        unused.iter().any(|s| s == "Sources/App/Main.swift#deadHelper"),
+        unused
+            .iter()
+            .any(|s| s == "Sources/App/Main.swift#deadHelper"),
         "deadHelper must be unused; got {unused:?}"
     );
-    assert!(!unused.iter().any(|s| s.contains("send") || s.contains("ping")));
+    assert!(
+        !unused
+            .iter()
+            .any(|s| s.contains("send") || s.contains("ping"))
+    );
     assert!(report.findings.iter().any(|f| {
         f.check == Check::UnusedDependency && f.subject.render().contains("UnusedKit")
     }));
@@ -793,10 +892,7 @@ fn html_css_and_ts_cross_language_graph_and_dead_styles() {
 "#
             .as_slice(),
         ),
-        (
-            "styles/orphan.css",
-            b".orphan { color: red; }\n".as_slice(),
-        ),
+        ("styles/orphan.css", b".orphan { color: red; }\n".as_slice()),
         (
             "src/main.ts",
             b"export function boot() { console.log('hi'); }\nboot();\n".as_slice(),
@@ -806,13 +902,21 @@ fn html_css_and_ts_cross_language_graph_and_dead_styles() {
 
     // `index.html` links directly to `styles/app.css#btn`, and `styles/app.css` uses `styles/tokens.css#--brand`!
     let btn_users = ws.used_by("styles/app.css#btn").expect("btn symbol");
-    assert_eq!(btn_users.len(), 1, "expected index.html using .btn, got {btn_users:?}");
+    assert_eq!(
+        btn_users.len(),
+        1,
+        "expected index.html using .btn, got {btn_users:?}"
+    );
     assert_eq!(btn_users[0].from, "index.html");
 
     let token_users = ws
         .used_by("styles/tokens.css#--brand")
         .expect("--brand token");
-    assert_eq!(token_users.len(), 1, "expected app.css using --brand, got {token_users:?}");
+    assert_eq!(
+        token_users.len(),
+        1,
+        "expected app.css using --brand, got {token_users:?}"
+    );
     assert_eq!(token_users[0].from, "styles/app.css");
 
     let report = ws.check(CheckOptions::default());
@@ -839,7 +943,10 @@ fn html_css_and_ts_cross_language_graph_and_dead_styles() {
         unused.iter().any(|s| s == "styles/app.css#unused-card"),
         ".unused-card must be unused; got {unused:?}"
     );
-    assert!(!unused.iter().any(|s| s.ends_with("#btn") || s.ends_with("#--brand") || s.ends_with("#fadeIn") || s == "src/main.ts"));
+    assert!(!unused.iter().any(|s| s.ends_with("#btn")
+        || s.ends_with("#--brand")
+        || s.ends_with("#fadeIn")
+        || s == "src/main.ts"));
 }
 
 #[test]
@@ -887,15 +994,19 @@ export function differentLogic(items: number[]): number {
     .unwrap();
 
     let dups = analyze::duplicate(ws.graph());
-    assert_eq!(dups.len(), 1, "expected exactly 1 duplicate finding, got {dups:?}");
+    assert_eq!(
+        dups.len(),
+        1,
+        "expected exactly 1 duplicate finding, got {dups:?}"
+    );
     assert_eq!(dups[0].check, Check::Duplicate);
     assert_eq!(dups[0].subject.render(), "src/index.ts#calcPriceB");
 }
 
 #[test]
 fn coverage_ingestion_and_untested_crap_checks_work_across_formats() {
-    use kndo::analyze::CoverageMap;
     use kndo::ProjectPath;
+    use kndo::analyze::CoverageMap;
 
     // 1. Verify all 4 coverage parsers (LCOV, GoCover, Cobertura XML, JaCoCo XML) via auto-detect.
     let lcov = "SF:/ci/build/src/app.ts\nDA:1,1\nDA:2,0\nend_of_record\n";
@@ -911,9 +1022,18 @@ fn coverage_ingestion_and_untested_crap_checks_work_across_formats() {
     for raw in [lcov, gocov, cobertura, jacoco] {
         merged.merge(CoverageMap::from_auto(raw));
     }
-    assert_eq!(merged.span_coverage(&ProjectPath::new("src/app.ts"), 1, 2), (1, 2));
-    assert_eq!(merged.span_coverage(&ProjectPath::new("pkg/calc.go"), 10, 12), (0, 3));
-    assert_eq!(merged.span_coverage(&ProjectPath::new("src/app.py"), 5, 6), (1, 2));
+    assert_eq!(
+        merged.span_coverage(&ProjectPath::new("src/app.ts"), 1, 2),
+        (1, 2)
+    );
+    assert_eq!(
+        merged.span_coverage(&ProjectPath::new("pkg/calc.go"), 10, 12),
+        (0, 3)
+    );
+    assert_eq!(
+        merged.span_coverage(&ProjectPath::new("src/app.py"), 5, 6),
+        (1, 2)
+    );
     assert_eq!(
         merged.span_coverage(&ProjectPath::new("src/main/java/com/acme/Svc.java"), 12, 13),
         (1, 2)
@@ -968,10 +1088,9 @@ end_of_record
     let report = ws.check(CheckOptions::only([Check::Untested, Check::Crap]).with_coverage(cov));
 
     assert!(
-        report
-            .findings
-            .iter()
-            .any(|f| f.check == Check::Untested && f.subject.render() == "src/app.ts#riskyUncovered"),
+        report.findings.iter().any(
+            |f| f.check == Check::Untested && f.subject.render() == "src/app.ts#riskyUncovered"
+        ),
         "riskyUncovered must be flagged Untested; got {:?}",
         report.findings
     );
@@ -996,10 +1115,7 @@ end_of_record
 fn framework_rule_packs_work_via_kndo_toml_presets_and_rust_api() {
     let ws = Kndo::from_memory([
         ("kndo.toml", b"presets = [\"fastapi\"]\n".as_slice()),
-        (
-            "pyproject.toml",
-            b"[project]\nname = \"api\"\n".as_slice(),
-        ),
+        ("pyproject.toml", b"[project]\nname = \"api\"\n".as_slice()),
         (
             "src/api/routes.py",
             br#"@app.get("/health")
@@ -1018,14 +1134,12 @@ def _truly_dead() -> None:
     .unwrap();
 
     let report = ws.check(CheckOptions::only([Check::Unused]));
-    let unused: Vec<_> = report
-        .findings
-        .iter()
-        .map(|f| f.subject.render())
-        .collect();
+    let unused: Vec<_> = report.findings.iter().map(|f| f.subject.render()).collect();
 
     assert!(
-        !unused.iter().any(|s| s.contains("health_endpoint") || s.contains("_helper")),
+        !unused
+            .iter()
+            .any(|s| s.contains("health_endpoint") || s.contains("_helper")),
         "FastAPI preset must keep @app.get handler and its callee alive; got {unused:?}"
     );
     assert!(
@@ -1098,14 +1212,12 @@ def _orphan() -> None:
     .unwrap();
 
     let report = ws.check(CheckOptions::only([Check::Unused]));
-    let unused: Vec<_> = report
-        .findings
-        .iter()
-        .map(|f| f.subject.render())
-        .collect();
+    let unused: Vec<_> = report.findings.iter().map(|f| f.subject.render()).collect();
 
     assert!(
-        !unused.iter().any(|s| s.contains("sync_billing") || s.contains("_run_sync") || s.contains("handle_event")),
+        !unused.iter().any(|s| s.contains("sync_billing")
+            || s.contains("_run_sync")
+            || s.contains("handle_event")),
         "external TOML RulePack must keep decorated and name-matched roots alive; got {unused:?}"
     );
     assert!(
@@ -1130,22 +1242,30 @@ fn untyped_duck_typing_iterator_elements_wrappers_and_inherited_fields_resolve()
 class OtherThing:
     def route(self, path: str) -> None:
         pass
-"#.as_slice(),
+"#
+            .as_slice(),
         ),
         (
             "src/web/views.py",
             br#"def setup(app):
     app.route("/home")
     app.register_blueprint("admin")
-"#.as_slice(),
+"#
+            .as_slice(),
         ),
     ])
     .unwrap();
 
     // `app` has zero type annotations, `route` exists on both `Router` and `OtherThing`,
     // yet intersecting `{route, register_blueprint}` uniquely identifies `Router`!
-    let route_callers = py_ws.used_by("src/web/app.py#Router.route").expect("Router.route");
-    assert_eq!(route_callers.len(), 1, "expected duck-typed caller of Router.route, got {route_callers:?}");
+    let route_callers = py_ws
+        .used_by("src/web/app.py#Router.route")
+        .expect("Router.route");
+    assert_eq!(
+        route_callers.len(),
+        1,
+        "expected duck-typed caller of Router.route, got {route_callers:?}"
+    );
     assert_eq!(route_callers[0].from, "src/web/views.py#setup");
 
     let bp_callers = py_ws
@@ -1189,7 +1309,9 @@ fn main() {
     ])
     .unwrap();
 
-    let render_callers = rs_ws.used_by("src/main.rs#Item.render").expect("Item.render");
+    let render_callers = rs_ws
+        .used_by("src/main.rs#Item.render")
+        .expect("Item.render");
     assert_eq!(
         render_callers.len(),
         2,
@@ -1311,17 +1433,29 @@ fn main() {
         .files
         .iter()
         .flat_map(|f| {
-            f.ref_resolutions.iter().enumerate().filter_map(move |(i, res)| {
-                if res.is_ambiguous() {
-                    let r = &f.ir.references[i];
-                    Some(format!("{}:{} {} ({:?})", f.path, f.line_of(r.span.start), r.name, r.receiver))
-                } else {
-                    None
-                }
-            })
+            f.ref_resolutions
+                .iter()
+                .enumerate()
+                .filter_map(move |(i, res)| {
+                    if res.is_ambiguous() {
+                        let r = &f.ir.references[i];
+                        Some(format!(
+                            "{}:{} {} ({:?})",
+                            f.path,
+                            f.line_of(r.span.start),
+                            r.name,
+                            r.receiver
+                        ))
+                    } else {
+                        None
+                    }
+                })
         })
         .collect();
-    assert!(ambig.is_empty(), "expected 0 ambiguous refs, got: {ambig:?}");
+    assert!(
+        ambig.is_empty(),
+        "expected 0 ambiguous refs, got: {ambig:?}"
+    );
 
     // 5. Real unused function is still flagged while macro-called helper is alive.
     let report = ws.check(CheckOptions::only([Check::Unused]));

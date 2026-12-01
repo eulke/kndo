@@ -39,7 +39,10 @@ impl DiskSource {
         if !root.exists() {
             return Err(GraphError::Io {
                 path: root.display().to_string(),
-                source: std::io::Error::new(std::io::ErrorKind::NotFound, "root path does not exist"),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "root path does not exist",
+                ),
             });
         }
         Ok(Self { root })
@@ -137,13 +140,10 @@ impl FileSource for MemorySource {
     }
 
     fn read_file(&self, path: &ProjectPath) -> Result<Vec<u8>, GraphError> {
-        self.files
-            .get(path)
-            .cloned()
-            .ok_or_else(|| GraphError::Io {
-                path: path.to_string(),
-                source: std::io::Error::new(std::io::ErrorKind::NotFound, "not in MemorySource"),
-            })
+        self.files.get(path).cloned().ok_or_else(|| GraphError::Io {
+            path: path.to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "not in MemorySource"),
+        })
     }
 }
 
@@ -203,7 +203,10 @@ impl FileSource for GitSource {
             .split(|&b| b == 0)
             .filter(|s| !s.is_empty())
             .filter_map(|s| std::str::from_utf8(s).ok())
-            .filter(|p| !p.split('/').any(|seg| UNIVERSAL_IGNORED_DIRS.contains(&seg)))
+            .filter(|p| {
+                !p.split('/')
+                    .any(|seg| UNIVERSAL_IGNORED_DIRS.contains(&seg))
+            })
             .map(ProjectPath::new)
             .collect();
         files.sort();

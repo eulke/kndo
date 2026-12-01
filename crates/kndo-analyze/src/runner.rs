@@ -1,8 +1,8 @@
 use crate::checks;
 use crate::coverage::{self, CoverageMap, DEFAULT_CRAP_THRESHOLD};
-use crate::liveness::{compute_liveness, Liveness};
+use crate::liveness::{Liveness, compute_liveness};
 use kndo_graph::CodeGraph;
-use kndo_model::{sort_findings, Check, Finding, Health, Report, RulePack};
+use kndo_model::{Check, Finding, Health, Report, RulePack, sort_findings};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Trait allowing downstream clients to plug custom analyses directly into `run_checks`.
