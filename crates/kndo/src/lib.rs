@@ -7,7 +7,7 @@
 pub mod config;
 pub mod format;
 
-pub use config::ProjectConfig;
+pub use config::{parse_rule_pack, ProjectConfig};
 #[cfg(feature = "analyze")]
 pub use kndo_analyze as analyze;
 pub use kndo_graph::{
@@ -34,6 +34,13 @@ pub enum KndoError {
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+/// Load a standalone `.toml` or `.json` `RulePack` file from disk.
+pub fn load_rule_pack(path: impl AsRef<std::path::Path>) -> Result<RulePack, KndoError> {
+    let p = path.as_ref();
+    let text = std::fs::read_to_string(p)?;
+    parse_rule_pack(&text, &p.display().to_string()).map_err(KndoError::Config)
 }
 
 /// Entrypoint & builder for constructing a `Workspace`.
@@ -148,6 +155,33 @@ impl WorkspaceBuilder {
             Err(_) => ProjectConfig::default(),
         };
 
+        let mut rule_packs = self.rule_packs;
+        let root_dir = source.root_dir().map(PathBuf::from);
+
+        // Load external `pack_files` declared in `kndo.toml` (via FileSource first, with
+        // disk fallback so packs inside ignored dirs like `node_modules/` resolve cleanly).
+        for pack_ref in &config.pack_files {
+            let clean_ref = pack_ref.trim_start_matches("./");
+            let bytes = match source.read_file(&ProjectPath::new(clean_ref)) {
+                Ok(b) => b,
+                Err(_) => {
+                    if let Some(ref root) = root_dir {
+                        std::fs::read(root.join(pack_ref)).map_err(|e| {
+                            KndoError::Config(format!("failed to read rule pack `{pack_ref}`: {e}"))
+                        })?
+                    } else {
+                        return Err(KndoError::Config(format!(
+                            "rule pack `{pack_ref}` not found in FileSource"
+                        )));
+                    }
+                }
+            };
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|e| KndoError::Config(format!("invalid UTF-8 in `{pack_ref}`: {e}")))?;
+            let pack = parse_rule_pack(text, pack_ref).map_err(KndoError::Config)?;
+            rule_packs.push(pack);
+        }
+
         let mut languages = self
             .languages
             .unwrap_or_else(kndo_languages::default_languages);
@@ -162,13 +196,12 @@ impl WorkspaceBuilder {
         let graph = GraphBuilder::new(source.as_ref(), languages, manifest_readers)
             .with_cache(self.cache)
             .build()?;
-        let root_dir = source.root_dir().map(PathBuf::from);
 
         Ok(Workspace {
             root_dir,
             config,
             cache_config,
-            rule_packs: self.rule_packs,
+            rule_packs,
             graph,
         })
     }

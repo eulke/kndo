@@ -1037,3 +1037,79 @@ def _truly_dead() -> None:
     assert!(kndo::rule_packs::by_name("spring").is_some());
     assert!(kndo::rule_packs::by_name("swiftui").is_some());
 }
+
+#[test]
+fn external_rule_packs_load_from_toml_and_json_files() {
+    let toml_pack = br#"name = "acme-jobs"
+
+[[rules]]
+id = "acme:cron-job"
+effect = "production-root"
+[rules.trigger]
+marker = "*CronJob*"
+
+[[rules]]
+id = "acme:handler-name"
+effect = "production-root"
+[rules.trigger.name]
+pattern = "handle_*"
+test_files_only = false
+"#;
+
+    let json_pack = r#"{
+  "name": "acme-json",
+  "rules": [
+    {
+      "id": "acme:json-root",
+      "trigger": { "marker": "*Webhook*" },
+      "effect": "production-root"
+    }
+  ]
+}"#;
+    let parsed_json = kndo::parse_rule_pack(json_pack, "acme.json").unwrap();
+    assert_eq!(parsed_json.name, "acme-json");
+    assert_eq!(parsed_json.rules.len(), 1);
+
+    let ws = Kndo::from_memory([
+        (
+            "kndo.toml",
+            b"pack_files = [\"./packs/acme-jobs.toml\"]\n".as_slice(),
+        ),
+        ("packs/acme-jobs.toml", toml_pack.as_slice()),
+        ("pyproject.toml", b"[project]\nname = \"jobs\"\n".as_slice()),
+        (
+            "src/jobs/worker.py",
+            br#"@CronJob("0 * * * *")
+def sync_billing() -> None:
+    _run_sync()
+
+def _run_sync() -> None:
+    pass
+
+def handle_event() -> None:
+    pass
+
+def _orphan() -> None:
+    pass
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::only([Check::Unused]));
+    let unused: Vec<_> = report
+        .findings
+        .iter()
+        .map(|f| f.subject.render())
+        .collect();
+
+    assert!(
+        !unused.iter().any(|s| s.contains("sync_billing") || s.contains("_run_sync") || s.contains("handle_event")),
+        "external TOML RulePack must keep decorated and name-matched roots alive; got {unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "src/jobs/worker.py#_orphan"),
+        "_orphan must remain unused; got {unused:?}"
+    );
+}

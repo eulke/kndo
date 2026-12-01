@@ -45,6 +45,9 @@ enum Command {
         /// Built-in framework rule pack preset(s) (e.g. react, nextjs, spring, fastapi, swiftui)
         #[arg(long = "preset")]
         presets: Vec<String>,
+        /// External `.toml` or `.json` RulePack file(s)
+        #[arg(long = "pack")]
+        packs: Vec<PathBuf>,
         /// CRAP score threshold for `--coverage` runs (default: 30.0)
         #[arg(long)]
         crap_threshold: Option<f64>,
@@ -129,6 +132,7 @@ fn main() -> ExitCode {
         only: None,
         coverage: Vec::new(),
         presets: Vec::new(),
+        packs: Vec::new(),
         crap_threshold: None,
     });
 
@@ -186,6 +190,7 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             only,
             coverage,
             presets,
+            packs,
             crap_threshold,
         } => {
             let mut opts = parse_check_options(only.as_deref())?;
@@ -199,6 +204,10 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                         rule_packs::AVAILABLE.join(", ")
                     )
                 })?;
+                opts = opts.with_rule_pack(pack);
+            }
+            for pack_path in &packs {
+                let pack = kndo::load_rule_pack(pack_path).map_err(|e| e.to_string())?;
                 opts = opts.with_rule_pack(pack);
             }
             if !coverage.is_empty() {
