@@ -543,15 +543,21 @@ fn collect_scopes_and_bindings(
                 .cap_bind_type
                 .and_then(|c| find_cap(m, c))
                 .and_then(|t| lang.parse_type_expr(t, source));
-            let init_node = queries
-                .cap_bind_init
-                .and_then(|c| find_cap(m, c))
-                .map(|n| unwrap_parens(n, profile.unwrap_expr_kinds));
+            let raw_init = queries.cap_bind_init.and_then(|c| find_cap(m, c));
+            let container_unwrapped = raw_init.is_some_and(|n| {
+                contains_unwrap_container_wrapper(
+                    n,
+                    profile.unwrap_expr_kinds,
+                    lang.unwrap_container_expr_kinds(),
+                )
+            });
+            let init_node = raw_init.map(|n| unwrap_parens(n, profile.unwrap_expr_kinds));
             let iter_node = queries
                 .cap_bind_iter
                 .and_then(|c| find_cap(m, c))
                 .map(|n| unwrap_parens(n, profile.unwrap_expr_kinds));
             if declared_type.is_none()
+                && !container_unwrapped
                 && let Some(init) = init_node
             {
                 declared_type = lang.expr_type_hint(init, source);
@@ -564,15 +570,33 @@ fn collect_scopes_and_bindings(
                     None
                 }
             });
+            let mapped_init = init_node.and_then(|n| span_map.map(node_span(n)));
+            let mapped_iter = iter_node.and_then(|n| span_map.map(node_span(n)));
+            // If the initializer is wrapped in a container-unwrapping operator (e.g. `foo()?`),
+            // route it through `iter_span` (`Receiver::ElementOf`) so `Option<T>` / `Result<T, E>`
+            // unwraps cleanly to `T`.
+            let (init_span, iter_span) = if container_unwrapped && mapped_iter.is_none() {
+                (None, mapped_init)
+            } else {
+                (mapped_init, mapped_iter)
+            };
+            // A local binding is never in scope inside its own initializer or iterable expression
+            // (e.g. `let x = x(...)`, `if let Some(t) = t(...)`, `for item in item(...)`).
+            let raw_rhs_end = raw_init
+                .and_then(|n| span_map.map(node_span(n)))
+                .map(|sp| sp.end);
+            let decl_start = raw_rhs_end
+                .or_else(|| init_span.or(iter_span).map(|sp| sp.end))
+                .map_or(name_span.start, |end| end.max(name_span.end));
             raw_bindings.push(LocalBinding {
                 local_id: 0,
                 name: SmolStr::new(name),
                 name_span,
                 declared_type,
-                init_span: init_node.and_then(|n| span_map.map(node_span(n))),
-                iter_span: iter_node.and_then(|n| span_map.map(node_span(n))),
+                init_span,
+                iter_span,
                 iter_ident,
-                decl_start: name_span.start,
+                decl_start,
             });
         }
     }
@@ -621,6 +645,7 @@ enum RawRef<'t> {
         object: Node<'t>,
         name_node: Node<'t>,
         is_call: bool,
+        is_path_member: bool,
         arity: Option<u16>,
     },
     Construct {
@@ -720,15 +745,18 @@ fn extract_embedded_fragments(
         };
         let frag_root = tree.root_node();
         if frag_root.has_error() {
-            // DSL fragment (e.g. JSON or custom macro grammar) didn't parse as host syntax:
-            // conservatively record exact hits against known same-file or imported symbols so
-            // constants/functions used only inside DSL macros aren't flagged as dead code,
-            // without ever emitting unresolved/ambiguous tokens.
+            // DSL fragment (e.g. JSON or custom macro grammar like `tokio::select!`) didn't parse
+            // as host syntax: conservatively record exact hits against known same-file symbols,
+            // explicit imports, `self.member`, and outer-scope typed locals without ever emitting
+            // spurious unresolved tokens.
             emit_dsl_known_symbol_hits(
+                lang,
                 inner_bytes,
                 host_inner.start,
+                outer_scopes,
                 top_symbols,
                 import_locals,
+                expr_ref_by_span,
                 emitted_name_spans,
                 ir,
             );
@@ -828,7 +856,8 @@ fn extract_references_into(
 
     // Map call expression spans -> argument counts & callee spans so member calls merge cleanly.
     let mut call_by_callee_span: HashMap<Span, (Span, u16)> = HashMap::new();
-    let mut raw_members: Vec<(Span, Node<'_>, Node<'_>)> = Vec::new();
+    let mut raw_members: Vec<(Span, bool, Node<'_>, Node<'_>)> = Vec::new();
+    let path_member_kinds = lang.path_member_kinds();
     let mut raw_calls: Vec<(Span, Node<'_>, u16)> = Vec::new();
     let mut raw_constructs: Vec<(Span, Node<'_>, u16)> = Vec::new();
     let mut raw_types: Vec<Node<'_>> = Vec::new();
@@ -856,7 +885,12 @@ fn extract_references_into(
                     claimed_name_spans.insert(node_span(obj));
                 }
             }
-            raw_members.push((node_span(mn), obj, nm));
+            raw_members.push((
+                node_span(mn),
+                path_member_kinds.contains(&mn.kind()),
+                obj,
+                nm,
+            ));
             continue;
         }
 
@@ -921,7 +955,7 @@ fn extract_references_into(
     let mut items: Vec<RawRef<'_>> = Vec::new();
     let mut member_expr_spans: BTreeSet<Span> = BTreeSet::new();
 
-    for (m_span, obj, nm) in raw_members {
+    for (m_span, is_path_member, obj, nm) in raw_members {
         if in_import(node_span(nm)) || lang.is_non_ref_node(nm, source) {
             continue;
         }
@@ -932,6 +966,7 @@ fn extract_references_into(
                 object: obj,
                 name_node: nm,
                 is_call: true,
+                is_path_member,
                 arity: Some(arity),
             });
             // Also keep the member node span mapped later.
@@ -941,6 +976,7 @@ fn extract_references_into(
                 object: obj,
                 name_node: nm,
                 is_call: false,
+                is_path_member,
                 arity: None,
             });
         }
@@ -1156,6 +1192,7 @@ fn extract_references_into(
                 object,
                 name_node,
                 is_call,
+                is_path_member,
                 arity,
             } => {
                 let Some(name_span) = span_map.map(node_span(name_node)) else {
@@ -1174,6 +1211,7 @@ fn extract_references_into(
                     &profile,
                     source,
                     object,
+                    is_path_member,
                     enclosing,
                     scopes,
                     import_locals,
@@ -1279,6 +1317,7 @@ fn classify_receiver(
     profile: &SyntaxProfile,
     source: &[u8],
     object: Node<'_>,
+    is_path_member: bool,
     enclosing: Option<DeclIdx>,
     scopes: &[Scope],
     import_locals: &HashMap<SmolStr, ImportLocal>,
@@ -1315,8 +1354,13 @@ fn classify_receiver(
     }
 
     // 3. Simple identifier receiver: check local scope -> import -> same-file symbol -> unbound.
+    //    For path/namespace accesses (`is_path_member`), skip local value variables when the
+    //    qualifier matches an explicit import (so a local variable never shadows a module or
+    //    imported type qualifier, while generic type parameters like `W::Output` still resolve).
     if profile.ident_kinds.contains(&obj.kind()) {
-        if let Some(sp) = obj_span
+        let shadowed_by_import = is_path_member && import_locals.contains_key(obj_text);
+        if !shadowed_by_import
+            && let Some(sp) = obj_span
             && let Some(binding) = resolve_local(scopes, obj_text, sp)
         {
             if let Some(ty) = &binding.declared_type {
@@ -1394,14 +1438,44 @@ fn classify_receiver(
         return Receiver::Unbound(SmolStr::new(obj_text));
     }
 
-    // 4. Chained expression (`a.b().c` or `getUser().name`): receiver is the previous reference!
+    // 4. Chained expression (`a.b().c`, `getUser().name`, or `getUser()?.name`): receiver is
+    //    the previous reference (unwrapping container types when wrapped in `?` / container-unwrap).
     if let Some(sp) = obj_span
         && let Some(&prev_ref) = expr_ref_by_span.get(&sp)
     {
+        if contains_unwrap_container_wrapper(
+            object,
+            profile.unwrap_expr_kinds,
+            lang.unwrap_container_expr_kinds(),
+        ) {
+            return Receiver::ElementOf(prev_ref);
+        }
         return Receiver::ValueOf(prev_ref);
     }
 
     Receiver::Unknown
+}
+
+fn contains_unwrap_container_wrapper(
+    mut node: Node<'_>,
+    unwrap_kinds: &[&str],
+    container_kinds: &[&str],
+) -> bool {
+    if container_kinds.is_empty() {
+        return false;
+    }
+    loop {
+        if container_kinds.contains(&node.kind()) {
+            return true;
+        }
+        if unwrap_kinds.contains(&node.kind())
+            && let Some(inner) = node.named_child(0)
+        {
+            node = inner;
+        } else {
+            return false;
+        }
+    }
 }
 
 fn unwrap_parens<'t>(mut node: Node<'t>, unwrap_kinds: &[&str]) -> Node<'t> {
@@ -1515,18 +1589,32 @@ const MIN_DUPLICATE_LINES: u32 = 8;
 const MIN_DUPLICATE_NODES: u32 = 38;
 
 /// Scan a DSL fragment that could not be parsed as normal host syntax and record references
-/// ONLY for identifier tokens that match a known same-file symbol or explicit import binding.
+/// ONLY for identifier tokens that match a known same-file symbol, explicit import binding,
+/// `self.member`, or outer-scope local variable followed by `.member` (e.g. `tokio::select!`).
+#[allow(clippy::too_many_arguments)]
 fn emit_dsl_known_symbol_hits(
+    lang: &dyn Language,
     inner: &[u8],
     host_base: u32,
+    outer_scopes: &[Scope],
     top_symbols: &HashMap<SmolStr, DeclIdx>,
     import_locals: &HashMap<SmolStr, ImportLocal>,
+    expr_ref_by_span: &HashMap<Span, RefIdx>,
     emitted_name_spans: &mut BTreeSet<Span>,
     ir: &mut FileIR,
 ) {
+    let profile = lang.syntax_profile();
     let mut i = 0usize;
     while i < inner.len() {
         let b = inner[i];
+        // Skip line comments inside DSL fragments.
+        if b == b'/' && inner.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < inner.len() && inner[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
         // Skip string literals so quoted JSON keys don't falsely match symbol names.
         if b == b'"' {
             i += 1;
@@ -1549,21 +1637,189 @@ fn emit_dsl_known_symbol_hits(
             while i < inner.len() && (inner[i].is_ascii_alphanumeric() || inner[i] == b'_') {
                 i += 1;
             }
-            if let Ok(ident) = std::str::from_utf8(&inner[start..i])
-                && (top_symbols.contains_key(ident) || import_locals.contains_key(ident))
-            {
-                let sp = Span::new(host_base + start as u32, host_base + i as u32);
-                if emitted_name_spans.insert(sp) {
-                    emit_bare_or_call(
-                        ir,
-                        top_symbols,
-                        import_locals,
-                        ident,
-                        RefKind::Bare,
-                        sp,
-                        None,
-                    );
+            let Ok(ident) = std::str::from_utf8(&inner[start..i]) else {
+                continue;
+            };
+            let ident_sp = Span::new(host_base + start as u32, host_base + i as u32);
+            let imp_local = import_locals.get(ident);
+            let is_top = top_symbols.contains_key(ident);
+            let is_self = profile.self_keywords.contains(&ident);
+            let local_binding = if !is_self {
+                resolve_local(outer_scopes, ident, ident_sp)
+            } else {
+                None
+            };
+
+            if imp_local.is_none() && !is_top && !is_self && local_binding.is_none() {
+                continue;
+            }
+
+            // Look ahead for `::member` or `.member` on a matched namespace, type, `self`, or local.
+            let mut look = i;
+            while look < inner.len() && inner[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            let sep_len = if inner.get(look..look + 2) == Some(b"::") {
+                2
+            } else if inner.get(look) == Some(&b'.') {
+                1
+            } else {
+                0
+            };
+            if sep_len > 0 {
+                let mut m_start = look + sep_len;
+                while m_start < inner.len() && inner[m_start].is_ascii_whitespace() {
+                    m_start += 1;
                 }
+                if m_start < inner.len()
+                    && (inner[m_start].is_ascii_alphabetic() || inner[m_start] == b'_')
+                {
+                    let mut m_end = m_start + 1;
+                    while m_end < inner.len()
+                        && (inner[m_end].is_ascii_alphanumeric() || inner[m_end] == b'_')
+                    {
+                        m_end += 1;
+                    }
+                    if let Ok(member) = std::str::from_utf8(&inner[m_start..m_end]) {
+                        let m_sp = Span::new(host_base + m_start as u32, host_base + m_end as u32);
+                        let enclosing = find_enclosing_symbol(&ir.symbols, m_sp);
+                        let receiver = if is_self && sep_len == 1 {
+                            let owner =
+                                enclosing.and_then(|d| ir.symbols[d.index()].owner.or(Some(d)));
+                            Some(Receiver::SelfType(owner))
+                        } else if let Some(bind) = local_binding
+                            && sep_len == 1
+                        {
+                            if let Some(ty) = &bind.declared_type {
+                                Some(Receiver::Type(ty.clone()))
+                            } else if let Some(init_sp) = bind.init_span
+                                && let Some(&init_ref) = expr_ref_by_span.get(&init_sp)
+                            {
+                                Some(Receiver::ValueOf(init_ref))
+                            } else if let Some(iter_sp) = bind.iter_span
+                                && let Some(&coll_ref) = expr_ref_by_span.get(&iter_sp)
+                            {
+                                Some(Receiver::ElementOf(coll_ref))
+                            } else {
+                                Some(Receiver::UntypedLocal(bind.local_id))
+                            }
+                        } else if let Some(il) = imp_local
+                            && il.is_namespace
+                        {
+                            Some(Receiver::Namespace(il.import_idx))
+                        } else if sep_len == 2 && (is_top || imp_local.is_some()) {
+                            Some(Receiver::Type(TypeExpr::named(ident)))
+                        } else {
+                            None
+                        };
+                        if let Some(recv) = receiver {
+                            if !is_self
+                                && local_binding.is_none()
+                                && imp_local.is_none_or(|il| !il.is_namespace)
+                                && emitted_name_spans.insert(ident_sp)
+                            {
+                                emit_bare_or_call(
+                                    ir,
+                                    top_symbols,
+                                    import_locals,
+                                    ident,
+                                    RefKind::Bare,
+                                    ident_sp,
+                                    None,
+                                );
+                            }
+                            let mut last_ref_idx: Option<RefIdx> = None;
+                            if emitted_name_spans.insert(m_sp) {
+                                let idx = RefIdx(ir.references.len() as u32);
+                                ir.references.push(Reference {
+                                    name: SmolStr::new(member),
+                                    kind: RefKind::Member,
+                                    enclosing,
+                                    receiver: recv,
+                                    arity: None,
+                                    local_target: None,
+                                    via_import: None,
+                                    span: m_sp,
+                                });
+                                last_ref_idx = Some(idx);
+                            }
+                            i = m_end;
+                            // Continue chaining `.field.method` accesses inside DSL macros
+                            // (e.g. `ready.ctx.awake.watch(&log)` inside `tokio::select!`).
+                            while let Some(prev_idx) = last_ref_idx {
+                                let mut next_look = i;
+                                while next_look < inner.len()
+                                    && inner[next_look].is_ascii_whitespace()
+                                {
+                                    next_look += 1;
+                                }
+                                if inner.get(next_look) != Some(&b'.') {
+                                    break;
+                                }
+                                let mut nm_start = next_look + 1;
+                                while nm_start < inner.len()
+                                    && inner[nm_start].is_ascii_whitespace()
+                                {
+                                    nm_start += 1;
+                                }
+                                if nm_start >= inner.len()
+                                    || !(inner[nm_start].is_ascii_alphabetic()
+                                        || inner[nm_start] == b'_')
+                                {
+                                    break;
+                                }
+                                let mut nm_end = nm_start + 1;
+                                while nm_end < inner.len()
+                                    && (inner[nm_end].is_ascii_alphanumeric()
+                                        || inner[nm_end] == b'_')
+                                {
+                                    nm_end += 1;
+                                }
+                                let Ok(next_member) = std::str::from_utf8(&inner[nm_start..nm_end])
+                                else {
+                                    break;
+                                };
+                                let nm_sp = Span::new(
+                                    host_base + nm_start as u32,
+                                    host_base + nm_end as u32,
+                                );
+                                if emitted_name_spans.insert(nm_sp) {
+                                    let idx = RefIdx(ir.references.len() as u32);
+                                    ir.references.push(Reference {
+                                        name: SmolStr::new(next_member),
+                                        kind: RefKind::Member,
+                                        enclosing,
+                                        receiver: Receiver::ValueOf(prev_idx),
+                                        arity: None,
+                                        local_target: None,
+                                        via_import: None,
+                                        span: nm_sp,
+                                    });
+                                    last_ref_idx = Some(idx);
+                                } else {
+                                    last_ref_idx = None;
+                                }
+                                i = nm_end;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if is_self || local_binding.is_some() || imp_local.is_some_and(|il| il.is_namespace) {
+                continue;
+            }
+            if emitted_name_spans.insert(ident_sp) {
+                emit_bare_or_call(
+                    ir,
+                    top_symbols,
+                    import_locals,
+                    ident,
+                    RefKind::Bare,
+                    ident_sp,
+                    None,
+                );
             }
         } else {
             i += 1;

@@ -285,6 +285,19 @@ pub trait Language: Send + Sync {
         &[]
     }
 
+    /// AST node kinds representing namespace/type path member accesses whose qualifier lives in
+    /// the module/type namespace rather than the local-variable value namespace (so a local
+    /// variable with the same name never shadows a module/type path qualifier).
+    fn path_member_kinds(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// AST node kinds representing container-unwrapping postfix/prefix expressions
+    /// (e.g. error/option propagation operators like `?` that unwrap `Option<T>` / `Result<T, E>` to `T`).
+    fn unwrap_container_expr_kinds(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Whether a member/method name exists universally on every value/object in this language
     /// (e.g. root base-object methods like `toString`, `equals`, `hashCode`), resolving to
     /// external when a project type does not explicitly override it.
@@ -412,6 +425,14 @@ pub trait Language: Send + Sync {
             u8::from(self.implicit_external_qualifiers()),
             u8::from(self.is_test_file(path)),
         ]);
+        for k in self.path_member_kinds() {
+            h.update(&(k.len() as u64).to_le_bytes());
+            h.update(k.as_bytes());
+        }
+        for k in self.unwrap_container_expr_kinds() {
+            h.update(&(k.len() as u64).to_le_bytes());
+            h.update(k.as_bytes());
+        }
         *h.finalize().as_bytes()
     }
 }

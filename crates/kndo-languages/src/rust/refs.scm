@@ -13,12 +13,29 @@
   path: (_) @ref.member.object
   name: (type_identifier) @ref.member.name) @ref.member.node
 
-; Struct literal field initializers: `User { name: x }` -> `name` is a field of `User`
+; Struct literal field initializers: `User { name: x }` and shorthand `User { name }`
 (struct_expression
   name: (_) @ref.member.object
   body: (field_initializer_list
     (field_initializer
       field: (field_identifier) @ref.member.name))) @ref.member.node
+
+(struct_expression
+  name: (_) @ref.member.object
+  body: (field_initializer_list
+    (shorthand_field_initializer
+      (identifier) @ref.member.name))) @ref.member.node
+
+; Struct pattern destructuring: `let User { name, age: a, .. } = u;` reads fields of `User`
+(struct_pattern
+  type: (_) @ref.member.object
+  (field_pattern
+    name: (field_identifier) @ref.member.name)) @ref.member.node
+
+(struct_pattern
+  type: (_) @ref.member.object
+  (field_pattern
+    (shorthand_field_identifier) @ref.member.name)) @ref.member.node
 
 ; Calls
 (call_expression

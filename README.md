@@ -187,8 +187,8 @@ Loaded through `FileSource`, so CLI, `--staged`, `--diff`, MCP, and embedded Rus
 # Built-in RulePack Store (run `kndo packs` to list all 36 presets)
 presets = ["nextjs", "vitest", "prisma"]
 
-# Or auto-detect store presets dynamically on every run:
-# auto_presets = true
+# Auto-detected store presets are enabled by default; set to false to use only explicit `presets`:
+# auto_presets = false
 
 # External composable RulePacks (.toml or .json) from local paths or npm/submodules
 pack_files = [

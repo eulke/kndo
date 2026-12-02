@@ -82,6 +82,15 @@
   name: (identifier) @symbol.name) @symbol.node
  (#set! kind "enum-variant"))
 
+; Associated constants inside `impl Type { const X: T = ...; }`
+((impl_item
+  type: (_) @symbol.owner_type
+  body: (declaration_list
+    (const_item
+      name: (identifier) @symbol.name
+      type: (_) @symbol.type) @symbol.node))
+ (#set! kind "constant"))
+
 ; Constants & statics
 ((const_item
   name: (identifier) @symbol.name

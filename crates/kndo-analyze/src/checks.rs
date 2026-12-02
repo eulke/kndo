@@ -1,16 +1,41 @@
 use crate::liveness::Liveness;
 use kndo_graph::CodeGraph;
 use kndo_model::{
-    Check, Confidence, DeclIdx, DepScope, FileId, Finding, ImportResolution, ImportTiming,
-    ProjectPath, PublishedSurface, ReachColors, Receiver, Resolution, Severity, Subject, SymbolId,
-    SymbolKind, Visibility,
+    Check, Confidence, DeclIdx, DepScope, FileId, Finding, ImportResolution, ImportShape,
+    ImportTiming, ProjectPath, PublishedSurface, ReachColors, Receiver, RefKind, Resolution,
+    Severity, Subject, SymbolId, SymbolKind, TypeExpr, UnitKind, Visibility,
 };
 use smol_str::SmolStr;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+/// Precompute which files and units contain unresolved source imports or syntax unread spans,
+/// so dead-code / test-only checks honestly degrade confidence from `Certain` to `Probable`
+/// whenever graph coverage in that scope is incomplete.
+fn incomplete_scopes(graph: &CodeGraph) -> (Vec<bool>, Vec<bool>) {
+    let mut file_incomplete = vec![false; graph.files.len()];
+    let mut unit_incomplete = vec![false; graph.units.len()];
+    for f in &graph.files {
+        let has_unresolved =
+            f.ir.imports
+                .iter()
+                .zip(&f.import_resolutions)
+                .any(|(imp, res)| {
+                    imp.span.start != imp.span.end && matches!(res, ImportResolution::Unresolved)
+                });
+        if has_unresolved || !f.ir.unread.is_empty() {
+            file_incomplete[f.id.index()] = true;
+            if let Some(u) = f.unit {
+                unit_incomplete[u.index()] = true;
+            }
+        }
+    }
+    (file_incomplete, unit_incomplete)
+}
+
 /// Unused files and unused symbols.
 pub fn unused(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
     let mut out = Vec::new();
+    let (file_incomplete, unit_incomplete) = incomplete_scopes(graph);
     let has_any_live_file = graph.files.iter().any(|f| liveness.is_file_alive(f.id));
     let live_namespaces: HashSet<&[SmolStr]> = graph
         .files
@@ -24,6 +49,13 @@ pub fn unused(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
         if f.ir.is_generated {
             continue;
         }
+        let confidence = if file_incomplete[f.id.index()]
+            || f.unit.is_some_and(|u| unit_incomplete[u.index()])
+        {
+            Confidence::Probable
+        } else {
+            Confidence::Certain
+        };
 
         // 1. Whole-file unused verdict (only when the project has at least one root).
         //    Skip symbol-less package documentation files sharing a live namespace (e.g. `doc.go`).
@@ -37,7 +69,7 @@ pub fn unused(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
             out.push(Finding::new(
                 Check::Unused,
                 Severity::Warning,
-                Confidence::Certain,
+                confidence,
                 Subject::File {
                     path: f.path.clone(),
                 },
@@ -89,7 +121,7 @@ pub fn unused(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
             out.push(Finding::new(
                 Check::Unused,
                 Severity::Warning,
-                Confidence::Certain,
+                confidence,
                 Subject::Symbol {
                     path: f.path.clone(),
                     owner: owner_name,
@@ -114,17 +146,35 @@ pub fn test_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
     if !has_prod {
         return out;
     }
+    let (file_incomplete, unit_incomplete) = incomplete_scopes(graph);
 
     for f in &graph.files {
-        if f.ir.is_test_file || f.ir.is_generated {
+        let in_test_unit = f.unit.is_some_and(|u| {
+            matches!(
+                graph.units[u.index()].kind,
+                UnitKind::Test | UnitKind::Bench
+            )
+        });
+        if f.ir.is_test_file
+            || liveness.is_test_mounted_file(f.id)
+            || in_test_unit
+            || f.ir.is_generated
+        {
             continue;
         }
+        let confidence = if file_incomplete[f.id.index()]
+            || f.unit.is_some_and(|u| unit_incomplete[u.index()])
+        {
+            Confidence::Probable
+        } else {
+            Confidence::Certain
+        };
         let fc = liveness.file_colors(f.id);
         if fc == ReachColors::TEST {
             out.push(Finding::new(
                 Check::TestOnly,
                 Severity::Info,
-                Confidence::Certain,
+                confidence,
                 Subject::File {
                     path: f.path.clone(),
                 },
@@ -142,14 +192,18 @@ pub fn test_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
                 || graph
                     .symbol_owner(sid)
                     .is_some_and(|o| liveness.is_test_root(o));
-            if sc == ReachColors::TEST && !liveness.is_exempt(sid) && !is_explicit_test {
+            if sc == ReachColors::TEST
+                && !liveness.is_exempt(sid)
+                && !is_explicit_test
+                && !liveness.is_ambiguous_name(sym.name.as_str())
+            {
                 let owner_name = graph
                     .symbol_owner(sid)
                     .map(|o| graph.symbol(o).name.clone());
                 out.push(Finding::new(
                     Check::TestOnly,
                     Severity::Info,
-                    Confidence::Certain,
+                    confidence,
                     Subject::Symbol {
                         path: f.path.clone(),
                         owner: owner_name,
@@ -171,17 +225,47 @@ pub fn test_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
 /// Built directly on real resolved `incoming_refs` — zero receiver-guessing heuristics!
 pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
     let mut out = Vec::new();
+    // Pre-index symbols explicitly re-exported by name from another file (`export { X } from`,
+    // `pub use foo::X`) so narrowing a symbol cannot break a named re-exporter's compilation.
+    // Wildcard barrels (`export *`, `pub use foo::*`) simply forward whatever remains exported.
+    let mut reexported_named: HashSet<(FileId, SmolStr)> = HashSet::new();
     for f in &graph.files {
-        if f.ir.is_test_file || f.ir.is_generated {
+        for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
+            let ImportResolution::Files(targets) = res else {
+                continue;
+            };
+            if let ImportShape::Reexport(bs) = &imp.shape {
+                for &t in targets {
+                    for b in bs {
+                        reexported_named.insert((t, b.imported.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    for f in &graph.files {
+        let in_test_unit = f.unit.is_some_and(|u| {
+            matches!(
+                graph.units[u.index()].kind,
+                UnitKind::Test | UnitKind::Bench
+            )
+        });
+        if f.ir.is_test_file
+            || liveness.is_test_mounted_file(f.id)
+            || in_test_unit
+            || f.ir.is_generated
+        {
             continue;
         }
         let is_entry = f
             .unit
             .is_some_and(|u| graph.units[u.index()].entries.iter().any(|e| e == &f.path));
-        // Never advise narrowing exports on a published unit's public surface.
+        // Never advise narrowing exports on a published or root-library unit's public surface.
         let on_published_surface = f.unit.is_some_and(|u| {
             let unit = &graph.units[u.index()];
-            unit.published && (unit.published_surface == PublishedSurface::AllExports || is_entry)
+            let is_pub_surface = unit.published || liveness.is_root_library_unit(u.index());
+            is_pub_surface && (unit.published_surface == PublishedSurface::AllExports || is_entry)
         });
         if on_published_surface {
             continue;
@@ -194,11 +278,19 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
                 || sym.owner_type.is_some()
                 || liveness.is_exempt(sid)
                 || liveness.is_witness(sid)
+                || liveness.is_test_root(sid)
                 || !liveness.is_symbol_alive(sid)
             {
                 continue;
             }
             if liveness.is_ambiguous_name(sym.name.as_str()) {
+                continue;
+            }
+            if reexported_named.contains(&(f.id, sym.name.clone())) {
+                continue;
+            }
+            if sym.kind.is_type_like() && is_exposed_in_exported_api(graph, f.id, DeclIdx(i as u32))
+            {
                 continue;
             }
             let incoming = graph.incoming_for(sid);
@@ -229,6 +321,83 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
         }
     }
     out
+}
+
+fn type_expr_mentions(ty: &TypeExpr, name: &str) -> bool {
+    if ty.qualifier.is_none() && ty.name == name {
+        return true;
+    }
+    ty.args.iter().any(|a| type_expr_mentions(a, name))
+}
+
+/// True if type/interface `decl` in `file_id` is exposed in the signature, field type,
+/// trait/supertype relation, or type bound of any OTHER exported symbol in the same file
+/// (so narrowing its visibility would break compilation / create a private-type leak).
+fn is_exposed_in_exported_api(graph: &CodeGraph, file_id: FileId, decl: DeclIdx) -> bool {
+    let f = graph.file(file_id);
+    let sym = &f.ir.symbols[decl.index()];
+    let name = sym.name.as_str();
+    let sid = SymbolId::new(file_id, decl);
+
+    for (j, other) in f.ir.symbols.iter().enumerate() {
+        if j == decl.index() || other.visibility != Visibility::Exported {
+            continue;
+        }
+        if other
+            .declared_type
+            .as_ref()
+            .is_some_and(|t| type_expr_mentions(t, name))
+        {
+            return true;
+        }
+        if other
+            .return_type
+            .as_ref()
+            .is_some_and(|t| type_expr_mentions(t, name))
+        {
+            return true;
+        }
+        if other
+            .params
+            .iter()
+            .any(|p| p.ty.as_ref().is_some_and(|t| type_expr_mentions(t, name)))
+        {
+            return true;
+        }
+        if other
+            .owner_type
+            .as_ref()
+            .is_some_and(|t| type_expr_mentions(t, name))
+        {
+            return true;
+        }
+    }
+
+    for rel in &f.ir.relations {
+        if rel.from != decl
+            && f.ir.symbols[rel.from.index()].visibility == Visibility::Exported
+            && type_expr_mentions(&rel.target, name)
+        {
+            return true;
+        }
+    }
+
+    // Also catch trait/interface bounds in generic signatures (e.g. `pub fn foo<C: Spawning>(...)`)
+    // where the bound appears as a resolved `RefKind::Type` incoming edge from an exported symbol.
+    if sym.kind == SymbolKind::Interface {
+        for edge in graph.incoming_for(sid) {
+            if edge.from_file == file_id
+                && let Some(from_sym) = edge.from_symbol
+                && from_sym != sid
+                && graph.symbol(from_sym).visibility == Visibility::Exported
+                && f.ir.references[edge.ref_index.index()].kind == RefKind::Type
+            {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 /// Detect strongly connected components (load-time import cycles) via Tarjan's algorithm.
@@ -330,7 +499,7 @@ pub fn cyclic(graph: &CodeGraph) -> Vec<Finding> {
 /// Dependencies declared in a unit's manifest that no file in that unit imports.
 pub fn unused_dependencies(graph: &CodeGraph) -> Vec<Finding> {
     let mut out = Vec::new();
-    let unit_imported = collect_unit_external_imports(graph);
+    let unit_imported = collect_unit_external_imports(graph, true);
 
     for (u_idx, unit) in graph.units.iter().enumerate() {
         // Collect candidate units whose imports/tool invocations satisfy this dependency.
@@ -429,7 +598,7 @@ fn is_ancestor_dir(ancestor: &str, child: &str) -> bool {
 /// External packages imported by a unit's files that are not declared in its manifest.
 pub fn undeclared_dependencies(graph: &CodeGraph) -> Vec<Finding> {
     let mut out = Vec::new();
-    let unit_imported = collect_unit_external_imports(graph);
+    let unit_imported = collect_unit_external_imports(graph, false);
 
     for (u_idx, unit) in graph.units.iter().enumerate() {
         let Some(used) = unit_imported.get(&u_idx) else {
@@ -464,13 +633,16 @@ pub fn undeclared_dependencies(graph: &CodeGraph) -> Vec<Finding> {
 /// Imports that could not be resolved to any project file, stdlib, or external package.
 pub fn unresolved_imports(graph: &CodeGraph) -> Vec<Finding> {
     let mut out = Vec::new();
+    let mut seen: HashSet<(FileId, &str, kndo_model::Span)> = HashSet::new();
     for f in &graph.files {
         for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
             // Skip synthetic zero-span helper imports (not written in source).
             if imp.span.start == imp.span.end {
                 continue;
             }
-            if matches!(res, ImportResolution::Unresolved) {
+            if matches!(res, ImportResolution::Unresolved)
+                && seen.insert((f.id, imp.specifier.as_str(), imp.span))
+            {
                 out.push(Finding::new(
                     Check::UnresolvedImport,
                     Severity::Error,
@@ -538,10 +710,20 @@ pub fn version_skew(graph: &CodeGraph) -> Vec<Finding> {
 
 /// Exported functions/methods whose declared return or parameter type is a non-exported
 /// type declared in the same file.
-pub fn private_type_leak(graph: &CodeGraph) -> Vec<Finding> {
+pub fn private_type_leak(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
     let mut out = Vec::new();
     for f in &graph.files {
-        if f.ir.is_test_file || f.ir.is_generated {
+        let in_test_unit = f.unit.is_some_and(|u| {
+            matches!(
+                graph.units[u.index()].kind,
+                UnitKind::Test | UnitKind::Bench
+            )
+        });
+        if f.ir.is_test_file
+            || liveness.is_test_mounted_file(f.id)
+            || in_test_unit
+            || f.ir.is_generated
+        {
             continue;
         }
         let private_types: HashSet<&str> =
@@ -553,8 +735,15 @@ pub fn private_type_leak(graph: &CodeGraph) -> Vec<Finding> {
         if private_types.is_empty() {
             continue;
         }
-        for sym in &f.ir.symbols {
-            if sym.visibility != Visibility::Exported || !sym.kind.is_callable() {
+        for (i, sym) in f.ir.symbols.iter().enumerate() {
+            let sid = SymbolId::new(f.id, DeclIdx(i as u32));
+            if sym.visibility != Visibility::Exported
+                || !sym.kind.is_callable()
+                || liveness.is_test_root(sid)
+                || graph
+                    .symbol_owner(sid)
+                    .is_some_and(|o| liveness.is_test_root(o))
+            {
                 continue;
             }
             let mut leaked: Vec<&str> = Vec::new();
@@ -669,14 +858,20 @@ pub fn duplicate(graph: &CodeGraph) -> Vec<Finding> {
     out
 }
 
-fn collect_unit_external_imports(graph: &CodeGraph) -> HashMap<usize, BTreeSet<SmolStr>> {
+fn collect_unit_external_imports(
+    graph: &CodeGraph,
+    include_synthetic: bool,
+) -> HashMap<usize, BTreeSet<SmolStr>> {
     let mut map: HashMap<usize, BTreeSet<SmolStr>> = HashMap::new();
     for f in &graph.files {
         let Some(uid) = f.unit else {
             continue;
         };
         let entry = map.entry(uid.index()).or_default();
-        for res in &f.import_resolutions {
+        for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
+            if !include_synthetic && imp.span.start == imp.span.end {
+                continue;
+            }
             if let ImportResolution::ExternalPackage(pkg) = res {
                 entry.insert(pkg.clone());
             }

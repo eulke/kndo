@@ -120,12 +120,21 @@ pub fn assemble_and_resolve(
     let mut file_member_exports: Vec<HashMap<SmolStr, SmallVec<[SymbolId; 1]>>> =
         Vec::with_capacity(n);
     let mut file_top_symbols: Vec<HashMap<SmolStr, SymbolId>> = Vec::with_capacity(n);
+    let mut file_same_slot_siblings: Vec<HashMap<DeclIdx, SmallVec<[SymbolId; 2]>>> =
+        Vec::with_capacity(n);
     let mut file_has_reexports: Vec<bool> = Vec::with_capacity(n);
 
     for ef in &extracted {
         let mut exports: HashMap<SmolStr, SmallVec<[SymbolId; 1]>> = HashMap::new();
         let mut member_exports: HashMap<SmolStr, SmallVec<[SymbolId; 1]>> = HashMap::new();
         let mut top_syms: HashMap<SmolStr, SymbolId> = HashMap::new();
+        type SymbolSlotKey = (
+            Option<DeclIdx>,
+            Option<SmolStr>,
+            kndo_model::SymbolKind,
+            SmolStr,
+        );
+        let mut slot_groups: HashMap<SymbolSlotKey, SmallVec<[DeclIdx; 2]>> = HashMap::new();
         let has_ns = !ef.ir.namespace.is_empty();
         let ns_entry = if has_ns {
             Some(ns_symbols.entry(ef.ir.namespace.clone()).or_default())
@@ -134,7 +143,13 @@ pub fn assemble_and_resolve(
         };
         let mut ns_map = ns_entry;
         for (i, sym) in ef.ir.symbols.iter().enumerate() {
-            let sid = SymbolId::new(ef.id, DeclIdx(i as u32));
+            let decl_idx = DeclIdx(i as u32);
+            let sid = SymbolId::new(ef.id, decl_idx);
+            let owner_ty_name = sym.owner_type.as_ref().map(|t| t.name.clone());
+            slot_groups
+                .entry((sym.owner, owner_ty_name, sym.kind, sym.name.clone()))
+                .or_default()
+                .push(decl_idx);
             if sym.owner.is_none() && sym.owner_type.is_none() {
                 top_syms.entry(sym.name.clone()).or_insert(sid);
                 if sym.visibility >= Visibility::Namespace {
@@ -151,6 +166,16 @@ pub fn assemble_and_resolve(
                     .push(sid);
             }
         }
+        let mut siblings: HashMap<DeclIdx, SmallVec<[SymbolId; 2]>> = HashMap::new();
+        for decls in slot_groups.into_values() {
+            if decls.len() > 1 {
+                let sids: SmallVec<[SymbolId; 2]> =
+                    decls.iter().map(|&d| SymbolId::new(ef.id, d)).collect();
+                for &d in &decls {
+                    siblings.insert(d, sids.clone());
+                }
+            }
+        }
         let has_reexport = ef.ir.imports.iter().any(|imp| {
             matches!(
                 imp.shape,
@@ -160,13 +185,13 @@ pub fn assemble_and_resolve(
         file_exports.push(exports);
         file_member_exports.push(member_exports);
         file_top_symbols.push(top_syms);
+        file_same_slot_siblings.push(siblings);
         file_has_reexports.push(has_reexport);
     }
 
-    // Pre-index unit external dependency import names & workspace unit entry files
-    // for languages that allow direct qualifier references to declared dependencies.
+    // Pre-index workspace unit entry files first, then compute per-unit external dependencies
+    // so unit ordering never misclassifies a workspace crate declared later in `units` as external.
     let mut workspace_unit_entries: HashMap<SmolStr, SmallVec<[FileId; 2]>> = HashMap::new();
-    let mut unit_ext_deps: Vec<HashSet<SmolStr>> = Vec::with_capacity(units.len());
     for u in &units {
         let mut entry_fids: SmallVec<[FileId; 2]> = SmallVec::new();
         for ep in &u.entries {
@@ -190,6 +215,9 @@ pub fn assemble_and_resolve(
                     .extend(entry_fids.iter().copied());
             }
         }
+    }
+    let mut unit_ext_deps: Vec<HashSet<SmolStr>> = Vec::with_capacity(units.len());
+    for u in &units {
         let mut ext_names: HashSet<SmolStr> = HashSet::new();
         for dep in &u.dependencies {
             let is_ws_crate = workspace_unit_entries.contains_key(dep.name.as_str())
@@ -215,6 +243,7 @@ pub fn assemble_and_resolve(
         file_exports: &file_exports,
         file_member_exports: &file_member_exports,
         file_top_symbols: &file_top_symbols,
+        file_same_slot_siblings: &file_same_slot_siblings,
         file_has_reexports: &file_has_reexports,
         workspace_unit_entries: &workspace_unit_entries,
         unit_ext_deps: &unit_ext_deps,
@@ -343,6 +372,7 @@ struct Resolver<'a> {
     file_exports: &'a [HashMap<SmolStr, SmallVec<[SymbolId; 1]>>],
     file_member_exports: &'a [HashMap<SmolStr, SmallVec<[SymbolId; 1]>>],
     file_top_symbols: &'a [HashMap<SmolStr, SymbolId>],
+    file_same_slot_siblings: &'a [HashMap<DeclIdx, SmallVec<[SymbolId; 2]>>],
     file_has_reexports: &'a [bool],
     workspace_unit_entries: &'a HashMap<SmolStr, SmallVec<[FileId; 2]>>,
     unit_ext_deps: &'a [HashSet<SmolStr>],
@@ -644,9 +674,14 @@ impl<'a> Resolver<'a> {
         let r = &ef.ir.references[ref_idx.index()];
 
         // Fast path 1: same-file declaration target already resolved in syntax pass.
+        // If multiple declarations share the exact same slot in this file (e.g. mutually exclusive
+        // conditional-compilation alternatives or overload signatures), target all of them.
         if let Some(local_decl) = r.local_target
             && matches!(r.receiver, Receiver::None)
         {
+            if let Some(siblings) = self.file_same_slot_siblings[file_id.index()].get(&local_decl) {
+                return Resolution::Project(siblings.iter().copied().collect());
+            }
             return Resolution::one(SymbolId::new(file_id, local_decl));
         }
 
@@ -1298,7 +1333,33 @@ impl<'a> Resolver<'a> {
         let Some(ty) = ty_opt else {
             return ResolvedType::Unknown;
         };
-        self.resolve_element_of_type_expr(sid.file, ty)
+        let elem = if ty.kind == TypeExprKind::Map {
+            ty.args.last()
+        } else {
+            ty.args.first()
+        };
+        if let Some(inner) = elem {
+            if inner.kind == TypeExprKind::SelfType
+                && let Some(owner_id) = self
+                    .resolved_owner
+                    .get(&sid)
+                    .copied()
+                    .or_else(|| sym.owner.map(|o| SymbolId::new(sid.file, o)))
+            {
+                let mut v = SmallVec::new();
+                v.push(owner_id);
+                return ResolvedType::Project(v);
+            }
+            return self.resolve_type_expr(sid.file, inner);
+        }
+        // Slice/array types (`&[T]`, `[T; N]`, `T[]`) store their element type directly in `ty.name`
+        // with `kind == Array` and empty `args`.
+        if ty.kind == TypeExprKind::Array && !ty.name.is_empty() {
+            let mut elem_ty = ty.clone();
+            elem_ty.kind = TypeExprKind::Named;
+            return self.resolve_type_expr(sid.file, &elem_ty);
+        }
+        ResolvedType::Unknown
     }
 
     fn resolve_element_of_type_expr(&self, file_id: FileId, ty: &TypeExpr) -> ResolvedType {
@@ -1307,10 +1368,15 @@ impl<'a> Resolver<'a> {
         } else {
             ty.args.first()
         };
-        let Some(inner) = elem else {
-            return ResolvedType::Unknown;
-        };
-        self.resolve_type_expr(file_id, inner)
+        if let Some(inner) = elem {
+            return self.resolve_type_expr(file_id, inner);
+        }
+        if ty.kind == TypeExprKind::Array && !ty.name.is_empty() {
+            let mut elem_ty = ty.clone();
+            elem_ty.kind = TypeExprKind::Named;
+            return self.resolve_type_expr(file_id, &elem_ty);
+        }
+        ResolvedType::Unknown
     }
 
     /// Look up an exported symbol in `file_id`, following `export { x } from` and `export * from`
@@ -1570,12 +1636,9 @@ impl<'a> Resolver<'a> {
             return ResolvedType::External;
         }
 
-        // 2. Builtin / primitive type (`string`, `int`, `Promise`, ...).
-        if lang.is_builtin_type(ty.name.as_str()) {
-            return ResolvedType::External;
-        }
-
-        // 3. Same-file type declaration (top-level first, then nested inner types).
+        // 2. Same-file type declaration (top-level first, then nested inner types).
+        //    Checked BEFORE builtins so project types like `struct Read`, `struct Debug`,
+        //    or `struct Error` shadow stdlib/prelude types of the same name.
         if let Some(&sid) = self.file_top_symbols[file_id.index()].get(ty.name.as_str()) {
             let mut v = SmallVec::new();
             v.push(sid);
@@ -1592,7 +1655,7 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        // 4. Imported type binding in this file.
+        // 3. Explicit imported type binding in this file (also shadows builtins!).
         for (i, imp) in ef.ir.imports.iter().enumerate() {
             if let ImportShape::Bindings(bs) = &imp.shape
                 && let Some(b) = bs.iter().find(|b| b.local == ty.name)
@@ -1615,6 +1678,11 @@ impl<'a> Resolver<'a> {
                     ImportResolution::Unresolved => ResolvedType::Unknown,
                 };
             }
+        }
+
+        // 4. Builtin / primitive type (`string`, `int`, `Promise`, `Option`, ...).
+        if lang.is_builtin_type(ty.name.as_str()) {
+            return ResolvedType::External;
         }
 
         // 5. Same co-compiled package namespace (Go!).
