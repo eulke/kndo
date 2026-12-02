@@ -1842,3 +1842,269 @@ fn runs() {
         "truly_internal_only MUST be caught as internal-only: {internal_only:?}"
     );
 }
+
+#[test]
+fn rust_tuple_struct_patterns_reexports_proc_macro_and_trait_dispatch() {
+    let ws = Kndo::from_memory([
+        (
+            "Cargo.toml",
+            br#"[package]
+name = "demo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = "1"
+"#
+            .as_slice(),
+        ),
+        (
+            "src/main.rs",
+            br#"mod traits;
+mod impls;
+mod holder;
+mod sub;
+pub(crate) use sub::run_inner;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use traits::FormatAscii;
+
+#[derive(thiserror::Error)]
+enum AppError {
+    #[error("{}", format_err_msg())]
+    Io(#[from] std::io::Error),
+}
+fn format_err_msg() -> &'static str { "io" }
+
+#[derive(serde::Deserialize)]
+#[schemars(transform = strip_legacy)]
+struct Payload {
+    #[serde(default = "default_name")]
+    name: String,
+}
+
+fn strip_legacy(_s: &mut ()) {}
+fn default_name() -> String { String::new() }
+
+struct Inner {
+    rate_limit: Option<u64>,
+}
+impl Inner {
+    fn fresh_sha(&mut self) -> u64 {
+        self.rate_limit.unwrap_or(0)
+    }
+}
+
+struct Handle(Arc<Mutex<Inner>>);
+impl Handle {
+    fn touch(&self) -> u64 {
+        self.0.lock().unwrap().rate_limit = Some(1);
+        let mut inner = self.0.lock().unwrap();
+        inner.fresh_sha()
+    }
+}
+
+struct Guarded {
+    inner: Mutex<Inner>,
+}
+impl Guarded {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap()
+    }
+    fn read(&self) -> Option<u64> {
+        let g = self.lock();
+        g.rate_limit
+    }
+}
+
+struct SortMode;
+impl SortMode {
+    fn supported(&self) -> bool { true }
+}
+
+trait Visitor {
+    fn visit(&mut self) -> WalkState;
+}
+struct WalkState;
+impl WalkState {
+    fn is_continue(&self) -> bool { true }
+}
+struct Worker<'a> {
+    visitor: Box<dyn Visitor + 'a>,
+}
+impl<'a> Worker<'a> {
+    fn step(&mut self) -> bool {
+        let state = self.visitor.visit();
+        state.is_continue()
+    }
+}
+
+enum Block {
+    Table(Table),
+    Fetching { rows: Rows },
+}
+struct Table;
+impl Table {
+    fn lines(&self) -> usize { 1 }
+}
+struct Rows;
+impl Rows {
+    fn copy_fetched(&mut self) {}
+}
+
+struct Counter {
+    count: usize,
+}
+impl Counter {
+    fn bump(&mut self) { self.count += 1; }
+}
+
+struct Runner {
+    map: BTreeMap<String, Counter>,
+}
+impl Runner {
+    fn go(self: &Arc<Self>, sort: Option<SortMode>, block: Block, mut worker: Worker<'_>) {
+        let _ = AppError::Io;
+        let _ = std::mem::size_of::<Payload>();
+        if let Some(ref s) = sort {
+            let _ = s.supported();
+        }
+        let _ = worker.step();
+        match block {
+            Block::Table(t) => { let _ = t.lines(); }
+            Block::Fetching { mut rows } => rows.copy_fetched(),
+        }
+        let Self { mut map } = Runner { map: BTreeMap::new() };
+        map.entry(String::new()).or_default().bump();
+        let (me, _flag) = (Arc::clone(self), true);
+        me.finish();
+    }
+    fn finish(&self) {}
+}
+
+fn truly_dead() -> usize { 42 }
+fn only_for_tests() -> usize { 7 }
+
+struct PartiallyUsed {
+    live_field: usize,
+    dead_field: usize,
+}
+impl PartiallyUsed {
+    fn dead_method(&self) -> usize { self.live_field }
+}
+
+fn main() {
+    let h = Handle(Arc::new(Mutex::new(Inner { rate_limit: None })));
+    let _ = h.touch();
+    let g = Guarded { inner: Mutex::new(Inner { rate_limit: None }) };
+    let _ = g.read();
+    let _ = holder::Thing.format_ascii();
+    let _ = run_inner();
+    let _ = format!("{}", crate::sub::leaf::in_macro_helper());
+    let p = PartiallyUsed { live_field: 1, dead_field: 2 };
+    let _ = p.live_field;
+    let _ = Runner::go;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::only_for_tests;
+    #[test]
+    fn uses_helper() {
+        assert_eq!(only_for_tests(), 7);
+    }
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/traits.rs",
+            br#"pub(crate) trait FormatAscii {
+    fn format_ascii(&self) -> String;
+}
+
+fn ascii_helper(s: &str) -> String { s.to_string() }
+
+impl FormatAscii for String {
+    fn format_ascii(&self) -> String {
+        ascii_helper(self)
+    }
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/holder.rs",
+            br#"pub(crate) struct Thing;
+"#
+            .as_slice(),
+        ),
+        (
+            "src/impls.rs",
+            br#"use crate::holder::Thing;
+use crate::traits::FormatAscii;
+
+impl FormatAscii for Thing {
+    fn format_ascii(&self) -> String {
+        String::new().format_ascii()
+    }
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/sub/mod.rs",
+            br#"pub(crate) mod leaf;
+use super::holder;
+
+pub(crate) fn run_inner() -> usize {
+    leaf::call_up()
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/sub/leaf.rs",
+            br#"pub(super) fn call_up() -> usize {
+    let _ = super::holder::Thing;
+    1
+}
+
+pub(crate) fn in_macro_helper() -> usize {
+    2
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::default());
+    let mut unused: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    unused.sort();
+    assert_eq!(
+        unused,
+        vec![
+            "src/main.rs#PartiallyUsed.dead_method".to_string(),
+            "src/main.rs#truly_dead".to_string(),
+        ],
+        "expected ONLY truly_dead and PartiallyUsed.dead_method to be unused; got {unused:?}"
+    );
+    let test_only: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::TestOnly)
+        .map(|f| f.subject.render())
+        .collect();
+    assert_eq!(
+        test_only,
+        vec!["src/main.rs#only_for_tests".to_string()],
+        "expected ONLY only_for_tests to be test-only; got {test_only:?}"
+    );
+}
