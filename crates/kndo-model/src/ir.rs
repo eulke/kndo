@@ -277,12 +277,16 @@ pub struct ImportBinding {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ImportShape {
     Bindings(Vec<ImportBinding>),
-    Namespace { local: SmolStr },
+    Namespace {
+        local: SmolStr,
+    },
     Glob,
     SideEffect,
     Reexport(Vec<ImportBinding>),
     ReexportAll,
     Mount,
+    /// Module mount gated to test builds only (e.g. `#[cfg(test)] mod fixtures;`).
+    TestMount,
     Include,
 }
 

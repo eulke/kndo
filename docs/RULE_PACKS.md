@@ -231,7 +231,7 @@ effect = "production-root"
 marker = "*AcmeCron*"
 ```
 
-Enable via `kndo.toml` (`presets = [...]` or `auto_presets = true`), CLI (`--preset ...`), or Rust (`kndo::rule_packs::nextjs()`).
+Detected presets are enabled automatically by default (`auto_presets = true`); customize via `kndo.toml` (`presets = [...]` or `auto_presets = false`), CLI (`--preset ...`), or Rust (`kndo::rule_packs::nextjs()`).
 
 ---
 

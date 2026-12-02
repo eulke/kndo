@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 use tree_sitter::Node;
 
-const HTML_EXTRACTOR_TAG: &[u8] = b"kndo-html-scanner-v3";
+const HTML_EXTRACTOR_TAG: &[u8] = b"kndo-html-scanner-v5";
 
 pub struct HtmlLanguage;
 
@@ -54,8 +54,8 @@ impl Language for HtmlLanguage {
         &[Visibility::Exported]
     }
 
-    fn is_test_file(&self, _path: &ProjectPath) -> bool {
-        false
+    fn is_test_file(&self, path: &ProjectPath) -> bool {
+        is_html_test_file(path)
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
@@ -168,8 +168,28 @@ impl Language for HtmlLanguage {
     }
 }
 
+fn is_html_test_file(path: &ProjectPath) -> bool {
+    let s = path.as_str();
+    for dir in [
+        "tests/",
+        "test/",
+        "goldens/",
+        "golden/",
+        "fixtures/",
+        "testdata/",
+        "snapshots/",
+        "__snapshots__/",
+    ] {
+        if s.starts_with(dir) || s.contains(&format!("/{dir}")) {
+            return true;
+        }
+    }
+    false
+}
+
 fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
     let mut ir = FileIR::empty("html");
+    ir.is_test_file = is_html_test_file(path);
     ir.namespace = path.as_str().split('/').map(SmolStr::new).collect();
     ir.suppressions = collect_suppressions(source);
     ir.line_count = source.iter().filter(|&&b| b == b'\n').count() as u32 + 1;

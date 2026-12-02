@@ -1,7 +1,8 @@
 use kndo_graph::CodeGraph;
 use kndo_model::{
-    DeclIdx, FileId, ImportShape, PublishedSurface, ReachColors, Resolution, Rule, RuleEffect,
-    RulePack, RuleTrigger, SymbolId, UnitKind, Visibility,
+    DeclIdx, DepScope, FileId, ImportResolution, ImportShape, PublishedSurface, ReachColors,
+    Resolution, Rule, RuleEffect, RulePack, RuleTrigger, SymbolId, SymbolKind, UnitKind,
+    Visibility,
 };
 use smol_str::SmolStr;
 use std::collections::{HashSet, VecDeque};
@@ -15,6 +16,10 @@ pub struct Liveness {
     exempt: HashSet<SymbolId>,
     witnesses: HashSet<SymbolId>,
     test_roots: HashSet<SymbolId>,
+    /// Files mounted exclusively under test-only mounts (e.g. `#[cfg(test)] mod fixtures;`).
+    test_mounted_files: HashSet<FileId>,
+    /// Unpublished root library units in library-only repositories (no executables/published units).
+    root_library_units: HashSet<usize>,
     /// Names appearing in unresolved/ambiguous references or `ERROR` unread spans.
     /// Kept separate so dead-code analysis degrades cleanly to silence ONLY where
     /// syntax was genuinely ambiguous — never for `External` or discarded locals.
@@ -48,6 +53,14 @@ impl Liveness {
 
     pub fn is_test_root(&self, sym: SymbolId) -> bool {
         self.test_roots.contains(&sym)
+    }
+
+    pub fn is_test_mounted_file(&self, file: FileId) -> bool {
+        self.test_mounted_files.contains(&file)
+    }
+
+    pub fn is_root_library_unit(&self, unit_idx: usize) -> bool {
+        self.root_library_units.contains(&unit_idx)
     }
 
     pub fn is_ambiguous_name(&self, name: &str) -> bool {
@@ -112,8 +125,15 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
         seed_file(fid, ReachColors::PRODUCTION);
     }
 
+    // Identify files mounted exclusively via `ImportShape::TestMount` (transitively).
+    let test_mounted_files = compute_test_mounted_files(graph, &entry_files);
+
+    // Identify root unpublished library units in pure library repositories (no executables,
+    // no published units, and no explicit production-root entry symbols like `main` in that unit).
+    let root_library_units = compute_root_library_units(graph, &all_rules);
+
     for f in &graph.files {
-        if f.ir.is_test_file {
+        if f.ir.is_test_file || test_mounted_files.contains(&f.id) {
             seed_file(f.id, ReachColors::TEST);
         }
         // Unit kind roots (e.g. every file in a Test or Tooling unit).
@@ -142,19 +162,27 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
     // --- 2. Seed symbol-level roots (entries, published API, markers, rules) ---
     for f in &graph.files {
         let is_entry_file = entry_files.contains(&f.id);
+        let is_test_f = f.ir.is_test_file || test_mounted_files.contains(&f.id);
+        let unit_is_non_prod = f.unit.is_some_and(|uid| {
+            matches!(
+                graph.units[uid.index()].kind,
+                UnitKind::Test | UnitKind::Bench | UnitKind::Tooling | UnitKind::Example
+            )
+        });
 
         for (i, sym) in f.ir.symbols.iter().enumerate() {
             let sid = SymbolId::new(f.id, DeclIdx(i as u32));
 
-            // Exported symbols of an entry file or published unit surface are part of its public API.
-            if sym.visibility == Visibility::Exported && !f.ir.is_test_file {
+            // Exported symbols of an entry file or published/root-library unit surface are part of its public API.
+            if sym.visibility == Visibility::Exported && !is_test_f && !unit_is_non_prod {
                 let effective_exported = match graph.symbol_owner(sid) {
                     Some(owner) => graph.symbol(owner).visibility == Visibility::Exported,
                     None => true,
                 };
                 let surface_all = f.unit.is_some_and(|uid| {
                     let u = &graph.units[uid.index()];
-                    u.published && u.published_surface == PublishedSurface::AllExports
+                    (u.published || root_library_units.contains(&uid.index()))
+                        && u.published_surface == PublishedSurface::AllExports
                 });
                 if effective_exported && (is_entry_file || surface_all) {
                     seed_sym(sid, ReachColors::PRODUCTION);
@@ -189,6 +217,17 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                 }
             }
         }
+
+        // Re-exports from a production entry file (`export { X } from`, `pub use foo::X`)
+        // expose their targets as part of the entry file's public surface.
+        if is_entry_file && !is_test_f && !unit_is_non_prod {
+            let mut reexp_syms = Vec::new();
+            collect_reexported_symbols(graph, f.id, &mut HashSet::new(), &mut reexp_syms);
+            for sid in reexp_syms {
+                seed_sym(sid, ReachColors::PRODUCTION);
+                seed_file(sid.file, ReachColors::PRODUCTION);
+            }
+        }
     }
 
     // --- 3. Propagate colors across real symbol & file edges until fixpoint ---
@@ -215,16 +254,24 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                 }
             }
             // Side-effect, re-export, mount, and barrel-file imports propagate file liveness directly.
+            // Test-gated mounts (`TestMount`) propagate ONLY `ReachColors::TEST`.
             for (i, imp) in f.ir.imports.iter().enumerate() {
-                let always_live_edge = matches!(
-                    imp.shape,
-                    ImportShape::SideEffect
-                        | ImportShape::Reexport(_)
-                        | ImportShape::ReexportAll
-                        | ImportShape::Mount
-                        | ImportShape::Include
-                );
-                if let kndo_model::ImportResolution::Files(targets) = &f.import_resolutions[i] {
+                let is_test_mount = matches!(imp.shape, ImportShape::TestMount);
+                let always_live_edge = is_test_mount
+                    || matches!(
+                        imp.shape,
+                        ImportShape::SideEffect
+                            | ImportShape::Reexport(_)
+                            | ImportShape::ReexportAll
+                            | ImportShape::Mount
+                            | ImportShape::Include
+                    );
+                let edge_color = if is_test_mount {
+                    ReachColors::TEST
+                } else {
+                    color
+                };
+                if let ImportResolution::Files(targets) = &f.import_resolutions[i] {
                     for &t in targets {
                         let target_is_barrel = graph.file(t).ir.imports.iter().any(|ti| {
                             matches!(
@@ -233,7 +280,7 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                             )
                         });
                         if always_live_edge || target_is_barrel {
-                            let added = color - file_colors[t.index()];
+                            let added = edge_color - file_colors[t.index()];
                             if !added.is_empty() {
                                 file_colors[t.index()] |= added;
                                 file_queue.push_back((t, added));
@@ -242,8 +289,17 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                     }
                 }
             }
-            // Test files root all top-level functions/tests declared inside them.
-            if color.contains(ReachColors::TEST) && f.ir.is_test_file {
+            // Test files (including test-mounted helper files and test-only workspace units)
+            // root all symbols declared inside them.
+            let in_test_unit = f.unit.is_some_and(|u| {
+                matches!(
+                    graph.units[u.index()].kind,
+                    UnitKind::Test | UnitKind::Bench
+                )
+            });
+            if color.contains(ReachColors::TEST)
+                && (f.ir.is_test_file || test_mounted_files.contains(&f.id) || in_test_unit)
+            {
                 for (i, slot) in symbol_colors[fid.index()].iter_mut().enumerate() {
                     let sid = SymbolId::new(fid, DeclIdx(i as u32));
                     let added = ReachColors::TEST - *slot;
@@ -284,17 +340,23 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                     file_queue.push_back((t.file, tf_added));
                 }
             }
-            // If `sid` is a live type, check witnesses: members overriding a supertype member
-            // (internal or external) stay alive with their owner!
+            // If `sid` is a live type, check witnesses:
+            // - members overriding a supertype member (internal or external) stay alive with their owner;
+            // - if the owner type itself is a witness (e.g. serialization/CLI derive macro), its
+            //   fields and enum variants are structurally consumed by that witness too!
             if let Some(members) = graph.type_members.get(&sid) {
                 let has_ext_super = graph
                     .external_supertypes
                     .get(&sid)
                     .is_some_and(|v| !v.is_empty());
+                let owner_is_witness = witnesses.contains(&sid);
                 for &mid in members {
-                    let m_name = graph.symbol(mid).name.as_str();
+                    let m_sym = graph.symbol(mid);
+                    let m_name = m_sym.name.as_str();
                     let overrides_super = has_ext_super || supertype_has_member(graph, sid, m_name);
-                    if overrides_super || witnesses.contains(&mid) {
+                    let data_member_of_witness = owner_is_witness
+                        && matches!(m_sym.kind, SymbolKind::Field | SymbolKind::EnumVariant);
+                    if overrides_super || data_member_of_witness || witnesses.contains(&mid) {
                         witnesses.insert(mid);
                         let m_added = color - symbol_colors[mid.file.index()][mid.index.index()];
                         if !m_added.is_empty() {
@@ -330,7 +392,222 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
         exempt,
         witnesses,
         test_roots,
+        test_mounted_files,
+        root_library_units,
         ambiguous_names,
+    }
+}
+
+fn compute_test_mounted_files(graph: &CodeGraph, entry_files: &HashSet<FileId>) -> HashSet<FileId> {
+    let mut incoming_mounts: Vec<Vec<(FileId, bool)>> = vec![Vec::new(); graph.files.len()];
+    for f in &graph.files {
+        for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
+            let is_test_mount = match imp.shape {
+                ImportShape::TestMount => true,
+                ImportShape::Mount => false,
+                _ => continue,
+            };
+            if let ImportResolution::Files(targets) = res {
+                for &t in targets {
+                    if t != f.id {
+                        incoming_mounts[t.index()].push((f.id, is_test_mount));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut test_mounted: HashSet<FileId> = HashSet::new();
+    loop {
+        let mut changed = false;
+        for f in &graph.files {
+            if f.ir.is_test_file || entry_files.contains(&f.id) || test_mounted.contains(&f.id) {
+                continue;
+            }
+            let mounts = &incoming_mounts[f.id.index()];
+            if mounts.is_empty() {
+                continue;
+            }
+            let all_test = mounts.iter().all(|&(src, is_test_mount)| {
+                is_test_mount || graph.file(src).ir.is_test_file || test_mounted.contains(&src)
+            });
+            if all_test {
+                test_mounted.insert(f.id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    test_mounted
+}
+
+fn compute_root_library_units(graph: &CodeGraph, all_rules: &[&Rule]) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    if graph.units.is_empty() {
+        return out;
+    }
+    let has_exec_or_published = graph
+        .units
+        .iter()
+        .any(|u| u.kind == UnitKind::Executable || u.published);
+    if has_exec_or_published {
+        return out;
+    }
+    // Check which units contain an explicit ProductionRoot symbol (such as `fn main()`).
+    let mut unit_has_prod_root: HashSet<usize> = HashSet::new();
+    for f in &graph.files {
+        let Some(uid) = f.unit else {
+            continue;
+        };
+        if f.ir.is_test_file {
+            continue;
+        }
+        for i in 0..f.ir.symbols.len() {
+            let sid = SymbolId::new(f.id, DeclIdx(i as u32));
+            if all_rules
+                .iter()
+                .any(|r| r.effect == RuleEffect::ProductionRoot && rule_matches(graph, sid, r))
+            {
+                unit_has_prod_root.insert(uid.index());
+                break;
+            }
+        }
+    }
+    if !unit_has_prod_root.is_empty() {
+        return out;
+    }
+
+    // Pure unpublished library repository: top-level library units (not depended on by another
+    // non-test unit in the same ecosystem) form the repository's public library API.
+    for (i, u) in graph.units.iter().enumerate() {
+        if u.kind != UnitKind::Library || u.published_surface != PublishedSurface::AllExports {
+            continue;
+        }
+        let depended_on_by_prod = graph.units.iter().enumerate().any(|(j, other)| {
+            j != i
+                && other.ecosystem == u.ecosystem
+                && !matches!(other.kind, UnitKind::Test | UnitKind::Bench)
+                && other.dependencies.iter().any(|dep| {
+                    dep.scope != DepScope::Dev
+                        && (dep.name == u.name
+                            || dep.matches_import(u.name.as_str(), u.subpackage_separator)
+                            || u.module_path
+                                .as_deref()
+                                .is_some_and(|m| dep.matches_import(m, u.subpackage_separator)))
+                })
+        });
+        if !depended_on_by_prod {
+            out.insert(i);
+        }
+    }
+    out
+}
+
+fn collect_reexported_symbols(
+    graph: &CodeGraph,
+    file_id: FileId,
+    visited: &mut HashSet<FileId>,
+    out: &mut Vec<SymbolId>,
+) {
+    if !visited.insert(file_id) {
+        return;
+    }
+    let f = graph.file(file_id);
+    for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
+        let ImportResolution::Files(targets) = res else {
+            continue;
+        };
+        match &imp.shape {
+            ImportShape::Reexport(bs) => {
+                for &t in targets {
+                    let tf = graph.file(t);
+                    for b in bs {
+                        let mut found = false;
+                        for (i, sym) in tf.ir.symbols.iter().enumerate() {
+                            if sym.owner.is_none()
+                                && sym.owner_type.is_none()
+                                && sym.visibility >= Visibility::Namespace
+                                && sym.exported_as.as_ref().unwrap_or(&sym.name) == &b.imported
+                            {
+                                out.push(SymbolId::new(t, DeclIdx(i as u32)));
+                                found = true;
+                            }
+                        }
+                        if !found {
+                            collect_reexported_named(
+                                graph,
+                                t,
+                                b.imported.as_str(),
+                                &mut HashSet::new(),
+                                out,
+                            );
+                        }
+                    }
+                }
+            }
+            ImportShape::ReexportAll => {
+                for &t in targets {
+                    let tf = graph.file(t);
+                    for (i, sym) in tf.ir.symbols.iter().enumerate() {
+                        if sym.owner.is_none()
+                            && sym.owner_type.is_none()
+                            && sym.visibility == Visibility::Exported
+                        {
+                            out.push(SymbolId::new(t, DeclIdx(i as u32)));
+                        }
+                    }
+                    collect_reexported_symbols(graph, t, visited, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_reexported_named(
+    graph: &CodeGraph,
+    file_id: FileId,
+    name: &str,
+    visited: &mut HashSet<FileId>,
+    out: &mut Vec<SymbolId>,
+) {
+    if !visited.insert(file_id) {
+        return;
+    }
+    let f = graph.file(file_id);
+    for (i, sym) in f.ir.symbols.iter().enumerate() {
+        if sym.owner.is_none()
+            && sym.owner_type.is_none()
+            && sym.visibility >= Visibility::Namespace
+            && sym.exported_as.as_ref().unwrap_or(&sym.name) == name
+        {
+            out.push(SymbolId::new(file_id, DeclIdx(i as u32)));
+            return;
+        }
+    }
+    for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
+        let ImportResolution::Files(targets) = res else {
+            continue;
+        };
+        match &imp.shape {
+            ImportShape::Reexport(bs) => {
+                for b in bs {
+                    if b.local == name {
+                        for &t in targets {
+                            collect_reexported_named(graph, t, b.imported.as_str(), visited, out);
+                        }
+                    }
+                }
+            }
+            ImportShape::ReexportAll => {
+                for &t in targets {
+                    collect_reexported_named(graph, t, name, visited, out);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

@@ -65,9 +65,11 @@ impl ManifestReader for CargoManifestReader {
         };
         let mut has_lib = false;
         let mut has_bin = false;
+        let mut lib_name: Option<&str> = None;
 
         if let Some(lib) = doc.get("lib").and_then(Value::as_table) {
             has_lib = true;
+            lib_name = lib.get("name").and_then(Value::as_str);
             let p = lib
                 .get("path")
                 .and_then(Value::as_str)
@@ -201,6 +203,10 @@ impl ManifestReader for CargoManifestReader {
             UnitKind::Library
         };
 
+        let module_ident = lib_name
+            .map(|n| n.replace('-', "_"))
+            .unwrap_or_else(|| pkg_name.replace('-', "_"));
+
         data.units.push(UnitSpec {
             name: SmolStr::new(pkg_name),
             ecosystem: SmolStr::new_static("cargo"),
@@ -212,7 +218,7 @@ impl ManifestReader for CargoManifestReader {
             published,
             published_surface: PublishedSurface::AllExports,
             subpackage_separator: None,
-            module_path: Some(SmolStr::new(pkg_name.replace('-', "_"))),
+            module_path: Some(SmolStr::new(module_ident)),
             dependencies,
             tool_invocations,
             friends: Vec::new(),

@@ -2,7 +2,9 @@ use crate::cache::{CacheCommitEntry, CacheConfig, CacheKey, CacheStats, DiskIrCa
 use crate::graph::{CodeGraph, compute_line_starts};
 use crate::resolve::{ExtractedFile, assemble_and_resolve};
 use crate::source::{FileSource, MAX_SOURCE_FILE_BYTES};
-use kndo_model::{FileId, ManifestIncomplete, PathAlias, ProjectPath, UnitId, UnitSpec};
+use kndo_model::{
+    DepScope, FileId, ManifestIncomplete, PathAlias, ProjectPath, UnitId, UnitKind, UnitSpec,
+};
 use kndo_syntax::{Language, ManifestReader, SyntaxError, extract_file};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -73,25 +75,73 @@ impl<'a> GraphBuilder<'a> {
     }
 
     pub fn build_with_parts(self) -> Result<BuiltGraphParts, GraphError> {
-        // Collect ecosystem/language-declared ignored directories dynamically.
-        let mut ignored_dirs: Vec<&str> = Vec::new();
-        for l in &self.languages {
-            ignored_dirs.extend_from_slice(l.ignored_dirs());
-        }
-        for r in &self.manifest_readers {
-            ignored_dirs.extend_from_slice(r.ignored_dirs());
-        }
-        ignored_dirs.sort_unstable();
-        ignored_dirs.dedup();
+        let raw_paths = self.source.list_files()?;
 
-        let all_paths: Vec<ProjectPath> = self
-            .source
-            .list_files()?
+        // Scope manifest-declared ignored directories to subtrees where that manifest reader
+        // actually claims a manifest, and language-declared ignored directories to languages
+        // actually present in the repository. This prevents one ecosystem's ignore list
+        // (e.g. Go's `vendor` or JVM's `build`/`out`) from deleting source directories in
+        // repositories that do not use that ecosystem.
+        let mut scoped_manifest_ignores: Vec<(String, &'static [&'static str])> = Vec::new();
+        for reader in &self.manifest_readers {
+            let dirs = reader.ignored_dirs();
+            if dirs.is_empty() {
+                continue;
+            }
+            for path in &raw_paths {
+                if !reader.claims(path) {
+                    continue;
+                }
+                // Skip manifests sitting inside the reader's own ignored directories.
+                if path.as_str().split('/').any(|seg| dirs.contains(&seg)) {
+                    continue;
+                }
+                scoped_manifest_ignores.push((path.dir().to_string(), dirs));
+            }
+        }
+
+        let is_manifest_ignored = |p: &ProjectPath| -> bool {
+            let ps = p.as_str();
+            scoped_manifest_ignores.iter().any(|(root, dirs)| {
+                let rel = if root.is_empty() {
+                    Some(ps)
+                } else if ps.starts_with(root.as_str())
+                    && ps.as_bytes().get(root.len()) == Some(&b'/')
+                {
+                    Some(&ps[root.len() + 1..])
+                } else {
+                    None
+                };
+                rel.is_some_and(|r| r.split('/').any(|seg| dirs.contains(&seg)))
+            })
+        };
+
+        let mut active_lang_ignores: Vec<&str> = Vec::new();
+        for l in &self.languages {
+            let dirs = l.ignored_dirs();
+            if dirs.is_empty() {
+                continue;
+            }
+            let has_file = raw_paths.iter().any(|p| {
+                !is_manifest_ignored(p)
+                    && p.extension()
+                        .is_some_and(|ext| l.extensions().contains(&ext))
+            });
+            if has_file {
+                active_lang_ignores.extend_from_slice(dirs);
+            }
+        }
+        active_lang_ignores.sort_unstable();
+        active_lang_ignores.dedup();
+
+        let all_paths: Vec<ProjectPath> = raw_paths
             .into_iter()
             .filter(|p| {
-                !p.as_str()
-                    .split('/')
-                    .any(|seg| ignored_dirs.binary_search(&seg).is_ok())
+                !is_manifest_ignored(p)
+                    && !p
+                        .as_str()
+                        .split('/')
+                        .any(|seg| active_lang_ignores.binary_search(&seg).is_ok())
             })
             .collect();
 
@@ -119,6 +169,7 @@ impl<'a> GraphBuilder<'a> {
         units.sort_by(|a, b| {
             (a.root_dir.as_str(), a.name.as_str()).cmp(&(b.root_dir.as_str(), b.name.as_str()))
         });
+        reclassify_dev_only_units(&mut units);
         for (dir, tool) in manifest_tools {
             let probe = if dir.as_str().is_empty() {
                 ProjectPath::new("__manifest__")
@@ -302,4 +353,66 @@ fn assign_unit(path: &ProjectPath, units: &[UnitSpec]) -> Option<UnitId> {
         }
     }
     best.map(|(id, _)| id)
+}
+
+/// Reclassify unpublished workspace library units that are ONLY ever depended on as dev/test
+/// dependencies (transitively through other test units) to `UnitKind::Test`.
+///
+/// This is purely manifest-driven and ecosystem-agnostic: if an unpublished library crate/package
+/// exists strictly to support tests across the workspace, its symbols are test helpers rather than
+/// misplaced production code.
+fn reclassify_dev_only_units(units: &mut [UnitSpec]) {
+    if units.len() < 2 {
+        return;
+    }
+    loop {
+        let mut changed = false;
+        for i in 0..units.len() {
+            if units[i].kind != UnitKind::Library || units[i].published {
+                continue;
+            }
+            let target_eco = units[i].ecosystem.as_str();
+            let target_name = units[i].name.as_str();
+            let target_mod = units[i].module_path.as_deref();
+            let sep = units[i].subpackage_separator;
+
+            let mut has_any_dependent = false;
+            let mut has_prod_dependent = false;
+
+            for (j, other) in units.iter().enumerate() {
+                if j == i || other.ecosystem.as_str() != target_eco {
+                    continue;
+                }
+                let mut matched_non_dev = false;
+                let mut matched_any = false;
+                for dep in &other.dependencies {
+                    let matches = dep.name.as_str() == target_name
+                        || dep.matches_import(target_name, sep)
+                        || target_mod.is_some_and(|m| dep.matches_import(m, sep));
+                    if matches {
+                        matched_any = true;
+                        if dep.scope != DepScope::Dev {
+                            matched_non_dev = true;
+                        }
+                    }
+                }
+                if matched_any {
+                    has_any_dependent = true;
+                    let other_is_test = matches!(other.kind, UnitKind::Test | UnitKind::Bench);
+                    if !other_is_test && matched_non_dev {
+                        has_prod_dependent = true;
+                        break;
+                    }
+                }
+            }
+
+            if has_any_dependent && !has_prod_dependent {
+                units[i].kind = UnitKind::Test;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }

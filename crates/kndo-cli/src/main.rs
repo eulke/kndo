@@ -743,7 +743,7 @@ fn render_init_toml(presets: &[&str]) -> String {
         let quoted: Vec<String> = presets.iter().map(|p| format!("\"{p}\"")).collect();
         out.push_str(&format!("presets = [{}]\n", quoted.join(", ")));
     }
-    out.push_str("# auto_presets = true\n");
+    out.push_str("# auto_presets = false\n");
     out.push_str("# pack_files = [\"./.kndo/custom-pack.toml\"]\n\n");
     out.push_str("[checks]\n");
     out.push_str("# disabled = [\"version-skew\"]\n");

@@ -1463,3 +1463,382 @@ fn main() {
     assert!(names.iter().any(|n| n.ends_with("#unused_dead_fn")));
     assert!(!names.iter().any(|n| n.ends_with("#helper_in_macro")));
 }
+
+#[test]
+fn rust_workspace_renamed_lib_dev_only_crates_paths_macros_and_semantics() {
+    let ws = Kndo::from_memory([
+        (
+            "Cargo.toml",
+            br#"[workspace]
+members = ["crates/design", "crates/app", "crates/testkit"]
+"#
+            .as_slice(),
+        ),
+        // Renamed `[lib] name = "surco"` inside package `acme-design`
+        (
+            "crates/design/Cargo.toml",
+            br#"[package]
+name = "acme-design"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "surco"
+
+[dependencies]
+serde = "1"
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/design/src/lib.rs",
+            br#"pub mod format;
+pub mod styles;
+
+#[derive(serde::Serialize)]
+pub struct Stats {
+    pub total: u32,
+    pub cached: u32,
+}
+
+#[cfg(test)]
+pub(crate) mod fixtures;
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/design/src/styles.rs",
+            br#"pub const COPY_JS: &str = include_str!("copy.js");
+
+pub struct Width;
+impl Width {
+    const FLOOR: usize = 8;
+    pub fn clamp(n: usize) -> usize {
+        n.max(Self::FLOOR)
+    }
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/design/src/copy.js",
+            b"console.log('copy');\n".as_slice(),
+        ),
+        (
+            "crates/design/src/format.rs",
+            br#"pub(crate) fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(serde::Serialize)]
+pub struct Row {
+    #[serde(skip_serializing_if = "super::format::is_false")]
+    pub hidden: bool,
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/design/src/fixtures.rs",
+            br#"pub fn fixture_helper() -> u32 {
+    42
+}
+"#
+            .as_slice(),
+        ),
+        // Dev-only workspace crate (unpublished, only in `[dev-dependencies]`)
+        (
+            "crates/testkit/Cargo.toml",
+            br#"[package]
+name = "acme-testkit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/testkit/src/lib.rs",
+            br#"pub fn run_bin() {}
+
+#[macro_export]
+macro_rules! invoke_bin {
+    () => {
+        $crate::run_bin()
+    };
+}
+"#
+            .as_slice(),
+        ),
+        // Main application crate exercising all Rust edge cases + genuine dead code
+        (
+            "crates/app/Cargo.toml",
+            br#"[package]
+name = "acme-app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "acme"
+path = "src/main.rs"
+
+[dependencies]
+acme-design = { path = "../design" }
+
+[dev-dependencies]
+acme-testkit = { path = "../testkit" }
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/app/src/main.rs",
+            br#"mod action;
+mod painter;
+mod vendor;
+
+use crate::action::{self, Payload};
+use surco::styles::Width;
+use surco::Stats;
+
+enum Mark {
+    Good,
+    Bad,
+}
+
+const WIDTH: usize = 12;
+const BANNER: &str = "ok";
+
+pub struct ExposedRet;
+pub fn make_exposed() -> ExposedRet {
+    ExposedRet
+}
+
+pub fn truly_internal_only() -> u32 {
+    7
+}
+
+fn truly_dead_fn() -> u32 {
+    99
+}
+
+struct Wire(u32);
+pub struct PublicModel(u32);
+
+impl From<Wire> for PublicModel {
+    fn from(w: Wire) -> Self {
+        PublicModel(w.0)
+    }
+}
+
+struct Read {
+    text: String,
+}
+impl Read {
+    fn spoken(&self) -> &str {
+        &self.text
+    }
+    fn open() -> Option<Self> {
+        Some(Read {
+            text: String::new(),
+        })
+    }
+}
+
+fn tools(flag: bool) -> Option<u32> {
+    flag.then_some(1)
+}
+
+#[cfg(unix)]
+fn platform_sync() {}
+#[cfg(not(unix))]
+fn platform_sync() {}
+
+fn main() {
+    use Mark::{Bad, Good};
+    let _ = (Good, Bad);
+    let painter = painter::Painter;
+    painter::paint(painter);
+    let p = Payload { name: String::from("x"), count: 1 };
+    let Payload { name, count } = p;
+    let _ = format!("{BANNER} {name:<WIDTH$} {count}");
+    if let Some(tools) = tools(true) {
+        let _ = tools;
+    }
+    let _ = action::of_command();
+    let _ = crate::vendor::check();
+    let _ = Width::clamp(4);
+    let _ = Stats { total: 1, cached: 0 };
+    let _ = PublicModel::from(Wire(1));
+    let _ = make_exposed();
+    let _ = truly_internal_only();
+    platform_sync();
+    if let Some(r) = Read::open() {
+        let _ = r.spoken();
+    }
+    let _ = (|| -> Option<&str> {
+        let r = Read::open()?;
+        Some(r.spoken())
+    })();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::platform_sync;
+    #[test]
+    fn smoke() {
+        platform_sync();
+    }
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/app/src/action.rs",
+            br#"pub(crate) struct Payload {
+    pub(crate) name: String,
+    pub(crate) count: usize,
+}
+
+pub(crate) fn of_command() -> u32 {
+    1
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/app/src/painter.rs",
+            br#"pub(crate) struct Painter;
+
+pub(crate) fn paint(_p: Painter) {}
+"#
+            .as_slice(),
+        ),
+        // Rust module named `vendor` must NOT be dropped by Go's `ignored_dirs`
+        (
+            "crates/app/src/vendor.rs",
+            br#"pub(crate) fn check() -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests;
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/app/src/vendor/tests.rs",
+            br#"use super::check;
+#[test]
+fn vendor_works() {
+    assert!(check());
+}
+"#
+            .as_slice(),
+        ),
+        // Integration test crate root mounting `mod common;` and `#[path = "..."] mod stub;`
+        (
+            "crates/app/tests/integration.rs",
+            br#"mod common;
+#[path = "helpers/stub.rs"]
+mod stub;
+use stub::make_stub;
+
+#[test]
+fn runs() {
+    common::setup();
+    let _ = make_stub();
+    acme_testkit::invoke_bin!();
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/app/tests/common.rs",
+            b"pub fn setup() {}\n".as_slice(),
+        ),
+        (
+            "crates/app/tests/helpers/stub.rs",
+            b"pub fn make_stub() -> u32 { 1 }\n".as_slice(),
+        ),
+        // Golden HTML fixture must not be flagged as an unused web page
+        (
+            "crates/design/goldens/card.html",
+            b"<div>golden</div>\n".as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::default());
+
+    let unresolved: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::UnresolvedImport)
+        .collect();
+    assert!(
+        unresolved.is_empty(),
+        "expected 0 unresolved imports, got {unresolved:?}"
+    );
+
+    let undeclared: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::UndeclaredDependency)
+        .collect();
+    assert!(
+        undeclared.is_empty(),
+        "expected 0 undeclared dependencies, got {undeclared:?}"
+    );
+
+    let leaks: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::PrivateTypeLeak)
+        .collect();
+    assert!(
+        leaks.is_empty(),
+        "impl From<PrivateWire> for PublicModel must not trigger private-type-leak: {leaks:?}"
+    );
+
+    let test_only: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::TestOnly)
+        .collect();
+    assert!(
+        test_only.is_empty(),
+        "expected 0 test-only findings (testkit, fixtures, tests.rs, action, painter all handled), got {test_only:?}"
+    );
+
+    let unused: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    assert_eq!(
+        unused,
+        vec!["crates/app/src/main.rs#truly_dead_fn".to_string()],
+        "ONLY truly_dead_fn should be unused (all serde fields, format captures, destructuring, include_str, goldens, Self::FLOOR, Read::spoken, #[cfg] siblings, $crate::run_bin must be live)"
+    );
+
+    let internal_only: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::InternalOnly)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        !internal_only
+            .iter()
+            .any(|s| s == "crates/app/src/main.rs#ExposedRet"),
+        "ExposedRet (returned by pub fn make_exposed) must NOT be internal-only: {internal_only:?}"
+    );
+    assert!(
+        internal_only
+            .iter()
+            .any(|s| s == "crates/app/src/main.rs#truly_internal_only"),
+        "truly_internal_only MUST be caught as internal-only: {internal_only:?}"
+    );
+}

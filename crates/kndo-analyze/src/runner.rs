@@ -81,7 +81,7 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
             Check::UndeclaredDependency => raw.extend(checks::undeclared_dependencies(graph)),
             Check::UnresolvedImport => raw.extend(checks::unresolved_imports(graph)),
             Check::VersionSkew => raw.extend(checks::version_skew(graph)),
-            Check::PrivateTypeLeak => raw.extend(checks::private_type_leak(graph)),
+            Check::PrivateTypeLeak => raw.extend(checks::private_type_leak(graph, &liveness)),
             Check::Duplicate => raw.extend(checks::duplicate(graph)),
             Check::Untested => {
                 if let Some(ref cov) = opts.coverage {
