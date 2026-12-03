@@ -13,6 +13,7 @@ use tree_sitter::{Node, Parser, QueryCursor};
 struct Scope {
     span: Span,
     parent: Option<usize>,
+    hoisted: bool,
     bindings: Vec<LocalBinding>,
 }
 
@@ -25,6 +26,9 @@ struct LocalBinding {
     init_span: Option<Span>,
     iter_span: Option<Span>,
     iter_ident: Option<SmolStr>,
+    /// Span of the binding's initializer/iterable expression (for hoisted scopes where uses can
+    /// precede declaration textually, e.g. comprehensions, excluding self-reference in RHS).
+    rhs_span: Option<Span>,
     /// Span of the innermost scope where this binding is visible.
     decl_start: u32,
 }
@@ -480,8 +484,8 @@ fn extract_scopes(
     binder_spans: &mut BTreeSet<Span>,
     next_local_id: &mut u32,
 ) -> Vec<Scope> {
-    let mut raw_scopes: BTreeSet<Span> = BTreeSet::new();
-    raw_scopes.insert(node_span(root));
+    let mut raw_scopes: BTreeMap<Span, bool> = BTreeMap::new();
+    raw_scopes.insert(node_span(root), false);
 
     let mut raw_bindings: Vec<LocalBinding> = Vec::new();
     collect_scopes_and_bindings(
@@ -497,11 +501,11 @@ fn extract_scopes(
     );
 
     // Build scope tree sorted widest-first so parent is always an earlier index.
-    let mut scope_spans: Vec<Span> = raw_scopes.into_iter().collect();
-    scope_spans.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
+    let mut scope_spans: Vec<(Span, bool)> = raw_scopes.into_iter().collect();
+    scope_spans.sort_by_key(|(s, _)| (s.start, std::cmp::Reverse(s.end)));
 
     let mut scopes: Vec<Scope> = Vec::with_capacity(scope_spans.len());
-    for sp in scope_spans {
+    for (sp, hoisted) in scope_spans {
         let mut parent = None;
         for (i, existing) in scopes.iter().enumerate().rev() {
             if existing.span.encloses(sp) && existing.span != sp {
@@ -512,6 +516,7 @@ fn extract_scopes(
         scopes.push(Scope {
             span: sp,
             parent,
+            hoisted,
             bindings: Vec::new(),
         });
     }
@@ -529,7 +534,7 @@ fn collect_scopes_and_bindings(
     ir: &FileIR,
     span_map: SpanMap,
     binder_spans: &mut BTreeSet<Span>,
-    raw_scopes: &mut BTreeSet<Span>,
+    raw_scopes: &mut BTreeMap<Span, bool>,
     raw_bindings: &mut Vec<LocalBinding>,
 ) {
     let profile = lang.syntax_profile();
@@ -540,7 +545,13 @@ fn collect_scopes_and_bindings(
             && let Some(sc) = find_cap(m, sc_cap)
             && let Some(mapped) = span_map.map(node_span(sc))
         {
-            raw_scopes.insert(mapped);
+            raw_scopes.entry(mapped).or_insert(false);
+        }
+        if let Some(sc_cap) = queries.cap_scope_hoisted
+            && let Some(sc) = find_cap(m, sc_cap)
+            && let Some(mapped) = span_map.map(node_span(sc))
+        {
+            raw_scopes.insert(mapped, true);
         }
         if let Some(bn_cap) = queries.cap_bind_name
             && let Some(bn) = find_cap(m, bn_cap)
@@ -562,6 +573,9 @@ fn collect_scopes_and_bindings(
                 .cap_bind_type
                 .and_then(|c| find_cap(m, c))
                 .and_then(|t| lang.parse_type_expr(t, source));
+            if declared_type.is_none() {
+                declared_type = lang.binding_type_hint(ir.is_test_file, bn, name, source);
+            }
             let raw_init = queries.cap_bind_init.and_then(|c| find_cap(m, c));
             let container_unwrapped = raw_init.is_some_and(|n| {
                 contains_unwrap_container_wrapper(
@@ -599,17 +613,14 @@ fn collect_scopes_and_bindings(
             };
             // A local binding is never in scope inside its own initializer or iterable expression
             // (e.g. `let x = x(...)`, `if let Some(t) = t(...)`, `for item in item(...)`).
-            let raw_init_end = raw_init
-                .and_then(|n| span_map.map(node_span(n)))
-                .map(|sp| sp.end);
-            let raw_iter_end = raw_iter
-                .and_then(|n| span_map.map(node_span(n)))
-                .map(|sp| sp.end);
-            let raw_rhs_end = match (raw_init_end, raw_iter_end) {
-                (Some(a), Some(b)) => Some(a.max(b)),
+            let raw_init_sp = raw_init.and_then(|n| span_map.map(node_span(n)));
+            let raw_iter_sp = raw_iter.and_then(|n| span_map.map(node_span(n)));
+            let rhs_span = match (raw_init_sp, raw_iter_sp) {
+                (Some(a), Some(b)) => Some(Span::new(a.start.min(b.start), a.end.max(b.end))),
                 (a, b) => a.or(b),
             };
-            let decl_start = raw_rhs_end
+            let decl_start = rhs_span
+                .map(|sp| sp.end)
                 .or_else(|| init_span.or(iter_span).map(|sp| sp.end))
                 .map_or(name_span.start, |end| end.max(name_span.end));
             raw_bindings.push(LocalBinding {
@@ -620,6 +631,7 @@ fn collect_scopes_and_bindings(
                 init_span,
                 iter_span,
                 iter_ident,
+                rhs_span,
                 decl_start,
             });
         }
@@ -797,7 +809,7 @@ fn extract_embedded_fragments(
         };
 
         let mut frag_binders: BTreeSet<Span> = BTreeSet::new();
-        let mut raw_scopes: BTreeSet<Span> = BTreeSet::new();
+        let mut raw_scopes: BTreeMap<Span, bool> = BTreeMap::new();
         let mut raw_bindings: Vec<LocalBinding> = Vec::new();
         collect_scopes_and_bindings(
             lang,
@@ -813,9 +825,9 @@ fn extract_embedded_fragments(
 
         // Extend outer scopes with fragment-local scopes anchored under their enclosing outer scope.
         let mut combined_scopes = outer_scopes.to_vec();
-        let mut frag_scope_spans: Vec<Span> = raw_scopes.into_iter().collect();
-        frag_scope_spans.sort_by_key(|sp| (sp.start, std::cmp::Reverse(sp.end)));
-        for sp in frag_scope_spans {
+        let mut frag_scope_spans: Vec<(Span, bool)> = raw_scopes.into_iter().collect();
+        frag_scope_spans.sort_by_key(|(sp, _)| (sp.start, std::cmp::Reverse(sp.end)));
+        for (sp, hoisted) in frag_scope_spans {
             if combined_scopes.iter().any(|existing| existing.span == sp) {
                 continue;
             }
@@ -823,6 +835,7 @@ fn extract_embedded_fragments(
             combined_scopes.push(Scope {
                 span: sp,
                 parent,
+                hoisted,
                 bindings: Vec::new(),
             });
         }
@@ -1376,6 +1389,10 @@ fn classify_receiver(
             let owner = enclosing.and_then(|d| ir.symbols[d.index()].owner.or(Some(d)));
             return Receiver::SelfType(owner);
         }
+        if ty.kind == kndo_model::TypeExprKind::SuperType {
+            let owner = enclosing.and_then(|d| ir.symbols[d.index()].owner.or(Some(d)));
+            return Receiver::SuperType(owner);
+        }
         return Receiver::Type(ty);
     }
 
@@ -1498,6 +1515,35 @@ fn classify_receiver(
         return Receiver::ValueOf(prev_ref);
     }
 
+    // 4b. Indexed/subscripted container receiver (`container[idx].member`): unwrap the container's
+    //     element/value type via `Receiver::ElementOf` on its target expression.
+    if let Some(target_node) = lang.index_target_expr(obj) {
+        let target = unwrap_parens(target_node, profile.unwrap_expr_kinds);
+        if let Some(tsp) = span_map.map(node_span(target)) {
+            if let Some(&prev_ref) = expr_ref_by_span.get(&tsp) {
+                return Receiver::ElementOf(prev_ref);
+            }
+            if profile.ident_kinds.contains(&target.kind()) {
+                let tname = node_text(target, source);
+                if let Some(binding) = resolve_local(scopes, tname, tsp)
+                    && let Some(ty) = &binding.declared_type
+                {
+                    if let Some(elem_ty) = ty.args.last() {
+                        return Receiver::Type(elem_ty.clone());
+                    }
+                    if matches!(
+                        ty.kind,
+                        kndo_model::TypeExprKind::Map
+                            | kndo_model::TypeExprKind::Array
+                            | kndo_model::TypeExprKind::Builtin
+                    ) {
+                        return Receiver::Type(TypeExpr::builtin(ty.name.clone()));
+                    }
+                }
+            }
+        }
+    }
+
     Receiver::Unknown
 }
 
@@ -1546,13 +1592,16 @@ fn resolve_local<'a>(scopes: &'a [Scope], name: &str, use_span: Span) -> Option<
     let mut cur = innermost_scope(scopes, use_span);
     while let Some(idx) = cur {
         let scope = &scopes[idx];
-        // Pick the latest binding of `name` declared before (or at) the use site in this scope.
-        if let Some(b) = scope
-            .bindings
-            .iter()
-            .rev()
-            .find(|b| b.name == name && b.decl_start <= use_span.start)
-        {
+        // Pick the latest binding of `name` declared before (or at) the use site in this scope,
+        // or anywhere outside the binding's own RHS for hoisted scopes (e.g. comprehensions).
+        if let Some(b) = scope.bindings.iter().rev().find(|b| {
+            b.name == name
+                && if scope.hoisted {
+                    !b.rhs_span.is_some_and(|rhs| rhs.encloses(use_span))
+                } else {
+                    b.decl_start <= use_span.start
+                }
+        }) {
             return Some(b);
         }
         cur = scope.parent;

@@ -35,6 +35,7 @@ pub struct CompiledQueries {
 
     // Pre-resolved capture indices for scopes.scm
     pub cap_scope: Option<u32>,
+    pub cap_scope_hoisted: Option<u32>,
     pub cap_bind_name: Option<u32>,
     pub cap_bind_type: Option<u32>,
     pub cap_bind_init: Option<u32>,
@@ -88,6 +89,7 @@ impl CompiledQueries {
         Ok(Self {
             source_hash,
             cap_scope: scopes.capture_index_for_name("scope"),
+            cap_scope_hoisted: scopes.capture_index_for_name("scope.hoisted"),
             cap_bind_name: scopes.capture_index_for_name("bind.name"),
             cap_bind_type: scopes.capture_index_for_name("bind.type"),
             cap_bind_init: scopes.capture_index_for_name("bind.init"),

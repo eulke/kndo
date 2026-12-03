@@ -6,7 +6,7 @@ use kndo_model::{
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
 use smol_str::SmolStr;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
 use tree_sitter::Node;
 
@@ -62,7 +62,6 @@ impl Language for PythonLanguage {
             type_receiver_kinds: &[],
             pruned_ref_kinds: &[
                 "comment",
-                "string",
                 "string_content",
                 "import_statement",
                 "import_from_statement",
@@ -104,7 +103,7 @@ impl Language for PythonLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        2
+        4
     }
 
     fn propose_symbol_fix(
@@ -143,6 +142,18 @@ impl Language for PythonLanguage {
         ]
     }
 
+    fn is_non_symbol_node(&self, decl_node: Node<'_>, source: &[u8]) -> bool {
+        if decl_node.kind() == "assignment"
+            && let Some(left) = decl_node.child_by_field_name("left")
+            && left.kind() == "attribute"
+            && let Some(obj) = left.child_by_field_name("object")
+            && node_text(obj, source) == "self"
+        {
+            return !is_inside_class_method(decl_node);
+        }
+        false
+    }
+
     fn is_test_file(&self, path: &ProjectPath) -> bool {
         let name = path.file_name();
         let s = path.as_str();
@@ -153,6 +164,10 @@ impl Language for PythonLanguage {
             || s.contains("/tests/")
             || s.starts_with("test/")
             || s.contains("/test/")
+    }
+
+    fn is_universal_member(&self, name: &str) -> bool {
+        crate::builtins::python().has_universal_member(name)
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
@@ -229,8 +244,80 @@ impl Language for PythonLanguage {
             "parenthesized_expression" => node
                 .named_child(0)
                 .and_then(|inner| self.expr_type_hint(inner, _source)),
+            "conditional_expression" => node
+                .named_child(0)
+                .and_then(|cons| self.expr_type_hint(cons, _source))
+                .or_else(|| {
+                    node.named_child(2)
+                        .and_then(|alt| self.expr_type_hint(alt, _source))
+                }),
+            "binary_operator" => {
+                if let Some(op) = node.child_by_field_name("operator")
+                    && node_text(op, _source) == "/"
+                {
+                    let is_str = |n: Option<Node<'_>>| {
+                        n.is_some_and(|c| matches!(c.kind(), "string" | "concatenated_string"))
+                    };
+                    if is_str(node.child_by_field_name("left"))
+                        || is_str(node.child_by_field_name("right"))
+                    {
+                        return Some(TypeExpr::builtin("Path"));
+                    }
+                }
+                None
+            }
+            "call" => {
+                if let Some(func) = node.child_by_field_name("function")
+                    && func.kind() == "identifier"
+                    && node_text(func, _source) == "super"
+                {
+                    return Some(TypeExpr::super_type());
+                }
+                None
+            }
             _ => None,
         }
+    }
+
+    fn binding_type_hint(
+        &self,
+        is_test_file: bool,
+        bind_node: Node<'_>,
+        name: &str,
+        source: &[u8],
+    ) -> Option<TypeExpr> {
+        if let Some(parent) = bind_node.parent() {
+            if parent.kind() == "dictionary_splat_pattern" {
+                return Some(TypeExpr {
+                    name: SmolStr::new_static("dict"),
+                    qualifier: None,
+                    args: Vec::new(),
+                    kind: TypeExprKind::Map,
+                });
+            }
+            if parent.kind() == "list_splat_pattern" {
+                return Some(TypeExpr {
+                    name: SmolStr::new_static("tuple"),
+                    qualifier: None,
+                    args: Vec::new(),
+                    kind: TypeExprKind::Array,
+                });
+            }
+        }
+        if is_test_file
+            && is_pytest_builtin_fixture_name(name)
+            && is_pytest_func_or_fixture_param(bind_node, source)
+        {
+            return Some(TypeExpr::builtin(name));
+        }
+        None
+    }
+
+    fn index_target_expr<'a>(&self, node: Node<'a>) -> Option<Node<'a>> {
+        if node.kind() == "subscript" {
+            return node.child_by_field_name("value");
+        }
+        None
     }
 
     fn extract_imports(&self, root: Node<'_>, source: &[u8]) -> Vec<Import> {
@@ -424,10 +511,15 @@ impl Language for PythonLanguage {
                     span: sym.name_span,
                 });
             }
-            if sym.owner.is_none()
+            if (sym.owner.is_none()
                 && sym.name.starts_with("__")
                 && sym.name.ends_with("__")
-                && sym.name.len() > 4
+                && sym.name.len() > 4)
+                || (sym.kind == SymbolKind::Field
+                    && matches!(
+                        sym.name.as_str(),
+                        "__slots__" | "__match_args__" | "__dataclass_fields__"
+                    ))
             {
                 sym.markers.push(Marker {
                     name: SmolStr::new_static("py:dunder_meta"),
@@ -456,6 +548,8 @@ impl Language for PythonLanguage {
         }
 
         // 3. Respect explicit `__all__ = [...]` when declared at module level.
+        //    Non-`__all__` top-level symbols stay `Visibility::Unit` so intra-package imports
+        //    resolve cleanly while remaining excluded from `Visibility::Exported` public surface.
         let dunder_all = extract_dunder_all(root, source);
         if let Some(ref exported_names) = dunder_all {
             for sym in &mut ir.symbols {
@@ -463,15 +557,32 @@ impl Language for PythonLanguage {
                     if exported_names.contains(sym.name.as_str()) {
                         sym.visibility = Visibility::Exported;
                     } else {
-                        sym.visibility = Visibility::File;
+                        sym.visibility = Visibility::Unit;
                     }
                 }
             }
         }
 
-        // 4. In `__init__.py` package barrels, re-export imported public bindings (or `__all__`
-        //    entries) so `from pkg import Foo` resolves through `pkg/__init__.py` to `pkg/foo.py#Foo`.
-        if path.file_name() == "__init__.py" || path.file_name() == "__init__.pyi" {
+        // 4. Synthesize re-exports for `__init__.py` package barrels AND non-`__init__.py`
+        //    shim modules (explicit `from x import Y as Y`, `__all__` entries, or pure shims)
+        //    so `from fastapi.testclient import TestClient` resolves through shim modules.
+        let is_pkg_init = path.file_name() == "__init__.py" || path.file_name() == "__init__.pyi";
+        let self_aliased_spans = if is_pkg_init {
+            BTreeSet::new()
+        } else {
+            collect_self_aliased_import_spans(root, source)
+        };
+        let is_pure_shim = !is_pkg_init
+            && ir
+                .symbols
+                .iter()
+                .all(|s| s.owner.is_none() && s.name == "__all__")
+            && ir.imports.iter().any(|imp| {
+                imp.timing == ImportTiming::Load
+                    && matches!(imp.shape, ImportShape::Bindings(_) | ImportShape::Glob)
+            });
+
+        if is_pkg_init || is_pure_shim || dunder_all.is_some() || !self_aliased_spans.is_empty() {
             let mut reexports = Vec::new();
             for imp in &ir.imports {
                 if imp.timing != ImportTiming::Load {
@@ -481,9 +592,19 @@ impl Language for PythonLanguage {
                     ImportShape::Bindings(bs) => {
                         let pub_bs: Vec<ImportBinding> = bs
                             .iter()
-                            .filter(|b| match &dunder_all {
-                                Some(all) => all.contains(b.local.as_str()),
-                                None => !b.local.starts_with('_'),
+                            .filter(|b| {
+                                if is_pkg_init {
+                                    match &dunder_all {
+                                        Some(all) => all.contains(b.local.as_str()),
+                                        None => !b.local.starts_with('_'),
+                                    }
+                                } else {
+                                    self_aliased_spans.contains(&(b.span.start, b.span.end))
+                                        || dunder_all
+                                            .as_ref()
+                                            .is_some_and(|all| all.contains(b.local.as_str()))
+                                        || (is_pure_shim && !b.local.starts_with('_'))
+                                }
                             })
                             .cloned()
                             .collect();
@@ -496,7 +617,7 @@ impl Language for PythonLanguage {
                             });
                         }
                     }
-                    ImportShape::Glob => {
+                    ImportShape::Glob if is_pkg_init || is_pure_shim || dunder_all.is_some() => {
                         reexports.push(Import {
                             specifier: imp.specifier.clone(),
                             shape: ImportShape::ReexportAll,
@@ -512,6 +633,60 @@ impl Language for PythonLanguage {
     }
 }
 
+fn is_pytest_builtin_fixture_name(name: &str) -> bool {
+    matches!(
+        name,
+        "monkeypatch"
+            | "tmp_path"
+            | "tmp_path_factory"
+            | "capsys"
+            | "capfd"
+            | "capsysbinary"
+            | "capfdbinary"
+            | "caplog"
+            | "pytestconfig"
+            | "cache"
+            | "recwarn"
+            | "doctest_namespace"
+            | "request"
+    )
+}
+
+fn is_pytest_func_or_fixture_param(bind_node: Node<'_>, source: &[u8]) -> bool {
+    let mut cur = bind_node.parent();
+    while let Some(p) = cur {
+        if p.kind() == "function_definition" {
+            let in_params = bind_node.start_byte()
+                >= p.child_by_field_name("parameters")
+                    .map_or(usize::MAX, |n| n.start_byte())
+                && bind_node.end_byte()
+                    <= p.child_by_field_name("parameters")
+                        .map_or(0, |n| n.end_byte());
+            if !in_params {
+                return false;
+            }
+            if let Some(fn_name) = p.child_by_field_name("name")
+                && node_text(fn_name, source).starts_with("test_")
+            {
+                return true;
+            }
+            if let Some(parent) = p.parent()
+                && parent.kind() == "decorated_definition"
+            {
+                let mut c = parent.walk();
+                for ch in parent.named_children(&mut c) {
+                    if ch.kind() == "decorator" && node_text(ch, source).contains("fixture") {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
 fn is_inside_class(node: Node<'_>) -> bool {
     let mut cur = node.parent();
     while let Some(p) = cur {
@@ -522,6 +697,18 @@ fn is_inside_class(node: Node<'_>) -> bool {
             return false;
         }
         cur = p.parent();
+    }
+    false
+}
+
+fn is_inside_class_method(node: Node<'_>) -> bool {
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        match p.kind() {
+            "function_definition" => return is_inside_class(p),
+            "class_definition" => return false,
+            _ => cur = p.parent(),
+        }
     }
     false
 }
@@ -742,6 +929,16 @@ fn collect_python_imports(
                                 timing: next_timing,
                                 span,
                             });
+                            if spec.contains('.') {
+                                out.push(Import {
+                                    specifier: SmolStr::new(local),
+                                    shape: ImportShape::Namespace {
+                                        local: SmolStr::new(local),
+                                    },
+                                    timing: next_timing,
+                                    span: kndo_model::Span::new(span.start, span.start),
+                                });
+                            }
                         }
                     }
                     "aliased_import" => {
@@ -872,6 +1069,35 @@ fn collect_python_imports(
     for ch in node.named_children(&mut c) {
         collect_python_imports(ch, source, next_timing, out);
     }
+}
+
+fn collect_self_aliased_import_spans(root: Node<'_>, source: &[u8]) -> BTreeSet<(u32, u32)> {
+    fn visit(node: Node<'_>, source: &[u8], out: &mut BTreeSet<(u32, u32)>) {
+        if node.kind() == "import_from_statement" {
+            let mut c = node.walk();
+            for ch in node.children_by_field_name("name", &mut c) {
+                if ch.kind() == "aliased_import"
+                    && let Some(orig) = ch.child_by_field_name("name")
+                    && let Some(alias) = ch.child_by_field_name("alias")
+                {
+                    let orig_name = node_text(orig, source).trim();
+                    let alias_name = node_text(alias, source).trim();
+                    if !orig_name.is_empty() && orig_name == alias_name {
+                        let s = node_span(ch);
+                        out.insert((s.start, s.end));
+                    }
+                }
+            }
+            return;
+        }
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            visit(ch, source, out);
+        }
+    }
+    let mut out = BTreeSet::new();
+    visit(root, source, &mut out);
+    out
 }
 
 fn extract_dunder_all(root: Node<'_>, source: &[u8]) -> Option<HashSet<String>> {

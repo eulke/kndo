@@ -327,6 +327,24 @@ pub trait Language: Send + Sync {
         None
     }
 
+    /// Infer a syntactic type for a local binding node when no explicit type annotation is present
+    /// (e.g. variadic/keyword-arg splats or test-framework injected fixtures).
+    fn binding_type_hint(
+        &self,
+        _is_test_file: bool,
+        _bind_node: Node<'_>,
+        _name: &str,
+        _source: &[u8],
+    ) -> Option<TypeExpr> {
+        None
+    }
+
+    /// Unwrap an indexing/subscript expression node to its underlying container target expression
+    /// so member accesses on indexed elements (e.g. `map[k].append(...)`) unwrap the element type.
+    fn index_target_expr<'a>(&self, _node: Node<'a>) -> Option<Node<'a>> {
+        None
+    }
+
     /// Extract imports from the syntax tree.
     fn extract_imports(&self, root: Node<'_>, source: &[u8]) -> Vec<Import>;
 

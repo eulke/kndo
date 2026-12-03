@@ -819,7 +819,7 @@ impl<'a> Resolver<'a> {
             }
 
             Receiver::Namespace(imp_idx) => {
-                self.resolve_namespace_member(file_id, *imp_idx, r.name.as_str(), ref_idx)
+                self.resolve_namespace_member(file_id, *imp_idx, r.name.as_str(), ref_idx, scratch)
             }
 
             Receiver::SelfType(owner_opt) => {
@@ -860,6 +860,9 @@ impl<'a> Resolver<'a> {
                         }
                     }
                 }
+                if lang.is_universal_member(r.name.as_str()) {
+                    return Resolution::External;
+                }
                 Resolution::Ambiguous {
                     reason: AmbiguityReason::UntypedReceiver,
                     candidates: SmallVec::new(),
@@ -887,6 +890,9 @@ impl<'a> Resolver<'a> {
                     if self.has_external_supertype(type_id) {
                         return Resolution::External;
                     }
+                }
+                if lang.is_universal_member(r.name.as_str()) {
+                    return Resolution::External;
                 }
                 Resolution::Ambiguous {
                     reason: AmbiguityReason::UntypedReceiver,
@@ -964,7 +970,10 @@ impl<'a> Resolver<'a> {
                 {
                     return Resolution::Project(ext_hits);
                 }
-                if res.is_ambiguous() && lang.is_universal_member(name.as_str()) {
+                if res.is_ambiguous()
+                    && (lang.transparent_member_wrappers().contains(&name.as_str())
+                        || lang.is_universal_member(name.as_str()))
+                {
                     return Resolution::External;
                 }
                 res
@@ -1410,9 +1419,11 @@ impl<'a> Resolver<'a> {
         imp_idx: kndo_model::ImportIdx,
         member_name: &str,
         ref_idx: RefIdx,
+        scratch: &mut ResolveScratch,
     ) -> Resolution {
         let ef = &self.files[file_id.index()];
         let imp = &ef.ir.imports[imp_idx.index()];
+        let arity = ef.ir.references[ref_idx.index()].arity;
         let ns_is_val = self.languages[ef.lang_idx].semantics().namespace_is_value;
         if ns_is_val
             && let ImportShape::Namespace { local } = &imp.shape
@@ -1463,6 +1474,16 @@ impl<'a> Resolver<'a> {
                         self.resolve_namespace_chain(file_id, imp_idx, &[member_name], ref_idx)
                 {
                     ns_res
+                } else if ns_is_val
+                    && let Some(sym_res) = self.resolve_package_init_symbol_fallback(
+                        targets,
+                        imp.specifier.as_str(),
+                        member_name,
+                        arity,
+                        scratch,
+                    )
+                {
+                    sym_res
                 } else {
                     Resolution::Ambiguous {
                         reason: AmbiguityReason::UnresolvedName,
@@ -1653,8 +1674,9 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        // Pass 4: root package export (`cand.specifier == local_str` for 1-segment `chain`).
-        if chain.len() == 1 {
+        // Pass 4: root package export (`cand.specifier == local_str` for 1-segment `chain`,
+        // or re-exported submodule namespace chains from a package-init file like `flask.json.dump`).
+        if !chain.is_empty() {
             let member_name = chain[0];
             for &cand_idx in &candidate_indices {
                 let cand_imp = &ef.ir.imports[cand_idx];
@@ -1663,27 +1685,162 @@ impl<'a> Resolver<'a> {
                 }
                 match &self.import_resolutions[file_id.index()][cand_idx] {
                     ImportResolution::Files(targets) => {
-                        let mut hits = SmallVec::new();
-                        let mut saw_external = false;
-                        for &t in targets {
-                            match self.resolve_export_outcome(t, member_name) {
-                                ExportLookup::Project(h) => hits.extend(h),
-                                ExportLookup::External => saw_external = true,
-                                ExportLookup::NotFound => {}
+                        if chain.len() == 1 {
+                            let mut hits = SmallVec::new();
+                            let mut saw_external = false;
+                            for &t in targets {
+                                match self.resolve_export_outcome(t, member_name) {
+                                    ExportLookup::Project(h) => hits.extend(h),
+                                    ExportLookup::External => saw_external = true,
+                                    ExportLookup::NotFound => {}
+                                }
+                            }
+                            if !hits.is_empty() {
+                                hits.sort();
+                                hits.dedup();
+                                return Some(Resolution::Project(hits));
+                            } else if saw_external {
+                                return Some(Resolution::External);
                             }
                         }
-                        if !hits.is_empty() {
-                            hits.sort();
-                            hits.dedup();
-                            return Some(Resolution::Project(hits));
-                        } else if saw_external {
-                            return Some(Resolution::External);
+                        if let Some(sub_res) =
+                            self.resolve_package_init_submodules(targets, chain, file_id, ref_idx)
+                        {
+                            return Some(sub_res);
                         }
                     }
                     ImportResolution::ExternalPackage(_)
                     | ImportResolution::Stdlib
                     | ImportResolution::Asset => return Some(Resolution::External),
                     ImportResolution::Unresolved => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_package_init_submodules(
+        &self,
+        targets: &[FileId],
+        chain: &[&str],
+        caller_file_id: FileId,
+        ref_idx: RefIdx,
+    ) -> Option<Resolution> {
+        let (&head, rest) = chain.split_first()?;
+        let mut cur_targets: SmallVec<[FileId; 4]> = SmallVec::new();
+        for &t in targets {
+            let tf = &self.files[t.index()];
+            let sem = self.languages[tf.lang_idx].semantics();
+            let is_pkg_init = sem.package_init_files.contains(&tf.path.file_name());
+            if !is_pkg_init {
+                continue;
+            }
+            for (imp_idx, imp) in tf.ir.imports.iter().enumerate() {
+                if let ImportShape::Namespace { local } = &imp.shape
+                    && local == head
+                {
+                    match &self.import_resolutions[t.index()][imp_idx] {
+                        ImportResolution::Files(sub_targets) => {
+                            cur_targets.extend(sub_targets.iter().copied());
+                        }
+                        ImportResolution::ExternalPackage(_)
+                        | ImportResolution::Stdlib
+                        | ImportResolution::Asset => return Some(Resolution::External),
+                        ImportResolution::Unresolved => {}
+                    }
+                }
+            }
+        }
+        if cur_targets.is_empty() {
+            return None;
+        }
+        if rest.is_empty() {
+            if self.file_value_of_targets[caller_file_id.index()].contains(&ref_idx) {
+                return Some(Resolution::External);
+            }
+            let mut hits = SmallVec::new();
+            for &st in &cur_targets {
+                for syms in self.file_exports[st.index()].values() {
+                    hits.extend(syms.iter().copied());
+                }
+                if hits.is_empty() {
+                    hits.extend(self.file_top_symbols[st.index()].values().copied());
+                }
+            }
+            if !hits.is_empty() {
+                hits.sort();
+                hits.dedup();
+                return Some(Resolution::Project(hits));
+            }
+            return Some(Resolution::External);
+        }
+        if rest.len() == 1 {
+            let member = rest[0];
+            let mut hits = SmallVec::new();
+            let mut saw_external = false;
+            for &st in &cur_targets {
+                match self.resolve_export_outcome(st, member) {
+                    ExportLookup::Project(h) => hits.extend(h),
+                    ExportLookup::External => saw_external = true,
+                    ExportLookup::NotFound => {}
+                }
+            }
+            if !hits.is_empty() {
+                hits.sort();
+                hits.dedup();
+                return Some(Resolution::Project(hits));
+            } else if saw_external {
+                return Some(Resolution::External);
+            }
+        }
+        self.resolve_package_init_submodules(&cur_targets, rest, caller_file_id, ref_idx)
+    }
+
+    /// When a relative submodule-style import (`from . import app` -> `.app`) fell back to a
+    /// package-init file (`__init__.py`) because `app.py` does not exist, resolve `app` as an
+    /// exported symbol of that package-init file and look up `member_name` on its type.
+    fn resolve_package_init_symbol_fallback(
+        &self,
+        targets: &[FileId],
+        specifier: &str,
+        member_name: &str,
+        arity: Option<u16>,
+        scratch: &mut ResolveScratch,
+    ) -> Option<Resolution> {
+        let tail = specifier.rsplit('.').next().unwrap_or(specifier);
+        if tail.is_empty() {
+            return None;
+        }
+        for &t in targets {
+            let tf = &self.files[t.index()];
+            let sem = self.languages[tf.lang_idx].semantics();
+            if !sem.package_init_files.contains(&tf.path.file_name()) {
+                continue;
+            }
+            if tf.ir.namespace.last().map(SmolStr::as_str) == Some(tail) {
+                continue;
+            }
+            if let ExportLookup::Project(syms) = self.resolve_export_outcome(t, tail) {
+                let mut hits = SmallVec::new();
+                let mut saw_external = false;
+                for sid in syms {
+                    match self.resolve_member_on_resolved_type(
+                        self.type_of_symbol(sid, scratch),
+                        member_name,
+                        arity,
+                    ) {
+                        Resolution::Project(h) => hits.extend(h),
+                        Resolution::External => saw_external = true,
+                        Resolution::Ambiguous { .. } => {}
+                    }
+                }
+                if !hits.is_empty() {
+                    hits.sort();
+                    hits.dedup();
+                    return Some(Resolution::Project(hits));
+                }
+                if saw_external {
+                    return Some(Resolution::External);
                 }
             }
         }
@@ -2293,6 +2450,7 @@ impl<'a> Resolver<'a> {
         // 1. Qualified type (`pkg.Type`, `Module.Outer.Inner`): resolve through namespace, glob,
         //    implicit dependency roots, or nested static member types.
         if let Some(qual) = &ty.qualifier {
+            let mut matched_ns = false;
             for (i, imp) in ef.ir.imports.iter().enumerate() {
                 let matches_qual = match &imp.shape {
                     ImportShape::Namespace { local } => {
@@ -2331,7 +2489,7 @@ impl<'a> Resolver<'a> {
                                 return ResolvedType::External;
                             }
                             if matches!(imp.shape, ImportShape::Namespace { .. }) {
-                                return ResolvedType::Unknown;
+                                matched_ns = true;
                             }
                         }
                         ImportResolution::ExternalPackage(_)
@@ -2339,11 +2497,14 @@ impl<'a> Resolver<'a> {
                         | ImportResolution::Asset => return ResolvedType::External,
                         ImportResolution::Unresolved => {
                             if matches!(imp.shape, ImportShape::Namespace { .. }) {
-                                return ResolvedType::Unknown;
+                                matched_ns = true;
                             }
                         }
                     }
                 }
+            }
+            if matched_ns {
+                return ResolvedType::Unknown;
             }
             if sem.implicit_dependency_roots
                 && let Some(entries) = self.workspace_unit_entries.get(qual.as_str())

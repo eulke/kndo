@@ -380,6 +380,85 @@ dependencies = ["werkzeug>=3.1", "PyYAML>=6.0"]
 }
 
 #[test]
+fn python_fstring_shim_builtins_and_supplemental_manifest() {
+    use kndo_model::ImportShape;
+    use kndo_syntax::Language;
+
+    let py = PythonLanguage::new();
+    assert!(py.extractor_version() >= 4);
+    assert!(py.is_stdlib("_typeshed"));
+    assert!(py.is_universal_member("__dict__"));
+    assert!(py.is_universal_member("__name__"));
+    assert!(!py.syntax_profile().pruned_ref_kinds.contains(&"string"));
+    assert!(
+        py.syntax_profile()
+            .pruned_ref_kinds
+            .contains(&"string_content")
+    );
+
+    let fstr_src = br#"def greet(name: str) -> str:
+    return f"hello {format_name(name)}"
+"#;
+    let ir = extract_file(&py, &ProjectPath::new("app.py"), fstr_src).unwrap();
+    assert!(
+        ir.references.iter().any(|r| r.name == "format_name"),
+        "f-string interpolation ref must not be pruned: {:?}",
+        ir.references
+    );
+
+    let shim_src = b"from starlette.testclient import TestClient as TestClient\n";
+    let shim_ir = extract_file(&py, &ProjectPath::new("fastapi/testclient.py"), shim_src).unwrap();
+    assert!(
+        shim_ir
+            .imports
+            .iter()
+            .any(|i| matches!(&i.shape, ImportShape::Reexport(bs) if bs.iter().any(|b| b.local == "TestClient"))),
+        "non-__init__.py explicit `X as X` shim must synthesize Reexport: {:?}",
+        shim_ir.imports
+    );
+
+    let reader = manifests::python::PythonManifestReader;
+    let req_md = reader.parse(&ProjectPath::new("requirements.txt"), b"pytest==8.0.0\n");
+    assert_eq!(req_md.units.len(), 1);
+    assert_eq!(req_md.units[0].role, kndo_model::ManifestRole::Supplemental);
+
+    let pyproj = br#"[project]
+name = "demo"
+version = "0.1.0"
+dependencies = [
+    "python-multipart",
+    "PyGithub",
+    "GitPython",
+    "Pillow",
+    "opentelemetry-api",
+    "python-slugify",
+    "strawberry-graphql",
+    "pydantic-ai-slim",
+]
+"#;
+    let proj_md = reader.parse(&ProjectPath::new("pyproject.toml"), pyproj);
+    assert_eq!(proj_md.units.len(), 1);
+    assert_eq!(proj_md.units[0].role, kndo_model::ManifestRole::Primary);
+    let deps = &proj_md.units[0].dependencies;
+    for (pkg, expected_imp) in [
+        ("python-multipart", "multipart"),
+        ("PyGithub", "github"),
+        ("GitPython", "git"),
+        ("Pillow", "PIL"),
+        ("opentelemetry-api", "opentelemetry"),
+        ("python-slugify", "slugify"),
+        ("strawberry-graphql", "strawberry"),
+        ("pydantic-ai-slim", "pydantic_ai"),
+    ] {
+        assert!(
+            deps.iter()
+                .any(|d| d.name == pkg && d.matches_import(expected_imp, Some('.'))),
+            "expected `{pkg}` to match `{expected_imp}` in {deps:?}"
+        );
+    }
+}
+
+#[test]
 fn swift_queries_compile_and_extract() {
     let swift = SwiftLanguage::new();
     let src = br#"

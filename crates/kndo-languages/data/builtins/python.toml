@@ -250,6 +250,7 @@ values = [
 
 stdlib = [
   "__future__",
+  "_typeshed",
   "abc",
   "aifc",
   "annotationlib",
@@ -460,4 +461,16 @@ stdlib = [
 
 stdlib_prefixes = []
 
-universal_members = []
+universal_members = [
+  "__annotations__",
+  "__bases__",
+  "__class__",
+  "__dict__",
+  "__doc__",
+  "__module__",
+  "__mro__",
+  "__name__",
+  "__qualname__",
+  "__slots__",
+  "__weakref__",
+]
