@@ -386,6 +386,7 @@ fn collect_reexported_target_syms(
         return;
     }
     let f = graph.file(file_id);
+    let mut found = false;
     for (i, sym) in f.ir.symbols.iter().enumerate() {
         if sym.owner.is_none()
             && sym.owner_type.is_none()
@@ -393,8 +394,11 @@ fn collect_reexported_target_syms(
             && sym.exported_as.as_ref().unwrap_or(&sym.name) == name
         {
             out.insert(SymbolId::new(file_id, DeclIdx(i as u32)));
-            return;
+            found = true;
         }
+    }
+    if found {
+        return;
     }
     for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
         let ImportResolution::Files(targets) = res else {

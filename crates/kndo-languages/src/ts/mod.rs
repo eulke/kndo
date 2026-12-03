@@ -6,7 +6,7 @@ use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use tree_sitter::Node;
 
@@ -131,7 +131,7 @@ impl Language for TypeScriptLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        3
+        4
     }
 
     fn propose_symbol_fix(
@@ -488,7 +488,7 @@ impl Language for TypeScriptLanguage {
     fn post_extract(&self, _path: &ProjectPath, source: &[u8], root: Node<'_>, ir: &mut FileIR) {
         // Handle `export { local }` and `export { local as alias }` clauses without `from`:
         // promote local top-level symbols to `Visibility::Exported` and record `exported_as`.
-        let mut clause_exports: HashMap<String, String> = HashMap::new();
+        let mut clause_exports: BTreeMap<String, String> = BTreeMap::new();
         let mut cursor = root.walk();
         for child in root.named_children(&mut cursor) {
             if child.kind() != "export_statement" || child.child_by_field_name("source").is_some() {
@@ -516,16 +516,46 @@ impl Language for TypeScriptLanguage {
         }
 
         if !clause_exports.is_empty() {
+            let mut local_sym_names: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for sym in &mut ir.symbols {
-                if sym.owner.is_none()
-                    && let Some(exported) = clause_exports.get(sym.name.as_str())
-                {
-                    sym.visibility = Visibility::Exported;
-                    if exported != sym.name.as_str() {
-                        sym.exported_as = Some(SmolStr::new(exported));
+                if sym.owner.is_none() {
+                    local_sym_names.insert(sym.name.to_string());
+                    if let Some(exported) = clause_exports.get(sym.name.as_str()) {
+                        sym.visibility = Visibility::Exported;
+                        if exported != sym.name.as_str() {
+                            sym.exported_as = Some(SmolStr::new(exported));
+                        }
                     }
                 }
             }
+            // If an `export { local [as exported] }` clause re-exports an imported binding
+            // (`import { Foo } from './foo'; export { Foo };`), emit a synthetic `Reexport`
+            // so barrel resolution and published-surface reachability see it.
+            let mut synthesized_reexports = Vec::new();
+            for (local, exported) in &clause_exports {
+                if local_sym_names.contains(local.as_str()) {
+                    continue;
+                }
+                for imp in &ir.imports {
+                    if let ImportShape::Bindings(bs) = &imp.shape
+                        && let Some(b) = bs.iter().find(|b| b.local == local.as_str())
+                    {
+                        synthesized_reexports.push(Import {
+                            specifier: imp.specifier.clone(),
+                            shape: ImportShape::Reexport(vec![ImportBinding {
+                                imported: b.imported.clone(),
+                                local: SmolStr::new(exported),
+                                span: b.span,
+                            }]),
+                            timing: ImportTiming::TypeOnly,
+                            span: imp.span,
+                        });
+                        break;
+                    }
+                }
+            }
+            ir.imports.extend(synthesized_reexports);
         }
 
         // Mark `export default function Foo` / `export default class Foo` with `exported_as = "default"`.

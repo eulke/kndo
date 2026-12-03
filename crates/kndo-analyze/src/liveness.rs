@@ -1,11 +1,11 @@
 use kndo_graph::CodeGraph;
 use kndo_model::{
-    DeclIdx, DepScope, FileId, ImportResolution, ImportShape, PublishedSurface, ReachColors,
-    Resolution, Rule, RuleEffect, RulePack, RuleTrigger, SymbolId, SymbolKind, UnitKind,
-    Visibility,
+    DeclIdx, DepScope, FileId, ImportResolution, ImportShape, ProjectPath, PublishedSurface,
+    ReachColors, Receiver, RefKind, Resolution, Rule, RuleEffect, RulePack, RuleTrigger, SymbolId,
+    SymbolKind, TypeExpr, TypeExprKind, UnitKind, Visibility,
 };
 use smol_str::SmolStr;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Reachability colors (`PRODUCTION | TEST | TOOLING`) and exemptions for every
 /// file and symbol in a `CodeGraph`, computed in a single deterministic flood.
@@ -230,10 +230,81 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
         }
     }
 
+    // Precompute published-surface symbols for `PublishedSurface::EntriesOnly` units so
+    // non-exported contract types referenced only by private helpers are never promoted to surface.
+    let published_surface_syms = compute_published_surface_syms(
+        graph,
+        &entry_files,
+        &test_mounted_files,
+        &root_library_units,
+    );
+
+    // Pre-index live namespace-import file dependencies for languages where `namespace_is_value`
+    // is enabled (covers empty modules and dotted `import pkg.mod` values).
+    let mut file_ns_targets: Vec<Vec<FileId>> = vec![Vec::new(); n_files];
+    let mut sym_ns_targets: HashMap<SymbolId, Vec<FileId>> = HashMap::new();
+    for f in &graph.files {
+        if !f.semantics.namespace_is_value {
+            continue;
+        }
+        for (r_idx, r) in f.ir.references.iter().enumerate() {
+            if f.ref_resolutions[r_idx].is_ambiguous() {
+                continue;
+            }
+            let Some(targets) = namespace_import_targets_for_ref(f, r) else {
+                continue;
+            };
+            if targets.is_empty() {
+                continue;
+            }
+            if let Some(enc) = r.enclosing {
+                sym_ns_targets
+                    .entry(SymbolId::new(f.id, enc))
+                    .or_default()
+                    .extend_from_slice(targets);
+            } else {
+                file_ns_targets[f.id.index()].extend_from_slice(targets);
+            }
+        }
+    }
+
     // --- 3. Propagate colors across real symbol & file edges until fixpoint ---
     while !file_queue.is_empty() || !sym_queue.is_empty() {
         while let Some((fid, color)) = file_queue.pop_front() {
             let f = graph.file(fid);
+            // Package initializer files (e.g. `__init__.py`) execute when any module in the
+            // package (or a nested subpackage) is reached.
+            if !f.semantics.package_init_files.is_empty() {
+                let mut cur_dir = f.path.dir();
+                while !cur_dir.is_empty() {
+                    let mut found_init = false;
+                    for init_name in f.semantics.package_init_files {
+                        let init_path = ProjectPath::new(format!("{cur_dir}/{init_name}"));
+                        if let Some(&init_fid) = graph.path_to_file.get(&init_path) {
+                            found_init = true;
+                            if init_fid != fid {
+                                let added = color - file_colors[init_fid.index()];
+                                if !added.is_empty() {
+                                    file_colors[init_fid.index()] |= added;
+                                    file_queue.push_back((init_fid, added));
+                                }
+                            }
+                        }
+                    }
+                    if !found_init {
+                        break;
+                    }
+                    cur_dir = cur_dir.rsplit_once('/').map_or("", |(p, _)| p);
+                }
+            }
+            // Top-level live references using `ImportShape::Namespace` keep target files alive.
+            for &t in &file_ns_targets[fid.index()] {
+                let added = color - file_colors[t.index()];
+                if !added.is_empty() {
+                    file_colors[t.index()] |= added;
+                    file_queue.push_back((t, added));
+                }
+            }
             // File-level top-level references (enclosing == None) keep their targets alive.
             for (r_idx, r) in f.ir.references.iter().enumerate() {
                 if r.enclosing.is_none()
@@ -324,6 +395,17 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                 if !o_added.is_empty() {
                     symbol_colors[owner.file.index()][owner.index.index()] |= o_added;
                     sym_queue.push_back((owner, o_added));
+                }
+            }
+            // Live references inside this symbol that use `ImportShape::Namespace` keep
+            // target files alive even when the target module contains zero declarations.
+            if let Some(ns_targets) = sym_ns_targets.get(&sid) {
+                for &t in ns_targets {
+                    let tf_added = color - file_colors[t.index()];
+                    if !tf_added.is_empty() {
+                        file_colors[t.index()] |= tf_added;
+                        file_queue.push_back((t, tf_added));
+                    }
                 }
             }
             // Follow every real outgoing reference from this symbol!
@@ -417,6 +499,8 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                                 | UnitKind::Tooling
                                 | UnitKind::Example
                         )
+                        && (u.published_surface == PublishedSurface::AllExports
+                            || published_surface_syms.contains(&sid))
                 });
             if let Some(members) = graph.type_members.get(&sid) {
                 let has_ext_super = graph
@@ -489,6 +573,176 @@ fn f_of(graph: &CodeGraph, fid: FileId) -> &kndo_graph::GraphFile {
 fn is_contract_type(sym: &kndo_model::Symbol) -> bool {
     sym.kind == SymbolKind::Interface
         || (sym.kind == SymbolKind::Type && sym.declared_type.is_some())
+}
+
+fn namespace_import_targets_for_ref<'a>(
+    f: &'a kndo_graph::GraphFile,
+    r: &kndo_model::Reference,
+) -> Option<&'a [FileId]> {
+    let raw_imp = match (r.via_import, &r.receiver) {
+        (Some(idx), _) => idx,
+        (None, Receiver::Namespace(idx)) => *idx,
+        _ => return None,
+    };
+    let imp = f.ir.imports.get(raw_imp.index())?;
+    let ImportShape::Namespace { local } = &imp.shape else {
+        return None;
+    };
+    let chosen_idx = if r.via_import.is_none() && matches!(r.receiver, Receiver::Namespace(_)) {
+        let prefix_exact = format!("{local}.{}", r.name);
+        let prefix_dot = format!("{prefix_exact}.");
+        f.ir.imports
+            .iter()
+            .enumerate()
+            .find_map(|(i, cand)| match &cand.shape {
+                ImportShape::Namespace { local: cl }
+                    if cl == local
+                        && (cand.specifier == prefix_exact
+                            || cand.specifier.starts_with(&prefix_dot)) =>
+                {
+                    Some(i)
+                }
+                _ => None,
+            })
+            .unwrap_or(raw_imp.index())
+    } else {
+        raw_imp.index()
+    };
+    match &f.import_resolutions[chosen_idx] {
+        ImportResolution::Files(targets) => Some(targets.as_slice()),
+        _ => None,
+    }
+}
+
+fn collect_type_expr_names(ty: &TypeExpr, out: &mut HashSet<SmolStr>) {
+    if !ty.name.is_empty() && ty.kind != TypeExprKind::Builtin {
+        out.insert(ty.name.clone());
+    }
+    for arg in &ty.args {
+        collect_type_expr_names(arg, out);
+    }
+}
+
+fn is_effective_exported(graph: &CodeGraph, sid: SymbolId) -> bool {
+    if graph.symbol(sid).visibility != Visibility::Exported {
+        return false;
+    }
+    match graph.symbol_owner(sid) {
+        Some(owner) => graph.symbol(owner).visibility == Visibility::Exported,
+        None => true,
+    }
+}
+
+fn is_prod_surface_eligible(graph: &CodeGraph, sid: SymbolId) -> bool {
+    let f = graph.file(sid.file);
+    if f.ir.is_test_file || !is_effective_exported(graph, sid) {
+        return false;
+    }
+    f.unit.is_some_and(|uid| {
+        !matches!(
+            graph.units[uid.index()].kind,
+            UnitKind::Test | UnitKind::Bench | UnitKind::Tooling | UnitKind::Example
+        )
+    })
+}
+
+fn compute_published_surface_syms(
+    graph: &CodeGraph,
+    entry_files: &HashSet<FileId>,
+    test_mounted_files: &HashSet<FileId>,
+    root_library_units: &HashSet<usize>,
+) -> HashSet<SymbolId> {
+    let mut surface: HashSet<SymbolId> = HashSet::new();
+    let mut queue: VecDeque<SymbolId> = VecDeque::new();
+
+    let mut enqueue = |sid: SymbolId| {
+        if is_prod_surface_eligible(graph, sid) && surface.insert(sid) {
+            queue.push_back(sid);
+        }
+    };
+
+    for f in &graph.files {
+        if !entry_files.contains(&f.id) || f.ir.is_test_file || test_mounted_files.contains(&f.id) {
+            continue;
+        }
+        let is_entries_only_pub = f.unit.is_some_and(|uid| {
+            let u = &graph.units[uid.index()];
+            (u.published || root_library_units.contains(&uid.index()))
+                && u.published_surface == PublishedSurface::EntriesOnly
+                && !matches!(
+                    u.kind,
+                    UnitKind::Test | UnitKind::Bench | UnitKind::Tooling | UnitKind::Example
+                )
+        });
+        if !is_entries_only_pub {
+            continue;
+        }
+        for i in 0..f.ir.symbols.len() {
+            enqueue(SymbolId::new(f.id, DeclIdx(i as u32)));
+        }
+        let mut reexp_syms = Vec::new();
+        collect_reexported_symbols(graph, f.id, &mut HashSet::new(), &mut reexp_syms);
+        for rsid in reexp_syms {
+            enqueue(rsid);
+        }
+    }
+
+    while let Some(sid) = queue.pop_front() {
+        let sym = graph.symbol(sid);
+        if let Some(members) = graph.type_members.get(&sid) {
+            for &mid in members {
+                if is_prod_surface_eligible(graph, mid) && surface.insert(mid) {
+                    queue.push_back(mid);
+                }
+            }
+        }
+        if let Some(sups) = graph.supertypes.get(&sid) {
+            for &sup in sups {
+                if is_prod_surface_eligible(graph, sup) && surface.insert(sup) {
+                    queue.push_back(sup);
+                }
+            }
+        }
+        let f = graph.file(sid.file);
+        if is_contract_type(sym) || (sym.kind == SymbolKind::Field && sym.init_ref.is_none()) {
+            for edge in graph.outgoing_for(sid) {
+                if f.ir.references[edge.ref_index.index()].kind == RefKind::Type
+                    && is_prod_surface_eligible(graph, edge.to_symbol)
+                    && surface.insert(edge.to_symbol)
+                {
+                    queue.push_back(edge.to_symbol);
+                }
+            }
+        } else {
+            let mut sig_names: HashSet<SmolStr> = HashSet::new();
+            if let Some(dt) = &sym.declared_type {
+                collect_type_expr_names(dt, &mut sig_names);
+            }
+            if let Some(rt) = &sym.return_type {
+                collect_type_expr_names(rt, &mut sig_names);
+            }
+            for p in &sym.params {
+                if let Some(pt) = &p.ty {
+                    collect_type_expr_names(pt, &mut sig_names);
+                }
+            }
+            if !sig_names.is_empty() {
+                for edge in graph.outgoing_for(sid) {
+                    let r = &f.ir.references[edge.ref_index.index()];
+                    if r.kind == RefKind::Type
+                        && (sig_names.contains(&r.name)
+                            || sig_names.contains(&graph.symbol(edge.to_symbol).name))
+                        && is_prod_surface_eligible(graph, edge.to_symbol)
+                        && surface.insert(edge.to_symbol)
+                    {
+                        queue.push_back(edge.to_symbol);
+                    }
+                }
+            }
+        }
+    }
+
+    surface
 }
 
 fn compute_test_mounted_files(graph: &CodeGraph, entry_files: &HashSet<FileId>) -> HashSet<FileId> {
@@ -670,6 +924,7 @@ fn collect_reexported_named(
         return;
     }
     let f = graph.file(file_id);
+    let mut found = false;
     for (i, sym) in f.ir.symbols.iter().enumerate() {
         if sym.owner.is_none()
             && sym.owner_type.is_none()
@@ -677,8 +932,11 @@ fn collect_reexported_named(
             && sym.exported_as.as_ref().unwrap_or(&sym.name) == name
         {
             out.push(SymbolId::new(file_id, DeclIdx(i as u32)));
-            return;
+            found = true;
         }
+    }
+    if found {
+        return;
     }
     for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
         let ImportResolution::Files(targets) = res else {

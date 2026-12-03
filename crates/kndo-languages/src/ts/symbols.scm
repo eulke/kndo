@@ -121,3 +121,52 @@
 (interface_declaration
   type_parameters: (type_parameters
     (type_parameter name: (type_identifier) @symbol.type_param))) @symbol.node
+
+; Function & method parameters
+(function_declaration
+  parameters: (formal_parameters
+    (required_parameter
+      pattern: (identifier) @symbol.param.name
+      type: (type_annotation (_) @symbol.param.type)?))) @symbol.node
+
+(function_declaration
+  parameters: (formal_parameters
+    (optional_parameter
+      pattern: (identifier) @symbol.param.name
+      type: (type_annotation (_) @symbol.param.type)?))) @symbol.node
+
+(method_definition
+  parameters: (formal_parameters
+    (required_parameter
+      pattern: (identifier) @symbol.param.name
+      type: (type_annotation (_) @symbol.param.type)?))) @symbol.node
+
+(method_definition
+  parameters: (formal_parameters
+    (optional_parameter
+      pattern: (identifier) @symbol.param.name
+      type: (type_annotation (_) @symbol.param.type)?))) @symbol.node
+
+(method_signature
+  parameters: (formal_parameters
+    (required_parameter
+      pattern: (identifier) @symbol.param.name
+      type: (type_annotation (_) @symbol.param.type)?))) @symbol.node
+
+(method_signature
+  parameters: (formal_parameters
+    (optional_parameter
+      pattern: (identifier) @symbol.param.name
+      type: (type_annotation (_) @symbol.param.type)?))) @symbol.node
+
+(abstract_method_signature
+  parameters: (formal_parameters
+    (required_parameter
+      pattern: (identifier) @symbol.param.name
+      type: (type_annotation (_) @symbol.param.type)?))) @symbol.node
+
+(abstract_method_signature
+  parameters: (formal_parameters
+    (optional_parameter
+      pattern: (identifier) @symbol.param.name
+      type: (type_annotation (_) @symbol.param.type)?))) @symbol.node

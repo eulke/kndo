@@ -56,6 +56,9 @@ pub struct LanguageSemantics {
     /// Whether out-of-body `owner_type` extensions can attach across imports and onto
     /// external/builtin types.
     pub cross_import_extensions: bool,
+    /// Directory initializer filenames (e.g. package marker files) that are implicitly
+    /// executed whenever a file in that directory (or a nested package) is reached.
+    pub package_init_files: &'static [&'static str],
 }
 
 impl Default for LanguageSemantics {
@@ -72,6 +75,7 @@ impl Default for LanguageSemantics {
             contract_type_members_are_surface: false,
             namespace_is_value: false,
             cross_import_extensions: false,
+            package_init_files: &[],
         }
     }
 }
@@ -106,5 +110,10 @@ impl LanguageSemantics {
             u8::from(self.namespace_is_value),
             u8::from(self.cross_import_extensions),
         ]);
+        h.update(&(self.package_init_files.len() as u64).to_le_bytes());
+        for init_file in self.package_init_files {
+            h.update(&(init_file.len() as u64).to_le_bytes());
+            h.update(init_file.as_bytes());
+        }
     }
 }

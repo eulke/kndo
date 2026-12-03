@@ -101,6 +101,7 @@ impl Language for PythonLanguage {
             ],
             has_load_time_cycles: true,
             namespace_is_value: true,
+            package_init_files: &["__init__.py", "__init__.pyi"],
             ..LanguageSemantics::default()
         }
     }
