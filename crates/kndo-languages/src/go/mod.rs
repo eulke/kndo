@@ -1,6 +1,6 @@
 use kndo_model::{
-    FileIR, Import, ImportResolution, ImportShape, ImportTiming, ProjectPath, Rule, RuleEffect,
-    RuleTrigger, TypeExpr, TypeExprKind, Visibility,
+    FileIR, Import, ImportResolution, ImportShape, ImportTiming, LanguageSemantics, ProjectPath,
+    Rule, RuleEffect, RuleTrigger, TypeExpr, TypeExprKind, Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
@@ -57,8 +57,16 @@ impl Language for GoLanguage {
         GO_QUERIES.source_hash()
     }
 
-    fn visibility_ladder(&self) -> &'static [Visibility] {
-        &[Visibility::Namespace, Visibility::Exported]
+    fn semantics(&self) -> LanguageSemantics {
+        LanguageSemantics {
+            ecosystem: Some("go"),
+            visibility_model: VisibilityModel::ExplicitExport,
+            visibility_ladder: &[Visibility::Namespace, Visibility::Exported],
+            co_compiles_namespace: true,
+            structural_interfaces: true,
+            implicit_external_qualifiers: true,
+            ..LanguageSemantics::default()
+        }
     }
 
     fn syntax_profile(&self) -> SyntaxProfile {
@@ -85,18 +93,6 @@ impl Language for GoLanguage {
             ],
             branch_operators: &["&&", "||"],
         }
-    }
-
-    fn co_compiles_namespace(&self) -> bool {
-        true
-    }
-
-    fn structural_interfaces(&self) -> bool {
-        true
-    }
-
-    fn implicit_external_qualifiers(&self) -> bool {
-        true
     }
 
     fn is_test_file(&self, path: &ProjectPath) -> bool {

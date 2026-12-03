@@ -1,6 +1,6 @@
 use kndo_model::{
-    DepScope, DependencySpec, ManifestData, PathAlias, ProjectPath, PublishedSurface, UnitKind,
-    UnitSpec,
+    DepScope, DependencySpec, ManifestData, ManifestRole, PathAlias, ProjectPath, PublishedSurface,
+    UnitKind, UnitSpec, WorkspaceDepPolicy,
 };
 use kndo_syntax::ManifestReader;
 use serde_json::Value;
@@ -340,6 +340,8 @@ fn parse_package_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
         dependencies,
         tool_invocations,
         friends: Vec::new(),
+        role: ManifestRole::Primary,
+        dep_policy: WorkspaceDepPolicy::InheritRootDevDeps,
     });
 
     data

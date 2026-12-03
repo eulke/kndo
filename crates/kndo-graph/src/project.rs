@@ -3,7 +3,8 @@ use crate::graph::{CodeGraph, compute_line_starts};
 use crate::resolve::{ExtractedFile, assemble_and_resolve};
 use crate::source::{FileSource, MAX_SOURCE_FILE_BYTES};
 use kndo_model::{
-    DepScope, FileId, ManifestIncomplete, PathAlias, ProjectPath, UnitId, UnitKind, UnitSpec,
+    DepScope, FileId, ManifestIncomplete, ManifestRole, PathAlias, ProjectPath, UnitId, UnitKind,
+    UnitSpec,
 };
 use kndo_syntax::{Language, ManifestReader, SyntaxError, extract_file};
 use rayon::prelude::*;
@@ -149,7 +150,7 @@ impl<'a> GraphBuilder<'a> {
         let mut units: Vec<UnitSpec> = Vec::new();
         let mut path_aliases: Vec<PathAlias> = Vec::new();
         let mut launched_paths: Vec<ProjectPath> = Vec::new();
-        let mut manifest_tools: Vec<(ProjectPath, smol_str::SmolStr)> = Vec::new();
+        let mut manifest_tools: Vec<(ProjectPath, smol_str::SmolStr, &'static str)> = Vec::new();
         let mut manifest_incomplete: Vec<ManifestIncomplete> = Vec::new();
 
         for path in &all_paths {
@@ -158,10 +159,13 @@ impl<'a> GraphBuilder<'a> {
                     && let Ok(bytes) = self.source.read_file(path)
                 {
                     let md = reader.parse(path, &bytes);
+                    let eco = reader.ecosystem();
                     units.extend(md.units);
                     path_aliases.extend(md.path_aliases);
                     launched_paths.extend(md.launched_files);
-                    manifest_tools.extend(md.tool_invocations);
+                    for (dir, tool) in md.tool_invocations {
+                        manifest_tools.push((dir, tool, eco));
+                    }
                     manifest_incomplete.extend(md.incomplete);
                 }
             }
@@ -170,13 +174,13 @@ impl<'a> GraphBuilder<'a> {
             (a.root_dir.as_str(), a.name.as_str()).cmp(&(b.root_dir.as_str(), b.name.as_str()))
         });
         reclassify_dev_only_units(&mut units);
-        for (dir, tool) in manifest_tools {
+        for (dir, tool, eco) in manifest_tools {
             let probe = if dir.as_str().is_empty() {
                 ProjectPath::new("__manifest__")
             } else {
                 dir.join("__manifest__")
             };
-            if let Some(uid) = assign_unit(&probe, &units) {
+            if let Some(uid) = assign_unit(&probe, Some(eco), &units) {
                 let u = &mut units[uid.0 as usize];
                 if !u.tool_invocations.contains(&tool) {
                     u.tool_invocations.push(tool);
@@ -211,7 +215,7 @@ impl<'a> GraphBuilder<'a> {
             .map(|(id, path, lang_idx)| {
                 let bytes = self.source.read_file(&path)?;
                 let lang = self.languages[lang_idx].as_ref();
-                let unit = assign_unit(&path, &units);
+                let unit = assign_unit(&path, lang.semantics().ecosystem, &units);
 
                 // Safely skip binary blobs (NUL byte in prefix) or oversized minified bundles.
                 if bytes.len() as u64 > MAX_SOURCE_FILE_BYTES
@@ -323,11 +327,21 @@ impl<'a> GraphBuilder<'a> {
     }
 }
 
-/// Assign a source file to the most specific unit whose `root_dir` contains it.
-fn assign_unit(path: &ProjectPath, units: &[UnitSpec]) -> Option<UnitId> {
-    let mut best: Option<(UnitId, usize)> = None;
+/// Assign a source file to the most specific unit whose `root_dir` contains it,
+/// honoring language-to-ecosystem affinity and manifest priority (`Primary` > `Supplemental`).
+pub fn assign_unit(
+    path: &ProjectPath,
+    ecosystem: Option<&str>,
+    units: &[UnitSpec],
+) -> Option<UnitId> {
+    let mut best: Option<(UnitId, (usize, ManifestRole))> = None;
     let p = path.as_str();
     for (idx, u) in units.iter().enumerate() {
+        if let Some(eco) = ecosystem
+            && u.ecosystem.as_str() != eco
+        {
+            continue;
+        }
         let root = u.root_dir.as_str();
         let inside = root.is_empty()
             || p == root
@@ -347,9 +361,9 @@ fn assign_unit(path: &ProjectPath, units: &[UnitSpec]) -> Option<UnitId> {
         if excluded {
             continue;
         }
-        let depth = root.len();
-        if best.is_none_or(|(_, best_depth)| depth >= best_depth) {
-            best = Some((UnitId(idx as u32), depth));
+        let rank = (root.len(), u.role);
+        if best.is_none_or(|(_, best_rank)| rank > best_rank) {
+            best = Some((UnitId(idx as u32), rank));
         }
     }
     best.map(|(id, _)| id)
@@ -414,5 +428,68 @@ fn reclassify_dev_only_units(units: &mut [UnitSpec]) {
         if !changed {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kndo_model::{PublishedSurface, WorkspaceDepPolicy};
+    use smol_str::SmolStr;
+
+    fn unit(name: &str, ecosystem: &str, root_dir: &str, role: ManifestRole) -> UnitSpec {
+        UnitSpec {
+            name: SmolStr::new(name),
+            ecosystem: SmolStr::new(ecosystem),
+            kind: UnitKind::Library,
+            root_dir: ProjectPath::new(root_dir),
+            source_roots: Vec::new(),
+            excludes: Vec::new(),
+            entries: Vec::new(),
+            published: false,
+            published_surface: PublishedSurface::AllExports,
+            subpackage_separator: None,
+            module_path: None,
+            dependencies: Vec::new(),
+            tool_invocations: Vec::new(),
+            friends: Vec::new(),
+            role,
+            dep_policy: WorkspaceDepPolicy::StrictPerUnit,
+        }
+    }
+
+    #[test]
+    fn assign_unit_prefers_primary_role_and_ecosystem_affinity() {
+        let units = vec![
+            // Alphabetically earlier or placed before primary, but Supplemental:
+            unit("aaa-req", "eco_a", "app", ManifestRole::Supplemental),
+            unit("web", "eco_b", "app/web", ManifestRole::Primary),
+            unit("zzz-pyproject", "eco_a", "app", ManifestRole::Primary),
+        ];
+        // Co-located units: Primary wins over Supplemental regardless of slice order.
+        assert_eq!(
+            assign_unit(&ProjectPath::new("app/main.a"), Some("eco_a"), &units),
+            Some(UnitId(2))
+        );
+        // Language-to-ecosystem affinity prevents eco_a files inside `app/web` from binding to eco_b unit.
+        assert_eq!(
+            assign_unit(&ProjectPath::new("app/web/helper.a"), Some("eco_a"), &units),
+            Some(UnitId(2))
+        );
+        // eco_b files in `app/web` bind to the deeper eco_b unit.
+        assert_eq!(
+            assign_unit(&ProjectPath::new("app/web/index.b"), Some("eco_b"), &units),
+            Some(UnitId(1))
+        );
+        // Ecosystem-agnostic files (`None`) match the deepest enclosing unit.
+        assert_eq!(
+            assign_unit(&ProjectPath::new("app/web/index.html"), None, &units),
+            Some(UnitId(1))
+        );
+        // Language with no matching ecosystem unit yields `None`.
+        assert_eq!(
+            assign_unit(&ProjectPath::new("app/lib.c"), Some("eco_c"), &units),
+            None
+        );
     }
 }

@@ -1,6 +1,7 @@
 use kndo_model::{
-    FileIR, Import, ImportResolution, ImportShape, ImportTiming, Marker, ProjectPath, Rule,
-    RuleEffect, RuleTrigger, SymbolKind, TypeExpr, TypeExprKind, Visibility,
+    FileIR, Import, ImportResolution, ImportShape, ImportTiming, LanguageSemantics, Marker,
+    ProjectPath, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr, TypeExprKind, Visibility,
+    VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
@@ -93,21 +94,24 @@ impl Language for SwiftLanguage {
         }
     }
 
-    fn visibility_ladder(&self) -> &'static [Visibility] {
-        &[
-            Visibility::Owner,
-            Visibility::File,
-            Visibility::Unit,
-            Visibility::Exported,
-        ]
+    fn semantics(&self) -> LanguageSemantics {
+        LanguageSemantics {
+            ecosystem: Some("swift"),
+            visibility_model: VisibilityModel::ExplicitExport,
+            visibility_ladder: &[
+                Visibility::Owner,
+                Visibility::File,
+                Visibility::Unit,
+                Visibility::Exported,
+            ],
+            co_compiles_namespace: true,
+            cross_import_extensions: true,
+            ..LanguageSemantics::default()
+        }
     }
 
     fn ignored_dirs(&self) -> &'static [&'static str] {
         &[".build", ".swiftpm", "DerivedData", "Pods", "Carthage"]
-    }
-
-    fn co_compiles_namespace(&self) -> bool {
-        true
     }
 
     fn transparent_member_wrappers(&self) -> &'static [&'static str] {

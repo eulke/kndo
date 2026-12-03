@@ -1,6 +1,6 @@
 use kndo_model::{
-    DepScope, DependencySpec, ManifestData, PathAlias, ProjectPath, PublishedSurface, UnitKind,
-    UnitSpec,
+    DepScope, DependencySpec, ManifestData, ManifestRole, PathAlias, ProjectPath, PublishedSurface,
+    UnitKind, UnitSpec, WorkspaceDepPolicy,
 };
 use kndo_syntax::ManifestReader;
 use smol_str::SmolStr;
@@ -104,6 +104,8 @@ fn parse_go_mod(path: &ProjectPath, text: &str) -> ManifestData {
             dependencies,
             tool_invocations: Vec::new(),
             friends: Vec::new(),
+            role: ManifestRole::Primary,
+            dep_policy: WorkspaceDepPolicy::StrictPerUnit,
         });
     }
 

@@ -26,6 +26,13 @@ enum ResolvedType {
     Unknown,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExportLookup {
+    Project(SmallVec<[SymbolId; 1]>),
+    External,
+    NotFound,
+}
+
 /// Assemble extracted files & manifests into a fully resolved `CodeGraph`.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_and_resolve(
@@ -253,6 +260,8 @@ pub fn assemble_and_resolve(
         supertypes: HashMap::new(),
         subtypes: HashMap::new(),
         external_supertypes: HashMap::new(),
+        external_extension_members: HashMap::new(),
+        external_extension_by_name: HashMap::new(),
         inferred_local_types: HashMap::new(),
     };
 
@@ -329,7 +338,7 @@ pub fn assemble_and_resolve(
         .zip(import_resolutions)
         .zip(all_ref_resolutions)
         .map(|((ef, imp_res), ref_res)| {
-            let has_load_time_cycles = languages[ef.lang_idx].has_load_time_cycles();
+            let semantics = languages[ef.lang_idx].semantics();
             GraphFile {
                 id: ef.id,
                 path: ef.path,
@@ -337,7 +346,7 @@ pub fn assemble_and_resolve(
                 ir: ef.ir,
                 import_resolutions: imp_res,
                 ref_resolutions: ref_res,
-                has_load_time_cycles,
+                semantics,
                 line_starts: ef.line_starts,
             }
         })
@@ -364,6 +373,8 @@ pub fn assemble_and_resolve(
     }
 }
 
+type ExternalExtensionMap = HashMap<(usize, SmolStr), HashMap<SmolStr, SmallVec<[SymbolId; 1]>>>;
+
 struct Resolver<'a> {
     files: &'a [ExtractedFile],
     languages: &'a [Box<dyn Language>],
@@ -382,6 +393,8 @@ struct Resolver<'a> {
     supertypes: HashMap<SymbolId, Vec<SymbolId>>,
     subtypes: HashMap<SymbolId, Vec<SymbolId>>,
     external_supertypes: HashMap<SymbolId, Vec<SmolStr>>,
+    external_extension_members: ExternalExtensionMap,
+    external_extension_by_name: HashMap<(usize, SmolStr), SmallVec<[SymbolId; 1]>>,
     inferred_local_types: HashMap<(FileId, u32), SymbolId>,
 }
 
@@ -408,18 +421,42 @@ impl<'a> Resolver<'a> {
                         .entry(sym.name.clone())
                         .or_default()
                         .push(sid);
-                } else if let Some(owner_ty) = &sym.owner_type
-                    && let ResolvedType::Project(owners) = self.resolve_type_expr(ef.id, owner_ty)
-                {
-                    for owner_id in owners {
-                        self.type_members.entry(owner_id).or_default().push(sid);
-                        self.type_member_index
-                            .entry(owner_id)
-                            .or_default()
-                            .entry(sym.name.clone())
-                            .or_default()
-                            .push(sid);
-                        self.resolved_owner.entry(sid).or_insert(owner_id);
+                } else if let Some(owner_ty) = &sym.owner_type {
+                    let cross_ext = self.languages[ef.lang_idx]
+                        .semantics()
+                        .cross_import_extensions;
+                    match self.resolve_type_expr(ef.id, owner_ty) {
+                        ResolvedType::Project(owners) => {
+                            for owner_id in owners {
+                                if !cross_ext
+                                    && self.files[owner_id.file.index()].ir.namespace
+                                        != ef.ir.namespace
+                                {
+                                    continue;
+                                }
+                                self.type_members.entry(owner_id).or_default().push(sid);
+                                self.type_member_index
+                                    .entry(owner_id)
+                                    .or_default()
+                                    .entry(sym.name.clone())
+                                    .or_default()
+                                    .push(sid);
+                                self.resolved_owner.entry(sid).or_insert(owner_id);
+                            }
+                        }
+                        ResolvedType::External | ResolvedType::Unknown if cross_ext => {
+                            self.external_extension_members
+                                .entry((ef.lang_idx, owner_ty.name.clone()))
+                                .or_default()
+                                .entry(sym.name.clone())
+                                .or_default()
+                                .push(sid);
+                            self.external_extension_by_name
+                                .entry((ef.lang_idx, sym.name.clone()))
+                                .or_default()
+                                .push(sid);
+                        }
+                        ResolvedType::External | ResolvedType::Unknown => {}
                     }
                 }
             }
@@ -478,7 +515,7 @@ impl<'a> Resolver<'a> {
 
         for ef in self.files {
             let lang = self.languages[ef.lang_idx].as_ref();
-            if !lang.structural_interfaces() {
+            if !lang.semantics().structural_interfaces {
                 continue;
             }
             for (i, sym) in ef.ir.symbols.iter().enumerate() {
@@ -741,6 +778,20 @@ impl<'a> Resolver<'a> {
                         return Resolution::External;
                     }
                 }
+                if lang.semantics().cross_import_extensions
+                    && let Some(enc_decl) = r.enclosing
+                    && let Some(owner_ty) = &ef.ir.symbols[enc_decl.index()].owner_type
+                {
+                    let ext_hits = self.lookup_external_extension(
+                        file_id,
+                        owner_ty.name.as_str(),
+                        r.name.as_str(),
+                        r.arity,
+                    );
+                    if !ext_hits.is_empty() {
+                        return Resolution::Project(ext_hits);
+                    }
+                }
                 res
             }
 
@@ -763,6 +814,26 @@ impl<'a> Resolver<'a> {
                     }
                     if self.has_external_supertype(type_id) {
                         return Resolution::External;
+                    }
+                    if lang.semantics().cross_import_extensions
+                        && !self.resolved_owner.contains_key(&owner_sym)
+                        && let Some(owner_ty) = &ef.ir.symbols[owner_decl.index()].owner_type
+                    {
+                        let ext_hits = self.lookup_external_extension(
+                            file_id,
+                            owner_ty.name.as_str(),
+                            r.name.as_str(),
+                            r.arity,
+                        );
+                        if !ext_hits.is_empty() {
+                            return Resolution::Project(ext_hits);
+                        }
+                        if matches!(
+                            self.resolve_type_expr(file_id, owner_ty),
+                            ResolvedType::External
+                        ) {
+                            return Resolution::External;
+                        }
                     }
                 }
                 Resolution::Ambiguous {
@@ -817,10 +888,23 @@ impl<'a> Resolver<'a> {
                 let prev_ref = *prev_ref;
                 let name = r.name.clone();
                 let arity = r.arity;
+                let sem = lang.semantics();
                 let is_fallback = lang.transparent_member_wrappers().contains(&name.as_str())
                     || lang.is_universal_member(name.as_str());
                 let prev_ty = self.type_of_ref(file_id, prev_ref, scratch);
+                let prev_is_external = matches!(prev_ty, ResolvedType::External);
                 let res = self.resolve_member_on_resolved_type(prev_ty, name.as_str(), arity);
+                if prev_is_external
+                    && sem.cross_import_extensions
+                    && let Some(ext_hits) = self.resolve_external_extension_for_chain(
+                        file_id,
+                        Some(prev_ref),
+                        name.as_str(),
+                        arity,
+                    )
+                {
+                    return Resolution::Project(ext_hits);
+                }
                 if res.is_ambiguous() && is_fallback {
                     return Resolution::External;
                 }
@@ -831,8 +915,21 @@ impl<'a> Resolver<'a> {
                 let coll_ref = *coll_ref;
                 let name = r.name.clone();
                 let arity = r.arity;
+                let sem = lang.semantics();
                 let elem_ty = self.element_type_of_ref(file_id, coll_ref, scratch);
+                let elem_is_external = matches!(elem_ty, ResolvedType::External);
                 let res = self.resolve_member_on_resolved_type(elem_ty, name.as_str(), arity);
+                if elem_is_external
+                    && sem.cross_import_extensions
+                    && let Some(ext_hits) = self.resolve_external_extension_for_chain(
+                        file_id,
+                        None,
+                        name.as_str(),
+                        arity,
+                    )
+                {
+                    return Resolution::Project(ext_hits);
+                }
                 if res.is_ambiguous() && lang.is_universal_member(name.as_str()) {
                     return Resolution::External;
                 }
@@ -843,12 +940,24 @@ impl<'a> Resolver<'a> {
                 let qual = qual.clone();
                 let name = r.name.clone();
                 let arity = r.arity;
+                let sem = lang.semantics();
                 // 1. Builtin global object (`console.log`, `Math.max`, `Object.keys`, `JSON.parse`).
                 if lang.is_builtin_value(qual.as_str()) || lang.is_builtin_type(qual.as_str()) {
+                    if sem.cross_import_extensions {
+                        let ext_hits = self.lookup_external_extension(
+                            file_id,
+                            qual.as_str(),
+                            name.as_str(),
+                            arity,
+                        );
+                        if !ext_hits.is_empty() {
+                            return Resolution::Project(ext_hits);
+                        }
+                    }
                     return Resolution::External;
                 }
                 // 2. Co-compiled namespace symbol in another file.
-                if lang.co_compiles_namespace()
+                if sem.co_compiles_namespace
                     && !ef.ir.namespace.is_empty()
                     && let Some(syms) = self
                         .ns_symbols
@@ -920,32 +1029,63 @@ impl<'a> Resolver<'a> {
                 }
                 // 4. Languages where declared dependencies can be referenced directly as
                 //    top-level path qualifiers without an explicit import statement.
-                if lang.implicit_dependency_roots() {
+                if sem.implicit_dependency_roots {
                     if let Some(entries) = self.workspace_unit_entries.get(qual.as_str()) {
                         let mut hits = SmallVec::new();
+                        let mut saw_external = false;
                         for &entry_fid in entries {
-                            hits.extend(self.resolve_export_fast(entry_fid, name.as_str()));
+                            match self.resolve_export_outcome(entry_fid, name.as_str()) {
+                                ExportLookup::Project(h) => hits.extend(h),
+                                ExportLookup::External => saw_external = true,
+                                ExportLookup::NotFound => {}
+                            }
                         }
                         if !hits.is_empty() {
                             hits.sort();
                             hits.dedup();
                             return Resolution::Project(hits);
                         }
+                        if saw_external {
+                            return Resolution::External;
+                        }
                     }
                     if let Some(uid) = ef.unit
                         && self.unit_ext_deps[uid.index()].contains(qual.as_str())
                     {
+                        if sem.cross_import_extensions {
+                            let ext_hits = self.lookup_external_extension(
+                                file_id,
+                                qual.as_str(),
+                                name.as_str(),
+                                arity,
+                            );
+                            if !ext_hits.is_empty() {
+                                return Resolution::Project(ext_hits);
+                            }
+                        }
                         return Resolution::External;
                     }
                 }
                 // 5. Languages where external imports can introduce qualifiers not derivable
                 //    from the import path spelling (declared via `implicit_external_qualifiers`).
-                if lang.implicit_external_qualifiers() {
+                if sem.implicit_external_qualifiers {
                     let has_external_imp = self.import_resolutions[file_id.index()]
                         .iter()
                         .any(|ir| matches!(ir, ImportResolution::ExternalPackage(_)));
                     if has_external_imp {
                         return Resolution::External;
+                    }
+                }
+                // 6. Cross-import extension attachment on an external/untyped static qualifier.
+                if sem.cross_import_extensions {
+                    let ext_hits = self.lookup_external_extension(
+                        file_id,
+                        qual.as_str(),
+                        name.as_str(),
+                        arity,
+                    );
+                    if !ext_hits.is_empty() {
+                        return Resolution::Project(ext_hits);
                     }
                 }
                 Resolution::Ambiguous {
@@ -992,9 +1132,10 @@ impl<'a> Resolver<'a> {
         name: &str,
     ) -> Resolution {
         let ef = &self.files[file_id.index()];
+        let sem = lang.semantics();
 
         // 1. Co-compiled package siblings (Go package scope across files!).
-        if lang.co_compiles_namespace()
+        if sem.co_compiles_namespace
             && !ef.ir.namespace.is_empty()
             && let Some(syms) = self
                 .ns_symbols
@@ -1009,7 +1150,18 @@ impl<'a> Resolver<'a> {
             return Resolution::External;
         }
 
-        // 3. Glob imports (`import . "pkg"`).
+        // 3. Namespace import used as a bare value when `namespace_is_value` is enabled.
+        if sem.namespace_is_value {
+            for (i, imp) in ef.ir.imports.iter().enumerate() {
+                if let ImportShape::Namespace { local } = &imp.shape
+                    && local == name
+                {
+                    return self.resolve_via_import(file_id, kndo_model::ImportIdx(i as u32), name);
+                }
+            }
+        }
+
+        // 4. Glob imports (`import . "pkg"`).
         let mut saw_external_glob = false;
         let mut glob_hits = SmallVec::new();
         for (i, imp) in ef.ir.imports.iter().enumerate() {
@@ -1017,7 +1169,11 @@ impl<'a> Resolver<'a> {
                 match &self.import_resolutions[file_id.index()][i] {
                     ImportResolution::Files(targets) => {
                         for &t in targets {
-                            glob_hits.extend(self.resolve_export_fast(t, name));
+                            match self.resolve_export_outcome(t, name) {
+                                ExportLookup::Project(h) => glob_hits.extend(h),
+                                ExportLookup::External => saw_external_glob = true,
+                                ExportLookup::NotFound => {}
+                            }
                         }
                     }
                     ImportResolution::ExternalPackage(_)
@@ -1038,8 +1194,8 @@ impl<'a> Resolver<'a> {
             return Resolution::External;
         }
 
-        // 4. Direct references to declared dependency root qualifiers (e.g. `dep::item`).
-        if lang.implicit_dependency_roots() {
+        // 5. Direct references to declared dependency root qualifiers (e.g. `dep::item`).
+        if sem.implicit_dependency_roots {
             if self.workspace_unit_entries.contains_key(name) {
                 return Resolution::External;
             }
@@ -1074,13 +1230,37 @@ impl<'a> Resolver<'a> {
         match &self.import_resolutions[file_id.index()][imp_idx.index()] {
             ImportResolution::Files(targets) => {
                 let mut hits = SmallVec::new();
+                let mut saw_external = false;
                 for &t in targets {
-                    hits.extend(self.resolve_export_fast(t, imported_name));
+                    match self.resolve_export_outcome(t, imported_name) {
+                        ExportLookup::Project(h) => hits.extend(h),
+                        ExportLookup::External => saw_external = true,
+                        ExportLookup::NotFound => {}
+                    }
+                }
+                if hits.is_empty()
+                    && !saw_external
+                    && matches!(imp.shape, ImportShape::Namespace { .. })
+                    && self.languages[ef.lang_idx].semantics().namespace_is_value
+                {
+                    for &t in targets {
+                        for syms in self.file_exports[t.index()].values() {
+                            hits.extend(syms.iter().copied());
+                        }
+                        if hits.is_empty() {
+                            hits.extend(self.file_top_symbols[t.index()].values().copied());
+                        }
+                    }
+                    if hits.is_empty() && !targets.is_empty() {
+                        return Resolution::External;
+                    }
                 }
                 if !hits.is_empty() {
                     hits.sort();
                     hits.dedup();
                     Resolution::Project(hits)
+                } else if saw_external {
+                    Resolution::External
                 } else {
                     Resolution::Ambiguous {
                         reason: AmbiguityReason::UnresolvedName,
@@ -1107,13 +1287,20 @@ impl<'a> Resolver<'a> {
         match &self.import_resolutions[file_id.index()][imp_idx.index()] {
             ImportResolution::Files(targets) => {
                 let mut hits = SmallVec::new();
+                let mut saw_external = false;
                 for &t in targets {
-                    hits.extend(self.resolve_export_fast(t, member_name));
+                    match self.resolve_export_outcome(t, member_name) {
+                        ExportLookup::Project(h) => hits.extend(h),
+                        ExportLookup::External => saw_external = true,
+                        ExportLookup::NotFound => {}
+                    }
                 }
                 if !hits.is_empty() {
                     hits.sort();
                     hits.dedup();
                     Resolution::Project(hits)
+                } else if saw_external {
+                    Resolution::External
                 } else {
                     Resolution::Ambiguous {
                         reason: AmbiguityReason::UnresolvedName,
@@ -1134,20 +1321,21 @@ impl<'a> Resolver<'a> {
     /// O(1) direct export lookup; allocates a cycle-guard set only when the file actually
     /// declares barrel re-exports (`export { x } from` / `export * from`).
     /// Falls back to visible type members in `file_id` (covering static/nested member imports).
-    fn resolve_export_fast(&self, file_id: FileId, name: &str) -> SmallVec<[SymbolId; 1]> {
+    fn resolve_export_outcome(&self, file_id: FileId, name: &str) -> ExportLookup {
         if let Some(hits) = self.file_exports[file_id.index()].get(name) {
-            return hits.clone();
+            return ExportLookup::Project(hits.clone());
         }
         if self.file_has_reexports[file_id.index()] {
-            let reexp = self.resolve_export(file_id, name, &mut HashSet::new());
-            if !reexp.is_empty() {
-                return reexp;
+            match self.resolve_export(file_id, name, &mut HashSet::new()) {
+                ExportLookup::Project(reexp) => return ExportLookup::Project(reexp),
+                ExportLookup::External => return ExportLookup::External,
+                ExportLookup::NotFound => {}
             }
         }
         if let Some(member_hits) = self.file_member_exports[file_id.index()].get(name) {
-            return member_hits.clone();
+            return ExportLookup::Project(member_hits.clone());
         }
-        SmallVec::new()
+        ExportLookup::NotFound
     }
 
     fn enclosing_owner_type(
@@ -1442,52 +1630,82 @@ impl<'a> Resolver<'a> {
     }
 
     /// Look up an exported symbol in `file_id`, following `export { x } from` and `export * from`
-    /// barrel chains with cycle protection.
+    /// barrel chains (including external/stdlib re-exports) with cycle protection.
     fn resolve_export(
         &self,
         file_id: FileId,
         name: &str,
         visited: &mut HashSet<FileId>,
-    ) -> SmallVec<[SymbolId; 1]> {
+    ) -> ExportLookup {
         if !visited.insert(file_id) {
-            return SmallVec::new();
+            return ExportLookup::NotFound;
         }
         // 1. Direct top-level declarations in this file (O(1) pre-indexed).
         if let Some(hits) = self.file_exports[file_id.index()].get(name) {
-            return hits.clone();
+            return ExportLookup::Project(hits.clone());
         }
         if !self.file_has_reexports[file_id.index()] {
-            return SmallVec::new();
+            return ExportLookup::NotFound;
         }
 
         let ef = &self.files[file_id.index()];
         let mut out = SmallVec::new();
+        let mut saw_external = false;
 
         // 2. Follow explicit re-exports (`export { a as b } from './c'`) & barrel `export * from`.
         for (i, imp) in ef.ir.imports.iter().enumerate() {
-            let ImportResolution::Files(targets) = &self.import_resolutions[file_id.index()][i]
-            else {
-                continue;
-            };
+            let res = &self.import_resolutions[file_id.index()][i];
             match &imp.shape {
                 ImportShape::Reexport(bs) => {
                     for b in bs {
                         if b.local == name {
-                            for &t in targets {
-                                out.extend(self.resolve_export(t, b.imported.as_str(), visited));
+                            match res {
+                                ImportResolution::Files(targets) => {
+                                    for &t in targets {
+                                        match self.resolve_export(t, b.imported.as_str(), visited) {
+                                            ExportLookup::Project(hits) => out.extend(hits),
+                                            ExportLookup::External => saw_external = true,
+                                            ExportLookup::NotFound => {}
+                                        }
+                                    }
+                                }
+                                ImportResolution::ExternalPackage(_)
+                                | ImportResolution::Stdlib
+                                | ImportResolution::Asset => {
+                                    saw_external = true;
+                                }
+                                ImportResolution::Unresolved => {}
                             }
                         }
                     }
                 }
-                ImportShape::ReexportAll => {
-                    for &t in targets {
-                        out.extend(self.resolve_export(t, name, visited));
+                ImportShape::ReexportAll => match res {
+                    ImportResolution::Files(targets) => {
+                        for &t in targets {
+                            match self.resolve_export(t, name, visited) {
+                                ExportLookup::Project(hits) => out.extend(hits),
+                                ExportLookup::External => saw_external = true,
+                                ExportLookup::NotFound => {}
+                            }
+                        }
                     }
-                }
+                    ImportResolution::ExternalPackage(_)
+                    | ImportResolution::Stdlib
+                    | ImportResolution::Asset => {
+                        saw_external = true;
+                    }
+                    ImportResolution::Unresolved => {}
+                },
                 _ => {}
             }
         }
-        out
+        if !out.is_empty() {
+            ExportLookup::Project(out)
+        } else if saw_external {
+            ExportLookup::External
+        } else {
+            ExportLookup::NotFound
+        }
     }
 
     fn resolve_member_on_type_expr(
@@ -1497,8 +1715,28 @@ impl<'a> Resolver<'a> {
         member_name: &str,
         arity: Option<u16>,
     ) -> Resolution {
+        let ef = &self.files[file_id.index()];
+        let cross_ext = self.languages[ef.lang_idx]
+            .semantics()
+            .cross_import_extensions;
         // Array/slice types (`T[]`, `[]T`) carry builtin array methods (`.length`, `.map`, `.slice`, ...).
         if ty_expr.kind == TypeExprKind::Array {
+            if cross_ext {
+                let ext_hits = self.lookup_external_extension(
+                    file_id,
+                    ty_expr.name.as_str(),
+                    member_name,
+                    arity,
+                );
+                if !ext_hits.is_empty() {
+                    return Resolution::Project(ext_hits);
+                }
+                if let Some(ext_hits) =
+                    self.resolve_external_extension_for_chain(file_id, None, member_name, arity)
+                {
+                    return Resolution::Project(ext_hits);
+                }
+            }
             return Resolution::External;
         }
         match self.resolve_type_expr(file_id, ty_expr) {
@@ -1526,11 +1764,42 @@ impl<'a> Resolver<'a> {
                     }
                 }
             }
-            ResolvedType::External => Resolution::External,
-            ResolvedType::Unknown => Resolution::Ambiguous {
-                reason: AmbiguityReason::UntypedReceiver,
-                candidates: SmallVec::new(),
-            },
+            ResolvedType::External => {
+                if cross_ext {
+                    let ext_hits = self.lookup_external_extension(
+                        file_id,
+                        ty_expr.name.as_str(),
+                        member_name,
+                        arity,
+                    );
+                    if !ext_hits.is_empty() {
+                        return Resolution::Project(ext_hits);
+                    }
+                    if let Some(ext_hits) =
+                        self.resolve_external_extension_for_chain(file_id, None, member_name, arity)
+                    {
+                        return Resolution::Project(ext_hits);
+                    }
+                }
+                Resolution::External
+            }
+            ResolvedType::Unknown => {
+                if cross_ext {
+                    let ext_hits = self.lookup_external_extension(
+                        file_id,
+                        ty_expr.name.as_str(),
+                        member_name,
+                        arity,
+                    );
+                    if !ext_hits.is_empty() {
+                        return Resolution::Project(ext_hits);
+                    }
+                }
+                Resolution::Ambiguous {
+                    reason: AmbiguityReason::UntypedReceiver,
+                    candidates: SmallVec::new(),
+                }
+            }
         }
     }
 
@@ -1638,70 +1907,101 @@ impl<'a> Resolver<'a> {
         }
         let ef = &self.files[file_id.index()];
         let lang = self.languages[ef.lang_idx].as_ref();
+        let sem = lang.semantics();
 
-        // 1. Qualified type (`pkg.Type`): resolve through namespace import!
+        // 1. Qualified type (`pkg.Type`, `Module.Outer.Inner`): resolve through namespace, glob,
+        //    implicit dependency roots, or nested static member types.
         if let Some(qual) = &ty.qualifier {
             for (i, imp) in ef.ir.imports.iter().enumerate() {
-                if let ImportShape::Namespace { local } = &imp.shape
-                    && local == qual
-                {
-                    return match &self.import_resolutions[file_id.index()][i] {
+                let matches_qual = match &imp.shape {
+                    ImportShape::Namespace { local } => local == qual,
+                    ImportShape::Glob => {
+                        imp.specifier == *qual
+                            || imp.specifier.split('.').next() == Some(qual.as_str())
+                    }
+                    _ => false,
+                };
+                if matches_qual {
+                    match &self.import_resolutions[file_id.index()][i] {
                         ImportResolution::Files(targets) => {
                             let mut hits = SmallVec::new();
+                            let mut saw_external = false;
                             for &t in targets {
-                                hits.extend(self.resolve_export_fast(t, ty.name.as_str()));
+                                match self.resolve_export_outcome(t, ty.name.as_str()) {
+                                    ExportLookup::Project(h) => hits.extend(h),
+                                    ExportLookup::External => saw_external = true,
+                                    ExportLookup::NotFound => {}
+                                }
                             }
-                            if hits.is_empty() {
-                                ResolvedType::Unknown
-                            } else {
-                                ResolvedType::Project(hits)
+                            if !hits.is_empty() {
+                                hits.sort();
+                                hits.dedup();
+                                return ResolvedType::Project(hits);
+                            }
+                            if saw_external {
+                                return ResolvedType::External;
+                            }
+                            if matches!(imp.shape, ImportShape::Namespace { .. }) {
+                                return ResolvedType::Unknown;
                             }
                         }
                         ImportResolution::ExternalPackage(_)
                         | ImportResolution::Stdlib
-                        | ImportResolution::Asset => ResolvedType::External,
-                        ImportResolution::Unresolved => ResolvedType::Unknown,
-                    };
+                        | ImportResolution::Asset => return ResolvedType::External,
+                        ImportResolution::Unresolved => {
+                            if matches!(imp.shape, ImportShape::Namespace { .. }) {
+                                return ResolvedType::Unknown;
+                            }
+                        }
+                    }
                 }
             }
-            if lang.implicit_dependency_roots()
+            if sem.implicit_dependency_roots
                 && let Some(entries) = self.workspace_unit_entries.get(qual.as_str())
             {
                 let mut hits = SmallVec::new();
+                let mut saw_external = false;
                 for &entry_fid in entries {
-                    hits.extend(self.resolve_export_fast(entry_fid, ty.name.as_str()));
+                    match self.resolve_export_outcome(entry_fid, ty.name.as_str()) {
+                        ExportLookup::Project(h) => hits.extend(h),
+                        ExportLookup::External => saw_external = true,
+                        ExportLookup::NotFound => {}
+                    }
                 }
                 if !hits.is_empty() {
                     hits.sort();
                     hits.dedup();
                     return ResolvedType::Project(hits);
                 }
+                if saw_external {
+                    return ResolvedType::External;
+                }
             }
             if lang.is_builtin_type(qual.as_str()) || lang.is_builtin_value(qual.as_str()) {
                 return ResolvedType::External;
             }
-            // Nested static/member type (`Outer.Inner`, e.g. `ImmutableList.Builder`, `Request.State`).
-            if !qual.contains('.') && !qual.contains("::") {
-                let outer_ty = TypeExpr::named(qual.clone());
-                match self.resolve_type_expr(file_id, &outer_ty) {
-                    ResolvedType::Project(outers) => {
-                        let mut hits = SmallVec::new();
-                        for outer_id in outers {
-                            hits.extend(self.lookup_member_on_type(
-                                outer_id,
-                                ty.name.as_str(),
-                                None,
-                            ));
-                        }
-                        if !hits.is_empty() {
-                            hits.sort();
-                            hits.dedup();
-                            return ResolvedType::Project(hits);
-                        }
+            // Nested static/member type (`Outer.Inner`, `Module.Outer.Inner`, `A::B::C`).
+            let outer_ty = if let Some((prefix_q, prefix_n)) = qual.rsplit_once("::") {
+                TypeExpr::qualified(prefix_q, prefix_n)
+            } else if let Some((prefix_q, prefix_n)) = qual.rsplit_once('.') {
+                TypeExpr::qualified(prefix_q, prefix_n)
+            } else {
+                TypeExpr::named(qual.clone())
+            };
+            match self.resolve_type_expr(file_id, &outer_ty) {
+                ResolvedType::Project(outers) => {
+                    let mut hits = SmallVec::new();
+                    for outer_id in outers {
+                        hits.extend(self.lookup_member_on_type(outer_id, ty.name.as_str(), None));
                     }
-                    ResolvedType::External => return ResolvedType::External,
-                    ResolvedType::Unknown => {}
+                    if !hits.is_empty() {
+                        hits.sort();
+                        hits.dedup();
+                        return ResolvedType::Project(hits);
+                    }
                 }
+                ResolvedType::External => return ResolvedType::External,
+                ResolvedType::Unknown => {}
             }
             return ResolvedType::External;
         }
@@ -1727,26 +2027,78 @@ impl<'a> Resolver<'a> {
 
         // 3. Explicit imported (or re-exported) type binding in this file (also shadows builtins!).
         for (i, imp) in ef.ir.imports.iter().enumerate() {
-            if let ImportShape::Bindings(bs) | ImportShape::Reexport(bs) = &imp.shape
-                && let Some(b) = bs.iter().find(|b| b.local == ty.name)
-            {
-                return match &self.import_resolutions[file_id.index()][i] {
-                    ImportResolution::Files(targets) => {
-                        let mut hits = SmallVec::new();
-                        for &t in targets {
-                            hits.extend(self.resolve_export_fast(t, b.imported.as_str()));
-                        }
-                        if hits.is_empty() {
-                            ResolvedType::Unknown
-                        } else {
-                            ResolvedType::Project(hits)
-                        }
+            match &imp.shape {
+                ImportShape::Bindings(bs) | ImportShape::Reexport(bs) => {
+                    if let Some(b) = bs.iter().find(|b| b.local == ty.name) {
+                        return match &self.import_resolutions[file_id.index()][i] {
+                            ImportResolution::Files(targets) => {
+                                let mut hits = SmallVec::new();
+                                let mut saw_external = false;
+                                for &t in targets {
+                                    match self.resolve_export_outcome(t, b.imported.as_str()) {
+                                        ExportLookup::Project(h) => hits.extend(h),
+                                        ExportLookup::External => saw_external = true,
+                                        ExportLookup::NotFound => {}
+                                    }
+                                }
+                                if !hits.is_empty() {
+                                    hits.sort();
+                                    hits.dedup();
+                                    ResolvedType::Project(hits)
+                                } else if saw_external {
+                                    ResolvedType::External
+                                } else {
+                                    ResolvedType::Unknown
+                                }
+                            }
+                            ImportResolution::ExternalPackage(_)
+                            | ImportResolution::Stdlib
+                            | ImportResolution::Asset => ResolvedType::External,
+                            ImportResolution::Unresolved => ResolvedType::Unknown,
+                        };
                     }
-                    ImportResolution::ExternalPackage(_)
-                    | ImportResolution::Stdlib
-                    | ImportResolution::Asset => ResolvedType::External,
-                    ImportResolution::Unresolved => ResolvedType::Unknown,
-                };
+                }
+                ImportShape::Namespace { local } if sem.namespace_is_value && local == &ty.name => {
+                    return match &self.import_resolutions[file_id.index()][i] {
+                        ImportResolution::Files(targets) => {
+                            let mut hits = SmallVec::new();
+                            let mut saw_external = false;
+                            for &t in targets {
+                                match self.resolve_export_outcome(t, ty.name.as_str()) {
+                                    ExportLookup::Project(h) => hits.extend(h),
+                                    ExportLookup::External => saw_external = true,
+                                    ExportLookup::NotFound => {}
+                                }
+                            }
+                            if hits.is_empty() && !saw_external {
+                                for &t in targets {
+                                    for syms in self.file_exports[t.index()].values() {
+                                        hits.extend(syms.iter().copied());
+                                    }
+                                    if hits.is_empty() {
+                                        hits.extend(
+                                            self.file_top_symbols[t.index()].values().copied(),
+                                        );
+                                    }
+                                }
+                            }
+                            if !hits.is_empty() {
+                                hits.sort();
+                                hits.dedup();
+                                ResolvedType::Project(hits)
+                            } else if saw_external || !targets.is_empty() {
+                                ResolvedType::External
+                            } else {
+                                ResolvedType::Unknown
+                            }
+                        }
+                        ImportResolution::ExternalPackage(_)
+                        | ImportResolution::Stdlib
+                        | ImportResolution::Asset => ResolvedType::External,
+                        ImportResolution::Unresolved => ResolvedType::Unknown,
+                    };
+                }
+                _ => {}
             }
         }
 
@@ -1756,7 +2108,7 @@ impl<'a> Resolver<'a> {
         }
 
         // 5. Same co-compiled package namespace (Go!).
-        if lang.co_compiles_namespace()
+        if sem.co_compiles_namespace
             && !ef.ir.namespace.is_empty()
             && let Some(syms) = self
                 .ns_symbols
@@ -1774,7 +2126,11 @@ impl<'a> Resolver<'a> {
                 match &self.import_resolutions[file_id.index()][i] {
                     ImportResolution::Files(targets) => {
                         for &t in targets {
-                            glob_hits.extend(self.resolve_export_fast(t, ty.name.as_str()));
+                            match self.resolve_export_outcome(t, ty.name.as_str()) {
+                                ExportLookup::Project(h) => glob_hits.extend(h),
+                                ExportLookup::External => saw_external_glob = true,
+                                ExportLookup::NotFound => {}
+                            }
                         }
                     }
                     ImportResolution::ExternalPackage(_)
@@ -1903,5 +2259,139 @@ impl<'a> Resolver<'a> {
             }
         }
         false
+    }
+
+    fn is_extension_visible_in(&self, caller_file: FileId, ext_sid: SymbolId) -> bool {
+        if ext_sid.file == caller_file {
+            return true;
+        }
+        let ext_f = &self.files[ext_sid.file.index()];
+        let ext_sym = &ext_f.ir.symbols[ext_sid.index.index()];
+        if ext_sym.visibility <= Visibility::File {
+            return false;
+        }
+        let caller_f = &self.files[caller_file.index()];
+        if ext_sym.visibility == Visibility::Namespace {
+            return !ext_f.ir.namespace.is_empty() && ext_f.ir.namespace == caller_f.ir.namespace;
+        }
+        if ext_sym.visibility == Visibility::Unit {
+            return (caller_f.unit.is_some() && caller_f.unit == ext_f.unit)
+                || (caller_f.unit.is_none()
+                    && ext_f.unit.is_none()
+                    && !ext_f.ir.namespace.is_empty()
+                    && ext_f.ir.namespace == caller_f.ir.namespace);
+        }
+        // Visibility::Exported: visible in same unit/namespace, or when caller imports ext_sid.file.
+        if (caller_f.unit.is_some() && caller_f.unit == ext_f.unit)
+            || (!ext_f.ir.namespace.is_empty() && ext_f.ir.namespace == caller_f.ir.namespace)
+        {
+            return true;
+        }
+        self.import_resolutions[caller_file.index()]
+            .iter()
+            .any(|res| matches!(res, ImportResolution::Files(ts) if ts.contains(&ext_sid.file)))
+    }
+
+    fn narrow_extension_arity(
+        &self,
+        mut hits: SmallVec<[SymbolId; 1]>,
+        arity: Option<u16>,
+    ) -> SmallVec<[SymbolId; 1]> {
+        if hits.len() > 1
+            && let Some(arg_count) = arity
+        {
+            let narrowed: SmallVec<[SymbolId; 1]> = hits
+                .iter()
+                .copied()
+                .filter(|&mid| {
+                    let sym = &self.files[mid.file.index()].ir.symbols[mid.index.index()];
+                    sym.params.len() as u16 == arg_count
+                })
+                .collect();
+            if !narrowed.is_empty() {
+                hits = narrowed;
+            }
+        }
+        hits.sort();
+        hits.dedup();
+        hits
+    }
+
+    fn lookup_external_extension(
+        &self,
+        caller_file: FileId,
+        type_name: &str,
+        member_name: &str,
+        arity: Option<u16>,
+    ) -> SmallVec<[SymbolId; 1]> {
+        let lang_idx = self.files[caller_file.index()].lang_idx;
+        let Some(by_member) = self
+            .external_extension_members
+            .get(&(lang_idx, SmolStr::new(type_name)))
+        else {
+            return SmallVec::new();
+        };
+        let Some(raw) = by_member.get(member_name) else {
+            return SmallVec::new();
+        };
+        let hits: SmallVec<[SymbolId; 1]> = raw
+            .iter()
+            .copied()
+            .filter(|&sid| self.is_extension_visible_in(caller_file, sid))
+            .collect();
+        self.narrow_extension_arity(hits, arity)
+    }
+
+    fn resolve_external_extension_for_chain(
+        &self,
+        caller_file: FileId,
+        prev_ref: Option<RefIdx>,
+        member_name: &str,
+        arity: Option<u16>,
+    ) -> Option<SmallVec<[SymbolId; 1]>> {
+        let ef = &self.files[caller_file.index()];
+        if let Some(pr) = prev_ref {
+            let prev = &ef.ir.references[pr.index()];
+            let hint_type_name = match &prev.receiver {
+                Receiver::Unbound(qual) => Some(qual.as_str()),
+                Receiver::Type(ty) => Some(ty.name.as_str()),
+                _ => None,
+            };
+            if let Some(tname) = hint_type_name {
+                let hits = self.lookup_external_extension(caller_file, tname, member_name, arity);
+                if !hits.is_empty() {
+                    return Some(hits);
+                }
+            }
+        }
+        let lang = self.languages[ef.lang_idx].as_ref();
+        if lang.is_universal_member(member_name)
+            || lang.transparent_member_wrappers().contains(&member_name)
+        {
+            return None;
+        }
+        let raw = self
+            .external_extension_by_name
+            .get(&(ef.lang_idx, SmolStr::new(member_name)))?;
+        let visible: SmallVec<[SymbolId; 1]> = raw
+            .iter()
+            .copied()
+            .filter(|&sid| self.is_extension_visible_in(caller_file, sid))
+            .collect();
+        if visible.is_empty() {
+            return None;
+        }
+        let mut owner_names: HashSet<&str> = HashSet::new();
+        for &sid in &visible {
+            if let Some(ot) = &self.files[sid.file.index()].ir.symbols[sid.index.index()].owner_type
+            {
+                owner_names.insert(ot.name.as_str());
+            }
+        }
+        if owner_names.len() == 1 {
+            Some(self.narrow_extension_arity(visible, arity))
+        } else {
+            None
+        }
     }
 }

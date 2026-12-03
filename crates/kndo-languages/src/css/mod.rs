@@ -1,6 +1,6 @@
 use kndo_model::{
-    FileIR, Import, ImportResolution, ImportShape, ImportTiming, ProjectPath, Receiver, RefKind,
-    Reference, TypeExpr, Visibility,
+    FileIR, Import, ImportResolution, ImportShape, ImportTiming, LanguageSemantics, ProjectPath,
+    Receiver, RefKind, Reference, TypeExpr, Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
@@ -77,8 +77,13 @@ impl Language for CssLanguage {
         }
     }
 
-    fn visibility_ladder(&self) -> &'static [Visibility] {
-        &[Visibility::File, Visibility::Exported]
+    fn semantics(&self) -> LanguageSemantics {
+        LanguageSemantics {
+            ecosystem: Some("npm"),
+            visibility_model: VisibilityModel::FlatGlobal,
+            visibility_ladder: &[Visibility::Exported],
+            ..LanguageSemantics::default()
+        }
     }
 
     fn is_test_file(&self, _path: &ProjectPath) -> bool {

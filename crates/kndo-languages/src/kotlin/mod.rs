@@ -1,7 +1,8 @@
 use crate::manifests::jvm::resolve_jvm_import;
 use kndo_model::{
-    FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming, Marker,
-    ProjectPath, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr, TypeExprKind, Visibility,
+    FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming, LanguageSemantics,
+    Marker, ProjectPath, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr, TypeExprKind,
+    Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
@@ -79,17 +80,20 @@ impl Language for KotlinLanguage {
         }
     }
 
-    fn visibility_ladder(&self) -> &'static [Visibility] {
-        &[
-            Visibility::Owner,
-            Visibility::File,
-            Visibility::Unit,
-            Visibility::Exported,
-        ]
-    }
-
-    fn co_compiles_namespace(&self) -> bool {
-        true
+    fn semantics(&self) -> LanguageSemantics {
+        LanguageSemantics {
+            ecosystem: Some("jvm"),
+            visibility_model: VisibilityModel::ExplicitExport,
+            visibility_ladder: &[
+                Visibility::Owner,
+                Visibility::File,
+                Visibility::Unit,
+                Visibility::Exported,
+            ],
+            co_compiles_namespace: true,
+            cross_import_extensions: true,
+            ..LanguageSemantics::default()
+        }
     }
 
     fn transparent_member_wrappers(&self) -> &'static [&'static str] {

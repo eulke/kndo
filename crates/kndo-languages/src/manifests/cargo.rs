@@ -1,5 +1,6 @@
 use kndo_model::{
-    DepScope, DependencySpec, ManifestData, ProjectPath, PublishedSurface, UnitKind, UnitSpec,
+    DepScope, DependencySpec, ManifestData, ManifestRole, ProjectPath, PublishedSurface, UnitKind,
+    UnitSpec, WorkspaceDepPolicy,
 };
 use kndo_syntax::ManifestReader;
 use smol_str::SmolStr;
@@ -222,6 +223,8 @@ impl ManifestReader for CargoManifestReader {
             dependencies,
             tool_invocations,
             friends: Vec::new(),
+            role: ManifestRole::Primary,
+            dep_policy: WorkspaceDepPolicy::StrictPerUnit,
         });
 
         data

@@ -1,7 +1,8 @@
 //! Swift Package Manager manifest reader (`Package.swift`).
 
 use kndo_model::{
-    DepScope, DependencySpec, ManifestData, ProjectPath, PublishedSurface, UnitKind, UnitSpec,
+    DepScope, DependencySpec, ManifestData, ManifestRole, ProjectPath, PublishedSurface, UnitKind,
+    UnitSpec, WorkspaceDepPolicy,
 };
 use kndo_syntax::ManifestReader;
 use smol_str::SmolStr;
@@ -163,6 +164,8 @@ fn parse_package_swift(path: &ProjectPath, text: &str) -> ManifestData {
                 },
                 tool_invocations: Vec::new(),
                 friends,
+                role: ManifestRole::Primary,
+                dep_policy: WorkspaceDepPolicy::StrictPerUnit,
             });
         }
     }
@@ -194,6 +197,8 @@ fn parse_package_swift(path: &ProjectPath, text: &str) -> ManifestData {
             dependencies: pkg_deps,
             tool_invocations: Vec::new(),
             friends: Vec::new(),
+            role: ManifestRole::Primary,
+            dep_policy: WorkspaceDepPolicy::StrictPerUnit,
         });
     }
 

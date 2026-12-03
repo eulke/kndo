@@ -1,6 +1,6 @@
 use kndo_model::{
-    FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming, ProjectPath,
-    SymbolKind, TypeExpr, TypeExprKind, Visibility,
+    FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming, LanguageSemantics,
+    ProjectPath, SymbolKind, TypeExpr, TypeExprKind, Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
@@ -76,8 +76,16 @@ impl Language for TypeScriptLanguage {
         TS_QUERIES.source_hash()
     }
 
-    fn visibility_ladder(&self) -> &'static [Visibility] {
-        &[Visibility::Owner, Visibility::File, Visibility::Exported]
+    fn semantics(&self) -> LanguageSemantics {
+        LanguageSemantics {
+            ecosystem: Some("npm"),
+            visibility_model: VisibilityModel::ExplicitExport,
+            visibility_ladder: &[Visibility::Owner, Visibility::File, Visibility::Exported],
+            has_load_time_cycles: true,
+            contract_type_members_are_surface: true,
+            namespace_is_value: true,
+            ..LanguageSemantics::default()
+        }
     }
 
     fn syntax_profile(&self) -> SyntaxProfile {
@@ -123,7 +131,7 @@ impl Language for TypeScriptLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        2
+        3
     }
 
     fn propose_symbol_fix(
@@ -205,10 +213,6 @@ impl Language for TypeScriptLanguage {
                 replacement: "type ".to_string(),
             })],
         })
-    }
-
-    fn has_load_time_cycles(&self) -> bool {
-        true
     }
 
     fn transparent_member_wrappers(&self) -> &'static [&'static str] {
@@ -610,6 +614,16 @@ fn parse_ts_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
         "parenthesized_type" | "readonly_type" => {
             node.named_child(0).and_then(|n| parse_ts_type(n, source))
         }
+        "intersection_type" => {
+            let mut c = node.walk();
+            for child in node.named_children(&mut c) {
+                if let Some(t) = parse_ts_type(child, source) {
+                    return Some(t);
+                }
+            }
+            Some(TypeExpr::builtin("object"))
+        }
+        "object_type" => Some(TypeExpr::builtin("object")),
         "function_type" => Some(TypeExpr {
             name: SmolStr::new_static("Function"),
             qualifier: None,

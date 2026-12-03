@@ -1,7 +1,8 @@
 use kndo_model::{
     DeclIdx, FileIR, Import, ImportBinding, ImportIdx, ImportResolution, ImportShape, ImportTiming,
-    Marker, Param, ProjectPath, Receiver, RefKind, Reference, Relation, RelationKind, Rule,
-    RuleEffect, RuleTrigger, Span, SymbolKind, TypeExpr, TypeExprKind, Visibility,
+    LanguageSemantics, Marker, Param, ProjectPath, Receiver, RefKind, Reference, Relation,
+    RelationKind, Rule, RuleEffect, RuleTrigger, Span, SymbolKind, TypeExpr, TypeExprKind,
+    Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{
@@ -61,8 +62,15 @@ impl Language for RustLanguage {
         RUST_QUERIES.source_hash()
     }
 
-    fn visibility_ladder(&self) -> &'static [Visibility] {
-        &[Visibility::File, Visibility::Unit, Visibility::Exported]
+    fn semantics(&self) -> LanguageSemantics {
+        LanguageSemantics {
+            ecosystem: Some("cargo"),
+            visibility_model: VisibilityModel::ExplicitExport,
+            visibility_ladder: &[Visibility::File, Visibility::Unit, Visibility::Exported],
+            implicit_dependency_roots: true,
+            cross_import_extensions: true,
+            ..LanguageSemantics::default()
+        }
     }
 
     fn syntax_profile(&self) -> SyntaxProfile {
@@ -120,10 +128,6 @@ impl Language for RustLanguage {
 
     fn unwrap_container_expr_kinds(&self) -> &'static [&'static str] {
         &["try_expression"]
-    }
-
-    fn implicit_dependency_roots(&self) -> bool {
-        true
     }
 
     fn extractor_version(&self) -> u32 {

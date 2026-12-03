@@ -7,9 +7,9 @@
 //!   inline `<style>` (via `CssLanguage` when `lang-css` is enabled).
 
 use kndo_model::{
-    FileIR, Import, ImportResolution, ImportShape, ImportTiming, Marker, ProjectPath, Receiver,
-    RefKind, Reference, Rule, RuleEffect, RuleTrigger, Span, Symbol, SymbolKind, TypeExpr,
-    Visibility,
+    FileIR, Import, ImportResolution, ImportShape, ImportTiming, LanguageSemantics, Marker,
+    ProjectPath, Receiver, RefKind, Reference, Rule, RuleEffect, RuleTrigger, Span, Symbol,
+    SymbolKind, TypeExpr, Visibility, VisibilityModel,
 };
 use kndo_syntax::unread::collect_suppressions;
 use kndo_syntax::{Language, ResolveContext, SyntaxError, SyntaxProfile};
@@ -50,8 +50,13 @@ impl Language for HtmlLanguage {
         SyntaxProfile::default()
     }
 
-    fn visibility_ladder(&self) -> &'static [Visibility] {
-        &[Visibility::Exported]
+    fn semantics(&self) -> LanguageSemantics {
+        LanguageSemantics {
+            ecosystem: None,
+            visibility_model: VisibilityModel::FlatGlobal,
+            visibility_ladder: &[Visibility::Exported],
+            ..LanguageSemantics::default()
+        }
     }
 
     fn is_test_file(&self, path: &ProjectPath) -> bool {

@@ -1,6 +1,7 @@
 use kndo_model::{
-    FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming, Marker,
-    ProjectPath, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr, TypeExprKind, Visibility,
+    FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming, LanguageSemantics,
+    Marker, ProjectPath, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr, TypeExprKind,
+    Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
@@ -88,13 +89,20 @@ impl Language for PythonLanguage {
         }
     }
 
-    fn visibility_ladder(&self) -> &'static [Visibility] {
-        &[
-            Visibility::Owner,
-            Visibility::File,
-            Visibility::Unit,
-            Visibility::Exported,
-        ]
+    fn semantics(&self) -> LanguageSemantics {
+        LanguageSemantics {
+            ecosystem: Some("python"),
+            visibility_model: VisibilityModel::ConventionOnly,
+            visibility_ladder: &[
+                Visibility::Owner,
+                Visibility::File,
+                Visibility::Unit,
+                Visibility::Exported,
+            ],
+            has_load_time_cycles: true,
+            namespace_is_value: true,
+            ..LanguageSemantics::default()
+        }
     }
 
     fn extractor_version(&self) -> u32 {
@@ -117,10 +125,6 @@ impl Language for PythonLanguage {
             ),
             _ => None,
         }
-    }
-
-    fn has_load_time_cycles(&self) -> bool {
-        true
     }
 
     fn transparent_member_wrappers(&self) -> &'static [&'static str] {

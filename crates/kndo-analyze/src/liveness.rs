@@ -398,6 +398,26 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
             // - members overriding a supertype member (internal or external) stay alive with their owner;
             // - if the owner type itself is a witness (e.g. serialization/CLI derive macro), its
             //   fields and enum variants are structurally consumed by that witness too!
+            // - if `contract_type_members_are_surface` is enabled and `sid` is a `PRODUCTION`-live
+            //   exported contract type (`Interface` or type alias) in a published/root-library unit,
+            //   its exported members form part of the published API surface!
+            let is_published_contract = color.contains(ReachColors::PRODUCTION)
+                && f_of(graph, sid.file)
+                    .semantics
+                    .contract_type_members_are_surface
+                && cur_sym.visibility == Visibility::Exported
+                && is_contract_type(cur_sym)
+                && f_of(graph, sid.file).unit.is_some_and(|uid| {
+                    let u = &graph.units[uid.index()];
+                    (u.published || root_library_units.contains(&uid.index()))
+                        && !matches!(
+                            u.kind,
+                            UnitKind::Test
+                                | UnitKind::Bench
+                                | UnitKind::Tooling
+                                | UnitKind::Example
+                        )
+                });
             if let Some(members) = graph.type_members.get(&sid) {
                 let has_ext_super = graph
                     .external_supertypes
@@ -406,6 +426,14 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                 let owner_is_witness = witnesses.contains(&sid);
                 for &mid in members {
                     let m_sym = graph.symbol(mid);
+                    if is_published_contract && m_sym.visibility == Visibility::Exported {
+                        let m_added = ReachColors::PRODUCTION
+                            - symbol_colors[mid.file.index()][mid.index.index()];
+                        if !m_added.is_empty() {
+                            symbol_colors[mid.file.index()][mid.index.index()] |= m_added;
+                            sym_queue.push_back((mid, m_added));
+                        }
+                    }
                     let m_name = m_sym.name.as_str();
                     let overrides_super = has_ext_super || supertype_has_member(graph, sid, m_name);
                     let data_member_of_witness = owner_is_witness
@@ -450,6 +478,17 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
         root_library_units,
         ambiguous_names,
     }
+}
+
+#[inline]
+fn f_of(graph: &CodeGraph, fid: FileId) -> &kndo_graph::GraphFile {
+    graph.file(fid)
+}
+
+#[inline]
+fn is_contract_type(sym: &kndo_model::Symbol) -> bool {
+    sym.kind == SymbolKind::Interface
+        || (sym.kind == SymbolKind::Type && sym.declared_type.is_some())
 }
 
 fn compute_test_mounted_files(graph: &CodeGraph, entry_files: &HashSet<FileId>) -> HashSet<FileId> {
