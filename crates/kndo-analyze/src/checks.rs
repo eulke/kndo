@@ -278,7 +278,12 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
     while let Some(fid) = barrel_queue.pop_front() {
         let f = graph.file(fid);
         for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
-            if !matches!(imp.shape, ImportShape::ReexportAll) {
+            let is_wildcard = matches!(imp.shape, ImportShape::ReexportAll)
+                || matches!(
+                    &imp.shape,
+                    ImportShape::Reexport(bs) if bs.iter().any(|b| b.imported == "*")
+                );
+            if !is_wildcard {
                 continue;
             }
             if let ImportResolution::Files(targets) = res {
@@ -391,7 +396,8 @@ fn collect_reexported_target_syms(
         if sym.owner.is_none()
             && sym.owner_type.is_none()
             && sym.visibility >= Visibility::Namespace
-            && sym.exported_as.as_ref().unwrap_or(&sym.name) == name
+            && (sym.exported_as.as_ref().unwrap_or(&sym.name) == name
+                || sym.additional_exports.iter().any(|a| a == name))
         {
             out.insert(SymbolId::new(file_id, DeclIdx(i as u32)));
             found = true;
@@ -409,13 +415,25 @@ fn collect_reexported_target_syms(
                 for b in bs {
                     if b.local == name {
                         for &t in targets {
-                            collect_reexported_target_syms(
-                                graph,
-                                t,
-                                b.imported.as_str(),
-                                visited,
-                                out,
-                            );
+                            if b.imported == "*" {
+                                let tf = graph.file(t);
+                                for (i, sym) in tf.ir.symbols.iter().enumerate() {
+                                    if sym.owner.is_none()
+                                        && sym.owner_type.is_none()
+                                        && sym.visibility >= Visibility::Namespace
+                                    {
+                                        out.insert(SymbolId::new(t, DeclIdx(i as u32)));
+                                    }
+                                }
+                            } else {
+                                collect_reexported_target_syms(
+                                    graph,
+                                    t,
+                                    b.imported.as_str(),
+                                    visited,
+                                    out,
+                                );
+                            }
                         }
                     }
                 }

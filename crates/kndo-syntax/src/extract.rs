@@ -77,14 +77,28 @@ pub fn extract_file(
     let grammar = lang.grammar_for(path);
     let mut parser = Parser::new();
     parser.set_language(&grammar)?;
-    let tree = parser
+    let mut tree = parser
         .parse(source, None)
         .ok_or_else(|| SyntaxError::ParseFailed { path: path.clone() })?;
+    let mut recovered_buf: Option<Vec<u8>> = None;
+    if (tree.root_node().has_error() || lang.needs_syntax_recovery(source))
+        && let Some(rec) = lang.recover_parse_source(source)
+        && rec.len() == source.len()
+        && let Some(rec_tree) = parser.parse(&rec, None)
+    {
+        let orig_err = collect_unread(tree.root_node(), source).len();
+        let new_err = collect_unread(rec_tree.root_node(), &rec).len();
+        if !rec_tree.root_node().has_error() || new_err < orig_err {
+            tree = rec_tree;
+            recovered_buf = Some(rec);
+        }
+    }
+    let parse_src = recovered_buf.as_deref().unwrap_or(source);
     let root = tree.root_node();
     let queries = lang.queries_for(path);
 
     let mut ir = FileIR::empty(lang.id());
-    ir.namespace = lang.namespace_for(path, source, root);
+    ir.namespace = lang.namespace_for(path, parse_src, root);
     ir.is_test_file = lang.is_test_file(path);
     ir.is_generated = is_generated_header(source);
     ir.suppressions = collect_suppressions(source);
@@ -99,7 +113,7 @@ pub fn extract_file(
     extract_symbols_and_relations(
         lang,
         path,
-        source,
+        parse_src,
         root,
         queries,
         &mut ir,
@@ -108,14 +122,14 @@ pub fn extract_file(
     );
 
     // --- PASS 2: Imports ---
-    ir.imports = lang.extract_imports(root, source);
+    ir.imports = lang.extract_imports(root, parse_src);
     let import_locals = index_import_locals(&ir.imports, &mut binder_spans);
 
     // --- PASS 3: Lexical Scopes & Local Bindings (scopes.scm) ---
     let mut next_local_id: u32 = 0;
     let scopes = extract_scopes(
         lang,
-        source,
+        parse_src,
         root,
         queries,
         &ir,
@@ -129,7 +143,7 @@ pub fn extract_file(
     let top_symbols = index_top_symbols(&ir);
     extract_references_into(
         lang,
-        source,
+        parse_src,
         root,
         queries,
         &scopes,
@@ -146,7 +160,7 @@ pub fn extract_file(
     extract_embedded_fragments(
         lang,
         &mut parser,
-        source,
+        parse_src,
         root,
         queries,
         &scopes,
@@ -168,7 +182,7 @@ pub fn extract_file(
     }
 
     // Language-specific finishing touches (e.g. Go `//go:build`, TS `export { a as b }`).
-    lang.post_extract(path, source, root, &mut ir);
+    lang.post_extract(path, parse_src, root, &mut ir);
 
     Ok(ir)
 }
@@ -347,6 +361,7 @@ fn extract_symbols_and_relations(
             owner: None,
             owner_type,
             exported_as: None,
+            additional_exports: Vec::new(),
             span: decl_span,
             name_span,
             declared_type,
@@ -585,8 +600,16 @@ fn collect_scopes_and_bindings(
             let Some(name_span) = span_map.map(node_span(bn)) else {
                 continue;
             };
-            // Don't treat a file-level / type-level declared Symbol as a local binding!
-            if ir.symbols.iter().any(|s| s.name_span == name_span) {
+            // Don't treat a file-level / type-level declared Symbol or import binding as a local binding!
+            if ir.symbols.iter().any(|s| s.name_span == name_span)
+                || ir.imports.iter().any(|imp| {
+                    imp.span.encloses(name_span)
+                        && matches!(
+                            imp.shape,
+                            ImportShape::Namespace { .. } | ImportShape::Bindings(_)
+                        )
+                })
+            {
                 continue;
             }
             binder_spans.insert(name_span);
@@ -1323,6 +1346,14 @@ fn extract_references_into(
                             expr_ref_by_span.insert(mapped_expr, ref_idx);
                         }
                     } else if !ty.name.is_empty() {
+                        if ty.qualifier.is_none()
+                            && !top_symbols.contains_key(ty.name.as_str())
+                            && !import_locals.contains_key(ty.name.as_str())
+                            && resolve_local(scopes, ty.name.as_str(), sp).is_some()
+                        {
+                            ir.locals_discarded += 1;
+                            continue;
+                        }
                         let ref_idx = emit_bare_or_call(
                             ir,
                             top_symbols,
@@ -1646,11 +1677,14 @@ fn classify_receiver(
                     if let Some(elem_ty) = ty.args.last() {
                         return Receiver::Type(elem_ty.clone());
                     }
+                    if ty.kind == kndo_model::TypeExprKind::Array && !ty.name.is_empty() {
+                        let mut elem_ty = ty.clone();
+                        elem_ty.kind = kndo_model::TypeExprKind::Named;
+                        return Receiver::Type(elem_ty);
+                    }
                     if matches!(
                         ty.kind,
-                        kndo_model::TypeExprKind::Map
-                            | kndo_model::TypeExprKind::Array
-                            | kndo_model::TypeExprKind::Builtin
+                        kndo_model::TypeExprKind::Map | kndo_model::TypeExprKind::Builtin
                     ) {
                         return Receiver::Type(TypeExpr::builtin(ty.name.clone()));
                     }
@@ -1714,7 +1748,8 @@ fn innermost_scope(scopes: &[Scope], span: Span) -> Option<usize> {
 }
 
 fn resolve_local<'a>(scopes: &'a [Scope], name: &str, use_span: Span) -> Option<&'a LocalBinding> {
-    let mut cur = innermost_scope(scopes, use_span);
+    let use_scope = innermost_scope(scopes, use_span);
+    let mut cur = use_scope;
     while let Some(idx) = cur {
         let scope = &scopes[idx];
         // Pick the latest binding of `name` declared before (or at) the use site in this scope,
@@ -1727,6 +1762,21 @@ fn resolve_local<'a>(scopes: &'a [Scope], name: &str, use_span: Span) -> Option<
                     b.decl_start <= use_span.start
                 }
         }) {
+            return Some(b);
+        }
+        cur = scope.parent;
+    }
+    // Fallback for closures / nested blocks capturing an outer binding declared later in the
+    // enclosing scope or self-referencing inside its own closure initializer (e.g. `const s = { f() { s.x } }`).
+    let mut cur = use_scope.and_then(|idx| scopes[idx].parent);
+    while let Some(idx) = cur {
+        let scope = &scopes[idx];
+        if let Some(b) = scope
+            .bindings
+            .iter()
+            .rev()
+            .find(|b| b.name == name && !b.name_span.encloses(use_span))
+        {
             return Some(b);
         }
         cur = scope.parent;

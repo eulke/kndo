@@ -21,6 +21,16 @@ impl ManifestReader for JvmManifestReader {
         &["build", "target", ".gradle", "out"]
     }
 
+    fn manifest_filenames(&self) -> &'static [&'static str] {
+        &[
+            "pom.xml",
+            "build.gradle",
+            "build.gradle.kts",
+            "settings.gradle",
+            "settings.gradle.kts",
+        ]
+    }
+
     fn claims(&self, path: &ProjectPath) -> bool {
         matches!(
             path.file_name(),

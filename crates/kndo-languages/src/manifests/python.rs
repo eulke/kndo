@@ -30,6 +30,10 @@ impl ManifestReader for PythonManifestReader {
         ]
     }
 
+    fn manifest_filenames(&self) -> &'static [&'static str] {
+        &["pyproject.toml", "setup.cfg", "requirements.txt"]
+    }
+
     fn claims(&self, path: &ProjectPath) -> bool {
         let name = path.file_name();
         name == "pyproject.toml"

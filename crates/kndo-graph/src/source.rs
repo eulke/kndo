@@ -22,6 +22,61 @@ pub trait FileSource: Send + Sync {
 /// Universal VCS and tool metadata directories always skipped regardless of active languages.
 const UNIVERSAL_IGNORED_DIRS: &[&str] = &[".git", ".hg", ".svn", ".kndo"];
 
+/// Discover manifest files matched by `filenames` even when shielded by `.gitignore`
+/// patterns (e.g. `**/package.json`), while still skipping VCS, `.kndoignore`, and
+/// build/dependency directories (`skip_dirs`).
+pub fn discover_gitignored_manifests(
+    root: &Path,
+    filenames: &[&str],
+    skip_dirs: &[&str],
+) -> Vec<ProjectPath> {
+    if filenames.is_empty() {
+        return Vec::new();
+    }
+    let skip_set: std::collections::HashSet<String> =
+        skip_dirs.iter().map(|s| (*s).to_string()).collect();
+    let mut out = Vec::new();
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .follow_links(false)
+        .require_git(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .add_custom_ignore_filename(".kndoignore")
+        .max_filesize(Some(MAX_SOURCE_FILE_BYTES))
+        .filter_entry(move |e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_some_and(|ft| ft.is_dir()) {
+                let name = e.file_name().to_string_lossy();
+                return !UNIVERSAL_IGNORED_DIRS.contains(&name.as_ref())
+                    && !skip_set.contains(name.as_ref());
+            }
+            true
+        })
+        .build();
+
+    for entry in walker.flatten() {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy();
+        if !filenames.contains(&fname.as_ref()) {
+            continue;
+        }
+        if let Ok(rel) = entry.path().strip_prefix(root)
+            && let Some(s) = rel.to_str()
+        {
+            out.push(ProjectPath::new(s));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Maximum file size scanned for AST extraction (2 MiB). Prevents giant minified bundles
 /// or generated data dumps from stalling parsing.
 pub const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;

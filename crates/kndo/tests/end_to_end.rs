@@ -3662,3 +3662,253 @@ public func verifyEngine() {
         health.resolution
     );
 }
+
+#[test]
+fn ts_js_html_css_r6_precision_cjs_manifests_and_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // `.gitignore` inside `packages/zod/` ignores `**/package.json` (like upstream Zod),
+    // yet `DiskSource` must still discover `packages/zod/package.json` while ignoring `node_modules/`.
+    std::fs::create_dir_all(root.join("packages/zod/src/v4")).unwrap();
+    std::fs::create_dir_all(root.join("packages/app/src")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/ignored-pkg")).unwrap();
+    std::fs::create_dir_all(root.join("cjs")).unwrap();
+    std::fs::create_dir_all(root.join("web")).unwrap();
+
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"mono","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("packages/zod/.gitignore"), "**/package.json\n").unwrap();
+    std::fs::write(
+        root.join("packages/zod/package.json"),
+        r#"{
+  "name": "zod",
+  "exports": {
+    ".": { "@zod/source": "./src/index.ts", "import": "./dist/index.js" },
+    "./v4": { "@zod/source": "./src/v4/index.ts", "import": "./dist/v4/index.js" }
+  }
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("node_modules/ignored-pkg/package.json"),
+        r#"{"name":"ignored-pkg","main":"index.js"}"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        root.join("packages/zod/src/index.ts"),
+        "export * from \"./v4/index.js\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/zod/src/v4/helpers.ts"),
+        "export interface Opts { label: string; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/zod/src/v4/internal.ts"),
+        "export function liveInternal(): number { return 1; }\nexport const deadInternalHelper = 42;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/zod/src/v4/index.ts"),
+        r#"import { liveInternal } from "./internal.js";
+export * as helpers from "./helpers.js";
+
+export enum Mode {
+  Fast,
+  Strict = 2,
+}
+
+export interface Issue {
+  message: string;
+}
+
+export type ParseOutcome<T> =
+  | { ok: true; value: T }
+  | { ok: false; err: Issue };
+
+export namespace util {
+  export function check(s: string): boolean {
+    return s.length > 0;
+  }
+}
+
+export interface Box {
+  id: string;
+}
+export interface BoxCtor {
+  init(b: Box): void;
+}
+export const Box: BoxCtor = {
+  init(_b: Box) {},
+};
+
+export function parseItem(): ParseOutcome<string> {
+  return { ok: false, err: { message: "bad" } };
+}
+
+export class HonoLike {
+  #defaultAppOptions?: Mode;
+  getMode(): Mode {
+    return this.#defaultAppOptions ?? (liveInternal() > 0 ? Mode.Fast : Mode.Strict);
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        root.join("packages/app/package.json"),
+        r#"{"name":"@mono/app","main":"src/main.ts","dependencies":{"zod":"workspace:*"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/app/src/main.ts"),
+        r#"import * as z4 from "zod/v4";
+
+function makeSchema(z: typeof z4, opts: z4.helpers.Opts): boolean {
+  return z.util.check(opts.label);
+}
+
+export function runApp(box: z4.Box): boolean {
+  const mode = z4.Mode.Strict;
+  const app = new z4.HonoLike();
+  const _m = app.getMode();
+  const out = z4.parseItem();
+  const _err = out.err;
+  const issues: z4.Issue[] = [];
+  const _msg = issues[0].message;
+  const _dyn = (box as any).extraProp;
+  z4.Box.init(box);
+  const ok = makeSchema(z4, { label: "ok" });
+  return ok && mode === _m && Boolean(_err) && Boolean(_msg) && Boolean(_dyn);
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        root.join("cjs/req.js"),
+        r#"var http = require("node:http");
+var req = Object.create(http.IncomingMessage.prototype);
+module.exports = req;
+req.get = function get(name) {
+  this.cachedName = name;
+  return this.headers[this.cachedName];
+};
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("cjs/index.js"),
+        r#"var req = require("./req");
+exports.readHeader = function readHeader(name) {
+  return req.get(name);
+};
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        root.join("web/tokens.css"),
+        ":root {\n  --accent: #0055ff;\n  --dead-css-var: #999;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("web/app.css"),
+        ".btn {\n  color: var(--accent);\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("web/index.html"),
+        r#"<!doctype html>
+<html>
+  <head><link rel="stylesheet" href="/web/app.css"></head>
+  <body>
+    <button class="btn" onclick="boot()">Go</button>
+    <script type="module" src="/packages/app/src/main.ts"></script>
+  </body>
+</html>
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("web/fragment.html"),
+        r#"<script type="module" src="/cjs/index.js"></script><span class="no-css-here"></span>"#,
+    )
+    .unwrap();
+
+    let ws = Kndo::open(root).unwrap();
+    let rep = ws.check(CheckOptions::default());
+
+    let unresolved: Vec<String> = rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::UnresolvedImport)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        unresolved.is_empty(),
+        "`.gitignore`-shielded `packages/zod/package.json`, `zod/v4`, CJS `./req`, and root-relative HTML `/...` links must all resolve; got {unresolved:?}"
+    );
+
+    let unused: Vec<String> = rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        unused.iter().any(|s| s.ends_with("#deadInternalHelper")),
+        "unreferenced `deadInternalHelper` must stay flagged unused; got {unused:?}"
+    );
+    assert!(
+        unused
+            .iter()
+            .any(|s| s.ends_with("web/tokens.css#--dead-css-var")),
+        "unreferenced `--dead-css-var` must stay flagged unused; got {unused:?}"
+    );
+    assert!(
+        !unused
+            .iter()
+            .any(|s| s.ends_with("web/tokens.css#--accent")),
+        "cross-file same-unit `--accent` must stay live; got {unused:?}"
+    );
+
+    let health = ws.health();
+    let ambig: Vec<_> = ws
+        .graph()
+        .files
+        .iter()
+        .flat_map(|f| {
+            f.ref_resolutions
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.is_ambiguous())
+                .map(move |(i, r)| {
+                    format!(
+                        "{}:{} `{}` ({:?} -> {:?})",
+                        f.path,
+                        f.line_of(f.ir.references[i].span.start),
+                        f.ir.references[i].name,
+                        f.ir.references[i].receiver,
+                        r
+                    )
+                })
+        })
+        .collect();
+    assert_eq!(
+        health.resolution.ambiguous, 0,
+        "all R6 fixture refs must be decided; got {:?}; ambig={ambig:?}",
+        health.resolution
+    );
+    assert_eq!(
+        health.resolution.unread_spans, 0,
+        "R6 fixture must have zero unread_spans"
+    );
+}

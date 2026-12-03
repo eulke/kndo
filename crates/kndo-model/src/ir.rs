@@ -213,6 +213,10 @@ pub struct Symbol {
     /// Export alias when exported under a different name (`export default`, `export { a as b }`).
     #[serde(default)]
     pub exported_as: Option<SmolStr>,
+    /// Additional export names when a symbol is both exported inline and re-aliased
+    /// (`export type output = ...; export type { output as infer };`).
+    #[serde(default)]
+    pub additional_exports: Vec<SmolStr>,
     pub span: Span,
     pub name_span: Span,
     /// Declared type for fields/vars/consts/type-aliases.

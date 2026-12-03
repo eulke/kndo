@@ -83,8 +83,26 @@ impl Language for CssLanguage {
         }
     }
 
-    fn is_test_file(&self, _path: &ProjectPath) -> bool {
-        false
+    fn is_test_file(&self, path: &ProjectPath) -> bool {
+        let s = path.as_str();
+        for dir in [
+            "__tests__/",
+            "fixtures/",
+            "test/",
+            "tests/",
+            "testdata/",
+            "snapshots/",
+            "__snapshots__/",
+        ] {
+            if s.starts_with(dir) || s.contains(&format!("/{dir}")) {
+                return true;
+            }
+        }
+        s.contains(".test.") || s.contains(".spec.")
+    }
+
+    fn extractor_version(&self) -> u32 {
+        1
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {

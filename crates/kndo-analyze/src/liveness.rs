@@ -954,12 +954,25 @@ fn collect_reexported_symbols(
                 for &t in targets {
                     let tf = graph.file(t);
                     for b in bs {
+                        if b.imported == "*" {
+                            for (i, sym) in tf.ir.symbols.iter().enumerate() {
+                                if sym.owner.is_none()
+                                    && sym.owner_type.is_none()
+                                    && sym.visibility == Visibility::Exported
+                                {
+                                    out.push(SymbolId::new(t, DeclIdx(i as u32)));
+                                }
+                            }
+                            collect_reexported_symbols(graph, t, visited, out);
+                            continue;
+                        }
                         let mut found = false;
                         for (i, sym) in tf.ir.symbols.iter().enumerate() {
                             if sym.owner.is_none()
                                 && sym.owner_type.is_none()
                                 && sym.visibility >= Visibility::Namespace
-                                && sym.exported_as.as_ref().unwrap_or(&sym.name) == &b.imported
+                                && (sym.exported_as.as_ref().unwrap_or(&sym.name) == &b.imported
+                                    || sym.additional_exports.contains(&b.imported))
                             {
                                 out.push(SymbolId::new(t, DeclIdx(i as u32)));
                                 found = true;
@@ -1012,7 +1025,8 @@ fn collect_reexported_named(
         if sym.owner.is_none()
             && sym.owner_type.is_none()
             && sym.visibility >= Visibility::Namespace
-            && sym.exported_as.as_ref().unwrap_or(&sym.name) == name
+            && (sym.exported_as.as_ref().unwrap_or(&sym.name) == name
+                || sym.additional_exports.iter().any(|a| a == name))
         {
             out.push(SymbolId::new(file_id, DeclIdx(i as u32)));
             found = true;
@@ -1030,7 +1044,26 @@ fn collect_reexported_named(
                 for b in bs {
                     if b.local == name {
                         for &t in targets {
-                            collect_reexported_named(graph, t, b.imported.as_str(), visited, out);
+                            if b.imported == "*" {
+                                let tf = graph.file(t);
+                                for (i, sym) in tf.ir.symbols.iter().enumerate() {
+                                    if sym.owner.is_none()
+                                        && sym.owner_type.is_none()
+                                        && sym.visibility == Visibility::Exported
+                                    {
+                                        out.push(SymbolId::new(t, DeclIdx(i as u32)));
+                                    }
+                                }
+                                collect_reexported_symbols(graph, t, visited, out);
+                            } else {
+                                collect_reexported_named(
+                                    graph,
+                                    t,
+                                    b.imported.as_str(),
+                                    visited,
+                                    out,
+                                );
+                            }
                         }
                     }
                 }

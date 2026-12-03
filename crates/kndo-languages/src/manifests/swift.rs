@@ -19,6 +19,10 @@ impl ManifestReader for SwiftManifestReader {
         &[".build", ".swiftpm", "DerivedData", "Pods", "Carthage"]
     }
 
+    fn manifest_filenames(&self) -> &'static [&'static str] {
+        &["Package.swift"]
+    }
+
     fn claims(&self, path: &ProjectPath) -> bool {
         let name = path.file_name();
         name == "Package.swift" || (name.starts_with("Package@swift-") && name.ends_with(".swift"))
