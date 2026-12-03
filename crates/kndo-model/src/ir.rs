@@ -100,6 +100,8 @@ pub enum TypeExprKind {
     Named,
     /// Refers to the enclosing owner type itself (e.g. `Self` in Rust/Swift).
     SelfType,
+    /// Refers to the enclosing owner type's supertype (e.g. `super()` in Python).
+    SuperType,
     /// Language primitive or built-in container type whose members live outside the project.
     Builtin,
     Pointer,
@@ -126,6 +128,15 @@ impl TypeExpr {
             qualifier: None,
             args: Vec::new(),
             kind: TypeExprKind::SelfType,
+        }
+    }
+
+    pub fn super_type() -> Self {
+        Self {
+            name: SmolStr::new_static(""),
+            qualifier: None,
+            args: Vec::new(),
+            kind: TypeExprKind::SuperType,
         }
     }
 

@@ -433,7 +433,7 @@ fn parse_requirements_txt(path: &ProjectPath, text: &str) -> ManifestData {
             dependencies,
             tool_invocations: Vec::new(),
             friends: Vec::new(),
-            role: ManifestRole::Primary,
+            role: ManifestRole::Supplemental,
             dep_policy: WorkspaceDepPolicy::StrictPerUnit,
         });
     }
@@ -558,7 +558,7 @@ fn make_python_dep(pkg: &str, version: Option<SmolStr>, scope: DepScope) -> Depe
     let lower = pkg.to_ascii_lowercase();
     let normalized = lower.replace(['-', '.'], "_");
     let mut import_names = vec![SmolStr::new(&normalized)];
-    if let Some(alias) = pypi_import_alias(&lower) {
+    if let Some(alias) = pypi_import_alias(&normalized) {
         let a = SmolStr::new_static(alias);
         if !import_names.contains(&a) {
             import_names.push(a);
@@ -573,23 +573,31 @@ fn make_python_dep(pkg: &str, version: Option<SmolStr>, scope: DepScope) -> Depe
     }
 }
 
-fn pypi_import_alias(pkg_lower: &str) -> Option<&'static str> {
-    match pkg_lower {
+fn pypi_import_alias(pkg_normalized: &str) -> Option<&'static str> {
+    match pkg_normalized {
         "pyyaml" => Some("yaml"),
         "pillow" => Some("PIL"),
-        "scikit-learn" => Some("sklearn"),
+        "scikit_learn" => Some("sklearn"),
         "beautifulsoup4" => Some("bs4"),
-        "python-dateutil" => Some("dateutil"),
+        "python_dateutil" => Some("dateutil"),
         "attrs" => Some("attr"),
         "pyjwt" => Some("jwt"),
-        "psycopg2-binary" => Some("psycopg2"),
-        "opencv-python" | "opencv-python-headless" => Some("cv2"),
-        "python-dotenv" => Some("dotenv"),
+        "psycopg2_binary" => Some("psycopg2"),
+        "opencv_python" | "opencv_python_headless" => Some("cv2"),
+        "python_dotenv" => Some("dotenv"),
         "pycryptodome" | "pycryptodomex" => Some("Crypto"),
         "protobuf" => Some("google"),
         "pyopenssl" => Some("OpenSSL"),
-        "msgpack-python" => Some("msgpack"),
-        "typing-extensions" => Some("typing_extensions"),
+        "msgpack_python" => Some("msgpack"),
+        "typing_extensions" => Some("typing_extensions"),
+        "python_multipart" => Some("multipart"),
+        "pygithub" => Some("github"),
+        "gitpython" => Some("git"),
+        "python_slugify" => Some("slugify"),
+        "strawberry_graphql" => Some("strawberry"),
+        "pydantic_ai" => Some("pydantic_ai"),
+        _ if pkg_normalized.starts_with("pydantic_ai_") => Some("pydantic_ai"),
+        _ if pkg_normalized.starts_with("opentelemetry_") => Some("opentelemetry"),
         _ => None,
     }
 }

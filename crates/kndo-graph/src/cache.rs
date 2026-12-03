@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Explicit format/model version bumped whenever `FileIR` or cache encoding changes.
-pub const CACHE_SCHEMA_VERSION: u32 = 7;
+pub const CACHE_SCHEMA_VERSION: u32 = 8;
 
 const FILE_MAGIC: &[u8; 8] = b"KNDOIR01";
 const HEADER_LEN: usize = 16; // 8 magic + 4 schema + 4 entry_count

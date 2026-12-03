@@ -2,8 +2,8 @@ use crate::liveness::Liveness;
 use kndo_graph::CodeGraph;
 use kndo_model::{
     Check, Confidence, DeclIdx, DepScope, FileId, Finding, ImportResolution, ImportShape,
-    ImportTiming, ProjectPath, PublishedSurface, ReachColors, Receiver, RefKind, Resolution,
-    Severity, Subject, SymbolId, SymbolKind, TypeExpr, UnitKind, UnitSpec, Visibility,
+    ImportTiming, ManifestRole, ProjectPath, PublishedSurface, ReachColors, Receiver, RefKind,
+    Resolution, Severity, Subject, SymbolId, SymbolKind, TypeExpr, UnitKind, UnitSpec, Visibility,
     VisibilityModel, WorkspaceDepPolicy,
 };
 use smol_str::SmolStr;
@@ -604,12 +604,27 @@ pub fn cyclic(graph: &CodeGraph) -> Vec<Finding> {
         .collect()
 }
 
+fn has_colocated_primary_unit(graph: &CodeGraph, u_idx: usize, unit: &UnitSpec) -> bool {
+    unit.role == ManifestRole::Supplemental
+        && graph.units.iter().enumerate().any(|(other_idx, other)| {
+            other_idx != u_idx
+                && other.role == ManifestRole::Primary
+                && other.ecosystem == unit.ecosystem
+                && other.root_dir == unit.root_dir
+        })
+}
+
 /// Dependencies declared in a unit's manifest that no file in that unit imports.
 pub fn unused_dependencies(graph: &CodeGraph) -> Vec<Finding> {
     let mut out = Vec::new();
     let unit_imported = collect_unit_external_imports(graph, true);
 
     for (u_idx, unit) in graph.units.iter().enumerate() {
+        // Supplemental manifests (e.g. lockfiles or pinned env lists) co-located with a Primary
+        // manifest do not own source files and must not emit unused-dependency noise.
+        if has_colocated_primary_unit(graph, u_idx, unit) {
+            continue;
+        }
         // Collect candidate units whose imports/tool invocations satisfy this dependency.
         // For hoisted `Dev` dependencies on an ancestor workspace unit, child units in the
         // same ecosystem also count as consumers.
@@ -729,11 +744,28 @@ pub fn undeclared_dependencies(graph: &CodeGraph) -> Vec<Finding> {
             } else {
                 Vec::new()
             };
+        let colocated_supplemental: Vec<&UnitSpec> = graph
+            .units
+            .iter()
+            .enumerate()
+            .filter(|&(other_idx, other)| {
+                other_idx != u_idx
+                    && other.role == ManifestRole::Supplemental
+                    && other.ecosystem == unit.ecosystem
+                    && other.root_dir == unit.root_dir
+            })
+            .map(|(_, u)| u)
+            .collect();
         for pkg in used {
             let declared = unit
                 .dependencies
                 .iter()
                 .any(|d| d.matches_import(pkg.as_str(), unit.subpackage_separator))
+                || colocated_supplemental.iter().any(|sup| {
+                    sup.dependencies
+                        .iter()
+                        .any(|d| d.matches_import(pkg.as_str(), unit.subpackage_separator))
+                })
                 || ancestor_units.iter().any(|anc| {
                     anc.dependencies.iter().any(|d| {
                         matches!(d.scope, DepScope::Dev | DepScope::Ambient)
@@ -797,7 +829,10 @@ pub fn unresolved_imports(graph: &CodeGraph) -> Vec<Finding> {
 /// Workspace units declaring the same external package with different version specifiers.
 pub fn version_skew(graph: &CodeGraph) -> Vec<Finding> {
     let mut by_pkg: BTreeMap<SmolStr, BTreeMap<SmolStr, Vec<SmolStr>>> = BTreeMap::new();
-    for unit in &graph.units {
+    for (u_idx, unit) in graph.units.iter().enumerate() {
+        if has_colocated_primary_unit(graph, u_idx, unit) {
+            continue;
+        }
         for dep in &unit.dependencies {
             if dep.is_workspace_local {
                 continue;

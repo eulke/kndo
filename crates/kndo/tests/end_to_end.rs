@@ -3175,3 +3175,243 @@ version = "0.1.0"
         "CSS asset in published Python library unit must attach to unit and not become whole-file unused; got {css_py_unused:?}"
     );
 }
+
+#[test]
+fn python_shims_fstrings_dunder_all_supplemental_reqs_and_aliases() {
+    // 1. Non-`__init__.py` shim re-exports, f-strings, `__all__` Visibility::Unit,
+    //    supplemental `requirements.txt` co-located with `pyproject.toml`, PyPI aliases,
+    //    `_typeshed` stdlib, comprehension hoisting, `with ... as`, `super()`, `self.attr` in `if`,
+    //    `import pkg.sub` root binding, and `from . import var` fallback.
+    let ws = Kndo::from_memory([
+        (
+            "pyproject.toml",
+            br#"[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pyprec"
+version = "0.1.0"
+dependencies = [
+    "python-multipart",
+    "PyGithub",
+    "GitPython",
+    "Pillow",
+    "opentelemetry-api",
+    "python-slugify",
+    "strawberry-graphql",
+    "pydantic-ai-slim",
+    "extpkg",
+]
+
+[project.scripts]
+pyprec = "pyprec.main:run"
+"#
+            .as_slice(),
+        ),
+        (
+            "requirements.txt",
+            br#"pytest==8.0.0
+ruff==0.5.0
+"#
+            .as_slice(),
+        ),
+        (
+            "pyprec/__init__.py",
+            br#"from . import submod as submod
+from .app_holder import app_inst as app_inst
+"#
+            .as_slice(),
+        ),
+        (
+            "pyprec/submod/__init__.py",
+            b"def sub_fn():\n    return 1\n".as_slice(),
+        ),
+        (
+            "pyprec/app_holder.py",
+            br#"class AppObj:
+    def route(self, path: str) -> None:
+        pass
+
+app_inst = AppObj()
+"#
+            .as_slice(),
+        ),
+        (
+            "pyprec/impl.py",
+            br#"__all__ = ["PublicApi"]
+
+def PublicApi() -> int:
+    return 1
+
+def sibling_helper() -> str:
+    return "ok"
+
+def dead_non_all() -> int:
+    return 0
+
+def used_in_fstring() -> str:
+    return "world"
+
+def dead_unused() -> int:
+    return 99
+
+def pure_target() -> int:
+    return 7
+"#
+            .as_slice(),
+        ),
+        (
+            "pyprec/shim.py",
+            br#"from .impl import PublicApi as PublicApi
+from .impl import dead_non_all as LocalOnlyAlias
+from extpkg import ExtType as ExtType
+"#
+            .as_slice(),
+        ),
+        (
+            "pyprec/pure_shim.py",
+            b"from .impl import pure_target\n".as_slice(),
+        ),
+        (
+            "pyprec/classes.py",
+            br#"class BaseClient:
+    def __init__(self, flag: bool) -> None:
+        if flag:
+            self.stream = "a"
+        else:
+            self.stream = "b"
+
+    def close(self) -> None:
+        pass
+
+class Client(BaseClient):
+    def __init__(self, flag: bool) -> None:
+        super().__init__(flag)
+
+    def __enter__(self) -> "Client":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+    def use_it(self, **kwargs) -> str:
+        _ = kwargs.get("k")
+        return self.stream + str(self.__dict__)
+"#
+            .as_slice(),
+        ),
+        (
+            "pyprec/main.py",
+            br#"import _typeshed
+import multipart
+import github
+import git
+import PIL
+import opentelemetry
+import slugify
+import strawberry
+import pydantic_ai
+import pyprec.submod
+from .impl import sibling_helper, used_in_fstring
+from .shim import PublicApi, ExtType
+from .pure_shim import pure_target
+from .classes import Client
+
+def run(items: list[str]) -> str:
+    _ = (_typeshed, multipart, github, git, PIL, opentelemetry, slugify, strawberry, pydantic_ai, ExtType)
+    _ = pyprec.submod.sub_fn()
+    _ = pyprec.app_inst.route("/")
+    cleaned = [item.strip() for item in items]
+    with Client(True) as c:
+        s = c.use_it(a=1)
+    msg = f"hello {used_in_fstring()} {cleaned} {s}"
+    return f"{PublicApi()} {sibling_helper()} {pure_target()} {msg}"
+"#
+            .as_slice(),
+        ),
+        (
+            "tests/test_pyprec.py",
+            br#"import pytest
+from pyprec.main import run
+
+def test_run(monkeypatch):
+    monkeypatch.setenv("X", "1")
+    assert run(["a"]) != ""
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let rep = ws.check(CheckOptions::default());
+    let unused_syms: Vec<String> = rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    let test_only_syms: Vec<String> = rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::TestOnly)
+        .map(|f| f.subject.render())
+        .collect();
+    let unused_deps: Vec<String> = rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::UnusedDependency)
+        .map(|f| f.subject.render())
+        .collect();
+    let undeclared_deps: Vec<String> = rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::UndeclaredDependency)
+        .map(|f| f.subject.render())
+        .collect();
+
+    assert!(
+        unused_deps.is_empty(),
+        "PyPI aliases and co-located supplemental requirements.txt must produce zero unused-dependency findings; got {unused_deps:?}"
+    );
+    assert!(
+        undeclared_deps.is_empty(),
+        "_typeshed, PyPI aliases, and pytest in supplemental requirements.txt must produce zero undeclared-dependency findings; got {undeclared_deps:?}"
+    );
+    for live in [
+        "pyprec/impl.py#PublicApi",
+        "pyprec/impl.py#sibling_helper",
+        "pyprec/impl.py#used_in_fstring",
+        "pyprec/impl.py#pure_target",
+        "pyprec/classes.py#BaseClient.stream",
+        "pyprec/classes.py#BaseClient.close",
+    ] {
+        assert!(
+            !unused_syms.iter().any(|s| s == live),
+            "`{live}` must stay live; unused={unused_syms:?}"
+        );
+        assert!(
+            !test_only_syms.iter().any(|s| s == live),
+            "`{live}` must not be test-only; test_only={test_only_syms:?}"
+        );
+    }
+    assert!(
+        unused_syms
+            .iter()
+            .any(|s| s == "pyprec/impl.py#dead_non_all"),
+        "non-__all__ unimported symbol must be flagged unused; got {unused_syms:?}"
+    );
+    assert!(
+        unused_syms
+            .iter()
+            .any(|s| s == "pyprec/impl.py#dead_unused"),
+        "unreferenced symbol must be flagged unused; got {unused_syms:?}"
+    );
+
+    let health = ws.health();
+    assert_eq!(
+        health.resolution.ambiguous, 0,
+        "all Python refs in precision fixture should be decided; got {:?}",
+        health.resolution
+    );
+}

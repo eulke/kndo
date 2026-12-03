@@ -42,20 +42,15 @@
         right: (_)? @symbol.init) @symbol.node)))
   (#set! kind "field"))
 
-; Instance attributes assigned in `__init__` (`self.config = ...`, `self.name: str = ...`)
-((class_definition
-  body: (block
-    (function_definition
-      name: (identifier) @_ctor
-      body: (block
-        (expression_statement
-          (assignment
-            left: (attribute
-              object: (identifier) @_self
-              attribute: (identifier) @symbol.name)
-            type: (_)? @symbol.type
-            right: (_)? @symbol.init) @symbol.node)))))
-  (#eq? @_ctor "__init__")
+; Instance attributes assigned on `self` inside class methods (`self.config = ...`, including nested blocks)
+; Guarded by `PythonLanguage::is_non_symbol_node` so only assignments inside class methods are emitted.
+((expression_statement
+  (assignment
+    left: (attribute
+      object: (identifier) @_self
+      attribute: (identifier) @symbol.name)
+    type: (_)? @symbol.type
+    right: (_)? @symbol.init) @symbol.node)
   (#eq? @_self "self")
   (#set! kind "field"))
 
