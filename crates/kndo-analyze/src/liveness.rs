@@ -222,7 +222,13 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
         // expose their targets as part of the entry file's public surface.
         if is_entry_file && !is_test_f && !unit_is_non_prod {
             let mut reexp_syms = Vec::new();
-            collect_reexported_symbols(graph, f.id, &mut HashSet::new(), &mut reexp_syms);
+            collect_reexported_symbols(
+                graph,
+                f.id,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+                &mut reexp_syms,
+            );
             for sid in reexp_syms {
                 seed_sym(sid, ReachColors::PRODUCTION);
                 seed_file(sid.file, ReachColors::PRODUCTION);
@@ -769,7 +775,13 @@ fn compute_published_surface_syms(
             enqueue(SymbolId::new(f.id, DeclIdx(i as u32)));
         }
         let mut reexp_syms = Vec::new();
-        collect_reexported_symbols(graph, f.id, &mut HashSet::new(), &mut reexp_syms);
+        collect_reexported_symbols(
+            graph,
+            f.id,
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+            &mut reexp_syms,
+        );
         for rsid in reexp_syms {
             enqueue(rsid);
         }
@@ -943,10 +955,11 @@ fn compute_root_library_units(graph: &CodeGraph, all_rules: &[&Rule]) -> HashSet
 fn collect_reexported_symbols(
     graph: &CodeGraph,
     file_id: FileId,
-    visited: &mut HashSet<FileId>,
+    visited_all: &mut HashSet<FileId>,
+    visited_named: &mut HashSet<(FileId, SmolStr)>,
     out: &mut Vec<SymbolId>,
 ) {
-    if !visited.insert(file_id) {
+    if !visited_all.insert(file_id) {
         return;
     }
     let f = graph.file(file_id);
@@ -968,7 +981,7 @@ fn collect_reexported_symbols(
                                     out.push(SymbolId::new(t, DeclIdx(i as u32)));
                                 }
                             }
-                            collect_reexported_symbols(graph, t, visited, out);
+                            collect_reexported_symbols(graph, t, visited_all, visited_named, out);
                             continue;
                         }
                         let mut found = false;
@@ -988,7 +1001,8 @@ fn collect_reexported_symbols(
                                 graph,
                                 t,
                                 b.imported.as_str(),
-                                &mut HashSet::new(),
+                                visited_all,
+                                visited_named,
                                 out,
                             );
                         }
@@ -1006,7 +1020,7 @@ fn collect_reexported_symbols(
                             out.push(SymbolId::new(t, DeclIdx(i as u32)));
                         }
                     }
-                    collect_reexported_symbols(graph, t, visited, out);
+                    collect_reexported_symbols(graph, t, visited_all, visited_named, out);
                 }
             }
             _ => {}
@@ -1018,10 +1032,11 @@ fn collect_reexported_named(
     graph: &CodeGraph,
     file_id: FileId,
     name: &str,
-    visited: &mut HashSet<FileId>,
+    visited_all: &mut HashSet<FileId>,
+    visited_named: &mut HashSet<(FileId, SmolStr)>,
     out: &mut Vec<SymbolId>,
 ) {
-    if !visited.insert(file_id) {
+    if !visited_named.insert((file_id, SmolStr::new(name))) {
         return;
     }
     let f = graph.file(file_id);
@@ -1059,13 +1074,20 @@ fn collect_reexported_named(
                                         out.push(SymbolId::new(t, DeclIdx(i as u32)));
                                     }
                                 }
-                                collect_reexported_symbols(graph, t, visited, out);
+                                collect_reexported_symbols(
+                                    graph,
+                                    t,
+                                    visited_all,
+                                    visited_named,
+                                    out,
+                                );
                             } else {
                                 collect_reexported_named(
                                     graph,
                                     t,
                                     b.imported.as_str(),
-                                    visited,
+                                    visited_all,
+                                    visited_named,
                                     out,
                                 );
                             }
@@ -1075,7 +1097,7 @@ fn collect_reexported_named(
             }
             ImportShape::ReexportAll => {
                 for &t in targets {
-                    collect_reexported_named(graph, t, name, visited, out);
+                    collect_reexported_named(graph, t, name, visited_all, visited_named, out);
                 }
             }
             _ => {}

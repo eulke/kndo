@@ -231,6 +231,8 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
     // a symbol cannot break a named re-exporter's compilation.
     let mut reexported_named: HashSet<(FileId, SmolStr)> = HashSet::new();
     let mut reexported_syms: HashSet<SymbolId> = HashSet::new();
+    let mut visited_named: HashSet<(FileId, SmolStr)> = HashSet::new();
+    let mut visited_all: HashSet<FileId> = HashSet::new();
     for f in &graph.files {
         for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
             let ImportResolution::Files(targets) = res else {
@@ -243,7 +245,8 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
                             collect_all_reexported_target_syms(
                                 graph,
                                 t,
-                                &mut HashSet::new(),
+                                &mut visited_named,
+                                &mut visited_all,
                                 &mut reexported_syms,
                             );
                         } else {
@@ -252,7 +255,8 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
                                 graph,
                                 t,
                                 b.imported.as_str(),
-                                &mut HashSet::new(),
+                                &mut visited_named,
+                                &mut visited_all,
                                 &mut reexported_syms,
                             );
                         }
@@ -398,10 +402,11 @@ fn collect_reexported_target_syms(
     graph: &CodeGraph,
     file_id: FileId,
     name: &str,
-    visited: &mut HashSet<FileId>,
+    visited_named: &mut HashSet<(FileId, SmolStr)>,
+    visited_all: &mut HashSet<FileId>,
     out: &mut HashSet<SymbolId>,
 ) {
-    if !visited.insert(file_id) {
+    if !visited_named.insert((file_id, SmolStr::new(name))) {
         return;
     }
     let f = graph.file(file_id);
@@ -430,13 +435,20 @@ fn collect_reexported_target_syms(
                     if b.local == name {
                         for &t in targets {
                             if b.imported == "*" {
-                                collect_all_reexported_target_syms(graph, t, visited, out);
+                                collect_all_reexported_target_syms(
+                                    graph,
+                                    t,
+                                    visited_named,
+                                    visited_all,
+                                    out,
+                                );
                             } else {
                                 collect_reexported_target_syms(
                                     graph,
                                     t,
                                     b.imported.as_str(),
-                                    visited,
+                                    visited_named,
+                                    visited_all,
                                     out,
                                 );
                             }
@@ -446,7 +458,7 @@ fn collect_reexported_target_syms(
             }
             ImportShape::ReexportAll => {
                 for &t in targets {
-                    collect_reexported_target_syms(graph, t, name, visited, out);
+                    collect_reexported_target_syms(graph, t, name, visited_named, visited_all, out);
                 }
             }
             _ => {}
@@ -457,10 +469,11 @@ fn collect_reexported_target_syms(
 fn collect_all_reexported_target_syms(
     graph: &CodeGraph,
     file_id: FileId,
-    visited: &mut HashSet<FileId>,
+    visited_named: &mut HashSet<(FileId, SmolStr)>,
+    visited_all: &mut HashSet<FileId>,
     out: &mut HashSet<SymbolId>,
 ) {
-    if !visited.insert(file_id) {
+    if !visited_all.insert(file_id) {
         return;
     }
     let f = graph.file(file_id);
@@ -481,13 +494,20 @@ fn collect_all_reexported_target_syms(
                 for &t in targets {
                     for b in bs {
                         if b.imported == "*" {
-                            collect_all_reexported_target_syms(graph, t, visited, out);
+                            collect_all_reexported_target_syms(
+                                graph,
+                                t,
+                                visited_named,
+                                visited_all,
+                                out,
+                            );
                         } else {
                             collect_reexported_target_syms(
                                 graph,
                                 t,
                                 b.imported.as_str(),
-                                &mut HashSet::new(),
+                                visited_named,
+                                visited_all,
                                 out,
                             );
                         }
@@ -496,7 +516,7 @@ fn collect_all_reexported_target_syms(
             }
             ImportShape::ReexportAll => {
                 for &t in targets {
-                    collect_all_reexported_target_syms(graph, t, visited, out);
+                    collect_all_reexported_target_syms(graph, t, visited_named, visited_all, out);
                 }
             }
             _ => {}

@@ -4115,3 +4115,79 @@ startApp();
         health.resolution
     );
 }
+
+#[test]
+fn cyclic_named_and_namespace_barrel_reexports_do_not_overflow_stack() {
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{"name":"cyclic-barrel-demo","private":true,"main":"src/index.ts"}"#.as_slice(),
+        ),
+        (
+            "src/index.ts",
+            br#"import * as a from "./a";
+import * as c from "./c_a";
+import * as m from "./m_a";
+export function run(): unknown {
+  return [a, c, m];
+}
+"#
+            .as_slice(),
+        ),
+        // Direct 2-file cycle: `export { foo } from "./b"` <-> `export * as foo from "./a"`
+        ("src/a.ts", b"export { foo } from \"./b\";\n".as_slice()),
+        ("src/b.ts", b"export * as foo from \"./a\";\n".as_slice()),
+        // Multi-hop cycle (exact shape): `export { foo } from "./c_b"` -> `export * as bar from "./c_c"` -> `export * from "./c_a"`
+        ("src/c_a.ts", b"export { foo } from \"./c_b\";\n".as_slice()),
+        ("src/c_b.ts", b"export * as bar from \"./c_c\";\n".as_slice()),
+        ("src/c_c.ts", b"export * from \"./c_a\";\n".as_slice()),
+        // Multi-hop cycle with a symbol used inside its own file & re-exported via `export *`
+        (
+            "src/m_a.ts",
+            b"export { foo } from \"./m_b\";\nexport const leafVal = 1;\nexport const doubled = leafVal * 2;\n".as_slice(),
+        ),
+        (
+            "src/m_b.ts",
+            b"export * as bar from \"./m_c\";\nexport * from \"./m_c\";\n".as_slice(),
+        ),
+        ("src/m_c.ts", b"export * from \"./m_a\";\n".as_slice()),
+    ])
+    .unwrap();
+
+    let rep = ws.check(CheckOptions::default());
+    let internal_only: Vec<String> = rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::InternalOnly)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        !internal_only.iter().any(|s| s == "src/m_a.ts#leafVal"),
+        "leafVal reached via cyclic wildcard barrel must not be flagged internal-only; got {internal_only:?}"
+    );
+
+    // Entrypoint itself is the 2-file cycle (`liveness::collect_reexported_symbols` + `internal_only`):
+    let entry_ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{"name":"cycle-entry","main":"a.ts"}"#.as_slice(),
+        ),
+        ("a.ts", b"export { foo } from \"./b\";\n".as_slice()),
+        ("b.ts", b"export * as foo from \"./a\";\n".as_slice()),
+    ])
+    .unwrap();
+    let _ = entry_ws.check(CheckOptions::default());
+
+    // Entrypoint itself is a 3-file multi-hop cycle:
+    let multihop_entry_ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{"name":"cycle-multihop-entry","main":"a.ts"}"#.as_slice(),
+        ),
+        ("a.ts", b"export { foo } from \"./b\";\n".as_slice()),
+        ("b.ts", b"export * as bar from \"./c\";\n".as_slice()),
+        ("c.ts", b"export * from \"./a\";\n".as_slice()),
+    ])
+    .unwrap();
+    let _ = multihop_entry_ws.check(CheckOptions::default());
+}
