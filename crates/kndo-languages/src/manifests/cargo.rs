@@ -17,6 +17,10 @@ impl ManifestReader for CargoManifestReader {
         &["target"]
     }
 
+    fn manifest_filenames(&self) -> &'static [&'static str] {
+        &["Cargo.toml"]
+    }
+
     fn claims(&self, path: &ProjectPath) -> bool {
         path.file_name() == "Cargo.toml"
     }

@@ -60,7 +60,7 @@ impl Language for HtmlLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        1
+        3
     }
 
     fn is_test_file(&self, path: &ProjectPath) -> bool {
@@ -133,17 +133,82 @@ impl Language for HtmlLanguage {
             return ImportResolution::Stdlib;
         }
 
-        // Try relative to HTML file first, then project root (Vite `/src/main.ts` convention!).
-        let candidates = if let Some(stripped) = clean.strip_prefix('/') {
-            vec![ProjectPath::new(stripped)]
-        } else {
-            let mut v = vec![ProjectPath::new(from_file.dir()).join(clean)];
-            let from_root = ProjectPath::new(clean);
-            if !v.contains(&from_root) {
-                v.push(from_root);
+        let mut candidates: Vec<ProjectPath> = Vec::new();
+        let mut push_cand = |p: ProjectPath| {
+            if !candidates.contains(&p) {
+                candidates.push(p);
             }
-            v
         };
+        let mut push_base = |base: &str, rel: &str| {
+            let p = if base.is_empty() {
+                ProjectPath::new(rel)
+            } else {
+                ProjectPath::new(base).join(rel)
+            };
+            push_cand(p);
+        };
+
+        if let Some(stripped) = clean.strip_prefix('/') {
+            // Root-relative `/...` paths in Vite / Express / Docsify / static sites resolve
+            // against the HTML directory, its `public/`/`static/`/`assets/` siblings, the
+            // enclosing workspace unit root, ancestor web-roots, or repository root.
+            let html_dir = from_file.dir();
+            push_base(html_dir, stripped);
+            for sub in ["public", "static", "assets"] {
+                let b = if html_dir.is_empty() {
+                    sub.to_string()
+                } else {
+                    format!("{html_dir}/{sub}")
+                };
+                push_base(&b, stripped);
+            }
+
+            if let Some(unit) = ctx
+                .units
+                .iter()
+                .filter(|u| {
+                    let r = u.root_dir.as_str();
+                    r.is_empty()
+                        || from_file.as_str() == r
+                        || (from_file.as_str().starts_with(r)
+                            && from_file.as_str().as_bytes().get(r.len()) == Some(&b'/'))
+                })
+                .max_by_key(|u| u.root_dir.as_str().len())
+            {
+                let ur = unit.root_dir.as_str();
+                push_base(ur, stripped);
+                for sub in ["public", "static", "docs"] {
+                    let b = if ur.is_empty() {
+                        sub.to_string()
+                    } else {
+                        format!("{ur}/{sub}")
+                    };
+                    push_base(&b, stripped);
+                }
+            }
+
+            let mut cur = html_dir;
+            while !cur.is_empty() {
+                push_base(cur, stripped);
+                for sub in ["public", "static", "docs"] {
+                    push_base(&format!("{cur}/{sub}"), stripped);
+                }
+                cur = cur.rsplit_once('/').map_or("", |(parent, _)| parent);
+            }
+
+            push_base("", stripped);
+            for sub in ["public", "static", "docs"] {
+                push_base(sub, stripped);
+            }
+        } else {
+            let mut cur = from_file.dir();
+            push_base(cur, clean);
+            while !cur.is_empty() {
+                cur = cur.rsplit_once('/').map_or("", |(parent, _)| parent);
+                push_base(cur, clean);
+            }
+            push_base("", clean);
+        }
 
         for cand in &candidates {
             if let Some(fid) = ctx.file_id(cand) {
@@ -214,6 +279,7 @@ fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
             owner: None,
             owner_type: None,
             exported_as: None,
+            additional_exports: Vec::new(),
             span: doc_span,
             name_span: doc_span,
             declared_type: None,
@@ -305,7 +371,6 @@ fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
                 }
             }
             "script" => {
-                has_style_or_script = true;
                 if let Some((src_val, _)) = find_attr(&attrs, "src") {
                     if is_jazzy_asset_path(src_val) {
                         ir.is_generated = true;

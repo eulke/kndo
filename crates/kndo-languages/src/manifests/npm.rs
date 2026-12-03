@@ -25,6 +25,15 @@ impl ManifestReader for NpmManifestReader {
         ]
     }
 
+    fn manifest_filenames(&self) -> &'static [&'static str] {
+        &[
+            "package.json",
+            "tsconfig.json",
+            "jsconfig.json",
+            "pnpm-workspace.yaml",
+        ]
+    }
+
     fn claims(&self, path: &ProjectPath) -> bool {
         matches!(
             path.file_name(),
@@ -153,60 +162,113 @@ fn parse_package_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
         });
 
     let private = val.get("private").and_then(Value::as_bool).unwrap_or(false);
-    let mut entries: Vec<ProjectPath> = Vec::new();
-    for field in ["main", "module", "types", "typings"] {
-        if let Some(p) = val.get(field).and_then(Value::as_str) {
-            entries.push(root_dir.join(p));
+    let mut raw_entries: Vec<ProjectPath> = Vec::new();
+    let pkg_name_explicit = val
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+
+    // Collect root entrypoint `.` from `exports` first so root imports (`import ... from 'vite'`)
+    // never get shadowed alphabetically by subpath exports (`./client` -> `client.d.ts`).
+    if let Some(exports) = val.get("exports") {
+        if let Some(obj) = exports.as_object() {
+            let is_subpath_map = obj.keys().any(|k| k.starts_with('.'));
+            if is_subpath_map {
+                if let Some(dot_val) = obj.get(".") {
+                    collect_condition_paths(&root_dir, dot_val, &mut raw_entries);
+                }
+            } else {
+                collect_condition_paths(&root_dir, exports, &mut raw_entries);
+            }
+        } else {
+            collect_condition_paths(&root_dir, exports, &mut raw_entries);
         }
     }
-    if let Some(bin) = val.get("bin") {
-        collect_string_paths(&root_dir, bin, &mut entries);
+    for field in ["main", "module", "types", "typings"] {
+        if let Some(p) = val.get(field).and_then(Value::as_str) {
+            raw_entries.push(root_dir.join(p));
+        }
     }
-    if let Some(exports) = val.get("exports") {
-        collect_string_paths(&root_dir, exports, &mut entries);
-    }
-    // Map compiled build entrypoints (`dist/index.js`, `build/foo.mjs`) to their source-tree
-    // counterparts (`src/index.ts`, `src/foo.ts`, ...) so built packages aren't left rootless.
-    let mut mapped_src_entries: Vec<ProjectPath> = Vec::new();
-    for e in &entries {
-        let rel = if root_dir.as_str().is_empty() {
-            e.as_str()
-        } else {
-            e.as_str()
-                .strip_prefix(root_dir.as_str())
-                .and_then(|r| r.strip_prefix('/'))
-                .unwrap_or(e.as_str())
-        };
-        if let Some(after_dist) = rel
-            .strip_prefix("dist/")
-            .or_else(|| rel.strip_prefix("build/"))
-            .or_else(|| rel.strip_prefix("lib/"))
-        {
-            let stem = after_dist
-                .strip_suffix(".d.ts")
-                .or_else(|| after_dist.strip_suffix(".d.mts"))
-                .or_else(|| after_dist.strip_suffix(".d.cts"))
-                .or_else(|| after_dist.strip_suffix(".mjs"))
-                .or_else(|| after_dist.strip_suffix(".cjs"))
-                .or_else(|| after_dist.strip_suffix(".js"))
-                .unwrap_or(after_dist);
-            for ext in ["ts", "tsx", "js", "jsx", "mts", "mjs"] {
-                mapped_src_entries.push(root_dir.join(&format!("src/{stem}.{ext}")));
+    if let Some(exports) = val.get("exports")
+        && let Some(obj) = exports.as_object()
+        && obj.keys().any(|k| k.starts_with('.'))
+    {
+        for (sub_key, sub_val) in obj {
+            if sub_key != "." {
+                collect_condition_paths(&root_dir, sub_val, &mut raw_entries);
             }
         }
     }
-    entries.extend(mapped_src_entries);
-    entries.sort();
-    entries.dedup();
+    if let Some(bin) = val.get("bin") {
+        collect_condition_paths(&root_dir, bin, &mut raw_entries);
+    }
 
-    // Parse Node subpath imports (`"imports": { "#alias": "./src/..." }`) as path aliases.
-    if let Some(imports_tbl) = val.get("imports").and_then(Value::as_object) {
-        for (key, target_val) in imports_tbl {
-            let mut targets = Vec::new();
-            collect_string_paths(&root_dir, target_val, &mut targets);
+    // Preserve insertion order while deduplicating, and expand compiled `dist/`/`build/`/`lib/`
+    // (or root `./index.js`) targets to their `src/` counterparts right alongside them.
+    let mut entries: Vec<ProjectPath> = Vec::with_capacity(raw_entries.len());
+    for e in raw_entries {
+        push_unique_path(&mut entries, e.clone());
+        for mapped in map_compiled_entry_to_src(&root_dir, &e) {
+            push_unique_path(&mut entries, mapped);
+        }
+    }
+
+    // Emit `PathAlias` rules for `exports` subpaths of named workspace packages (`zod/v4/core`,
+    // `zod/v4/locales/*`, `vite/module-runner`, ...) prioritizing custom source conditions
+    // (`@zod/source`, `source`, `development`, ...) over compiled `dist/` targets.
+    if let Some(pkg) = pkg_name_explicit
+        && let Some(exports) = val.get("exports")
+    {
+        if let Some(obj) = exports.as_object() {
+            let is_subpath_map = obj.keys().any(|k| k.starts_with('.'));
+            if is_subpath_map {
+                for (sub_key, sub_val) in obj {
+                    if sub_val.is_null() || sub_key == "./package.json" {
+                        continue;
+                    }
+                    let prefix = if sub_key == "." {
+                        pkg.to_string()
+                    } else if let Some(rest) = sub_key.strip_prefix("./") {
+                        format!("{pkg}/{rest}")
+                    } else {
+                        continue;
+                    };
+                    let targets =
+                        collect_export_alias_targets(&root_dir, sub_val, sub_key.contains('*'));
+                    if !targets.is_empty() {
+                        data.path_aliases.push(PathAlias {
+                            prefix: SmolStr::new(prefix),
+                            targets,
+                        });
+                    }
+                }
+            } else {
+                let targets = collect_export_alias_targets(&root_dir, exports, false);
+                if !targets.is_empty() {
+                    data.path_aliases.push(PathAlias {
+                        prefix: SmolStr::new(pkg),
+                        targets,
+                    });
+                }
+            }
+        } else {
+            let targets = collect_export_alias_targets(&root_dir, exports, false);
             if !targets.is_empty() {
                 data.path_aliases.push(PathAlias {
-                    prefix: SmolStr::new(key.trim_end_matches('*')),
+                    prefix: SmolStr::new(pkg),
+                    targets,
+                });
+            }
+        }
+    }
+
+    // Parse Node subpath imports (`"imports": { "#alias": "./src/...", "#types/*": "./types/*" }`).
+    if let Some(imports_tbl) = val.get("imports").and_then(Value::as_object) {
+        for (key, target_val) in imports_tbl {
+            let targets = collect_export_alias_targets(&root_dir, target_val, key.contains('*'));
+            if !targets.is_empty() {
+                data.path_aliases.push(PathAlias {
+                    prefix: SmolStr::new(key),
                     targets,
                 });
             }
@@ -347,23 +409,151 @@ fn parse_package_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
     data
 }
 
-fn collect_string_paths(root_dir: &ProjectPath, val: &Value, out: &mut Vec<ProjectPath>) {
+fn push_unique_path(out: &mut Vec<ProjectPath>, path: ProjectPath) {
+    if !out.contains(&path) {
+        out.push(path);
+    }
+}
+
+fn is_source_condition(key: &str) -> bool {
+    key == "source" || key == "development" || key.ends_with("/source") || key.ends_with(":source")
+}
+
+fn condition_rank(key: &str) -> u8 {
+    if is_source_condition(key) {
+        0
+    } else if matches!(key, "import" | "module" | "default") {
+        1
+    } else if matches!(key, "require" | "node" | "browser") {
+        2
+    } else if matches!(key, "types" | "typings") {
+        3
+    } else {
+        4
+    }
+}
+
+fn collect_condition_paths(root_dir: &ProjectPath, val: &Value, out: &mut Vec<ProjectPath>) {
     match val {
         Value::String(s) if !s.contains('*') && !s.ends_with(".json") => {
             out.push(root_dir.join(s));
         }
         Value::Object(map) => {
-            for v in map.values() {
-                collect_string_paths(root_dir, v, out);
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_by_key(|k| (condition_rank(k.as_str()), k.as_str()));
+            for k in keys {
+                if let Some(v) = map.get(k) {
+                    collect_condition_paths(root_dir, v, out);
+                }
             }
         }
         Value::Array(arr) => {
             for v in arr {
-                collect_string_paths(root_dir, v, out);
+                collect_condition_paths(root_dir, v, out);
             }
         }
         _ => {}
     }
+}
+
+fn collect_wildcard_condition_paths(
+    root_dir: &ProjectPath,
+    val: &Value,
+    out: &mut Vec<ProjectPath>,
+) {
+    match val {
+        Value::String(s) => {
+            let clean = s.trim_end_matches('*').trim_end_matches('/');
+            let p = if clean.is_empty() || clean == "." {
+                root_dir.clone()
+            } else {
+                root_dir.join(clean)
+            };
+            push_unique_path(out, p);
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_by_key(|k| (condition_rank(k.as_str()), k.as_str()));
+            for k in keys {
+                if let Some(v) = map.get(k) {
+                    collect_wildcard_condition_paths(root_dir, v, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_wildcard_condition_paths(root_dir, v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_export_alias_targets(
+    root_dir: &ProjectPath,
+    val: &Value,
+    is_wildcard: bool,
+) -> Vec<ProjectPath> {
+    if is_wildcard {
+        let mut out = Vec::new();
+        collect_wildcard_condition_paths(root_dir, val, &mut out);
+        return out;
+    }
+    let mut raw = Vec::new();
+    collect_condition_paths(root_dir, val, &mut raw);
+    let mut out = Vec::with_capacity(raw.len());
+    for p in raw {
+        push_unique_path(&mut out, p.clone());
+        for mapped in map_compiled_entry_to_src(root_dir, &p) {
+            push_unique_path(&mut out, mapped);
+        }
+    }
+    out
+}
+
+fn map_compiled_entry_to_src(root_dir: &ProjectPath, e: &ProjectPath) -> Vec<ProjectPath> {
+    let rel = if root_dir.as_str().is_empty() {
+        e.as_str()
+    } else {
+        e.as_str()
+            .strip_prefix(root_dir.as_str())
+            .and_then(|r| r.strip_prefix('/'))
+            .unwrap_or(e.as_str())
+    };
+    let mut mapped = Vec::new();
+    let candidate_rel = rel
+        .strip_prefix("dist/")
+        .or_else(|| rel.strip_prefix("build/"))
+        .or_else(|| rel.strip_prefix("lib/"));
+    if let Some(after_dist) = candidate_rel {
+        let stem = strip_js_dts_ext(after_dist);
+        for ext in ["ts", "tsx", "js", "jsx", "mts", "mjs"] {
+            mapped.push(root_dir.join(&format!("src/{stem}.{ext}")));
+        }
+    } else if !rel.starts_with("src/")
+        && (rel.ends_with(".js")
+            || rel.ends_with(".mjs")
+            || rel.ends_with(".cjs")
+            || rel.ends_with(".d.ts")
+            || rel.ends_with(".d.mts")
+            || rel.ends_with(".d.cts"))
+    {
+        let stem = strip_js_dts_ext(rel);
+        for ext in ["ts", "tsx", "mts", "cts"] {
+            mapped.push(root_dir.join(&format!("src/{stem}.{ext}")));
+        }
+    }
+    mapped
+}
+
+fn strip_js_dts_ext(s: &str) -> &str {
+    s.strip_suffix(".d.ts")
+        .or_else(|| s.strip_suffix(".d.mts"))
+        .or_else(|| s.strip_suffix(".d.cts"))
+        .or_else(|| s.strip_suffix(".mjs"))
+        .or_else(|| s.strip_suffix(".cjs"))
+        .or_else(|| s.strip_suffix(".js"))
+        .unwrap_or(s)
 }
 
 fn parse_tsconfig_json(path: &ProjectPath, content: &[u8]) -> ManifestData {

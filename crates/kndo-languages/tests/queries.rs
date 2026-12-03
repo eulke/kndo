@@ -3,8 +3,8 @@ use kndo_languages::{
     kotlin::KotlinLanguage, manifests, python::PythonLanguage, rust::RustLanguage,
     swift::SwiftLanguage, ts::TypeScriptLanguage,
 };
-use kndo_model::{ProjectPath, Receiver, SymbolKind};
-use kndo_syntax::{ManifestReader, extract_file};
+use kndo_model::{ImportShape, ProjectPath, Receiver, SymbolKind, TypeExprKind, Visibility};
+use kndo_syntax::{Language, ManifestReader, extract_file};
 
 #[test]
 fn go_queries_compile_and_extract_scopes_and_receivers() {
@@ -968,4 +968,261 @@ window.jazzy = {'docset': false};
     assert!(jazzy_js_ir.is_generated);
     assert!(min_js_ir.is_generated);
     assert!(docset_js_ir.is_generated);
+}
+
+#[test]
+fn ts_css_html_r6_queries_cjs_recovery_and_npm_exports() {
+    let ts = TypeScriptLanguage::new();
+
+    // 1. Enum members (`enum-variant` + Exported), `nested_type_identifier`, `export * as util`,
+    //    `namespace` (`internal_module`), `infer_type`, `mapped_type_clause`, `as_expression`,
+    //    `type_query`, `subscript_expression`, and TS 5.x syntax recovery.
+    let ts_src = br#"
+import * as ns from "./ns.js";
+export * as util from "./util.js";
+import data from "./data.json" with { type: "json" };
+export type * from "./types.js";
+
+export enum Status {
+  Active,
+  Inactive = 1,
+}
+
+export namespace helpers {
+  export function check(x: string): boolean {
+    return x.length > 0;
+  }
+}
+
+export type Unwrap<T> = T extends Promise<infer U> ? U : never;
+export type Mapped<T> = { [K in keyof T]: T[K] };
+
+export class HonoApp {
+  #defaultAppOptions?: ns.Opts;
+  method<const T>(x: T, cb: (z: typeof ns) => void): T {
+    const arr: ns.Opts[] = [];
+    const _a = arr[0].label;
+    const _c = getOpts()[0].label;
+    const _b = (x as any).anything;
+    using disp = makeDisp();
+    await using env = openEnv();
+    return x;
+  }
+}
+"#;
+    let ir = extract_file(&ts, &ProjectPath::new("src/app.ts"), ts_src).unwrap();
+    assert!(
+        ir.unread.is_empty(),
+        "TS 5.x syntax recovery should eliminate ERROR/unread spans; got {:?}",
+        ir.unread
+    );
+    assert!(
+        ir.symbols.iter().any(|s| s.name == "Active"
+            && s.kind == SymbolKind::EnumVariant
+            && s.visibility == Visibility::Exported),
+        "enum member `Active` must be extracted as exported EnumVariant; syms={:?}",
+        ir.symbols
+    );
+    assert!(
+        ir.symbols.iter().any(|s| s.name == "Inactive"
+            && s.kind == SymbolKind::EnumVariant
+            && s.visibility == Visibility::Exported),
+        "enum assignment `Inactive` must be extracted as exported EnumVariant"
+    );
+    assert!(
+        ir.symbols
+            .iter()
+            .any(|s| s.name == "helpers" && s.kind == SymbolKind::Type),
+        "namespace `helpers` must be extracted"
+    );
+    assert!(
+        ir.symbols
+            .iter()
+            .any(|s| s.name == "check" && s.owner.is_some()),
+        "namespace member `check` must attach to `helpers`"
+    );
+    assert!(
+        ir.imports.iter().any(|imp| {
+            imp.specifier == "./util.js"
+                && matches!(&imp.shape, ImportShape::Reexport(bs) if bs.iter().any(|b| b.imported == "*" && b.local == "util"))
+        }),
+        "`export * as util` must map to Reexport(`*` -> `util`); imports={:?}",
+        ir.imports
+    );
+    assert!(
+        ir.references
+            .iter()
+            .any(|r| r.name == "Opts" && matches!(r.receiver, Receiver::Namespace(_))),
+        "nested_type_identifier `ns.Opts` must resolve via namespace; refs={:?}",
+        ir.references
+    );
+    assert!(
+        ir.references
+            .iter()
+            .all(|r| r.name != "U" && r.name != "K" && r.name != "disp" && r.name != "env"),
+        "`infer U`, mapped `[K in ...]`, and `using`/`await using` binders must not leak as bare refs; refs={:?}",
+        ir.references
+    );
+    assert!(
+        ir.references.iter().any(|r| r.name == "anything" && matches!(&r.receiver, Receiver::Type(t) if t.name == "any" && t.kind == TypeExprKind::Builtin)),
+        "`(x as any).anything` must preserve `as any` receiver type instead of unwrapping `x`; refs={:?}",
+        ir.references
+    );
+    assert!(
+        ir.references.iter().any(|r| {
+            r.name == "label"
+                && matches!(
+                    &r.receiver,
+                    Receiver::Type(t)
+                        if t.qualifier.as_deref() == Some("ns")
+                            && t.name == "Opts"
+                            && t.kind == TypeExprKind::Named
+                )
+        }),
+        "`arr[0].label` on `ns.Opts[]` must unwrap to qualified Named `ns.Opts`; refs={:?}",
+        ir.references
+    );
+    assert!(
+        ir.references
+            .iter()
+            .any(|r| r.name == "label" && matches!(r.receiver, Receiver::ElementOf(_))),
+        "`getOpts()[0].label` must emit `ElementOf` receiver; refs={:?}",
+        ir.references
+    );
+
+    // 2. CommonJS `require()`, `module.exports`, `exports.foo`, `Object.create`, object methods, `this.field`, and `test/`/`tests/`.
+    let cjs_src = br#"
+const http = require('node:http');
+const { a, b: renamed } = require('./helper');
+var req = Object.create(http.IncomingMessage.prototype);
+module.exports = req;
+req.get = req.header = function header(name) {
+  this.cached = true;
+  return this.headers[name];
+};
+exports.extra = function extra() { return a + renamed; };
+"#;
+    let cjs_ir = extract_file(&ts, &ProjectPath::new("lib/req.js"), cjs_src).unwrap();
+    assert!(
+        !cjs_ir
+            .symbols
+            .iter()
+            .any(|s| matches!(s.name.as_str(), "http" | "a" | "b" | "renamed")),
+        "`require()` bindings must not emit local Symbol declarations; syms={:?}",
+        cjs_ir.symbols
+    );
+    assert!(
+        cjs_ir.imports.iter().any(|i| i.specifier == "node:http"
+            && matches!(&i.shape, ImportShape::Namespace { local } if local == "http")),
+        "CJS `require('node:http')` must extract as Namespace import"
+    );
+    assert!(
+        cjs_ir.imports.iter().any(|i| i.specifier == "./helper"
+            && matches!(&i.shape, ImportShape::Bindings(bs) if bs.len() == 2)),
+        "destructured `require('./helper')` must extract as Bindings import"
+    );
+    assert!(
+        cjs_ir.symbols.iter().any(|s| s.name == "req"
+            && s.visibility == Visibility::Exported
+            && s.exported_as.as_deref() == Some("default")),
+        "`module.exports = req` must mark `req` exported as default"
+    );
+    assert!(
+        cjs_ir
+            .symbols
+            .iter()
+            .any(|s| s.name == "header" && s.kind == SymbolKind::Method && s.owner.is_some()),
+        "`req.header = ...` must attach as Method owned by `req`; syms={:?}",
+        cjs_ir.symbols
+    );
+    assert!(
+        cjs_ir
+            .symbols
+            .iter()
+            .any(|s| s.name == "cached" && s.kind == SymbolKind::Field && s.owner.is_some()),
+        "`this.cached = true` inside `req.header` must lift as Field owned by `req`; syms={:?}",
+        cjs_ir.symbols
+    );
+    assert!(
+        !cjs_ir.relations.is_empty(),
+        "`Object.create(http.IncomingMessage.prototype)` must emit Extends relation"
+    );
+
+    let cjs_obj_src = br#"
+const sub = require('./sub');
+function greet() { return 'hi'; }
+function deadLocal() { return 'bye'; }
+module.exports = {
+  greet,
+  aliased: greet,
+  subProp: sub.prop,
+};
+"#;
+    let cjs_obj_ir = extract_file(&ts, &ProjectPath::new("lib/ns.js"), cjs_obj_src).unwrap();
+    let greet_sym = cjs_obj_ir
+        .symbols
+        .iter()
+        .find(|s| s.name == "greet")
+        .expect("greet symbol");
+    assert_eq!(greet_sym.visibility, Visibility::Exported);
+    assert!(
+        greet_sym.additional_exports.iter().any(|a| a == "aliased"),
+        "expected `aliased: greet` in additional_exports; got {:?}",
+        greet_sym
+    );
+    assert!(
+        cjs_obj_ir.imports.iter().any(|i| i.specifier == "./sub"
+            && matches!(&i.shape, ImportShape::Reexport(bs) if bs.iter().any(|b| b.imported == "prop" && b.local == "subProp"))),
+        "expected `subProp: sub.prop` to synthesize Reexport; imports={:?}",
+        cjs_obj_ir.imports
+    );
+    assert!(
+        !cjs_obj_ir.references.iter().any(|r| r.name == "greet"),
+        "`module.exports = {{ greet, aliased: greet }}` must not emit spurious self-reads for `greet`; refs={:?}",
+        cjs_obj_ir.references
+    );
+
+    assert!(ts.is_test_file(&ProjectPath::new("test/router.js")));
+    assert!(ts.is_test_file(&ProjectPath::new("pkg/tests/app.ts")));
+    let css = CssLanguage::new();
+    assert!(css.is_test_file(&ProjectPath::new("test/styles.css")));
+    assert!(css.is_test_file(&ProjectPath::new("pkg/tests/theme.css")));
+    assert!(css.is_test_file(&ProjectPath::new("__tests__/a.css")));
+    assert!(css.is_test_file(&ProjectPath::new("fixtures/b.css")));
+
+    // 3. `npm.rs` custom `exports` conditions (`@zod/source`, `"."` priority over `"./client"`).
+    let npm = manifests::npm::NpmManifestReader;
+    let pkg_json = br#"{
+  "name": "zod",
+  "exports": {
+    "./v4": { "@zod/source": "./src/v4/index.ts", "import": "./v4/index.js" },
+    ".": { "@zod/source": "./src/index.ts", "import": "./index.js" }
+  }
+}"#;
+    let md = npm.parse(&ProjectPath::new("packages/zod/package.json"), pkg_json);
+    assert_eq!(md.units.len(), 1);
+    assert!(
+        md.units[0]
+            .entries
+            .iter()
+            .any(|p| p == &ProjectPath::new("packages/zod/src/index.ts")),
+        "`.` `@zod/source` entrypoint must be discovered; got {:?}",
+        md.units[0].entries
+    );
+    assert!(
+        md.units[0]
+            .entries
+            .iter()
+            .any(|p| p == &ProjectPath::new("packages/zod/src/v4/index.ts")),
+        "`./v4` `@zod/source` entrypoint must be discovered; got {:?}",
+        md.units[0].entries
+    );
+    assert!(
+        md.path_aliases.iter().any(|a| a.prefix == "zod/v4"
+            && a.targets
+                .iter()
+                .any(|t| t == &ProjectPath::new("packages/zod/src/v4/index.ts"))),
+        "`./v4` export must emit PathAlias; got {:?}",
+        md.path_aliases
+    );
 }

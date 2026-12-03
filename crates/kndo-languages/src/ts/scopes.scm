@@ -11,6 +11,12 @@
 (switch_default) @scope
 
 ; Function / method parameters (typed & untyped)
+(function_expression
+  name: (identifier) @bind.name)
+
+(generator_function
+  name: (identifier) @bind.name)
+
 (required_parameter
   pattern: (identifier) @bind.name
   type: (type_annotation (_) @bind.type)?)
@@ -59,7 +65,25 @@
 (catch_clause
   parameter: (identifier) @bind.name)
 
+; Type declaration scopes for type parameters, `infer`, and mapped types
+(class_declaration) @scope
+(abstract_class_declaration) @scope
+(interface_declaration) @scope
+(type_alias_declaration) @scope
+(function_signature) @scope
+(method_signature) @scope
+(abstract_method_signature) @scope
+(conditional_type) @scope
+(index_signature) @scope
+
 ; Generic type parameters (with optional `extends` constraint)
 (type_parameter
   name: (type_identifier) @bind.name
   constraint: (constraint (_) @bind.type)?)
+
+; Conditional type `infer R` and mapped type `[K in Key]` bindings
+(infer_type
+  (type_identifier) @bind.name)
+
+(mapped_type_clause
+  name: (type_identifier) @bind.name)

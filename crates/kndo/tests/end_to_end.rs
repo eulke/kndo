@@ -3662,3 +3662,532 @@ public func verifyEngine() {
         health.resolution
     );
 }
+
+#[test]
+fn ts_js_html_css_r6_precision_cjs_manifests_and_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // `.gitignore` inside `packages/zod/` ignores `**/package.json` (like upstream Zod),
+    // yet `DiskSource` must still discover `packages/zod/package.json` while ignoring `node_modules/`.
+    std::fs::create_dir_all(root.join("packages/zod/src/v4")).unwrap();
+    std::fs::create_dir_all(root.join("packages/app/src")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/ignored-pkg")).unwrap();
+    std::fs::create_dir_all(root.join("cjs")).unwrap();
+    std::fs::create_dir_all(root.join("web")).unwrap();
+
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"mono","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("packages/zod/.gitignore"), "**/package.json\n").unwrap();
+    std::fs::write(
+        root.join("packages/zod/package.json"),
+        r#"{
+  "name": "zod",
+  "exports": {
+    ".": { "@zod/source": "./src/index.ts", "import": "./dist/index.js" },
+    "./v4": { "@zod/source": "./src/v4/index.ts", "import": "./dist/v4/index.js" }
+  }
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("node_modules/ignored-pkg/package.json"),
+        r#"{"name":"ignored-pkg","main":"index.js"}"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        root.join("packages/zod/src/index.ts"),
+        "export * from \"./v4/index.js\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/zod/src/v4/helpers.ts"),
+        "export interface Opts { label: string; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/zod/src/v4/internal.ts"),
+        "export function liveInternal(): number { return 1; }\nexport const deadInternalHelper = 42;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/zod/src/v4/index.ts"),
+        r#"import { liveInternal } from "./internal.js";
+export * as helpers from "./helpers.js";
+
+export enum Mode {
+  Fast,
+  Strict = 2,
+}
+
+export interface Issue {
+  message: string;
+}
+
+export type ParseOutcome<T> =
+  | { ok: true; value: T }
+  | { ok: false; err: Issue };
+
+export namespace util {
+  export function check(s: string): boolean {
+    return s.length > 0;
+  }
+}
+
+export interface Box {
+  id: string;
+}
+export interface BoxCtor {
+  init(b: Box): void;
+}
+export const Box: BoxCtor = {
+  init(_b: Box) {},
+};
+
+export function parseItem(): ParseOutcome<string> {
+  return { ok: false, err: { message: "bad" } };
+}
+
+export class HonoLike {
+  #defaultAppOptions?: Mode;
+  getMode(): Mode {
+    return this.#defaultAppOptions ?? (liveInternal() > 0 ? Mode.Fast : Mode.Strict);
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        root.join("packages/app/package.json"),
+        r#"{"name":"@mono/app","main":"src/main.ts","dependencies":{"zod":"workspace:*"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/app/src/main.ts"),
+        r#"import * as z4 from "zod/v4";
+
+function makeSchema(z: typeof z4, opts: z4.helpers.Opts): boolean {
+  return z.util.check(opts.label);
+}
+
+export function runApp(box: z4.Box): boolean {
+  const mode = z4.Mode.Strict;
+  const app = new z4.HonoLike();
+  const _m = app.getMode();
+  const out = z4.parseItem();
+  const _err = out.err;
+  const issues: z4.Issue[] = [];
+  const _msg = issues[0].message;
+  const _dyn = (box as any).extraProp;
+  z4.Box.init(box);
+  const ok = makeSchema(z4, { label: "ok" });
+  return ok && mode === _m && Boolean(_err) && Boolean(_msg) && Boolean(_dyn);
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        root.join("cjs/req.js"),
+        r#"var http = require("node:http");
+var req = Object.create(http.IncomingMessage.prototype);
+module.exports = req;
+req.get = function get(name) {
+  this.cachedName = name;
+  return this.headers[this.cachedName];
+};
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("cjs/index.js"),
+        r#"var req = require("./req");
+exports.readHeader = function readHeader(name) {
+  return req.get(name);
+};
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        root.join("web/tokens.css"),
+        ":root {\n  --accent: #0055ff;\n  --dead-css-var: #999;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("web/app.css"),
+        ".btn {\n  color: var(--accent);\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("web/index.html"),
+        r#"<!doctype html>
+<html>
+  <head><link rel="stylesheet" href="/web/app.css"></head>
+  <body>
+    <button class="btn" onclick="boot()">Go</button>
+    <script type="module" src="/packages/app/src/main.ts"></script>
+  </body>
+</html>
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("web/fragment.html"),
+        r#"<script type="module" src="/cjs/index.js"></script><span class="no-css-here"></span>"#,
+    )
+    .unwrap();
+
+    let ws = Kndo::open(root).unwrap();
+    let rep = ws.check(CheckOptions::default());
+
+    let unresolved: Vec<String> = rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::UnresolvedImport)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        unresolved.is_empty(),
+        "`.gitignore`-shielded `packages/zod/package.json`, `zod/v4`, CJS `./req`, and root-relative HTML `/...` links must all resolve; got {unresolved:?}"
+    );
+
+    let unused: Vec<String> = rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        unused.iter().any(|s| s.ends_with("#deadInternalHelper")),
+        "unreferenced `deadInternalHelper` must stay flagged unused; got {unused:?}"
+    );
+    assert!(
+        unused
+            .iter()
+            .any(|s| s.ends_with("web/tokens.css#--dead-css-var")),
+        "unreferenced `--dead-css-var` must stay flagged unused; got {unused:?}"
+    );
+    assert!(
+        !unused
+            .iter()
+            .any(|s| s.ends_with("web/tokens.css#--accent")),
+        "cross-file same-unit `--accent` must stay live; got {unused:?}"
+    );
+
+    let health = ws.health();
+    let ambig: Vec<_> = ws
+        .graph()
+        .files
+        .iter()
+        .flat_map(|f| {
+            f.ref_resolutions
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.is_ambiguous())
+                .map(move |(i, r)| {
+                    format!(
+                        "{}:{} `{}` ({:?} -> {:?})",
+                        f.path,
+                        f.line_of(f.ir.references[i].span.start),
+                        f.ir.references[i].name,
+                        f.ir.references[i].receiver,
+                        r
+                    )
+                })
+        })
+        .collect();
+    assert_eq!(
+        health.resolution.ambiguous, 0,
+        "all R6 fixture refs must be decided; got {:?}; ambig={ambig:?}",
+        health.resolution
+    );
+    assert_eq!(
+        health.resolution.unread_spans, 0,
+        "R6 fixture must have zero unread_spans"
+    );
+}
+
+#[test]
+fn cjs_object_exports_default_member_calls_html_tag_css_and_nested_barrels() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("public/css")).unwrap();
+    std::fs::create_dir_all(root.join("app")).unwrap();
+
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"cjs-html-barrel-demo","private":true,"main":"src/index.js"}"#,
+    )
+    .unwrap();
+
+    // 1. CommonJS `module.exports = { greet, deadExport }` + `module.exports = Child`
+    std::fs::write(
+        root.join("src/ns.js"),
+        r#"function greet() {
+  return "hi";
+}
+function deadExport() {
+  return "bye";
+}
+module.exports = { greet, deadExport };
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/base.js"),
+        r#"function Base() {}
+Base.prototype.baseMethod = function baseMethod() {
+  return 1;
+};
+module.exports = Base;
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/proto.js"),
+        r#"var Base = require("./base");
+var Child = Object.create(Base.prototype);
+Child.childMethod = function childMethod() {
+  return 2;
+};
+module.exports = Child;
+exports.deadCjs = function deadCjs() {};
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/index.js"),
+        r#"const ns = require("./ns");
+const Child = require("./proto");
+exports.run = function run() {
+  return ns.greet() + String(Child.childMethod() + Child.baseMethod());
+};
+"#,
+    )
+    .unwrap();
+
+    // 2. HTML `<link rel="stylesheet" href="/css/reset.css">` -> tag-only CSS vs orphan tag-only CSS
+    std::fs::write(
+        root.join("public/css/reset.css"),
+        "body {\n  margin: 0;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("public/css/orphan.css"),
+        "body {\n  padding: 0;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("index.html"),
+        r#"<!doctype html>
+<html>
+  <head>
+    <link rel="stylesheet" href="/css/reset.css">
+  </head>
+  <body>
+    <script type="module" src="/app/entry.ts"></script>
+  </body>
+</html>
+"#,
+    )
+    .unwrap();
+
+    // 3. Nested `export * as` barrel in `internal_only`
+    std::fs::write(
+        root.join("app/leaf.ts"),
+        r#"export function leafFn(): number {
+  return 10;
+}
+export function callLeaf(): number {
+  return leafFn();
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/deep_leaf.ts"),
+        r#"export function deepFn(): number {
+  return 20;
+}
+export function callDeep(): number {
+  return deepFn();
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("app/barrel.ts"), "export * from \"./leaf\";\n").unwrap();
+    std::fs::write(
+        root.join("app/util_barrel.ts"),
+        "export * as deep from \"./deep_leaf\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/mid.ts"),
+        "import * as ns from \"./barrel\";\nexport { ns };\nexport * as util from \"./util_barrel\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/entry.ts"),
+        r#"import * as mid from "./mid";
+function startApp(): number {
+  return mid.ns.callLeaf() + mid.util.deep.callDeep();
+}
+startApp();
+"#,
+    )
+    .unwrap();
+
+    let ws = Kndo::open(root).unwrap();
+    let rep = ws.check(CheckOptions::default());
+
+    let unused: Vec<String> = rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    let internal_only: Vec<String> = rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::InternalOnly)
+        .map(|f| f.subject.render())
+        .collect();
+
+    assert!(
+        !unused
+            .iter()
+            .any(|s| s == "src/ns.js" || s == "src/ns.js#greet"),
+        "`src/ns.js` and `src/ns.js#greet` must stay live via `module.exports = {{ greet }}`; unused={unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "src/ns.js#deadExport"),
+        "unused CJS object export `deadExport` must still be flagged unused; unused={unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "src/proto.js#deadCjs"),
+        "unused CJS `exports.deadCjs` must still be flagged unused; unused={unused:?}"
+    );
+    assert!(
+        !unused.iter().any(|s| s == "src/base.js"
+            || s == "src/base.js#Base"
+            || s == "src/base.js#Base.baseMethod"),
+        "`src/base.js` and `Base.baseMethod` inherited via `Object.create(Base.prototype)` must stay live; unused={unused:?}"
+    );
+    assert!(
+        !unused.iter().any(|s| s == "src/proto.js"
+            || s == "src/proto.js#Child"
+            || s == "src/proto.js#Child.childMethod"),
+        "`src/proto.js#Child` and `childMethod` must stay live; unused={unused:?}"
+    );
+    assert!(
+        !internal_only.iter().any(|s| s == "src/proto.js#Child"),
+        "`src/proto.js#Child` must NOT be falsely flagged internal-only; internal_only={internal_only:?}"
+    );
+
+    assert!(
+        !unused.iter().any(|s| s == "public/css/reset.css"),
+        "tag-only CSS linked from `index.html` must stay live; unused={unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "public/css/orphan.css"),
+        "unlinked orphan tag-only CSS must still be flagged unused; unused={unused:?}"
+    );
+
+    assert!(
+        !internal_only
+            .iter()
+            .any(|s| s == "app/leaf.ts#leafFn" || s == "app/deep_leaf.ts#deepFn"),
+        "symbols re-exported through nested `export * as` barrels must NOT be flagged internal-only; internal_only={internal_only:?}"
+    );
+
+    let health = ws.health();
+    assert_eq!(
+        health.resolution.ambiguous, 0,
+        "all refs in CJS/HTML/barrel fixture must be decided; got {:?}",
+        health.resolution
+    );
+}
+
+#[test]
+fn cyclic_named_and_namespace_barrel_reexports_do_not_overflow_stack() {
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{"name":"cyclic-barrel-demo","private":true,"main":"src/index.ts"}"#.as_slice(),
+        ),
+        (
+            "src/index.ts",
+            br#"import * as a from "./a";
+import * as c from "./c_a";
+import * as m from "./m_a";
+export function run(): unknown {
+  return [a, c, m];
+}
+"#
+            .as_slice(),
+        ),
+        // Direct 2-file cycle: `export { foo } from "./b"` <-> `export * as foo from "./a"`
+        ("src/a.ts", b"export { foo } from \"./b\";\n".as_slice()),
+        ("src/b.ts", b"export * as foo from \"./a\";\n".as_slice()),
+        // Multi-hop cycle (exact shape): `export { foo } from "./c_b"` -> `export * as bar from "./c_c"` -> `export * from "./c_a"`
+        ("src/c_a.ts", b"export { foo } from \"./c_b\";\n".as_slice()),
+        ("src/c_b.ts", b"export * as bar from \"./c_c\";\n".as_slice()),
+        ("src/c_c.ts", b"export * from \"./c_a\";\n".as_slice()),
+        // Multi-hop cycle with a symbol used inside its own file & re-exported via `export *`
+        (
+            "src/m_a.ts",
+            b"export { foo } from \"./m_b\";\nexport const leafVal = 1;\nexport const doubled = leafVal * 2;\n".as_slice(),
+        ),
+        (
+            "src/m_b.ts",
+            b"export * as bar from \"./m_c\";\nexport * from \"./m_c\";\n".as_slice(),
+        ),
+        ("src/m_c.ts", b"export * from \"./m_a\";\n".as_slice()),
+    ])
+    .unwrap();
+
+    let rep = ws.check(CheckOptions::default());
+    let internal_only: Vec<String> = rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::InternalOnly)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        !internal_only.iter().any(|s| s == "src/m_a.ts#leafVal"),
+        "leafVal reached via cyclic wildcard barrel must not be flagged internal-only; got {internal_only:?}"
+    );
+
+    // Entrypoint itself is the 2-file cycle (`liveness::collect_reexported_symbols` + `internal_only`):
+    let entry_ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{"name":"cycle-entry","main":"a.ts"}"#.as_slice(),
+        ),
+        ("a.ts", b"export { foo } from \"./b\";\n".as_slice()),
+        ("b.ts", b"export * as foo from \"./a\";\n".as_slice()),
+    ])
+    .unwrap();
+    let _ = entry_ws.check(CheckOptions::default());
+
+    // Entrypoint itself is a 3-file multi-hop cycle:
+    let multihop_entry_ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{"name":"cycle-multihop-entry","main":"a.ts"}"#.as_slice(),
+        ),
+        ("a.ts", b"export { foo } from \"./b\";\n".as_slice()),
+        ("b.ts", b"export * as bar from \"./c\";\n".as_slice()),
+        ("c.ts", b"export * from \"./a\";\n".as_slice()),
+    ])
+    .unwrap();
+    let _ = multihop_entry_ws.check(CheckOptions::default());
+}

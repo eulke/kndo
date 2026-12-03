@@ -9,6 +9,16 @@
   return_type: (type_annotation (_) @symbol.return_type)?) @symbol.node
  (#set! kind "function"))
 
+((function_signature
+  name: (identifier) @symbol.name
+  return_type: (type_annotation (_) @symbol.return_type)?) @symbol.node
+ (#set! kind "function"))
+
+; Namespaces (`namespace util { ... }`, `declare namespace Deno { ... }`)
+((internal_module
+  name: (identifier) @symbol.name) @symbol.node
+ (#set! kind "type"))
+
 ; Classes
 ((class_declaration
   name: (type_identifier) @symbol.name) @symbol.node
@@ -29,10 +39,19 @@
   value: (_) @symbol.type) @symbol.node
  (#set! kind "type"))
 
-; Enums
+; Enums & enum members
 ((enum_declaration
   name: (identifier) @symbol.name) @symbol.node
  (#set! kind "type"))
+
+((enum_body
+  name: (property_identifier) @symbol.name)
+ (#set! kind "enum-variant"))
+
+((enum_body
+  (enum_assignment
+    name: (property_identifier) @symbol.name) @symbol.node)
+ (#set! kind "enum-variant"))
 
 ; Class methods & interface method signatures
 ((method_definition
@@ -97,6 +116,107 @@
         value: (_)? @symbol.init) @symbol.node)))
  (#set! kind "variable"))
 
+((program
+  (ambient_declaration
+    (lexical_declaration
+      (variable_declarator
+        name: (identifier) @symbol.name
+        type: (type_annotation (_) @symbol.type)?
+        value: (_)? @symbol.init) @symbol.node)))
+ (#set! kind "constant"))
+
+((program
+  (ambient_declaration
+    (variable_declaration
+      (variable_declarator
+        name: (identifier) @symbol.name
+        type: (type_annotation (_) @symbol.type)?
+        value: (_)? @symbol.init) @symbol.node)))
+ (#set! kind "variable"))
+
+((internal_module
+  body: (statement_block
+    (export_statement
+      declaration: (lexical_declaration
+        (variable_declarator
+          name: (identifier) @symbol.name
+          type: (type_annotation (_) @symbol.type)?
+          value: (_)? @symbol.init) @symbol.node))))
+ (#set! kind "constant"))
+
+((internal_module
+  body: (statement_block
+    (lexical_declaration
+      (variable_declarator
+        name: (identifier) @symbol.name
+        type: (type_annotation (_) @symbol.type)?
+        value: (_)? @symbol.init) @symbol.node)))
+ (#set! kind "constant"))
+
+((internal_module
+  body: (statement_block
+    (export_statement
+      declaration: (variable_declaration
+        (variable_declarator
+          name: (identifier) @symbol.name
+          type: (type_annotation (_) @symbol.type)?
+          value: (_)? @symbol.init) @symbol.node))))
+ (#set! kind "variable"))
+
+; CommonJS `exports.foo = ...`, `module.exports.foo = ...`, and top-level JS object/prototype assignments
+((program
+  (expression_statement
+    (assignment_expression
+      left: (member_expression
+        object: (identifier)
+        property: (property_identifier) @symbol.name)
+      right: (_) @symbol.init) @symbol.node))
+ (#set! kind "constant"))
+
+((program
+  (expression_statement
+    (assignment_expression
+      right: (assignment_expression
+        left: (member_expression
+          object: (identifier)
+          property: (property_identifier) @symbol.name)
+        right: (_) @symbol.init) @symbol.node)))
+ (#set! kind "constant"))
+
+((program
+  (expression_statement
+    (assignment_expression
+      left: (member_expression
+        object: (member_expression
+          object: (identifier)
+          property: (property_identifier) @_proto)
+        property: (property_identifier) @symbol.name)
+      right: (_) @symbol.init) @symbol.node))
+ (#eq? @_proto "prototype")
+ (#set! kind "method"))
+
+((program
+  (expression_statement
+    (assignment_expression
+      left: (member_expression
+        object: (member_expression
+          object: (identifier) @_cjs_mod
+          property: (property_identifier) @_cjs_exp)
+        property: (property_identifier) @symbol.name)
+      right: (_) @symbol.init) @symbol.node))
+ (#eq? @_cjs_mod "module")
+ (#eq? @_cjs_exp "exports")
+ (#set! kind "constant"))
+
+; Instance fields assigned via `this.field = ...` inside constructors/methods
+((expression_statement
+  (assignment_expression
+    left: (member_expression
+      object: (this)
+      property: (property_identifier) @symbol.name)
+    right: (_) @symbol.init) @symbol.node)
+ (#set! kind "field"))
+
 ; Heritage relations
 ((extends_clause
   value: (_) @relation.target) @relation.node
@@ -120,6 +240,10 @@
     (type_parameter name: (type_identifier) @symbol.type_param))) @symbol.node
 
 (generator_function_declaration
+  type_parameters: (type_parameters
+    (type_parameter name: (type_identifier) @symbol.type_param))) @symbol.node
+
+(function_signature
   type_parameters: (type_parameters
     (type_parameter name: (type_identifier) @symbol.type_param))) @symbol.node
 
@@ -188,6 +312,18 @@
       type: (type_annotation (_) @symbol.param.type)?))) @symbol.node
 
 (generator_function_declaration
+  parameters: (formal_parameters
+    (optional_parameter
+      pattern: (_)? @symbol.param.name
+      type: (type_annotation (_) @symbol.param.type)?))) @symbol.node
+
+(function_signature
+  parameters: (formal_parameters
+    (required_parameter
+      pattern: (_)? @symbol.param.name
+      type: (type_annotation (_) @symbol.param.type)?))) @symbol.node
+
+(function_signature
   parameters: (formal_parameters
     (optional_parameter
       pattern: (_)? @symbol.param.name

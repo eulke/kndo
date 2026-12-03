@@ -3,6 +3,15 @@
   object: (_) @ref.member.object
   property: (property_identifier) @ref.member.name) @ref.member.node
 
+; Qualified / namespace member type references: `ns.Foo`, `a.b.Foo`
+(nested_type_identifier
+  module: (_) @ref.member.object
+  name: (type_identifier) @ref.member.name) @ref.member.node
+
+(nested_identifier
+  object: (_) @ref.member.object
+  property: (property_identifier) @ref.member.name) @ref.member.node
+
 ; Typed destructured object patterns: `({ a, b = 1, c: localC }: Opts)` and `const { a }: Opts = x`
 (required_parameter
   pattern: (object_pattern

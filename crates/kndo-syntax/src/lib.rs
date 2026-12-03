@@ -394,6 +394,21 @@ pub trait Language: Send + Sync {
         0
     }
 
+    /// Optional byte-preserving source normalization for newer syntax forms not yet supported
+    /// by the bundled Tree-sitter grammar, invoked when initial parsing produced `ERROR` nodes
+    /// (or when `needs_syntax_recovery` returns `true` for ASI-mis-parsed forms). Any returned
+    /// buffer MUST have identical byte length to `source` so every extracted `Span` maps 1:1 to
+    /// original source bytes.
+    fn recover_parse_source(&self, _source: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Optional fast pre-check allowing `recover_parse_source` to run even when the grammar
+    /// parsed modern syntax via ASI without emitting `ERROR` nodes (e.g. `await using x = ...`).
+    fn needs_syntax_recovery(&self, _source: &[u8]) -> bool {
+        false
+    }
+
     /// Optional fast digest of the raw `.scm` sources so cache hits skip compiling Tree-sitter
     /// queries altogether. Defaults to `self.queries_for(path).source_hash`.
     fn query_source_hash(&self, path: &ProjectPath) -> [u8; 32] {
@@ -459,6 +474,12 @@ pub trait ManifestReader: Send + Sync {
     /// Directory names belonging to this ecosystem's dependency/build outputs
     /// that discovery should skip by default.
     fn ignored_dirs(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Exact manifest filenames claimed by this reader (used to discover manifests
+    /// shielded by `.gitignore` rules outside build/dependency directories).
+    fn manifest_filenames(&self) -> &'static [&'static str] {
         &[]
     }
 

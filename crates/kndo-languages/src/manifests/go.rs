@@ -16,6 +16,10 @@ impl ManifestReader for GoManifestReader {
         &["vendor"]
     }
 
+    fn manifest_filenames(&self) -> &'static [&'static str] {
+        &["go.mod", "go.work"]
+    }
+
     fn claims(&self, path: &ProjectPath) -> bool {
         matches!(path.file_name(), "go.mod" | "go.work")
     }

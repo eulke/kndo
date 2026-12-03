@@ -1,7 +1,7 @@
 use crate::cache::{CacheCommitEntry, CacheConfig, CacheKey, CacheStats, DiskIrCache, IrCache};
 use crate::graph::{CodeGraph, compute_line_starts};
 use crate::resolve::{ExtractedFile, assemble_and_resolve};
-use crate::source::{FileSource, MAX_SOURCE_FILE_BYTES};
+use crate::source::{FileSource, MAX_SOURCE_FILE_BYTES, discover_gitignored_manifests};
 use kndo_model::{
     DepScope, FileId, ManifestIncomplete, ManifestRole, PathAlias, ProjectPath, UnitId, UnitKind,
     UnitSpec,
@@ -76,7 +76,36 @@ impl<'a> GraphBuilder<'a> {
     }
 
     pub fn build_with_parts(self) -> Result<BuiltGraphParts, GraphError> {
-        let raw_paths = self.source.list_files()?;
+        let mut raw_paths = self.source.list_files()?;
+        if let Some(root) = self.source.root_dir() {
+            let mut manifest_names: Vec<&str> = self
+                .manifest_readers
+                .iter()
+                .flat_map(|r| r.manifest_filenames().iter().copied())
+                .collect();
+            manifest_names.sort_unstable();
+            manifest_names.dedup();
+            if !manifest_names.is_empty() {
+                let mut skip_dirs: Vec<&str> = self
+                    .manifest_readers
+                    .iter()
+                    .flat_map(|r| r.ignored_dirs().iter().copied())
+                    .chain(
+                        self.languages
+                            .iter()
+                            .flat_map(|l| l.ignored_dirs().iter().copied()),
+                    )
+                    .collect();
+                skip_dirs.sort_unstable();
+                skip_dirs.dedup();
+                let extra = discover_gitignored_manifests(root, &manifest_names, &skip_dirs);
+                if !extra.is_empty() {
+                    raw_paths.extend(extra);
+                    raw_paths.sort();
+                    raw_paths.dedup();
+                }
+            }
+        }
 
         // Scope manifest-declared ignored directories to subtrees where that manifest reader
         // actually claims a manifest, and language-declared ignored directories to languages
