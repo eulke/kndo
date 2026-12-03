@@ -3,6 +3,43 @@
   object: (_) @ref.member.object
   property: (property_identifier) @ref.member.name) @ref.member.node
 
+; Typed destructured object patterns: `({ a, b = 1, c: localC }: Opts)` and `const { a }: Opts = x`
+(required_parameter
+  pattern: (object_pattern
+    [
+      (shorthand_property_identifier_pattern) @ref.member.name
+      (object_assignment_pattern
+        left: (shorthand_property_identifier_pattern) @ref.member.name)
+      (pair_pattern
+        key: (property_identifier) @ref.member.name)
+    ])
+  type: (type_annotation
+    [(type_identifier) (nested_type_identifier) (generic_type)] @ref.member.object)) @ref.member.node
+
+(optional_parameter
+  pattern: (object_pattern
+    [
+      (shorthand_property_identifier_pattern) @ref.member.name
+      (object_assignment_pattern
+        left: (shorthand_property_identifier_pattern) @ref.member.name)
+      (pair_pattern
+        key: (property_identifier) @ref.member.name)
+    ])
+  type: (type_annotation
+    [(type_identifier) (nested_type_identifier) (generic_type)] @ref.member.object)) @ref.member.node
+
+(variable_declarator
+  name: (object_pattern
+    [
+      (shorthand_property_identifier_pattern) @ref.member.name
+      (object_assignment_pattern
+        left: (shorthand_property_identifier_pattern) @ref.member.name)
+      (pair_pattern
+        key: (property_identifier) @ref.member.name)
+    ])
+  type: (type_annotation
+    [(type_identifier) (nested_type_identifier) (generic_type)] @ref.member.object)) @ref.member.node
+
 ; Calls
 (call_expression
   function: (_) @ref.call.callee

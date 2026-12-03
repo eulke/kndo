@@ -11,8 +11,8 @@ pub use extract::extract_file;
 pub use query::{CompiledQueries, QuerySetSource};
 
 use kndo_model::{
-    FileIR, FileId, Finding, Fix, Import, ImportResolution, ManifestData, PathAlias, ProjectPath,
-    Rule, Span, Symbol, TextEdit, TypeExpr, UnitSpec, Visibility,
+    FileIR, FileId, Finding, Fix, Import, ImportResolution, LanguageSemantics, ManifestData,
+    PathAlias, ProjectPath, Rule, Span, Symbol, TextEdit, TypeExpr, UnitSpec, Visibility,
 };
 use smol_str::SmolStr;
 use thiserror::Error;
@@ -240,43 +240,13 @@ pub trait Language: Send + Sync {
     /// Declarative grammar node kinds and keywords for generic extraction.
     fn syntax_profile(&self) -> SyntaxProfile;
 
-    /// Visibility steps expressible by this language, narrowest -> widest.
-    fn visibility_ladder(&self) -> &'static [Visibility];
+    /// Declarative language semantic profile (ecosystem, visibility model, cycle/namespace/extension rules).
+    fn semantics(&self) -> LanguageSemantics;
 
     /// Directory names belonging to this language's build/cache artifacts that
     /// discovery should skip by default.
     fn ignored_dirs(&self) -> &'static [&'static str] {
         &[]
-    }
-
-    /// Whether load-time imports between files can form runtime initialization cycles
-    /// (e.g. ESM/CJS modules or Python imports). Compiled languages with unordered module
-    /// trees or class-level imports return `false`.
-    fn has_load_time_cycles(&self) -> bool {
-        false
-    }
-
-    /// Whether files sharing the same `namespace` see each other without explicit imports.
-    fn co_compiles_namespace(&self) -> bool {
-        false
-    }
-
-    /// Whether interfaces are satisfied structurally by method-set superset rather than
-    /// explicit inheritance clauses.
-    fn structural_interfaces(&self) -> bool {
-        false
-    }
-
-    /// Whether an external import can introduce a qualifier whose spelling differs from
-    /// its import path (so an unbound qualifier in a file with external imports may be external).
-    fn implicit_external_qualifiers(&self) -> bool {
-        false
-    }
-
-    /// Whether dependencies declared in the enclosing unit's manifest can be referenced
-    /// directly by qualifier name without an explicit import statement.
-    fn implicit_dependency_roots(&self) -> bool {
-        false
     }
 
     /// Member/method names that transparently return either their receiver type or its first
@@ -308,6 +278,13 @@ pub trait Language: Send + Sync {
     /// Optional syntax-level filter returning `true` when a captured identifier node is a
     /// syntactic keyword or intrinsic tag rather than a symbol reference.
     fn is_non_ref_node(&self, _node: Node<'_>, _source: &[u8]) -> bool {
+        false
+    }
+
+    /// Optional syntax-level filter returning `true` when a captured declaration node is a
+    /// syntactic sub-form (e.g. an anonymous inline object-type property) rather than a
+    /// project-level symbol declaration.
+    fn is_non_symbol_node(&self, _decl_node: Node<'_>, _source: &[u8]) -> bool {
         false
     }
 
@@ -409,8 +386,8 @@ pub trait Language: Send + Sync {
     }
 
     /// Deterministic digest identifying this language's extraction behavior for `path`.
-    /// Any edit to `.scm` queries, `SyntaxProfile`, or `extractor_version` automatically
-    /// invalidates cached `FileIR` entries.
+    /// Any edit to `.scm` queries, `SyntaxProfile`, `LanguageSemantics`, or `extractor_version`
+    /// automatically invalidates cached `FileIR` entries.
     fn extraction_fingerprint(&self, path: &ProjectPath) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
         let id = self.id();
@@ -419,12 +396,8 @@ pub trait Language: Send + Sync {
         h.update(&self.extractor_version().to_le_bytes());
         h.update(&self.query_source_hash(path));
         h.update(&self.syntax_profile().fingerprint());
-        h.update(&[
-            u8::from(self.co_compiles_namespace()),
-            u8::from(self.structural_interfaces()),
-            u8::from(self.implicit_external_qualifiers()),
-            u8::from(self.is_test_file(path)),
-        ]);
+        self.semantics().hash_into(&mut h);
+        h.update(&[u8::from(self.is_test_file(path))]);
         for k in self.path_member_kinds() {
             h.update(&(k.len() as u64).to_le_bytes());
             h.update(k.as_bytes());

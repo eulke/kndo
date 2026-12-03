@@ -2108,3 +2108,1070 @@ pub(crate) fn in_macro_helper() -> usize {
         "expected ONLY only_for_tests to be test-only; got {test_only:?}"
     );
 }
+
+#[test]
+fn workspace_dev_dep_policy_and_strict_per_unit() {
+    // 1. npm workspace (`InheritRootDevDeps`): root `devDependencies` / `@types/*` (`Ambient`)
+    //    satisfy child imports and descendant usage satisfies root `devDependencies`.
+    let npm_ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{
+  "name": "mono-root",
+  "private": true,
+  "devDependencies": {
+    "vitest": "^1.0.0",
+    "@types/node": "^20.0.0"
+  }
+}"#
+            .as_slice(),
+        ),
+        (
+            "packages/lib/package.json",
+            br#"{
+  "name": "mono-lib",
+  "main": "src/index.ts"
+}"#
+            .as_slice(),
+        ),
+        (
+            "packages/lib/src/index.ts",
+            b"export function add(a: number, b: number): number { return a + b; }\n".as_slice(),
+        ),
+        (
+            "packages/lib/src/index.test.ts",
+            br#"import { describe } from 'vitest';
+import { add } from './index';
+describe('add', () => { add(1, 2); });
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+    let npm_report = npm_ws.check(CheckOptions::default());
+    let dep_findings: Vec<_> = npm_report
+        .findings
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.check,
+                Check::UnusedDependency | Check::UndeclaredDependency
+            )
+        })
+        .collect();
+    assert!(
+        dep_findings.is_empty(),
+        "expected 0 dep findings with InheritRootDevDeps, got {dep_findings:?}"
+    );
+
+    // 2. Cargo workspace (`StrictPerUnit`): root `[dev-dependencies]` does NOT satisfy child crate.
+    let cargo_ws = Kndo::from_memory([
+        (
+            "Cargo.toml",
+            br#"[package]
+name = "ws-root"
+version = "0.1.0"
+edition = "2021"
+
+[dev-dependencies]
+serde = "1"
+"#
+            .as_slice(),
+        ),
+        ("src/lib.rs", b"pub fn root_api() {}\n".as_slice()),
+        (
+            "crates/sub/Cargo.toml",
+            br#"[package]
+name = "ws-sub"
+version = "0.1.0"
+edition = "2021"
+"#
+            .as_slice(),
+        ),
+        (
+            "crates/sub/src/lib.rs",
+            b"use serde::Serialize;\npub fn sub_api<T: Serialize>(_v: T) {}\n".as_slice(),
+        ),
+    ])
+    .unwrap();
+    let cargo_report = cargo_ws.check(CheckOptions::default());
+    assert!(
+        cargo_report.findings.iter().any(|f| {
+            f.check == Check::UnusedDependency && f.subject.render().contains("serde")
+        }),
+        "StrictPerUnit root dev-dep must still be flagged unused when root doesn't use it"
+    );
+    assert!(
+        cargo_report.findings.iter().any(|f| {
+            f.check == Check::UndeclaredDependency && f.subject.render().contains("serde")
+        }),
+        "StrictPerUnit child crate must still flag undeclared root dev-dep"
+    );
+}
+
+#[test]
+fn internal_only_respects_visibility_model_and_transitive_reexport_all() {
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{
+  "name": "pub-pkg",
+  "version": "1.0.0",
+  "main": "src/index.ts"
+}"#
+            .as_slice(),
+        ),
+        ("src/index.ts", b"export * from './barrel';\n".as_slice()),
+        (
+            "src/barrel.ts",
+            b"export * from './deep';\nexport { namedReexp } from './named_barrel';\n".as_slice(),
+        ),
+        (
+            "src/deep.ts",
+            br#"export function deepHelper(): number { return 42; }
+export function deepApi(): number { return deepHelper(); }
+"#
+            .as_slice(),
+        ),
+        (
+            "src/named_barrel.ts",
+            b"export * from './named_leaf';\n".as_slice(),
+        ),
+        (
+            "src/named_leaf.ts",
+            br#"export function namedReexp(): number { return 7; }
+export function callerInLeaf(): number { return namedReexp(); }
+"#
+            .as_slice(),
+        ),
+        // Python (`ConventionOnly`) and CSS (`FlatGlobal`) must NEVER trigger `internal-only`.
+        (
+            "py/mod_a.py",
+            br#"def helper():
+    return 1
+
+def entry():
+    return helper()
+"#
+            .as_slice(),
+        ),
+        (
+            "styles/theme.css",
+            br#":root { --accent: #00f; }
+.btn { color: var(--accent); }
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::default());
+    let internal_findings: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::InternalOnly)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        internal_findings.is_empty(),
+        "expected 0 internal-only findings across transitive ReexportAll, ConventionOnly, FlatGlobal; got {internal_findings:?}"
+    );
+}
+
+#[test]
+fn published_contract_type_members_are_surface_while_dead_class_methods_stay_unused() {
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{
+  "name": "pub-contracts",
+  "version": "1.0.0",
+  "main": "src/index.ts"
+}"#
+            .as_slice(),
+        ),
+        (
+            "src/index.ts",
+            br#"import type { ClientOptions, ClientResult } from './types';
+import { Client } from './client';
+export { Client };
+export type { ClientOptions, ClientResult };
+export function createClient(_opts: ClientOptions): ClientResult {
+    new Client().liveMethod();
+    return {} as ClientResult;
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/types.ts",
+            br#"export interface ClientOptions {
+    timeoutMs: number;
+    onRetry(): void;
+}
+export type ClientResult = {
+    status: number;
+};
+"#
+            .as_slice(),
+        ),
+        (
+            "src/client.ts",
+            br#"export class Client {
+    liveMethod(): void {}
+    deadMethod(): void {}
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::default());
+    let unused: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        !unused
+            .iter()
+            .any(|s| s.contains("ClientOptions") || s.contains("ClientResult")),
+        "exported interface/type contract members must stay alive as published surface; got {unused:?}"
+    );
+    assert!(
+        unused
+            .iter()
+            .any(|s| s == "src/client.ts#Client.deadMethod"),
+        "dead class method must still be flagged unused; got {unused:?}"
+    );
+}
+
+#[test]
+fn resolve_export_external_and_namespace_is_value_and_cross_import_extensions() {
+    // 1. External re-exports (`export { z } from 'zod'`, `export * from 'zod'`) + `namespace_is_value` in TS & Python.
+    let ts_py_ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{
+  "name": "reexp-ns-app",
+  "private": true,
+  "main": "src/index.ts",
+  "dependencies": { "zod": "^3.0.0" }
+}"#
+            .as_slice(),
+        ),
+        (
+            "src/barrel.ts",
+            b"export { z } from 'zod';\nexport * from 'zod';\n".as_slice(),
+        ),
+        (
+            "src/ns.ts",
+            b"export function ping(): number { return 1; }\n".as_slice(),
+        ),
+        (
+            "src/index.ts",
+            br#"import { z, string } from './barrel';
+import * as ns from './ns';
+function takeNs(m: unknown) { return m; }
+export function run() {
+    z.string();
+    string();
+    return takeNs(ns);
+}
+"#
+            .as_slice(),
+        ),
+        ("py_mod.py", b"def greet():\n    return 'hi'\n".as_slice()),
+        (
+            "py_main.py",
+            br#"import py_mod
+def use_mod(m):
+    return m
+def main():
+    return use_mod(py_mod)
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let stats = &ts_py_ws.graph().stats;
+    assert_eq!(
+        stats.ambiguous, 0,
+        "expected 0 ambiguous refs for external re-exports and namespace_is_value, got {stats:?}"
+    );
+
+    // 2. Swift cross-import & external-type extensions (`cross_import_extensions = true`),
+    //    including multi-segment qualified `owner_type` (`Core.Outer.Inner`).
+    let swift_ws = Kndo::from_memory([
+        (
+            "Package.swift",
+            br#"// swift-tools-version:5.9
+import PackageDescription
+let package = Package(
+    name: "ExtApp",
+    targets: [
+        .target(name: "Core"),
+        .target(name: "App", dependencies: ["Core"]),
+    ]
+)
+"#
+            .as_slice(),
+        ),
+        (
+            "Sources/Core/Client.swift",
+            br#"public struct Client {
+    public init() {}
+}
+public struct Outer {
+    public struct Inner {
+        public init() {}
+    }
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "Sources/App/Extensions.swift",
+            br#"import Foundation
+import Core
+
+public extension Core.Client {
+    func extPing() {}
+}
+
+public extension Core.Outer.Inner {
+    func nestedExtPing() {}
+}
+
+public extension String {
+    func indentingNewlines() -> String { self }
+}
+
+public extension NotificationCenter {
+    func customPost() {}
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "Sources/App/main.swift",
+            br#"import Foundation
+import Core
+
+@main
+struct Entry {
+    static func main() {
+        let c = Client()
+        c.extPing()
+        let inner = Outer.Inner()
+        inner.nestedExtPing()
+        let _ = "hello".indentingNewlines()
+        NotificationCenter.default.customPost()
+    }
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let swift_report = swift_ws.check(CheckOptions::default());
+    let swift_unused: Vec<String> = swift_report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        swift_unused.is_empty(),
+        "expected 0 unused findings for cross-import and external-type Swift extensions, got {swift_unused:?}"
+    );
+}
+
+#[test]
+fn empty_ts_namespace_value_and_python_dotted_package_value_liveness() {
+    // 1. TS empty namespace module passed as value stays alive & safe from deletion,
+    //    while an unused/dead-function namespace import still flags `unused_empty.ts`.
+    let ts_ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{
+  "name": "ns-val",
+  "version": "1.0.0",
+  "private": true,
+  "main": "src/main.ts"
+}"#
+            .as_slice(),
+        ),
+        ("src/empty.ts", b"// empty module\n".as_slice()),
+        (
+            "src/unused_empty.ts",
+            b"// unused empty module\n".as_slice(),
+        ),
+        (
+            "src/main.ts",
+            br#"import * as emptyNs from './empty';
+import * as unusedNs from './unused_empty';
+function accept(v: unknown): number { return v ? 1 : 0; }
+function deadFn(): number { return accept(unusedNs); }
+export function run(): number { return accept(emptyNs); }
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let ts_report = ts_ws.check(CheckOptions::default());
+    let ts_unused: Vec<String> = ts_report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        !ts_unused.iter().any(|s| s == "src/empty.ts"),
+        "live empty namespace module must NOT be flagged unused; got {ts_unused:?}"
+    );
+    assert!(
+        ts_unused.iter().any(|s| s == "src/unused_empty.ts"),
+        "unused empty namespace module (only referenced in deadFn) must be flagged unused; got {ts_unused:?}"
+    );
+    assert!(
+        ts_unused.iter().any(|s| s == "src/main.ts#deadFn"),
+        "deadFn must be flagged unused; got {ts_unused:?}"
+    );
+    let ts_plan = ts_ws.plan_fixes(&kndo::FixOptions::default()).unwrap();
+    assert!(
+        !ts_plan.iter().any(|fix| {
+            fix.ops.iter().any(|op| {
+                matches!(op, kndo::FileOp::DeleteFile { path } if path.as_str() == "src/empty.ts")
+            })
+        }),
+        "kndo fix must NOT plan deleting live empty namespace module src/empty.ts; got {ts_plan:?}"
+    );
+    assert!(
+        ts_plan.iter().any(|fix| {
+            fix.ops.iter().any(|op| {
+                matches!(op, kndo::FileOp::DeleteFile { path } if path.as_str() == "src/unused_empty.ts")
+            })
+        }),
+        "kndo fix SHOULD plan deleting unused empty module src/unused_empty.ts; got {ts_plan:?}"
+    );
+
+    // 2. Python dotted `import pkg.mod` passed as value + package `__init__.py` + dotted member chain.
+    let py_ws = Kndo::from_memory([
+        (
+            "pyproject.toml",
+            br#"[project]
+name = "pymin"
+version = "0.1.0"
+
+[project.scripts]
+cli = "pymin.main:run"
+"#
+            .as_slice(),
+        ),
+        ("pymin/__init__.py", b"".as_slice()),
+        ("pymin/mod_a.py", b"def fn_a():\n    return 1\n".as_slice()),
+        ("pymin/sub/__init__.py", b"".as_slice()),
+        (
+            "pymin/sub/mod_b.py",
+            b"def fn_b():\n    return 2\n\ndef dead_b():\n    return 3\n".as_slice(),
+        ),
+        ("pymin/unused_sub/__init__.py", b"".as_slice()),
+        (
+            "pymin/unused_sub/mod_c.py",
+            b"def fn_c():\n    return 4\n".as_slice(),
+        ),
+        (
+            "pymin/main.py",
+            br#"import pymin.mod_a
+import pymin.sub.mod_b
+
+def accept(x):
+    return x
+
+def run():
+    return (accept(pymin.mod_a), pymin.sub.mod_b.fn_b())
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let py_report = py_ws.check(CheckOptions::default());
+    let py_unused: Vec<String> = py_report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        !py_unused.iter().any(|s| {
+            s == "pymin/__init__.py"
+                || s == "pymin/mod_a.py"
+                || s == "pymin/mod_a.py#fn_a"
+                || s == "pymin/sub/__init__.py"
+                || s == "pymin/sub/mod_b.py"
+                || s == "pymin/sub/mod_b.py#fn_b"
+        }),
+        "live dotted Python modules and package __init__.py files must stay alive; got {py_unused:?}"
+    );
+    assert!(
+        py_unused.iter().any(|s| s == "pymin/sub/mod_b.py#dead_b"),
+        "unused function in dotted module accessed only via member call must stay unused; got {py_unused:?}"
+    );
+    assert!(
+        py_unused
+            .iter()
+            .any(|s| s == "pymin/unused_sub/__init__.py")
+            && py_unused.iter().any(|s| s == "pymin/unused_sub/mod_c.py"),
+        "unreached subpackage __init__.py and module must still be flagged unused; got {py_unused:?}"
+    );
+}
+
+#[test]
+fn declaration_merged_barrel_entries_only_contracts_and_qualified_extensions() {
+    // 1. Declaration-merged TS symbols (`interface Foo` + `const Foo`) across 2-hop named barrels.
+    let barrel_ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{
+  "name": "merged-barrel",
+  "version": "1.0.0",
+  "main": "src/index.ts"
+}"#
+            .as_slice(),
+        ),
+        (
+            "src/index.ts",
+            b"export { mergedExport as publicMerged } from './merged_barrel';\n".as_slice(),
+        ),
+        (
+            "src/merged_barrel.ts",
+            b"export { Foo as mergedExport } from './merged_leaf';\n".as_slice(),
+        ),
+        (
+            "src/merged_leaf.ts",
+            br#"export interface Foo { a: number; }
+export const Foo = { a: 1 };
+export function useFooLocally(x: Foo): number { return x.a + Foo.a; }
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+    let barrel_rep = barrel_ws.check(CheckOptions::default());
+    let barrel_bad: Vec<_> = barrel_rep
+        .findings
+        .iter()
+        .filter(|f| {
+            matches!(f.check, Check::Unused | Check::InternalOnly)
+                && f.subject.render().contains("Foo")
+                && !f.subject.render().contains("useFooLocally")
+        })
+        .collect();
+    assert!(
+        barrel_bad.is_empty(),
+        "both declarations of declaration-merged `Foo` must stay live & non-internal across multi-hop barrels; got {barrel_bad:?}"
+    );
+
+    // 2. `EntriesOnly` published surface: non-exported internal interface used only by privateHelper
+    //    must flag `internalDeadProp` unused, while surface contract types stay alive.
+    let contracts_ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{
+  "name": "contracts-adv",
+  "version": "1.0.0",
+  "private": false,
+  "main": "src/index.ts"
+}"#
+            .as_slice(),
+        ),
+        (
+            "src/internal.ts",
+            br#"export interface InternalIface {
+    internalUsedProp: string;
+    internalDeadProp: string;
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/types.ts",
+            br#"export interface BaseA { a: number; }
+export interface BaseB { b: string; }
+export interface NestedIface { nestedField: boolean; }
+export interface PartialTarget { optField: number; }
+export interface MappedSource { mappedKey: string; }
+"#
+            .as_slice(),
+        ),
+        (
+            "src/index.ts",
+            br#"import type { InternalIface } from './internal';
+import type { BaseA, BaseB, NestedIface, PartialTarget, MappedSource } from './types';
+export type ObjAlias = { nested: NestedIface };
+export type Combo = BaseA & BaseB;
+export type Patched = Partial<PartialTarget>;
+export type MappedAlias = { [K in keyof MappedSource]: string };
+function privateHelper(x: InternalIface): string { return x.internalUsedProp; }
+export function api(obj: ObjAlias, c: Combo, p: Patched, m: MappedAlias): string {
+    void obj; void c; void p; void m;
+    return privateHelper({ internalUsedProp: 'ok', internalDeadProp: 'x' });
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+    let contracts_rep = contracts_ws.check(CheckOptions::default());
+    let contracts_unused: Vec<String> = contracts_rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        contracts_unused
+            .iter()
+            .any(|s| s == "src/internal.ts#InternalIface.internalDeadProp"),
+        "dead prop on internal non-surface interface must be flagged unused in EntriesOnly unit; got {contracts_unused:?}"
+    );
+    assert!(
+        !contracts_unused.iter().any(|s| {
+            s.contains("internalUsedProp")
+                || s.contains("BaseA")
+                || s.contains("BaseB")
+                || s.contains("NestedIface")
+                || s.contains("PartialTarget")
+                || s.contains("MappedSource")
+        }),
+        "used prop and published surface contract members must stay live; got {contracts_unused:?}"
+    );
+
+    // 3. Qualified external extension isolation (`ModA.SubType` vs `ModB.SubType`).
+    let swift_ws = Kndo::from_memory([
+        (
+            "Package.swift",
+            br#"// swift-tools-version:5.9
+import PackageDescription
+let package = Package(
+    name: "QualExt",
+    dependencies: [
+        .package(url: "https://example.com/ModA.git", from: "1.0.0"),
+        .package(url: "https://example.com/ModB.git", from: "1.0.0"),
+    ],
+    targets: [
+        .executableTarget(name: "App", dependencies: ["ModA", "ModB"]),
+    ]
+)
+"#
+            .as_slice(),
+        ),
+        (
+            "Sources/App/Exts.swift",
+            br#"import ModA
+
+public extension ModA.SubType {
+    func onlyModA() {}
+    func usedModA() {}
+    func usedModATyped() {}
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "Sources/App/main.swift",
+            br#"import ModA
+import ModB
+
+@main
+struct Entry {
+    static func main() {
+        ModB.SubType.onlyModA()
+        ModA.SubType.usedModA()
+        let x: ModB.SubType = ModB.SubType()
+        x.onlyModA()
+        let y: ModA.SubType = ModA.SubType()
+        y.usedModATyped()
+    }
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+    let swift_rep = swift_ws.check(CheckOptions::default());
+    let swift_unused: Vec<String> = swift_rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        swift_unused
+            .iter()
+            .any(|s| s == "Sources/App/Exts.swift#onlyModA"),
+        "ModB.SubType.onlyModA() must NOT match extension on ModA.SubType; got {swift_unused:?}"
+    );
+    assert!(
+        !swift_unused
+            .iter()
+            .any(|s| s.contains("usedModA") || s.contains("usedModATyped")),
+        "ModA.SubType.usedModA() and typed ModA.SubType receiver MUST match extension on ModA.SubType; got {swift_unused:?}"
+    );
+}
+
+#[test]
+fn inline_object_type_params_ts_callables_destructured_and_reexported_ctor() {
+    // 1. Inline `object_type` params on functions/constructors/arrows, nested interface inline
+    //    `object_type`, plus `EmptyObj`, `ObjAlias`, and `UnionCheck` type aliases.
+    let bug_a_ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{
+  "name": "bug-a-contracts",
+  "version": "1.0.0",
+  "private": false,
+  "main": "src/index.ts"
+}"#
+            .as_slice(),
+        ),
+        (
+            "src/index.ts",
+            b"export { greet, SmartRouter, jwk } from './impl';\nexport type { NestedIface, EmptyObj, ObjAlias, UnionCheck, RussianSizable } from './types';\n".as_slice(),
+        ),
+        (
+            "src/types.ts",
+            br#"export interface NestedIface { nestedProp: string; }
+export type EmptyObj = {};
+export type ObjAlias = { nested: NestedIface };
+export type UnionCheck = { kind: 'a'; offset: boolean } | { kind: 'b'; other: number };
+export interface RussianSizable {
+    unit: { one: string; few: string; many: string };
+}
+export interface DeadContract { deadField: number; }
+"#.as_slice(),
+        ),
+        (
+            "src/impl.ts",
+            br#"import type { EmptyObj, ObjAlias, UnionCheck, RussianSizable } from './types';
+
+export function greet(opts: { nameUsed: string; unusedOpt?: string }): string {
+    return opts.nameUsed;
+}
+
+export class SmartRouter {
+    #routers: string[] = [];
+    constructor(init: { routers: string[] }) {
+        this.#routers = init.routers;
+    }
+    getRouters(): string[] { return this.#routers; }
+}
+
+export const jwk = (options: { allow_anon?: boolean }) => {
+    return options.allow_anon ? 1 : 0;
+};
+
+export function useContracts(
+    _e: EmptyObj,
+    _o: ObjAlias,
+    _u: UnionCheck,
+    sizing: RussianSizable,
+): string {
+    return sizing.unit.one;
+}
+"#.as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let bug_a_rep = bug_a_ws.check(CheckOptions::default());
+    let bug_a_unused: Vec<String> = bug_a_rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    for bogus in [
+        "nameUsed",
+        "unusedOpt",
+        "routers",
+        "allow_anon",
+        "one",
+        "few",
+        "many",
+        "NestedIface",
+        "UnionCheck.offset",
+        "UnionCheck.other",
+        "EmptyObj",
+    ] {
+        assert!(
+            !bug_a_unused.iter().any(|s| s.contains(bogus)),
+            "inline object_type / contract field `{bogus}` must not be flagged unused; got {bug_a_unused:?}"
+        );
+    }
+    assert!(
+        bug_a_unused
+            .iter()
+            .any(|s| s == "src/types.ts#DeadContract"),
+        "genuinely dead non-surface contract must still be flagged unused; got {bug_a_unused:?}"
+    );
+
+    // 2. Bug B: TS arrow_function, function_expression, generator_function, and destructured
+    //    `{ usedKey = "x" }: DestructOpts` params (both exported and non-exported).
+    let bug_b_ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{
+  "name": "bug-b-callables",
+  "version": "1.0.0",
+  "private": false,
+  "main": "src/index.ts"
+}"#
+            .as_slice(),
+        ),
+        (
+            "src/types.ts",
+            br#"export interface ArrowOpts { arrowProp: string; }
+export interface ArrowRet { arrowRetProp: number; }
+export interface FnExprOpts { fnExprProp: boolean; }
+export interface GenOpts { genProp: number; }
+export interface DestructOpts { usedKey: string; contractKey: number; }
+export interface InternalOpts { usedKey: string; deadKey: number; }
+"#.as_slice(),
+        ),
+        (
+            "src/index.ts",
+            br#"import type { ArrowOpts, ArrowRet, FnExprOpts, GenOpts, DestructOpts, InternalOpts } from './types';
+
+export const arrowApi = (opts: ArrowOpts): ArrowRet => {
+    return opts ? { arrowRetProp: 1 } : { arrowRetProp: 2 };
+};
+
+export const fnExprApi = function(opts: FnExprOpts): number {
+    return opts ? 1 : 0;
+};
+
+export const genExprApi = function* (opts: GenOpts): IterableIterator<number> {
+    if (opts) { yield 1; }
+};
+
+export function destructApi({ usedKey = "x" }: DestructOpts = { usedKey: "x", contractKey: 1 }): string {
+    return usedKey;
+}
+
+function internalHelper({ usedKey }: InternalOpts): string {
+    return usedKey;
+}
+
+export function runInternal(): string {
+    return internalHelper({ usedKey: "ok", deadKey: 0 });
+}
+"#.as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let bug_b_rep = bug_b_ws.check(CheckOptions::default());
+    let bug_b_unused: Vec<String> = bug_b_rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    for live in [
+        "ArrowOpts",
+        "ArrowRet",
+        "FnExprOpts",
+        "GenOpts",
+        "DestructOpts",
+        "InternalOpts.usedKey",
+    ] {
+        assert!(
+            !bug_b_unused.iter().any(|s| s.contains(live)),
+            "callable/destructured contract `{live}` must stay live; got {bug_b_unused:?}"
+        );
+    }
+    assert!(
+        bug_b_unused
+            .iter()
+            .any(|s| s == "src/types.ts#InternalOpts.deadKey"),
+        "unused field on internal destructured param interface must be flagged unused; got {bug_b_unused:?}"
+    );
+
+    // 3. Bug C: Re-exported class `constructor(opts: CtorOpts)` keeps `CtorOpts` live while
+    //    `MySvc.deadMethod` stays `unused`.
+    let bug_c_ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{
+  "name": "bug-c-reexp-ctor",
+  "version": "1.0.0",
+  "private": false,
+  "main": "src/index.ts"
+}"#
+            .as_slice(),
+        ),
+        (
+            "src/index.ts",
+            b"export { MySvc } from './params';\n".as_slice(),
+        ),
+        (
+            "src/params.ts",
+            br#"export interface CtorOpts { ctorProp: string; }
+export class MySvc {
+    constructor(opts: CtorOpts) { void opts; }
+    deadMethod(): void {}
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let bug_c_rep = bug_c_ws.check(CheckOptions::default());
+    let bug_c_unused: Vec<String> = bug_c_rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        !bug_c_unused.iter().any(|s| s.contains("CtorOpts")),
+        "CtorOpts on re-exported class constructor must stay live; got {bug_c_unused:?}"
+    );
+    assert!(
+        bug_c_unused
+            .iter()
+            .any(|s| s == "src/params.ts#MySvc.deadMethod"),
+        "uncalled deadMethod on re-exported class must stay unused; got {bug_c_unused:?}"
+    );
+}
+
+#[test]
+fn python_three_level_dotted_imports_disambiguation_and_css_non_npm_unit() {
+    // 1. 3-level Python dotted imports (`pyadv` + `pyadv2`):
+    //    - `import pymin.sub.unused_mod_d` before `import pymin.sub.mod_a` & `import pymin.sub.empty_b`
+    //      must flag `unused_mod_d.py` as `unused` while keeping `mod_a.py`, `empty_b.py`, and `__init__.py` alive.
+    //    - `import pkg.mod_a; import pkg.mod_b` where `mod_b` defines `def mod_a()` must resolve `pkg.mod_a`
+    //      to `pkg/mod_a.py` and flag `pkg/mod_b.py` + `pkg/mod_b.py#mod_a` as `unused`.
+    let py_ws = Kndo::from_memory([
+        (
+            "pyproject.toml",
+            br#"[project]
+name = "pyadv"
+version = "0.1.0"
+
+[project.scripts]
+cli = "pymin.main:run"
+"#
+            .as_slice(),
+        ),
+        ("pymin/__init__.py", b"".as_slice()),
+        ("pymin/sub/__init__.py", b"".as_slice()),
+        (
+            "pymin/sub/unused_mod_d.py",
+            b"def dead_d():\n    return 0\n".as_slice(),
+        ),
+        (
+            "pymin/sub/mod_a.py",
+            b"def fn_a():\n    return 1\n".as_slice(),
+        ),
+        ("pymin/sub/empty_b.py", b"".as_slice()),
+        ("pkg/__init__.py", b"".as_slice()),
+        ("pkg/mod_a.py", b"def fn_a():\n    return 10\n".as_slice()),
+        ("pkg/mod_b.py", b"def mod_a():\n    return 20\n".as_slice()),
+        (
+            "pymin/main.py",
+            br#"import pymin.sub.unused_mod_d
+import pymin.sub.mod_a
+import pymin.sub.empty_b
+import pkg.mod_a
+import pkg.mod_b
+
+def accept(x):
+    return x
+
+def run():
+    return (pymin.sub.mod_a.fn_a(), accept(pymin.sub.empty_b), pkg.mod_a.fn_a())
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let py_rep = py_ws.check(CheckOptions::default());
+    let py_unused: Vec<String> = py_rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        py_unused.iter().any(|s| s == "pymin/sub/unused_mod_d.py"),
+        "unused 3-level sibling module before live import must be flagged unused; got {py_unused:?}"
+    );
+    assert!(
+        py_unused.iter().any(|s| s == "pkg/mod_b.py"),
+        "pkg/mod_b.py (whose def mod_a shadowed pkg.mod_a) must be flagged whole-file unused; got {py_unused:?}"
+    );
+    for alive in [
+        "pymin/__init__.py",
+        "pymin/sub/__init__.py",
+        "pymin/sub/mod_a.py",
+        "pymin/sub/mod_a.py#fn_a",
+        "pymin/sub/empty_b.py",
+        "pkg/__init__.py",
+        "pkg/mod_a.py",
+        "pkg/mod_a.py#fn_a",
+    ] {
+        assert!(
+            !py_unused.iter().any(|s| s == alive),
+            "live module/symbol `{alive}` must NOT be flagged unused; got {py_unused:?}"
+        );
+    }
+
+    // 2. Ecosystem-agnostic CSS in a published Python library (`[build-system]` -> AllExports)
+    //    attaches to the Python unit and is not falsely flagged whole-file unused.
+    let css_py_ws = Kndo::from_memory([
+        (
+            "pyproject.toml",
+            br#"[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pylib"
+version = "0.1.0"
+"#
+            .as_slice(),
+        ),
+        (
+            "pylib/__init__.py",
+            b"def api():\n    return 1\n".as_slice(),
+        ),
+        (
+            "docs/css/custom.css",
+            b".hero { color: #123; }\n".as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let css_py_rep = css_py_ws.check(CheckOptions::default());
+    let css_py_unused: Vec<String> = css_py_rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        !css_py_unused.iter().any(|s| s == "docs/css/custom.css"),
+        "CSS asset in published Python library unit must attach to unit and not become whole-file unused; got {css_py_unused:?}"
+    );
+}

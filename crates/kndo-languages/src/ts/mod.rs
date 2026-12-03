@@ -1,12 +1,12 @@
 use kndo_model::{
-    FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming, ProjectPath,
-    SymbolKind, TypeExpr, TypeExprKind, Visibility,
+    FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming, LanguageSemantics,
+    ProjectPath, SymbolKind, TypeExpr, TypeExprKind, Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use tree_sitter::Node;
 
@@ -16,17 +16,11 @@ const TS_QUERIES: QuerySetSource = QuerySetSource {
     refs: include_str!("refs.scm"),
 };
 
-pub struct TypeScriptLanguage {
-    ts_queries: OnceLock<CompiledQueries>,
-    tsx_queries: OnceLock<CompiledQueries>,
-}
+pub struct TypeScriptLanguage;
 
 impl TypeScriptLanguage {
     pub fn new() -> Self {
-        Self {
-            ts_queries: OnceLock::new(),
-            tsx_queries: OnceLock::new(),
-        }
+        Self
     }
 
     fn is_tsx(path: &ProjectPath) -> bool {
@@ -58,14 +52,16 @@ impl Language for TypeScriptLanguage {
     }
 
     fn queries_for(&self, path: &ProjectPath) -> &CompiledQueries {
+        static TS_QUERIES_CACHE: OnceLock<CompiledQueries> = OnceLock::new();
+        static TSX_QUERIES_CACHE: OnceLock<CompiledQueries> = OnceLock::new();
         if Self::is_tsx(path) {
-            self.tsx_queries.get_or_init(|| {
+            TSX_QUERIES_CACHE.get_or_init(|| {
                 CompiledQueries::compile(&self.grammar_for(path), TS_QUERIES).expect(
                     "built-in TSX .scm queries must match tree-sitter-typescript TSX grammar",
                 )
             })
         } else {
-            self.ts_queries.get_or_init(|| {
+            TS_QUERIES_CACHE.get_or_init(|| {
                 CompiledQueries::compile(&self.grammar_for(path), TS_QUERIES)
                     .expect("built-in TS .scm queries must match tree-sitter-typescript TS grammar")
             })
@@ -76,8 +72,16 @@ impl Language for TypeScriptLanguage {
         TS_QUERIES.source_hash()
     }
 
-    fn visibility_ladder(&self) -> &'static [Visibility] {
-        &[Visibility::Owner, Visibility::File, Visibility::Exported]
+    fn semantics(&self) -> LanguageSemantics {
+        LanguageSemantics {
+            ecosystem: Some("npm"),
+            visibility_model: VisibilityModel::ExplicitExport,
+            visibility_ladder: &[Visibility::Owner, Visibility::File, Visibility::Exported],
+            has_load_time_cycles: true,
+            contract_type_members_are_surface: true,
+            namespace_is_value: true,
+            ..LanguageSemantics::default()
+        }
     }
 
     fn syntax_profile(&self) -> SyntaxProfile {
@@ -94,7 +98,7 @@ impl Language for TypeScriptLanguage {
                 "non_null_expression",
                 "await_expression",
             ],
-            type_receiver_kinds: &[],
+            type_receiver_kinds: &["type_identifier", "nested_type_identifier", "generic_type"],
             pruned_ref_kinds: &["jsx_closing_element"],
             self_keywords: &["this"],
             super_keywords: &["super"],
@@ -123,7 +127,7 @@ impl Language for TypeScriptLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        2
+        5
     }
 
     fn propose_symbol_fix(
@@ -207,10 +211,6 @@ impl Language for TypeScriptLanguage {
         })
     }
 
-    fn has_load_time_cycles(&self) -> bool {
-        true
-    }
-
     fn transparent_member_wrappers(&self) -> &'static [&'static str] {
         &[
             "then",
@@ -253,6 +253,32 @@ impl Language for TypeScriptLanguage {
                 .is_some_and(u8::is_ascii_lowercase);
         }
         false
+    }
+
+    fn is_non_symbol_node(&self, decl_node: Node<'_>, _source: &[u8]) -> bool {
+        if !matches!(decl_node.kind(), "property_signature" | "method_signature") {
+            return false;
+        }
+        let Some(parent) = decl_node.parent() else {
+            return false;
+        };
+        if parent.kind() == "interface_body" {
+            return false;
+        }
+        if parent.kind() != "object_type" {
+            return true;
+        }
+        let mut cur = parent.parent();
+        while let Some(n) = cur {
+            match n.kind() {
+                "type_alias_declaration" => return false,
+                "parenthesized_type" | "readonly_type" | "intersection_type" | "union_type" => {
+                    cur = n.parent()
+                }
+                _ => return true,
+            }
+        }
+        true
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
@@ -320,7 +346,10 @@ impl Language for TypeScriptLanguage {
         parse_ts_type(node, source)
     }
 
-    fn expr_type_hint(&self, node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
+    fn expr_type_hint(&self, mut node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
+        while node.kind() == "parenthesized_expression" {
+            node = node.named_child(0)?;
+        }
         match node.kind() {
             "new_expression" => node
                 .child_by_field_name("constructor")
@@ -338,6 +367,12 @@ impl Language for TypeScriptLanguage {
                 qualifier: None,
                 args: Vec::new(),
                 kind: TypeExprKind::Array,
+            }),
+            "arrow_function" | "function_expression" | "generator_function" => Some(TypeExpr {
+                name: SmolStr::new_static("Function"),
+                qualifier: None,
+                args: Vec::new(),
+                kind: TypeExprKind::Function,
             }),
             _ => None,
         }
@@ -484,7 +519,7 @@ impl Language for TypeScriptLanguage {
     fn post_extract(&self, _path: &ProjectPath, source: &[u8], root: Node<'_>, ir: &mut FileIR) {
         // Handle `export { local }` and `export { local as alias }` clauses without `from`:
         // promote local top-level symbols to `Visibility::Exported` and record `exported_as`.
-        let mut clause_exports: HashMap<String, String> = HashMap::new();
+        let mut clause_exports: BTreeMap<String, String> = BTreeMap::new();
         let mut cursor = root.walk();
         for child in root.named_children(&mut cursor) {
             if child.kind() != "export_statement" || child.child_by_field_name("source").is_some() {
@@ -512,16 +547,46 @@ impl Language for TypeScriptLanguage {
         }
 
         if !clause_exports.is_empty() {
+            let mut local_sym_names: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for sym in &mut ir.symbols {
-                if sym.owner.is_none()
-                    && let Some(exported) = clause_exports.get(sym.name.as_str())
-                {
-                    sym.visibility = Visibility::Exported;
-                    if exported != sym.name.as_str() {
-                        sym.exported_as = Some(SmolStr::new(exported));
+                if sym.owner.is_none() {
+                    local_sym_names.insert(sym.name.to_string());
+                    if let Some(exported) = clause_exports.get(sym.name.as_str()) {
+                        sym.visibility = Visibility::Exported;
+                        if exported != sym.name.as_str() {
+                            sym.exported_as = Some(SmolStr::new(exported));
+                        }
                     }
                 }
             }
+            // If an `export { local [as exported] }` clause re-exports an imported binding
+            // (`import { Foo } from './foo'; export { Foo };`), emit a synthetic `Reexport`
+            // so barrel resolution and published-surface reachability see it.
+            let mut synthesized_reexports = Vec::new();
+            for (local, exported) in &clause_exports {
+                if local_sym_names.contains(local.as_str()) {
+                    continue;
+                }
+                for imp in &ir.imports {
+                    if let ImportShape::Bindings(bs) = &imp.shape
+                        && let Some(b) = bs.iter().find(|b| b.local == local.as_str())
+                    {
+                        synthesized_reexports.push(Import {
+                            specifier: imp.specifier.clone(),
+                            shape: ImportShape::Reexport(vec![ImportBinding {
+                                imported: b.imported.clone(),
+                                local: SmolStr::new(exported),
+                                span: b.span,
+                            }]),
+                            timing: ImportTiming::TypeOnly,
+                            span: imp.span,
+                        });
+                        break;
+                    }
+                }
+            }
+            ir.imports.extend(synthesized_reexports);
         }
 
         // Mark `export default function Foo` / `export default class Foo` with `exported_as = "default"`.
@@ -544,6 +609,32 @@ impl Language for TypeScriptLanguage {
 
         // Reclassify JS/TS `constructor` methods as `SymbolKind::Constructor` and
         // top-level arrow function constants as `SymbolKind::Function`.
+        // Also ensure `type_alias_declaration` symbols whose RHS did not parse into a named
+        // `TypeExpr` (e.g. `type Obj = { ... }`, `type Empty = {}`, mapped/conditional types)
+        // still carry `Some(TypeExpr::unknown())` so `is_contract_type` treats them as contracts
+        // without falsely resolving inline object types as `Builtin("object")`.
+        let needs_type_alias_mark = ir
+            .symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Type && s.declared_type.is_none());
+        let type_alias_spans: std::collections::HashSet<kndo_model::Span> = if needs_type_alias_mark
+        {
+            let mut spans = std::collections::HashSet::new();
+            let mut stack = vec![root];
+            while let Some(node) = stack.pop() {
+                if node.kind() == "type_alias_declaration" {
+                    spans.insert(node_span(node));
+                }
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    stack.push(ch);
+                }
+            }
+            spans
+        } else {
+            std::collections::HashSet::new()
+        };
+
         for sym in &mut ir.symbols {
             if sym.kind == SymbolKind::Method && sym.name == "constructor" {
                 sym.kind = SymbolKind::Constructor;
@@ -552,6 +643,11 @@ impl Language for TypeScriptLanguage {
                 && ty.kind == TypeExprKind::Function
             {
                 sym.kind = SymbolKind::Function;
+            } else if sym.kind == SymbolKind::Type
+                && sym.declared_type.is_none()
+                && type_alias_spans.contains(&sym.span)
+            {
+                sym.declared_type = Some(TypeExpr::unknown());
             }
         }
     }
@@ -610,6 +706,16 @@ fn parse_ts_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
         "parenthesized_type" | "readonly_type" => {
             node.named_child(0).and_then(|n| parse_ts_type(n, source))
         }
+        "intersection_type" => {
+            let mut c = node.walk();
+            for child in node.named_children(&mut c) {
+                if let Some(t) = parse_ts_type(child, source) {
+                    return Some(t);
+                }
+            }
+            None
+        }
+        "object_type" => None,
         "function_type" => Some(TypeExpr {
             name: SmolStr::new_static("Function"),
             qualifier: None,

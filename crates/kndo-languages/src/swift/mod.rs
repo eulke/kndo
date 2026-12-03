@@ -1,6 +1,7 @@
 use kndo_model::{
-    FileIR, Import, ImportResolution, ImportShape, ImportTiming, Marker, ProjectPath, Rule,
-    RuleEffect, RuleTrigger, SymbolKind, TypeExpr, TypeExprKind, Visibility,
+    FileIR, Import, ImportResolution, ImportShape, ImportTiming, LanguageSemantics, Marker,
+    ProjectPath, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr, TypeExprKind, Visibility,
+    VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
@@ -15,15 +16,11 @@ const SWIFT_QUERIES: QuerySetSource = QuerySetSource {
     refs: include_str!("refs.scm"),
 };
 
-pub struct SwiftLanguage {
-    queries: OnceLock<CompiledQueries>,
-}
+pub struct SwiftLanguage;
 
 impl SwiftLanguage {
     pub fn new() -> Self {
-        Self {
-            queries: OnceLock::new(),
-        }
+        Self
     }
 }
 
@@ -47,7 +44,8 @@ impl Language for SwiftLanguage {
     }
 
     fn queries_for(&self, path: &ProjectPath) -> &CompiledQueries {
-        self.queries.get_or_init(|| {
+        static QUERIES: OnceLock<CompiledQueries> = OnceLock::new();
+        QUERIES.get_or_init(|| {
             CompiledQueries::compile(&self.grammar_for(path), SWIFT_QUERIES)
                 .expect("built-in Swift .scm queries must match tree-sitter-swift grammar")
         })
@@ -93,21 +91,24 @@ impl Language for SwiftLanguage {
         }
     }
 
-    fn visibility_ladder(&self) -> &'static [Visibility] {
-        &[
-            Visibility::Owner,
-            Visibility::File,
-            Visibility::Unit,
-            Visibility::Exported,
-        ]
+    fn semantics(&self) -> LanguageSemantics {
+        LanguageSemantics {
+            ecosystem: Some("swift"),
+            visibility_model: VisibilityModel::ExplicitExport,
+            visibility_ladder: &[
+                Visibility::Owner,
+                Visibility::File,
+                Visibility::Unit,
+                Visibility::Exported,
+            ],
+            co_compiles_namespace: true,
+            cross_import_extensions: true,
+            ..LanguageSemantics::default()
+        }
     }
 
     fn ignored_dirs(&self) -> &'static [&'static str] {
         &[".build", ".swiftpm", "DerivedData", "Pods", "Carthage"]
-    }
-
-    fn co_compiles_namespace(&self) -> bool {
-        true
     }
 
     fn transparent_member_wrappers(&self) -> &'static [&'static str] {

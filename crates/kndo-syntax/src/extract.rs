@@ -187,8 +187,9 @@ fn extract_symbols_and_relations(
     // e.g. `interface` before generic `type_spec`).
     let mut seen_symbols: BTreeMap<Span, usize> = BTreeMap::new();
     let mut pending_relations: Vec<(Span, RelationKind, TypeExpr, Span)> = Vec::new();
-    // Attach parameters/type_params/markers matched in separate patterns by enclosing decl span.
+    // Attach parameters/type_params/markers/return_type matched in separate patterns by enclosing decl span.
     let mut extra_params: HashMap<Span, Vec<Param>> = HashMap::new();
+    let mut extra_return_type: HashMap<Span, TypeExpr> = HashMap::new();
     let mut extra_type_params: HashMap<Span, Vec<SmolStr>> = HashMap::new();
     let mut extra_markers: HashMap<Span, Vec<Marker>> = HashMap::new();
 
@@ -218,25 +219,35 @@ fn extract_symbols_and_relations(
             }
         }
 
-        // Check if this match attaches params / type_params / markers to a symbol node.
+        // Check if this match attaches params / type_params / markers / return_type to a symbol node.
         if let Some(sym_node_cap) = queries.cap_sym_node
             && let Some(sn) = find_cap(m, sym_node_cap)
             && queries.cap_sym_name.and_then(|c| find_cap(m, c)).is_none()
         {
             let decl_span = node_span(sn);
-            if let Some(pn_cap) = queries.cap_sym_param_name
-                && let Some(pn) = find_cap(m, pn_cap)
-            {
-                let p_name = node_text(pn, source);
-                let p_ty = queries
-                    .cap_sym_param_type
-                    .and_then(|c| find_cap(m, c))
-                    .and_then(|t| lang.parse_type_expr(t, source));
-                binder_spans.insert(node_span(pn));
+            let profile = lang.syntax_profile();
+            let param_name_node = queries.cap_sym_param_name.and_then(|c| find_cap(m, c));
+            let param_type_node = queries.cap_sym_param_type.and_then(|c| find_cap(m, c));
+            if param_name_node.is_some() || param_type_node.is_some() {
+                let p_name = param_name_node
+                    .map(|pn| node_text(pn, source))
+                    .unwrap_or("");
+                let p_ty = param_type_node.and_then(|t| lang.parse_type_expr(t, source));
+                if let Some(pn) = param_name_node
+                    && profile.ident_kinds.contains(&pn.kind())
+                {
+                    binder_spans.insert(node_span(pn));
+                }
                 extra_params.entry(decl_span).or_default().push(Param {
                     name: SmolStr::new(p_name),
                     ty: p_ty,
                 });
+            }
+            if let Some(rt_cap) = queries.cap_sym_return_type
+                && let Some(rt) = find_cap(m, rt_cap)
+                && let Some(ty) = lang.parse_type_expr(rt, source)
+            {
+                extra_return_type.entry(decl_span).or_insert(ty);
             }
             if let Some(tp_cap) = queries.cap_sym_type_param
                 && let Some(tp) = find_cap(m, tp_cap)
@@ -270,7 +281,10 @@ fn extract_symbols_and_relations(
 
         let name = node_text(name_node, source);
         let profile = lang.syntax_profile();
-        if name.is_empty() || profile.blank_idents.contains(&name) {
+        if name.is_empty()
+            || profile.blank_idents.contains(&name)
+            || lang.is_non_symbol_node(decl_node, source)
+        {
             continue;
         }
         let kind = parse_symbol_kind(prop_str("kind").unwrap_or("function"));
@@ -366,10 +380,15 @@ fn extract_symbols_and_relations(
         .collect();
     *sym_init_spans = remapped_inits;
 
-    // Attach extra params, type_params, markers by exact decl span.
+    // Attach extra params, return_type, type_params, markers by exact decl span.
     for sym in &mut ir.symbols {
         if let Some(ps) = extra_params.remove(&sym.span) {
             sym.params = ps;
+        }
+        if sym.return_type.is_none()
+            && let Some(rt) = extra_return_type.remove(&sym.span)
+        {
+            sym.return_type = Some(rt);
         }
         if let Some(tps) = extra_type_params.remove(&sym.span) {
             sym.type_params = tps;

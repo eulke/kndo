@@ -3,10 +3,11 @@ use kndo_graph::CodeGraph;
 use kndo_model::{
     Check, Confidence, DeclIdx, DepScope, FileId, Finding, ImportResolution, ImportShape,
     ImportTiming, ProjectPath, PublishedSurface, ReachColors, Receiver, RefKind, Resolution,
-    Severity, Subject, SymbolId, SymbolKind, TypeExpr, UnitKind, Visibility,
+    Severity, Subject, SymbolId, SymbolKind, TypeExpr, UnitKind, UnitSpec, Visibility,
+    VisibilityModel, WorkspaceDepPolicy,
 };
 use smol_str::SmolStr;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Precompute which files and units contain unresolved source imports or syntax unread spans,
 /// so dead-code / test-only checks honestly degrade confidence from `Certain` to `Probable`
@@ -226,9 +227,10 @@ pub fn test_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
 pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
     let mut out = Vec::new();
     // Pre-index symbols explicitly re-exported by name from another file (`export { X } from`,
-    // `pub use foo::X`) so narrowing a symbol cannot break a named re-exporter's compilation.
-    // Wildcard barrels (`export *`, `pub use foo::*`) simply forward whatever remains exported.
+    // `pub use foo::X`) — including transitively through intermediate barrel files — so narrowing
+    // a symbol cannot break a named re-exporter's compilation.
     let mut reexported_named: HashSet<(FileId, SmolStr)> = HashSet::new();
+    let mut reexported_syms: HashSet<SymbolId> = HashSet::new();
     for f in &graph.files {
         for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
             let ImportResolution::Files(targets) = res else {
@@ -238,6 +240,51 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
                 for &t in targets {
                     for b in bs {
                         reexported_named.insert((t, b.imported.clone()));
+                        collect_reexported_target_syms(
+                            graph,
+                            t,
+                            b.imported.as_str(),
+                            &mut HashSet::new(),
+                            &mut reexported_syms,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Files transitively reached by wildcard barrel re-exports (`export * from`) from any
+    // published or root-library unit entrypoint are part of that unit's published API surface.
+    let mut reexport_all_surface_files: HashSet<FileId> = HashSet::new();
+    let mut barrel_queue: VecDeque<FileId> = VecDeque::new();
+    for (u_idx, unit) in graph.units.iter().enumerate() {
+        let is_pub_surface = (unit.published || liveness.is_root_library_unit(u_idx))
+            && !matches!(
+                unit.kind,
+                UnitKind::Test | UnitKind::Bench | UnitKind::Tooling | UnitKind::Example
+            );
+        if !is_pub_surface {
+            continue;
+        }
+        for entry in &unit.entries {
+            if let Some(ef) = graph.file_by_path(entry)
+                && !ef.ir.is_test_file
+                && !liveness.is_test_mounted_file(ef.id)
+            {
+                barrel_queue.push_back(ef.id);
+            }
+        }
+    }
+    while let Some(fid) = barrel_queue.pop_front() {
+        let f = graph.file(fid);
+        for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
+            if !matches!(imp.shape, ImportShape::ReexportAll) {
+                continue;
+            }
+            if let ImportResolution::Files(targets) = res {
+                for &t in targets {
+                    if reexport_all_surface_files.insert(t) {
+                        barrel_queue.push_back(t);
                     }
                 }
             }
@@ -255,6 +302,7 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
             || liveness.is_test_mounted_file(f.id)
             || in_test_unit
             || f.ir.is_generated
+            || f.semantics.visibility_model != VisibilityModel::ExplicitExport
         {
             continue;
         }
@@ -262,11 +310,13 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
             .unit
             .is_some_and(|u| graph.units[u.index()].entries.iter().any(|e| e == &f.path));
         // Never advise narrowing exports on a published or root-library unit's public surface.
-        let on_published_surface = f.unit.is_some_and(|u| {
-            let unit = &graph.units[u.index()];
-            let is_pub_surface = unit.published || liveness.is_root_library_unit(u.index());
-            is_pub_surface && (unit.published_surface == PublishedSurface::AllExports || is_entry)
-        });
+        let on_published_surface = reexport_all_surface_files.contains(&f.id)
+            || f.unit.is_some_and(|u| {
+                let unit = &graph.units[u.index()];
+                let is_pub_surface = unit.published || liveness.is_root_library_unit(u.index());
+                is_pub_surface
+                    && (unit.published_surface == PublishedSurface::AllExports || is_entry)
+            });
         if on_published_surface {
             continue;
         }
@@ -286,7 +336,9 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
             if liveness.is_ambiguous_name(sym.name.as_str()) {
                 continue;
             }
-            if reexported_named.contains(&(f.id, sym.name.clone())) {
+            if reexported_named.contains(&(f.id, sym.name.clone()))
+                || reexported_syms.contains(&sid)
+            {
                 continue;
             }
             if sym.kind.is_type_like() && is_exposed_in_exported_api(graph, f.id, DeclIdx(i as u32))
@@ -321,6 +373,61 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
         }
     }
     out
+}
+
+fn collect_reexported_target_syms(
+    graph: &CodeGraph,
+    file_id: FileId,
+    name: &str,
+    visited: &mut HashSet<FileId>,
+    out: &mut HashSet<SymbolId>,
+) {
+    if !visited.insert(file_id) {
+        return;
+    }
+    let f = graph.file(file_id);
+    let mut found = false;
+    for (i, sym) in f.ir.symbols.iter().enumerate() {
+        if sym.owner.is_none()
+            && sym.owner_type.is_none()
+            && sym.visibility >= Visibility::Namespace
+            && sym.exported_as.as_ref().unwrap_or(&sym.name) == name
+        {
+            out.insert(SymbolId::new(file_id, DeclIdx(i as u32)));
+            found = true;
+        }
+    }
+    if found {
+        return;
+    }
+    for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
+        let ImportResolution::Files(targets) = res else {
+            continue;
+        };
+        match &imp.shape {
+            ImportShape::Reexport(bs) => {
+                for b in bs {
+                    if b.local == name {
+                        for &t in targets {
+                            collect_reexported_target_syms(
+                                graph,
+                                t,
+                                b.imported.as_str(),
+                                visited,
+                                out,
+                            );
+                        }
+                    }
+                }
+            }
+            ImportShape::ReexportAll => {
+                for &t in targets {
+                    collect_reexported_target_syms(graph, t, name, visited, out);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn type_expr_mentions(ty: &TypeExpr, name: &str) -> bool {
@@ -427,9 +534,10 @@ pub fn cyclic(graph: &CodeGraph) -> Vec<Finding> {
         stack.push(v);
         on_stack[v] = true;
 
-        if graph.file(FileId(v as u32)).has_load_time_cycles {
+        if graph.file(FileId(v as u32)).semantics.has_load_time_cycles {
             for &(w_id, timing) in &graph.file_imports[v] {
-                if timing != ImportTiming::Load || !graph.file(w_id).has_load_time_cycles {
+                if timing != ImportTiming::Load || !graph.file(w_id).semantics.has_load_time_cycles
+                {
                     continue;
                 }
                 let w = w_id.index();
@@ -554,7 +662,8 @@ pub fn unused_dependencies(graph: &CodeGraph) -> Vec<Finding> {
             };
 
             let is_used = check_unit(u_idx)
-                || (dep.scope == DepScope::Dev
+                || (unit.dep_policy == WorkspaceDepPolicy::InheritRootDevDeps
+                    && dep.scope == DepScope::Dev
                     && descendant_units
                         .iter()
                         .any(|&child_idx| check_unit(child_idx)));
@@ -604,11 +713,33 @@ pub fn undeclared_dependencies(graph: &CodeGraph) -> Vec<Finding> {
         let Some(used) = unit_imported.get(&u_idx) else {
             continue;
         };
+        let ancestor_units: Vec<&UnitSpec> =
+            if unit.dep_policy == WorkspaceDepPolicy::InheritRootDevDeps {
+                graph
+                    .units
+                    .iter()
+                    .enumerate()
+                    .filter(|&(other_idx, other)| {
+                        other_idx != u_idx
+                            && other.ecosystem == unit.ecosystem
+                            && is_ancestor_dir(other.root_dir.as_str(), unit.root_dir.as_str())
+                    })
+                    .map(|(_, u)| u)
+                    .collect()
+            } else {
+                Vec::new()
+            };
         for pkg in used {
             let declared = unit
                 .dependencies
                 .iter()
-                .any(|d| d.matches_import(pkg.as_str(), unit.subpackage_separator));
+                .any(|d| d.matches_import(pkg.as_str(), unit.subpackage_separator))
+                || ancestor_units.iter().any(|anc| {
+                    anc.dependencies.iter().any(|d| {
+                        matches!(d.scope, DepScope::Dev | DepScope::Ambient)
+                            && d.matches_import(pkg.as_str(), unit.subpackage_separator)
+                    })
+                });
             if !declared {
                 out.push(Finding::new(
                     Check::UndeclaredDependency,

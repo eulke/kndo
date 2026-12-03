@@ -1,6 +1,6 @@
 use kndo_model::{
-    FileIR, Import, ImportResolution, ImportShape, ImportTiming, ProjectPath, Rule, RuleEffect,
-    RuleTrigger, TypeExpr, TypeExprKind, Visibility,
+    FileIR, Import, ImportResolution, ImportShape, ImportTiming, LanguageSemantics, ProjectPath,
+    Rule, RuleEffect, RuleTrigger, TypeExpr, TypeExprKind, Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
@@ -15,15 +15,11 @@ const GO_QUERIES: QuerySetSource = QuerySetSource {
     refs: include_str!("refs.scm"),
 };
 
-pub struct GoLanguage {
-    queries: OnceLock<CompiledQueries>,
-}
+pub struct GoLanguage;
 
 impl GoLanguage {
     pub fn new() -> Self {
-        Self {
-            queries: OnceLock::new(),
-        }
+        Self
     }
 }
 
@@ -47,7 +43,8 @@ impl Language for GoLanguage {
     }
 
     fn queries_for(&self, path: &ProjectPath) -> &CompiledQueries {
-        self.queries.get_or_init(|| {
+        static QUERIES: OnceLock<CompiledQueries> = OnceLock::new();
+        QUERIES.get_or_init(|| {
             CompiledQueries::compile(&self.grammar_for(path), GO_QUERIES)
                 .expect("built-in Go .scm queries must match tree-sitter-go grammar")
         })
@@ -57,8 +54,16 @@ impl Language for GoLanguage {
         GO_QUERIES.source_hash()
     }
 
-    fn visibility_ladder(&self) -> &'static [Visibility] {
-        &[Visibility::Namespace, Visibility::Exported]
+    fn semantics(&self) -> LanguageSemantics {
+        LanguageSemantics {
+            ecosystem: Some("go"),
+            visibility_model: VisibilityModel::ExplicitExport,
+            visibility_ladder: &[Visibility::Namespace, Visibility::Exported],
+            co_compiles_namespace: true,
+            structural_interfaces: true,
+            implicit_external_qualifiers: true,
+            ..LanguageSemantics::default()
+        }
     }
 
     fn syntax_profile(&self) -> SyntaxProfile {
@@ -85,18 +90,6 @@ impl Language for GoLanguage {
             ],
             branch_operators: &["&&", "||"],
         }
-    }
-
-    fn co_compiles_namespace(&self) -> bool {
-        true
-    }
-
-    fn structural_interfaces(&self) -> bool {
-        true
-    }
-
-    fn implicit_external_qualifiers(&self) -> bool {
-        true
     }
 
     fn is_test_file(&self, path: &ProjectPath) -> bool {

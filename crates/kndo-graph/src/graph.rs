@@ -1,7 +1,8 @@
 use crate::cache::CacheStats;
 use kndo_model::{
-    DeclIdx, FileIR, FileId, ImportResolution, ImportTiming, LineSpan, ManifestIncomplete,
-    ProjectPath, RefIdx, Resolution, ResolutionStats, Span, Symbol, SymbolId, UnitId, UnitSpec,
+    DeclIdx, FileIR, FileId, ImportResolution, ImportTiming, LanguageSemantics, LineSpan,
+    ManifestIncomplete, ProjectPath, RefIdx, Resolution, ResolutionStats, Span, Symbol, SymbolId,
+    UnitId, UnitSpec,
 };
 use smol_str::SmolStr;
 use std::collections::{BTreeMap, HashMap};
@@ -25,8 +26,8 @@ pub struct GraphFile {
     pub ir: FileIR,
     pub import_resolutions: Vec<ImportResolution>,
     pub ref_resolutions: Vec<Resolution>,
-    /// Whether load-time imports from this file can form runtime initialization cycles.
-    pub has_load_time_cycles: bool,
+    /// Declarative language semantics for this file.
+    pub semantics: LanguageSemantics,
     /// Byte offsets of the start of each 1-based line (for fast Span -> LineSpan).
     pub line_starts: Vec<u32>,
 }

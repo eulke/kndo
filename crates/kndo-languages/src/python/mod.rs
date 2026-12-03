@@ -1,6 +1,7 @@
 use kndo_model::{
-    FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming, Marker,
-    ProjectPath, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr, TypeExprKind, Visibility,
+    FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming, LanguageSemantics,
+    Marker, ProjectPath, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr, TypeExprKind,
+    Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
@@ -15,15 +16,11 @@ const PYTHON_QUERIES: QuerySetSource = QuerySetSource {
     refs: include_str!("refs.scm"),
 };
 
-pub struct PythonLanguage {
-    queries: OnceLock<CompiledQueries>,
-}
+pub struct PythonLanguage;
 
 impl PythonLanguage {
     pub fn new() -> Self {
-        Self {
-            queries: OnceLock::new(),
-        }
+        Self
     }
 }
 
@@ -47,7 +44,8 @@ impl Language for PythonLanguage {
     }
 
     fn queries_for(&self, path: &ProjectPath) -> &CompiledQueries {
-        self.queries.get_or_init(|| {
+        static QUERIES: OnceLock<CompiledQueries> = OnceLock::new();
+        QUERIES.get_or_init(|| {
             CompiledQueries::compile(&self.grammar_for(path), PYTHON_QUERIES)
                 .expect("built-in Python .scm queries must match tree-sitter-python grammar")
         })
@@ -88,13 +86,21 @@ impl Language for PythonLanguage {
         }
     }
 
-    fn visibility_ladder(&self) -> &'static [Visibility] {
-        &[
-            Visibility::Owner,
-            Visibility::File,
-            Visibility::Unit,
-            Visibility::Exported,
-        ]
+    fn semantics(&self) -> LanguageSemantics {
+        LanguageSemantics {
+            ecosystem: Some("python"),
+            visibility_model: VisibilityModel::ConventionOnly,
+            visibility_ladder: &[
+                Visibility::Owner,
+                Visibility::File,
+                Visibility::Unit,
+                Visibility::Exported,
+            ],
+            has_load_time_cycles: true,
+            namespace_is_value: true,
+            package_init_files: &["__init__.py", "__init__.pyi"],
+            ..LanguageSemantics::default()
+        }
     }
 
     fn extractor_version(&self) -> u32 {
@@ -117,10 +123,6 @@ impl Language for PythonLanguage {
             ),
             _ => None,
         }
-    }
-
-    fn has_load_time_cycles(&self) -> bool {
-        true
     }
 
     fn transparent_member_wrappers(&self) -> &'static [&'static str] {

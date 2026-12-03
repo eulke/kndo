@@ -38,6 +38,32 @@ pub enum PublishedSurface {
     EntriesOnly,
 }
 
+/// Priority role of the manifest that declared a compilation unit.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum ManifestRole {
+    /// Supplemental dependency list, outranked by co-located primary manifests.
+    Supplemental,
+    /// Primary project manifest.
+    #[default]
+    Primary,
+}
+
+/// How dependencies declared in ancestor workspace units interact with child units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum WorkspaceDepPolicy {
+    /// Each unit must declare its own dependencies strictly.
+    #[default]
+    StrictPerUnit,
+    /// Child units inherit hoisted `Dev`/`Ambient` dependencies from ancestor units in the same ecosystem.
+    InheritRootDevDeps,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DependencySpec {
@@ -127,6 +153,12 @@ pub struct UnitSpec {
     /// Unit names allowed to access this unit's internal/unit-scoped symbols.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub friends: Vec<SmolStr>,
+    /// Priority role of the manifest that declared this unit.
+    #[serde(default)]
+    pub role: ManifestRole,
+    /// Policy governing workspace-hoisted dev/ambient dependencies.
+    #[serde(default)]
+    pub dep_policy: WorkspaceDepPolicy,
 }
 
 /// Reason a manifest could not be read completely (triggers typed abstention on dep checks).
