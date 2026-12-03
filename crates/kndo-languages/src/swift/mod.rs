@@ -1,7 +1,7 @@
 use kndo_model::{
     FileIR, Import, ImportResolution, ImportShape, ImportTiming, LanguageSemantics, Marker,
-    ProjectPath, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr, TypeExprKind, Visibility,
-    VisibilityModel,
+    ProjectPath, Rule, RuleEffect, RuleTrigger, Span, SymbolKind, TypeExpr, TypeExprKind,
+    Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
@@ -58,15 +58,19 @@ impl Language for SwiftLanguage {
     fn syntax_profile(&self) -> SyntaxProfile {
         SyntaxProfile {
             ident_kinds: &["simple_identifier", "type_identifier"],
-            unwrap_expr_kinds: &["tuple_expression", "as_expression"],
+            unwrap_expr_kinds: &[
+                "tuple_expression",
+                "as_expression",
+                "try_expression",
+                "await_expression",
+            ],
             type_receiver_kinds: &["user_type"],
             pruned_ref_kinds: &[
                 "comment",
                 "multiline_comment",
-                "line_string_literal",
-                "multi_line_string_literal",
+                "line_str_text",
+                "multi_line_str_text",
                 "import_declaration",
-                "attribute",
                 "value_argument_label",
             ],
             self_keywords: &["self", "Self"],
@@ -102,6 +106,7 @@ impl Language for SwiftLanguage {
                 Visibility::Exported,
             ],
             co_compiles_namespace: true,
+            implicit_external_qualifiers: true,
             cross_import_extensions: true,
             ..LanguageSemantics::default()
         }
@@ -125,7 +130,48 @@ impl Language for SwiftLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        1
+        2
+    }
+
+    fn normalize_ident<'a>(&self, raw: &'a str) -> &'a str {
+        raw.strip_prefix('`')
+            .and_then(|s| s.strip_suffix('`'))
+            .unwrap_or(raw)
+    }
+
+    fn is_non_ref_node(&self, node: Node<'_>, source: &[u8]) -> bool {
+        if let Some(parent) = node.parent()
+            && parent.kind() == "navigation_suffix"
+            && matches!(node_text(node, source), "Type" | "Protocol")
+        {
+            return true;
+        }
+        is_swift_non_ref_attribute_node(node, source)
+    }
+
+    fn unwrap_expr<'t>(&self, node: Node<'t>) -> Option<Node<'t>> {
+        match node.kind() {
+            "prefix_expression" => {
+                let op = node.child_by_field_name("operation")?;
+                // Leading-dot `.case` is an implicit member expression, not a wrapper.
+                if op.kind() == "." {
+                    return None;
+                }
+                node.child_by_field_name("target")
+            }
+            "postfix_expression" => node
+                .child_by_field_name("target")
+                .or_else(|| node.named_child(0)),
+            _ => None,
+        }
+    }
+
+    fn implicit_scope_bindings(
+        &self,
+        scope_node: Node<'_>,
+        source: &[u8],
+    ) -> Vec<(SmolStr, Span, Option<TypeExpr>)> {
+        collect_swift_implicit_bindings(scope_node, source)
     }
 
     fn propose_symbol_fix(
@@ -185,8 +231,8 @@ impl Language for SwiftLanguage {
 
     fn namespace_for(&self, path: &ProjectPath, _source: &[u8], _root: Node<'_>) -> Vec<SmolStr> {
         let s = path.as_str();
-        // Package.swift is its own manifest scope.
-        if path.file_name() == "Package.swift" {
+        // Package.swift and Package@swift-*.swift are their own manifest scopes.
+        if is_swift_package_manifest(path.file_name()) {
             return vec![SmolStr::new_static("__manifest__"), SmolStr::new(s)];
         }
         // Standard SPM layout: `Sources/<Target>/...` or `Tests/<Target>/...`
@@ -410,7 +456,7 @@ impl Language for SwiftLanguage {
 
     fn post_extract(&self, path: &ProjectPath, source: &[u8], _root: Node<'_>, ir: &mut FileIR) {
         let src_str = std::str::from_utf8(source).unwrap_or("");
-        let is_manifest = path.file_name() == "Package.swift";
+        let is_manifest = is_swift_package_manifest(path.file_name());
 
         // Normalize decorator/attribute marker names first so `@main` checks below match cleanly.
         for sym in &mut ir.symbols {
@@ -467,6 +513,147 @@ impl Language for SwiftLanguage {
             if sym.kind == SymbolKind::Variable && header.split_whitespace().any(|w| w == "let") {
                 sym.kind = SymbolKind::Constant;
             }
+            if (sym.owner.is_some() || sym.owner_type.is_some())
+                && header
+                    .split_whitespace()
+                    .any(|w| w == "static" || w == "class")
+            {
+                sym.is_static = true;
+            }
+        }
+    }
+}
+
+fn is_swift_package_manifest(file_name: &str) -> bool {
+    file_name == "Package.swift"
+        || (file_name.starts_with("Package@swift-") && file_name.ends_with(".swift"))
+}
+
+fn is_swift_non_ref_attribute_node(node: Node<'_>, source: &[u8]) -> bool {
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        if p.kind() == "attribute" {
+            let mut c = p.walk();
+            let head_type = p.named_children(&mut c).find(|ch| ch.kind() == "user_type");
+            let Some(head_node) = head_type else {
+                return false;
+            };
+            let head_name = node_text(head_node, source).trim();
+            let head_span = node_span(head_node);
+            let node_sp = node_span(node);
+            let is_builtin_compiler_attr = head_name.starts_with('_')
+                || head_name
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_lowercase)
+                || matches!(
+                    head_name,
+                    "IBAction"
+                        | "IBOutlet"
+                        | "IBDesignable"
+                        | "IBInspectable"
+                        | "GKInspectable"
+                        | "NSCopying"
+                        | "NSManaged"
+                        | "UIApplicationMain"
+                        | "NSApplicationMain"
+                );
+            if head_span.encloses(node_sp) {
+                return is_builtin_compiler_attr;
+            }
+            // Arguments inside compiler metadata attributes (`@available(macOS 12, deprecated, ...)`,
+            // `@_spi(Private)`, `@convention(c)`, `@attached(member)`, `@objc(sel:)`) are non-code.
+            return is_builtin_compiler_attr;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+fn collect_swift_implicit_bindings(
+    scope_node: Node<'_>,
+    source: &[u8],
+) -> Vec<(SmolStr, Span, Option<TypeExpr>)> {
+    let mut out = Vec::new();
+    let sc_span = node_span(scope_node);
+    let syn_span = Span::new(sc_span.start, sc_span.start);
+    match scope_node.kind() {
+        "lambda_literal" => {
+            // Only bind `$0..$N` when the closure has no explicit parameter list.
+            let has_explicit_params = scope_node
+                .child_by_field_name("type")
+                .is_some_and(|lt| has_descendant_kind(lt, "lambda_parameter"));
+            if has_explicit_params {
+                return out;
+            }
+            let mut seen: Vec<SmolStr> = Vec::new();
+            collect_shorthand_closure_params(scope_node, source, &mut seen);
+            for name in seen {
+                out.push((name, syn_span, None));
+            }
+        }
+        "computed_setter" | "willset_clause" => {
+            let mut c = scope_node.walk();
+            let has_explicit = scope_node
+                .named_children(&mut c)
+                .any(|ch| ch.kind() == "simple_identifier");
+            if !has_explicit {
+                out.push((SmolStr::new_static("newValue"), syn_span, None));
+            }
+        }
+        "didset_clause" => {
+            let mut c = scope_node.walk();
+            let has_explicit = scope_node
+                .named_children(&mut c)
+                .any(|ch| ch.kind() == "simple_identifier");
+            if !has_explicit {
+                out.push((SmolStr::new_static("oldValue"), syn_span, None));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn has_descendant_kind(root: Node<'_>, target_kind: &str) -> bool {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.kind() == target_kind {
+            return true;
+        }
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    false
+}
+
+fn collect_shorthand_closure_params(root: Node<'_>, source: &[u8], out: &mut Vec<SmolStr>) {
+    let mut stack = Vec::new();
+    let mut c = root.walk();
+    for ch in root.named_children(&mut c) {
+        if ch.kind() != "lambda_literal" {
+            stack.push(ch);
+        }
+    }
+    while let Some(n) = stack.pop() {
+        if n.kind() == "simple_identifier" {
+            let txt = node_text(n, source);
+            if let Some(rest) = txt.strip_prefix('$')
+                && !rest.is_empty()
+                && rest.bytes().all(|b| b.is_ascii_digit())
+                && !out.iter().any(|x| x == txt)
+            {
+                out.push(SmolStr::new(txt));
+            }
+            continue;
+        }
+        let mut cc = n.walk();
+        for ch in n.named_children(&mut cc) {
+            if ch.kind() != "lambda_literal" {
+                stack.push(ch);
+            }
         }
     }
 }
@@ -513,6 +700,7 @@ fn enclosing_extension_visibility(node: Node<'_>, source: &[u8]) -> Option<Visib
 
 fn parse_swift_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
     match node.kind() {
+        "type_modifiers" | "parameter_modifiers" => None,
         "type_identifier" | "simple_identifier" => {
             let name = node_text(node, source);
             if name == "Self" {
@@ -593,6 +781,8 @@ fn parse_swift_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
         "array_type" => {
             let elem = node
                 .child_by_field_name("element")
+                .or_else(|| node.child_by_field_name("name"))
+                .or_else(|| node.named_child(0))
                 .and_then(|e| parse_swift_type(e, source));
             Some(TypeExpr {
                 name: SmolStr::new_static("Array"),
@@ -605,12 +795,14 @@ fn parse_swift_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
             let mut args = Vec::new();
             if let Some(k) = node
                 .child_by_field_name("key")
+                .or_else(|| node.named_child(0))
                 .and_then(|n| parse_swift_type(n, source))
             {
                 args.push(k);
             }
             if let Some(v) = node
                 .child_by_field_name("value")
+                .or_else(|| node.named_child(1))
                 .and_then(|n| parse_swift_type(n, source))
             {
                 args.push(v);

@@ -288,6 +288,28 @@ pub trait Language: Send + Sync {
         false
     }
 
+    /// Normalize a raw identifier token (e.g. stripping language-specific keyword-escaping
+    /// delimiters such as backticks) so declaration and reference names match uniformly.
+    fn normalize_ident<'a>(&self, raw: &'a str) -> &'a str {
+        raw
+    }
+
+    /// Return implicit lexical bindings introduced by a `@scope` node (e.g. positional closure
+    /// shorthand parameters or implicit property-accessor variables), as `(name, span, type)`.
+    fn implicit_scope_bindings(
+        &self,
+        _scope_node: Node<'_>,
+        _source: &[u8],
+    ) -> Vec<(SmolStr, Span, Option<TypeExpr>)> {
+        Vec::new()
+    }
+
+    /// Optional syntax-level unwrapping of wrapper expression nodes (e.g. unary `!expr` or
+    /// postfix unwrap expressions) when extracting receiver chains.
+    fn unwrap_expr<'t>(&self, _node: Node<'t>) -> Option<Node<'t>> {
+        None
+    }
+
     /// Return unparsed syntactic regions (such as opaque token trees) to re-parse with
     /// the language's own grammar and merge into the file's references.
     fn embedded_fragments(&self, _root: Node<'_>, _source: &[u8]) -> Vec<EmbeddedFragment> {

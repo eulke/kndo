@@ -241,6 +241,9 @@ pub struct Symbol {
     /// McCabe cyclomatic complexity of callable bodies (`1` + branch count), used by `Check::Crap`.
     #[serde(default)]
     pub cyclomatic: u16,
+    /// True when this member is declared static / type-level (callable without an instance).
+    #[serde(default)]
+    pub is_static: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -345,6 +348,9 @@ pub enum Receiver {
     /// Receiver is an untyped local variable/parameter identified by a file-local binding ID,
     /// enabling structural duck-type intersection across all member accesses on that same local.
     UntypedLocal(u32),
+    /// Member access whose receiver type is omitted at the usage site and inferred contextually
+    /// (e.g., leading-dot enum cases or static members).
+    Implicit,
     /// Receiver is an expression whose type was not written in the file (untyped param, dynamic expr).
     Unknown,
 }

@@ -709,3 +709,263 @@ fn compiled_queries_are_shared_across_language_instances() {
         SwiftLanguage::new().queries_for(&swift_path),
     ));
 }
+
+#[test]
+fn swift_r5_queries_manifests_and_generated_assets() {
+    use kndo_model::{DepScope, UnitKind};
+
+    let swift = SwiftLanguage::new();
+    for std_mod in ["Android", "Bionic", "C", "CRT", "WASILibc", "zlib"] {
+        assert!(
+            kndo_syntax::Language::is_stdlib(&swift, std_mod),
+            "Swift stdlib catalog must include `{std_mod}`"
+        );
+    }
+
+    // Parameter forms (defaults, optional types, external+internal names, init, subscript),
+    // `$0` closure shorthand, generic `type_parameter` on protocol/init/typealias, `.Type`,
+    // string interpolations `"\(x)"`, non-compiler attributes, and leading-dot `.initial`.
+    let src = br#"
+@MainActor
+@available(macOS 14, *)
+public protocol Box<Element> {
+    associatedtype Item
+}
+
+public typealias PairBox<Left, Right> = (Left, Right)
+
+public enum Mode {
+    case initial
+    case normal
+}
+
+private let globalTag = "done"
+
+public struct Service {
+    public init<Config>(for name: String? = nil, config: Config) {
+        let _ = config
+        let _ = Self.self
+        let _ = Mode.self
+        let _ = Service.Type
+        _ = name
+    }
+
+    public subscript(key idx: Int = 0) -> Int {
+        return idx
+    }
+
+    @Test
+    public func run(items: [String], mode: Mode = .initial, handler: @escaping (String) -> Void) {
+        let mapped = items.map { "\($0)-\(globalTag)" }
+        _ = mapped
+        _ = mode
+        handler("ok")
+    }
+}
+"#;
+    let ir = extract_file(&swift, &ProjectPath::new("Sources/Core/Service.swift"), src).unwrap();
+
+    // Parameters (`name`, `config`, `idx`, `items`, `mode`, `handler`) & type parameters
+    // (`Element`, `Left`, `Right`, `Config`) and `$0` must be bound locally (never leaked as `None`).
+    for bound in [
+        "name", "config", "idx", "items", "mode", "handler", "Element", "Left", "Right", "Config",
+    ] {
+        assert!(
+            ir.references.iter().all(|r| r.name != bound),
+            "local/type parameter `{bound}` must not leak as a bare reference; refs={:?}",
+            ir.references
+        );
+    }
+    assert!(
+        ir.references
+            .iter()
+            .all(|r| r.name != "$0" && r.name != "Type"),
+        "`$0` and `.Type` must not leak as references; refs={:?}",
+        ir.references
+    );
+
+    // String interpolation `"\(globalTag)"` and non-builtin attributes (`@MainActor`, `@Test`) preserved.
+    assert!(
+        ir.references
+            .iter()
+            .any(|r| r.name == "globalTag" && matches!(r.receiver, Receiver::None)),
+        "string interpolation `globalTag` must be captured"
+    );
+    assert!(
+        ir.references.iter().any(|r| r.name == "MainActor"),
+        "`@MainActor` attribute must be preserved"
+    );
+    assert!(
+        ir.references.iter().any(|r| r.name == "Test"),
+        "`@Test` attribute must be preserved"
+    );
+    assert!(
+        ir.references
+            .iter()
+            .all(|r| r.name != "available" && r.name != "escaping"),
+        "compiler attributes `@available` / `@escaping` must be filtered"
+    );
+
+    // Leading-dot `.initial` emits `Receiver::Implicit`.
+    assert!(
+        ir.references
+            .iter()
+            .any(|r| r.name == "initial" && matches!(r.receiver, Receiver::Implicit)),
+        "leading-dot `.initial` must emit `Receiver::Implicit`; refs={:?}",
+        ir.references
+    );
+
+    // `Package@swift-6.2.swift` recognized as manifest (`__manifest__` namespace + `swift:manifest` marker).
+    let versioned_pkg = br#"
+// swift-tools-version:6.2
+import PackageDescription
+let package = Package(
+    name: "Pkg",
+    dependencies: [
+        .package(url: "https://github.com/apple/swift-log.git", from: "1.5.0"),
+        .package(url: "https://github.com/apple/swift-nio.git", from: "2.60.0"),
+    ],
+    targets: [
+        .target(
+            name: "Core",
+            dependencies: [.product(name: "Logging", package: "swift-log")]
+        ),
+        .macro(name: "CoreMacros"),
+        .plugin(name: "GenPlugin", capability: .buildTool()),
+        .executableTarget(name: "CoreBenchmarks", dependencies: [.target(name: "Core")]),
+        .testTarget(
+            name: "CoreTests",
+            dependencies: [
+                .byName(name: "Core"),
+                .product(name: "NIOCore", package: "swift-nio"),
+            ]
+        ),
+    ]
+)
+"#;
+    let pkg_ir = extract_file(
+        &swift,
+        &ProjectPath::new("Package@swift-6.2.swift"),
+        versioned_pkg,
+    )
+    .unwrap();
+    assert_eq!(
+        pkg_ir.namespace.first().map(|s| s.as_str()),
+        Some("__manifest__")
+    );
+    assert!(
+        pkg_ir
+            .symbols
+            .iter()
+            .any(|s| s.markers.iter().any(|m| m.name == "swift:manifest"))
+    );
+
+    // Per-target manifest parsing (`Package.swift`): `swift-log` only on Core, `swift-nio` only on
+    // CoreTests (Dev), `.macro` / `.plugin` parsed, `CoreBenchmarks` classified as `Bench`.
+    // Meanwhile `Package@swift-6.2.swift` is claimed as a launched manifest without duplicating units.
+    let reader = manifests::swift::SwiftManifestReader;
+    assert!(reader.claims(&ProjectPath::new("Package@swift-6.2.swift")));
+    let versioned_md = reader.parse(&ProjectPath::new("Package@swift-6.2.swift"), versioned_pkg);
+    assert_eq!(
+        versioned_md.launched_files,
+        vec![ProjectPath::new("Package@swift-6.2.swift")]
+    );
+    assert!(versioned_md.units.is_empty());
+
+    let md = reader.parse(&ProjectPath::new("Package.swift"), versioned_pkg);
+    let core = md
+        .units
+        .iter()
+        .find(|u| u.name == "Core")
+        .expect("Core unit");
+    let macros = md
+        .units
+        .iter()
+        .find(|u| u.name == "CoreMacros")
+        .expect("CoreMacros unit");
+    let plugin = md
+        .units
+        .iter()
+        .find(|u| u.name == "GenPlugin")
+        .expect("GenPlugin unit");
+    let bench = md
+        .units
+        .iter()
+        .find(|u| u.name == "CoreBenchmarks")
+        .expect("CoreBenchmarks unit");
+    let tests = md
+        .units
+        .iter()
+        .find(|u| u.name == "CoreTests")
+        .expect("CoreTests unit");
+
+    assert_eq!(core.kind, UnitKind::Library);
+    assert_eq!(macros.kind, UnitKind::Library);
+    assert_eq!(plugin.kind, UnitKind::Tooling);
+    assert_eq!(bench.kind, UnitKind::Bench);
+    assert_eq!(tests.kind, UnitKind::Test);
+
+    let core_log = core
+        .dependencies
+        .iter()
+        .find(|d| d.name == "swift-log")
+        .expect("Core swift-log dep");
+    assert!(
+        core_log.import_names.iter().any(|n| n == "Logging"),
+        "expected `Logging` in import_names, got {:?}",
+        core_log.import_names
+    );
+    assert!(
+        !core.dependencies.iter().any(|d| d.name == "swift-nio"),
+        "unrelated package `swift-nio` must NOT be cloned onto `Core`"
+    );
+    let test_nio = tests
+        .dependencies
+        .iter()
+        .find(|d| d.name == "swift-nio")
+        .expect("CoreTests swift-nio dep");
+    assert_eq!(test_nio.scope, DepScope::Dev);
+    assert!(
+        test_nio.import_names.iter().any(|n| n == "NIOCore"),
+        "expected `NIOCore` in import_names, got {:?}",
+        test_nio.import_names
+    );
+
+    // Jazzy HTML detection (both <meta name="generator"> and Alamofire-style CSS/JS/footer markers without meta)
+    let html = HtmlLanguage::new();
+    let jazzy_meta = br#"<!DOCTYPE html><html><head><meta name="generator" content="Jazzy 0.15.0"></head><body class="jazzy-body"></body></html>"#;
+    let jazzy_no_meta = br#"<!DOCTYPE html><html><head><link rel="stylesheet" type="text/css" href="css/jazzy.css" /><script src="js/jazzy.js" defer></script></head><body><section id="footer"><p>Generated by <a href="https://github.com/realm/jazzy">jazzy</a></p></section><div class="section-name"></div></body></html>"#;
+    let ir_meta = extract_file(&html, &ProjectPath::new("docs/index.html"), jazzy_meta).unwrap();
+    let ir_no_meta =
+        extract_file(&html, &ProjectPath::new("docs/Classes.html"), jazzy_no_meta).unwrap();
+    assert!(
+        ir_meta.is_generated,
+        "Jazzy <meta> HTML must be marked is_generated"
+    );
+    assert!(
+        ir_no_meta.is_generated,
+        "Jazzy CSS/JS/footer HTML must be marked is_generated"
+    );
+    assert!(
+        ir_no_meta.references.is_empty(),
+        "generated Jazzy HTML must emit zero class refs"
+    );
+
+    // Minified & Jazzy JS assets marked `is_generated = true`
+    let ts = TypeScriptLanguage::new();
+    let jazzy_js = br#"// Jazzy - https://github.com/realm/jazzy
+window.jazzy = {'docset': false};
+"#;
+    let min_js = b"/*! jQuery */\n!function(e){return e}(window);\n";
+    let jazzy_js_ir = extract_file(&ts, &ProjectPath::new("docs/js/jazzy.js"), jazzy_js).unwrap();
+    let min_js_ir = extract_file(&ts, &ProjectPath::new("docs/js/jquery.min.js"), min_js).unwrap();
+    let docset_js_ir = extract_file(
+        &ts,
+        &ProjectPath::new("docs/docsets/Pkg.docset/Contents/Resources/Documents/js/app.js"),
+        b"export function helper() {}\n",
+    )
+    .unwrap();
+    assert!(jazzy_js_ir.is_generated);
+    assert!(min_js_ir.is_generated);
+    assert!(docset_js_ir.is_generated);
+}

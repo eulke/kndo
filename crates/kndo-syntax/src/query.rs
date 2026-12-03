@@ -67,6 +67,9 @@ pub struct CompiledQueries {
     pub cap_ref_member_node: Option<u32>,
     pub cap_ref_member_object: Option<u32>,
     pub cap_ref_member_name: Option<u32>,
+    pub cap_ref_implicit_node: Option<u32>,
+    pub cap_ref_implicit_name: Option<u32>,
+    pub cap_ref_implicit_args: Option<u32>,
 }
 
 impl CompiledQueries {
@@ -119,6 +122,9 @@ impl CompiledQueries {
             cap_ref_member_node: refs.capture_index_for_name("ref.member.node"),
             cap_ref_member_object: refs.capture_index_for_name("ref.member.object"),
             cap_ref_member_name: refs.capture_index_for_name("ref.member.name"),
+            cap_ref_implicit_node: refs.capture_index_for_name("ref.implicit.node"),
+            cap_ref_implicit_name: refs.capture_index_for_name("ref.implicit.name"),
+            cap_ref_implicit_args: refs.capture_index_for_name("ref.implicit.args"),
 
             scopes,
             symbols,
