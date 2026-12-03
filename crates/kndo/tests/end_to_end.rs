@@ -3912,3 +3912,206 @@ exports.readHeader = function readHeader(name) {
         "R6 fixture must have zero unread_spans"
     );
 }
+
+#[test]
+fn cjs_object_exports_default_member_calls_html_tag_css_and_nested_barrels() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("public/css")).unwrap();
+    std::fs::create_dir_all(root.join("app")).unwrap();
+
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"cjs-html-barrel-demo","private":true,"main":"src/index.js"}"#,
+    )
+    .unwrap();
+
+    // 1. CommonJS `module.exports = { greet, deadExport }` + `module.exports = Child`
+    std::fs::write(
+        root.join("src/ns.js"),
+        r#"function greet() {
+  return "hi";
+}
+function deadExport() {
+  return "bye";
+}
+module.exports = { greet, deadExport };
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/base.js"),
+        r#"function Base() {}
+Base.prototype.baseMethod = function baseMethod() {
+  return 1;
+};
+module.exports = Base;
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/proto.js"),
+        r#"var Base = require("./base");
+var Child = Object.create(Base.prototype);
+Child.childMethod = function childMethod() {
+  return 2;
+};
+module.exports = Child;
+exports.deadCjs = function deadCjs() {};
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/index.js"),
+        r#"const ns = require("./ns");
+const Child = require("./proto");
+exports.run = function run() {
+  return ns.greet() + String(Child.childMethod() + Child.baseMethod());
+};
+"#,
+    )
+    .unwrap();
+
+    // 2. HTML `<link rel="stylesheet" href="/css/reset.css">` -> tag-only CSS vs orphan tag-only CSS
+    std::fs::write(
+        root.join("public/css/reset.css"),
+        "body {\n  margin: 0;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("public/css/orphan.css"),
+        "body {\n  padding: 0;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("index.html"),
+        r#"<!doctype html>
+<html>
+  <head>
+    <link rel="stylesheet" href="/css/reset.css">
+  </head>
+  <body>
+    <script type="module" src="/app/entry.ts"></script>
+  </body>
+</html>
+"#,
+    )
+    .unwrap();
+
+    // 3. Nested `export * as` barrel in `internal_only`
+    std::fs::write(
+        root.join("app/leaf.ts"),
+        r#"export function leafFn(): number {
+  return 10;
+}
+export function callLeaf(): number {
+  return leafFn();
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/deep_leaf.ts"),
+        r#"export function deepFn(): number {
+  return 20;
+}
+export function callDeep(): number {
+  return deepFn();
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("app/barrel.ts"), "export * from \"./leaf\";\n").unwrap();
+    std::fs::write(
+        root.join("app/util_barrel.ts"),
+        "export * as deep from \"./deep_leaf\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/mid.ts"),
+        "import * as ns from \"./barrel\";\nexport { ns };\nexport * as util from \"./util_barrel\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/entry.ts"),
+        r#"import * as mid from "./mid";
+function startApp(): number {
+  return mid.ns.callLeaf() + mid.util.deep.callDeep();
+}
+startApp();
+"#,
+    )
+    .unwrap();
+
+    let ws = Kndo::open(root).unwrap();
+    let rep = ws.check(CheckOptions::default());
+
+    let unused: Vec<String> = rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    let internal_only: Vec<String> = rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::InternalOnly)
+        .map(|f| f.subject.render())
+        .collect();
+
+    assert!(
+        !unused
+            .iter()
+            .any(|s| s == "src/ns.js" || s == "src/ns.js#greet"),
+        "`src/ns.js` and `src/ns.js#greet` must stay live via `module.exports = {{ greet }}`; unused={unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "src/ns.js#deadExport"),
+        "unused CJS object export `deadExport` must still be flagged unused; unused={unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "src/proto.js#deadCjs"),
+        "unused CJS `exports.deadCjs` must still be flagged unused; unused={unused:?}"
+    );
+    assert!(
+        !unused.iter().any(|s| s == "src/base.js"
+            || s == "src/base.js#Base"
+            || s == "src/base.js#Base.baseMethod"),
+        "`src/base.js` and `Base.baseMethod` inherited via `Object.create(Base.prototype)` must stay live; unused={unused:?}"
+    );
+    assert!(
+        !unused.iter().any(|s| s == "src/proto.js"
+            || s == "src/proto.js#Child"
+            || s == "src/proto.js#Child.childMethod"),
+        "`src/proto.js#Child` and `childMethod` must stay live; unused={unused:?}"
+    );
+    assert!(
+        !internal_only.iter().any(|s| s == "src/proto.js#Child"),
+        "`src/proto.js#Child` must NOT be falsely flagged internal-only; internal_only={internal_only:?}"
+    );
+
+    assert!(
+        !unused.iter().any(|s| s == "public/css/reset.css"),
+        "tag-only CSS linked from `index.html` must stay live; unused={unused:?}"
+    );
+    assert!(
+        unused.iter().any(|s| s == "public/css/orphan.css"),
+        "unlinked orphan tag-only CSS must still be flagged unused; unused={unused:?}"
+    );
+
+    assert!(
+        !internal_only
+            .iter()
+            .any(|s| s == "app/leaf.ts#leafFn" || s == "app/deep_leaf.ts#deepFn"),
+        "symbols re-exported through nested `export * as` barrels must NOT be flagged internal-only; internal_only={internal_only:?}"
+    );
+
+    let health = ws.health();
+    assert_eq!(
+        health.resolution.ambiguous, 0,
+        "all refs in CJS/HTML/barrel fixture must be decided; got {:?}",
+        health.resolution
+    );
+}

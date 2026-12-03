@@ -2,7 +2,7 @@ use kndo_graph::CodeGraph;
 use kndo_model::{
     DeclIdx, DepScope, FileId, ImportResolution, ImportShape, ProjectPath, PublishedSurface,
     ReachColors, Receiver, RefKind, Resolution, Rule, RuleEffect, RulePack, RuleTrigger, SymbolId,
-    SymbolKind, TypeExpr, TypeExprKind, UnitKind, Visibility,
+    SymbolKind, TypeExpr, TypeExprKind, UnitKind, Visibility, VisibilityModel,
 };
 use smol_str::SmolStr;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -342,13 +342,18 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                 };
                 if let ImportResolution::Files(targets) = &f.import_resolutions[i] {
                     for &t in targets {
-                        let target_is_barrel = graph.file(t).ir.imports.iter().any(|ti| {
+                        let tf = graph.file(t);
+                        let target_is_barrel = tf.ir.imports.iter().any(|ti| {
                             matches!(
                                 ti.shape,
                                 ImportShape::Reexport(_) | ImportShape::ReexportAll
                             )
                         });
-                        if always_live_edge || target_is_barrel {
+                        // Global stylesheets / flat-global assets linked via `<link rel="stylesheet">`
+                        // or `@import` execute unconditionally even if they declare only tag rules.
+                        let target_is_flat_global_glob = matches!(imp.shape, ImportShape::Glob)
+                            && tf.semantics.visibility_model == VisibilityModel::FlatGlobal;
+                        if always_live_edge || target_is_barrel || target_is_flat_global_glob {
                             let added = edge_color - file_colors[t.index()];
                             if !added.is_empty() {
                                 file_colors[t.index()] |= added;

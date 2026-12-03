@@ -555,9 +555,40 @@ impl<'a> Resolver<'a> {
                             }
                         }
                     }
-                    ResolvedType::External
-                    | ResolvedType::Unknown
-                    | ResolvedType::ModuleNamespace(_) => {
+                    ResolvedType::ModuleNamespace(files) => {
+                        let mut default_targets = SmallVec::<[SymbolId; 2]>::new();
+                        for f in files {
+                            if let ExportLookup::Project(defs) =
+                                self.resolve_export_outcome(f, "default")
+                            {
+                                default_targets.extend(defs);
+                            }
+                        }
+                        if !default_targets.is_empty() {
+                            for target_id in default_targets {
+                                if target_id != from_id {
+                                    let sups = self.supertypes.entry(from_id).or_default();
+                                    if !sups.contains(&target_id) {
+                                        sups.push(target_id);
+                                    }
+                                    let subs = self.subtypes.entry(target_id).or_default();
+                                    if !subs.contains(&from_id) {
+                                        subs.push(from_id);
+                                    }
+                                }
+                            }
+                        } else {
+                            let base_name = match &rel.target.qualifier {
+                                Some(q) => SmolStr::new(format!("{q}.{}", rel.target.name)),
+                                None => rel.target.name.clone(),
+                            };
+                            let ext = self.external_supertypes.entry(from_id).or_default();
+                            if !ext.contains(&base_name) {
+                                ext.push(base_name);
+                            }
+                        }
+                    }
+                    ResolvedType::External | ResolvedType::Unknown => {
                         let base_name = match &rel.target.qualifier {
                             Some(q) => SmolStr::new(format!("{q}.{}", rel.target.name)),
                             None => rel.target.name.clone(),
@@ -1871,7 +1902,46 @@ impl<'a> Resolver<'a> {
                     match self.resolve_export_outcome(t, member_name) {
                         ExportLookup::Project(h) => hits.extend(h),
                         ExportLookup::External => saw_external = true,
-                        ExportLookup::NotFound => {}
+                        ExportLookup::NotFound => {
+                            if let ExportLookup::Project(default_syms) =
+                                self.resolve_export_outcome(t, "default")
+                            {
+                                match self.resolve_member_on_resolved_type(
+                                    ResolvedType::Project(default_syms.clone()),
+                                    member_name,
+                                    arity,
+                                ) {
+                                    Resolution::Project(h) => hits.extend(h),
+                                    Resolution::External => saw_external = true,
+                                    Resolution::Ambiguous { .. } => {
+                                        let mut found = false;
+                                        for dsid in default_syms {
+                                            match self.resolve_member_on_resolved_type(
+                                                self.type_of_symbol(dsid, scratch),
+                                                member_name,
+                                                arity,
+                                            ) {
+                                                Resolution::Project(h) => {
+                                                    hits.extend(h);
+                                                    found = true;
+                                                }
+                                                Resolution::External => {
+                                                    saw_external = true;
+                                                    found = true;
+                                                }
+                                                Resolution::Ambiguous { .. } => {}
+                                            }
+                                        }
+                                        if !found
+                                            && self.languages[ef.lang_idx]
+                                                .is_universal_member(member_name)
+                                        {
+                                            saw_external = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if !hits.is_empty() {

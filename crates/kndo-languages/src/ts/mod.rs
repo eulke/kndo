@@ -147,7 +147,7 @@ impl Language for TypeScriptLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        14
+        15
     }
 
     fn propose_symbol_fix(
@@ -273,9 +273,11 @@ impl Language for TypeScriptLanguage {
                 .is_some_and(u8::is_ascii_lowercase);
         }
         // Ignore CommonJS export LHS targets (`exports.foo = ...`, `module.exports.foo = ...`,
-        // `module.exports = ...`) and top-level object-member definition LHS (`req.get = ...`,
-        // `Cls.prototype.bar = ...`) so export/member definitions never emit spurious self-reads.
+        // `module.exports = ...`), CJS object-literal export bindings (`module.exports = { greet }`),
+        // and top-level object-member definition LHS (`req.get = ...`, `Cls.prototype.bar = ...`)
+        // so export/member definitions never emit spurious self-reads.
         if is_cjs_export_lhs_node(node, source)
+            || is_cjs_export_rhs_obj_ident(node, source)
             || is_top_obj_member_lhs_node(node, source)
             || is_this_field_def_lhs_node(node, source)
         {
@@ -1188,6 +1190,30 @@ fn parse_dynamic_import_or_require(node: Node<'_>, source: &[u8]) -> Option<Impo
                 });
             }
         }
+        // `module.exports = { sub: require('./sub') }`
+        if parent.kind() == "pair"
+            && parent
+                .child_by_field_name("value")
+                .is_some_and(|v| v.id() == node.id())
+            && let Some(key) = parent.child_by_field_name("key")
+            && let Some(obj) = parent.parent()
+            && obj.kind() == "object"
+            && is_cjs_default_export_rhs_obj(obj, source)
+        {
+            let exp_name = unquote(node_text(key, source)).trim();
+            if !exp_name.is_empty() {
+                return Some(Import {
+                    specifier: SmolStr::new(spec),
+                    shape: ImportShape::Reexport(vec![ImportBinding {
+                        imported: SmolStr::new_static("*"),
+                        local: SmolStr::new(exp_name),
+                        span: node_span(key),
+                    }]),
+                    timing: ImportTiming::Load,
+                    span: node_span(parent),
+                });
+            }
+        }
     }
     Some(Import {
         specifier: SmolStr::new(spec),
@@ -1451,6 +1477,124 @@ fn is_cjs_export_lhs_node(node: Node<'_>, source: &[u8]) -> bool {
     false
 }
 
+fn is_cjs_default_export_rhs_obj(obj: Node<'_>, source: &[u8]) -> bool {
+    let Some(mut cur) = obj.parent() else {
+        return false;
+    };
+    if cur.kind() != "assignment_expression"
+        || !cur
+            .child_by_field_name("right")
+            .is_some_and(|r| r.id() == obj.id())
+    {
+        return false;
+    }
+    let mut assigns_default = false;
+    loop {
+        if let Some(left) = cur.child_by_field_name("left")
+            && is_cjs_default_export_target(left, source)
+        {
+            assigns_default = true;
+        }
+        let Some(p) = cur.parent() else {
+            return false;
+        };
+        if p.kind() == "assignment_expression"
+            && p.child_by_field_name("right")
+                .is_some_and(|r| r.id() == cur.id())
+        {
+            cur = p;
+            continue;
+        }
+        let top_stmt = if p.kind() == "expression_statement" {
+            p.parent()
+        } else if p.kind() == "variable_declarator" {
+            p.parent().and_then(|d| d.parent())
+        } else {
+            None
+        };
+        return assigns_default && top_stmt.is_some_and(|g| g.kind() == "program");
+    }
+}
+
+fn is_cjs_export_rhs_obj_ident(node: Node<'_>, source: &[u8]) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if node.kind() == "shorthand_property_identifier" && parent.kind() == "object" {
+        return is_cjs_default_export_rhs_obj(parent, source);
+    }
+    if node.kind() == "identifier"
+        && parent.kind() == "pair"
+        && parent
+            .child_by_field_name("value")
+            .is_some_and(|v| v.id() == node.id())
+        && let Some(obj) = parent.parent()
+        && obj.kind() == "object"
+    {
+        return is_cjs_default_export_rhs_obj(obj, source);
+    }
+    false
+}
+
+fn collect_cjs_object_exports(
+    obj: Node<'_>,
+    source: &[u8],
+    cjs_named_locals: &mut Vec<(String, String, kndo_model::Span)>,
+    cjs_member_reexports: &mut Vec<(String, String, String, kndo_model::Span)>,
+) {
+    let mut oc = obj.walk();
+    for prop in obj.named_children(&mut oc) {
+        match prop.kind() {
+            "shorthand_property_identifier" => {
+                let name = node_text(prop, source).trim();
+                if !name.is_empty() {
+                    cjs_named_locals.push((name.to_string(), name.to_string(), node_span(prop)));
+                }
+            }
+            "pair" => {
+                let (Some(key), Some(val)) = (
+                    prop.child_by_field_name("key"),
+                    prop.child_by_field_name("value"),
+                ) else {
+                    continue;
+                };
+                let exp_name = unquote(node_text(key, source)).trim();
+                if exp_name.is_empty() {
+                    continue;
+                }
+                if val.kind() == "identifier" {
+                    let local = node_text(val, source).trim();
+                    if !local.is_empty() {
+                        cjs_named_locals.push((
+                            local.to_string(),
+                            exp_name.to_string(),
+                            node_span(prop),
+                        ));
+                    }
+                } else if val.kind() == "member_expression"
+                    && let (Some(inner_obj), Some(inner_prop)) = (
+                        val.child_by_field_name("object"),
+                        val.child_by_field_name("property"),
+                    )
+                    && inner_obj.kind() == "identifier"
+                {
+                    let obj_name = node_text(inner_obj, source).trim();
+                    let prop_name = node_text(inner_prop, source).trim();
+                    if !obj_name.is_empty() && !prop_name.is_empty() {
+                        cjs_member_reexports.push((
+                            obj_name.to_string(),
+                            prop_name.to_string(),
+                            exp_name.to_string(),
+                            node_span(prop),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn apply_cjs_exports(source: &[u8], root: Node<'_>, ir: &mut FileIR) {
     let mut cjs_default_locals: Vec<String> = Vec::new();
     let mut cjs_named_locals: Vec<(String, String, kndo_model::Span)> = Vec::new();
@@ -1485,6 +1629,13 @@ fn apply_cjs_exports(source: &[u8], root: Node<'_>, ir: &mut FileIR) {
                     } else if let Some((exp_name, sp)) = named_target {
                         cjs_named_locals.push((rhs_name, exp_name, sp));
                     }
+                } else if has_default_target && right.kind() == "object" {
+                    collect_cjs_object_exports(
+                        right,
+                        source,
+                        &mut cjs_named_locals,
+                        &mut cjs_member_reexports,
+                    );
                 } else if right.kind() == "member_expression"
                     && let Some((exp_name, sp)) = named_target
                     && let (Some(obj), Some(prop)) = (
@@ -1526,8 +1677,18 @@ fn apply_cjs_exports(source: &[u8], root: Node<'_>, ir: &mut FileIR) {
                     };
                     val = right;
                 }
-                if assigns_exports && name_node.kind() == "identifier" {
-                    cjs_default_locals.push(node_text(name_node, source).trim().to_string());
+                if assigns_exports {
+                    if name_node.kind() == "identifier" {
+                        cjs_default_locals.push(node_text(name_node, source).trim().to_string());
+                    }
+                    if val.kind() == "object" {
+                        collect_cjs_object_exports(
+                            val,
+                            source,
+                            &mut cjs_named_locals,
+                            &mut cjs_member_reexports,
+                        );
+                    }
                 }
             }
         }
@@ -1544,15 +1705,33 @@ fn apply_cjs_exports(source: &[u8], root: Node<'_>, ir: &mut FileIR) {
     for sym in &mut ir.symbols {
         if sym.owner.is_none() {
             local_sym_names.insert(sym.name.to_string());
+            let mut is_default = false;
             if cjs_default_locals.iter().any(|n| n == sym.name.as_str()) {
                 sym.visibility = Visibility::Exported;
                 sym.exported_as = Some(SmolStr::new_static("default"));
+                is_default = true;
             }
-            for (local, exp_name, _) in &cjs_named_locals {
-                if local == sym.name.as_str() {
-                    sym.visibility = Visibility::Exported;
-                    if exp_name != sym.name.as_str() {
+            let matching_exports: Vec<&str> = cjs_named_locals
+                .iter()
+                .filter(|(local, _, _)| local == sym.name.as_str())
+                .map(|(_, exp, _)| exp.as_str())
+                .collect();
+            if !matching_exports.is_empty() {
+                let already_exported = sym.visibility == Visibility::Exported;
+                sym.visibility = Visibility::Exported;
+                let exports_own_name = (!is_default && already_exported)
+                    || matching_exports.iter().any(|&e| e == sym.name.as_str());
+                for exp_name in matching_exports {
+                    if !is_default && exp_name == sym.name.as_str() {
+                        continue;
+                    }
+                    if !exports_own_name && sym.exported_as.is_none() {
                         sym.exported_as = Some(SmolStr::new(exp_name));
+                    } else {
+                        let s = SmolStr::new(exp_name);
+                        if !sym.additional_exports.contains(&s) {
+                            sym.additional_exports.push(s);
+                        }
                     }
                 }
             }

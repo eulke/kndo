@@ -3269,6 +3269,7 @@ universal_members = [
   "padEnd",
   "padStart",
   "pop",
+  "prototype",
   "push",
   "reduce",
   "reduceRight",

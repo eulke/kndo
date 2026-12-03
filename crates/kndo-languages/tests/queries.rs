@@ -1148,6 +1148,40 @@ exports.extra = function extra() { return a + renamed; };
         "`Object.create(http.IncomingMessage.prototype)` must emit Extends relation"
     );
 
+    let cjs_obj_src = br#"
+const sub = require('./sub');
+function greet() { return 'hi'; }
+function deadLocal() { return 'bye'; }
+module.exports = {
+  greet,
+  aliased: greet,
+  subProp: sub.prop,
+};
+"#;
+    let cjs_obj_ir = extract_file(&ts, &ProjectPath::new("lib/ns.js"), cjs_obj_src).unwrap();
+    let greet_sym = cjs_obj_ir
+        .symbols
+        .iter()
+        .find(|s| s.name == "greet")
+        .expect("greet symbol");
+    assert_eq!(greet_sym.visibility, Visibility::Exported);
+    assert!(
+        greet_sym.additional_exports.iter().any(|a| a == "aliased"),
+        "expected `aliased: greet` in additional_exports; got {:?}",
+        greet_sym
+    );
+    assert!(
+        cjs_obj_ir.imports.iter().any(|i| i.specifier == "./sub"
+            && matches!(&i.shape, ImportShape::Reexport(bs) if bs.iter().any(|b| b.imported == "prop" && b.local == "subProp"))),
+        "expected `subProp: sub.prop` to synthesize Reexport; imports={:?}",
+        cjs_obj_ir.imports
+    );
+    assert!(
+        !cjs_obj_ir.references.iter().any(|r| r.name == "greet"),
+        "`module.exports = {{ greet, aliased: greet }}` must not emit spurious self-reads for `greet`; refs={:?}",
+        cjs_obj_ir.references
+    );
+
     assert!(ts.is_test_file(&ProjectPath::new("test/router.js")));
     assert!(ts.is_test_file(&ProjectPath::new("pkg/tests/app.ts")));
     let css = CssLanguage::new();
