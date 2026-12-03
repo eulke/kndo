@@ -281,6 +281,13 @@ pub trait Language: Send + Sync {
         false
     }
 
+    /// Optional syntax-level filter returning `true` when a captured declaration node is a
+    /// syntactic sub-form (e.g. an anonymous inline object-type property) rather than a
+    /// project-level symbol declaration.
+    fn is_non_symbol_node(&self, _decl_node: Node<'_>, _source: &[u8]) -> bool {
+        false
+    }
+
     /// Return unparsed syntactic regions (such as opaque token trees) to re-parse with
     /// the language's own grammar and merge into the file's references.
     fn embedded_fragments(&self, _root: Node<'_>, _source: &[u8]) -> Vec<EmbeddedFragment> {

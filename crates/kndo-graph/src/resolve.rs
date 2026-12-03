@@ -1237,12 +1237,19 @@ impl<'a> Resolver<'a> {
 
         // 3. Namespace import used as a bare value when `namespace_is_value` is enabled.
         if sem.namespace_is_value {
-            for (i, imp) in ef.ir.imports.iter().enumerate() {
-                if let ImportShape::Namespace { local } = &imp.shape
-                    && local == name
-                {
-                    return self.resolve_via_import(file_id, kndo_model::ImportIdx(i as u32), name);
-                }
+            if let Some((i, _)) = ef.ir.imports.iter().enumerate().find(|(_, imp)| {
+                matches!(
+                    &imp.shape,
+                    ImportShape::Namespace { local }
+                        if local == name && !imp.specifier.starts_with(&format!("{local}."))
+                )
+            }) {
+                return self.resolve_via_import(file_id, kndo_model::ImportIdx(i as u32), name);
+            }
+            if let Some((i, _)) = ef.ir.imports.iter().enumerate().find(
+                |(_, imp)| matches!(&imp.shape, ImportShape::Namespace { local } if local == name),
+            ) {
+                return self.resolve_via_import(file_id, kndo_model::ImportIdx(i as u32), name);
             }
         }
 
@@ -1305,6 +1312,40 @@ impl<'a> Resolver<'a> {
     ) -> Resolution {
         let ef = &self.files[file_id.index()];
         let imp = &ef.ir.imports[imp_idx.index()];
+        if let ImportShape::Namespace { local } = &imp.shape
+            && self.languages[ef.lang_idx].semantics().namespace_is_value
+        {
+            let local_dot = format!("{local}.");
+            if imp.specifier.starts_with(&local_dot) {
+                for (ci, cand) in ef.ir.imports.iter().enumerate() {
+                    if let ImportShape::Namespace { local: cl } = &cand.shape
+                        && cl == local
+                        && cand.specifier == local.as_str()
+                    {
+                        return self.resolve_via_import(
+                            file_id,
+                            kndo_model::ImportIdx(ci as u32),
+                            local_name,
+                        );
+                    }
+                }
+                let any_resolved = ef.ir.imports.iter().enumerate().any(|(ci, cand)| {
+                    matches!(&cand.shape, ImportShape::Namespace { local: cl } if cl == local)
+                        && !matches!(
+                            self.import_resolutions[file_id.index()][ci],
+                            ImportResolution::Unresolved
+                        )
+                });
+                return if any_resolved {
+                    Resolution::External
+                } else {
+                    Resolution::Ambiguous {
+                        reason: AmbiguityReason::UnresolvedName,
+                        candidates: SmallVec::new(),
+                    }
+                };
+            }
+        }
         let imported_name = match &imp.shape {
             ImportShape::Bindings(bs) | ImportShape::Reexport(bs) => bs
                 .iter()
@@ -1371,7 +1412,35 @@ impl<'a> Resolver<'a> {
         ref_idx: RefIdx,
     ) -> Resolution {
         let ef = &self.files[file_id.index()];
+        let imp = &ef.ir.imports[imp_idx.index()];
         let ns_is_val = self.languages[ef.lang_idx].semantics().namespace_is_value;
+        if ns_is_val
+            && let ImportShape::Namespace { local } = &imp.shape
+            && imp.specifier.starts_with(&format!("{local}."))
+        {
+            if let Some(ns_res) =
+                self.resolve_namespace_chain(file_id, imp_idx, &[member_name], ref_idx)
+            {
+                return ns_res;
+            }
+            let any_external = ef.ir.imports.iter().enumerate().any(|(ci, cand)| {
+                matches!(&cand.shape, ImportShape::Namespace { local: cl } if cl == local)
+                    && matches!(
+                        self.import_resolutions[file_id.index()][ci],
+                        ImportResolution::ExternalPackage(_)
+                            | ImportResolution::Stdlib
+                            | ImportResolution::Asset
+                    )
+            });
+            return if any_external {
+                Resolution::External
+            } else {
+                Resolution::Ambiguous {
+                    reason: AmbiguityReason::UnresolvedName,
+                    candidates: SmallVec::new(),
+                }
+            };
+        }
         match &self.import_resolutions[file_id.index()][imp_idx.index()] {
             ImportResolution::Files(targets) => {
                 let mut hits = SmallVec::new();
@@ -1459,20 +1528,21 @@ impl<'a> Resolver<'a> {
             return None;
         };
         let local_str = local.as_str();
-        // Check `imp_idx` first, then any sibling namespace import sharing the same `local`
-        // (e.g. `import pkg.mod_a` alongside `import pkg.mod_b`).
-        let candidate_indices =
-            std::iter::once(imp_idx.index()).chain(ef.ir.imports.iter().enumerate().filter_map(
-                |(i, imp)| match &imp.shape {
-                    ImportShape::Namespace { local: other }
-                        if i != imp_idx.index() && other == local =>
-                    {
-                        Some(i)
-                    }
-                    _ => None,
-                },
-            ));
-        for cand_idx in candidate_indices {
+        // Collect `imp_idx` plus any sibling namespace import sharing the same `local`
+        // (e.g. `import pkg.mod_a` alongside `import pkg.mod_b` or `import pkg`), then evaluate
+        // in strict priority order: exact module -> member on module -> strict prefix -> root export.
+        let mut candidate_indices: SmallVec<[usize; 8]> = SmallVec::new();
+        candidate_indices.push(imp_idx.index());
+        for (i, imp) in ef.ir.imports.iter().enumerate() {
+            if i != imp_idx.index()
+                && matches!(&imp.shape, ImportShape::Namespace { local: other } if other == local)
+            {
+                candidate_indices.push(i);
+            }
+        }
+
+        // Pass 1: exact module match (`chain == tail_segs`).
+        for &cand_idx in &candidate_indices {
             let cand_imp = &ef.ir.imports[cand_idx];
             let Some(tail) = cand_imp
                 .specifier
@@ -1482,17 +1552,8 @@ impl<'a> Resolver<'a> {
                 continue;
             };
             let tail_segs: Vec<&str> = tail.split('.').collect();
-            if chain.len() < tail_segs.len() && tail_segs[..chain.len()] == *chain {
-                return match &self.import_resolutions[file_id.index()][cand_idx] {
-                    ImportResolution::Files(_)
-                    | ImportResolution::ExternalPackage(_)
-                    | ImportResolution::Stdlib
-                    | ImportResolution::Asset => Some(Resolution::External),
-                    ImportResolution::Unresolved => None,
-                };
-            }
             if chain == tail_segs.as_slice() {
-                return match &self.import_resolutions[file_id.index()][cand_idx] {
+                match &self.import_resolutions[file_id.index()][cand_idx] {
                     ImportResolution::Files(targets) => {
                         if self.file_value_of_targets[file_id.index()].contains(&ref_idx) {
                             return Some(Resolution::External);
@@ -1509,19 +1570,30 @@ impl<'a> Resolver<'a> {
                         if !hits.is_empty() {
                             hits.sort();
                             hits.dedup();
-                            Some(Resolution::Project(hits))
+                            return Some(Resolution::Project(hits));
                         } else if !targets.is_empty() {
-                            Some(Resolution::External)
-                        } else {
-                            None
+                            return Some(Resolution::External);
                         }
                     }
                     ImportResolution::ExternalPackage(_)
                     | ImportResolution::Stdlib
-                    | ImportResolution::Asset => Some(Resolution::External),
-                    ImportResolution::Unresolved => None,
-                };
+                    | ImportResolution::Asset => return Some(Resolution::External),
+                    ImportResolution::Unresolved => {}
+                }
             }
+        }
+
+        // Pass 2: member on matched module (`chain.len() == tail_segs.len() + 1`).
+        for &cand_idx in &candidate_indices {
+            let cand_imp = &ef.ir.imports[cand_idx];
+            let Some(tail) = cand_imp
+                .specifier
+                .strip_prefix(local_str)
+                .and_then(|rest| rest.strip_prefix('.'))
+            else {
+                continue;
+            };
+            let tail_segs: Vec<&str> = tail.split('.').collect();
             if chain.len() == tail_segs.len() + 1 && chain[..tail_segs.len()] == *tail_segs {
                 let member_name = chain[tail_segs.len()];
                 return match &self.import_resolutions[file_id.index()][cand_idx] {
@@ -1556,6 +1628,63 @@ impl<'a> Resolver<'a> {
                         candidates: SmallVec::new(),
                     }),
                 };
+            }
+        }
+
+        // Pass 3: strict package prefix (`chain.len() < tail_segs.len()`).
+        for &cand_idx in &candidate_indices {
+            let cand_imp = &ef.ir.imports[cand_idx];
+            let Some(tail) = cand_imp
+                .specifier
+                .strip_prefix(local_str)
+                .and_then(|rest| rest.strip_prefix('.'))
+            else {
+                continue;
+            };
+            let tail_segs: Vec<&str> = tail.split('.').collect();
+            if chain.len() < tail_segs.len() && tail_segs[..chain.len()] == *chain {
+                match &self.import_resolutions[file_id.index()][cand_idx] {
+                    ImportResolution::Files(_)
+                    | ImportResolution::ExternalPackage(_)
+                    | ImportResolution::Stdlib
+                    | ImportResolution::Asset => return Some(Resolution::External),
+                    ImportResolution::Unresolved => {}
+                }
+            }
+        }
+
+        // Pass 4: root package export (`cand.specifier == local_str` for 1-segment `chain`).
+        if chain.len() == 1 {
+            let member_name = chain[0];
+            for &cand_idx in &candidate_indices {
+                let cand_imp = &ef.ir.imports[cand_idx];
+                if cand_imp.specifier != local_str {
+                    continue;
+                }
+                match &self.import_resolutions[file_id.index()][cand_idx] {
+                    ImportResolution::Files(targets) => {
+                        let mut hits = SmallVec::new();
+                        let mut saw_external = false;
+                        for &t in targets {
+                            match self.resolve_export_outcome(t, member_name) {
+                                ExportLookup::Project(h) => hits.extend(h),
+                                ExportLookup::External => saw_external = true,
+                                ExportLookup::NotFound => {}
+                            }
+                        }
+                        if !hits.is_empty() {
+                            hits.sort();
+                            hits.dedup();
+                            return Some(Resolution::Project(hits));
+                        } else if saw_external {
+                            return Some(Resolution::External);
+                        }
+                    }
+                    ImportResolution::ExternalPackage(_)
+                    | ImportResolution::Stdlib
+                    | ImportResolution::Asset => return Some(Resolution::External),
+                    ImportResolution::Unresolved => {}
+                }
             }
         }
         None

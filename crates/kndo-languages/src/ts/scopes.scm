@@ -28,9 +28,13 @@
   type: (type_annotation (_) @bind.type)?
   value: (_)? @bind.init)
 
-; Destructured shorthand local variables: `const { a, b } = obj`
+; Destructured shorthand local variables: `const { a, b = 1 } = obj`
 (object_pattern
   (shorthand_property_identifier_pattern) @bind.name)
+
+(object_pattern
+  (object_assignment_pattern
+    left: (shorthand_property_identifier_pattern) @bind.name))
 
 (object_pattern
   (pair_pattern

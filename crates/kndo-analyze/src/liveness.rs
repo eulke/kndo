@@ -251,9 +251,7 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
             if f.ref_resolutions[r_idx].is_ambiguous() {
                 continue;
             }
-            let Some(targets) = namespace_import_targets_for_ref(f, r) else {
-                continue;
-            };
+            let targets = namespace_import_targets_for_ref(graph, f, r);
             if targets.is_empty() {
                 continue;
             }
@@ -261,9 +259,9 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                 sym_ns_targets
                     .entry(SymbolId::new(f.id, enc))
                     .or_default()
-                    .extend_from_slice(targets);
+                    .extend(targets);
             } else {
-                file_ns_targets[f.id.index()].extend_from_slice(targets);
+                file_ns_targets[f.id.index()].extend(targets);
             }
         }
     }
@@ -518,6 +516,16 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                             sym_queue.push_back((mid, m_added));
                         }
                     }
+                    if m_sym.kind == SymbolKind::Constructor
+                        && m_sym.visibility == Visibility::Exported
+                        && cur_sym.visibility == Visibility::Exported
+                    {
+                        let m_added = color - symbol_colors[mid.file.index()][mid.index.index()];
+                        if !m_added.is_empty() {
+                            symbol_colors[mid.file.index()][mid.index.index()] |= m_added;
+                            sym_queue.push_back((mid, m_added));
+                        }
+                    }
                     let m_name = m_sym.name.as_str();
                     let overrides_super = has_ext_super || supertype_has_member(graph, sid, m_name);
                     let data_member_of_witness = owner_is_witness
@@ -575,43 +583,118 @@ fn is_contract_type(sym: &kndo_model::Symbol) -> bool {
         || (sym.kind == SymbolKind::Type && sym.declared_type.is_some())
 }
 
-fn namespace_import_targets_for_ref<'a>(
-    f: &'a kndo_graph::GraphFile,
+fn namespace_import_targets_for_ref(
+    graph: &CodeGraph,
+    f: &kndo_graph::GraphFile,
     r: &kndo_model::Reference,
-) -> Option<&'a [FileId]> {
-    let raw_imp = match (r.via_import, &r.receiver) {
-        (Some(idx), _) => idx,
-        (None, Receiver::Namespace(idx)) => *idx,
-        _ => return None,
-    };
-    let imp = f.ir.imports.get(raw_imp.index())?;
-    let ImportShape::Namespace { local } = &imp.shape else {
-        return None;
-    };
-    let chosen_idx = if r.via_import.is_none() && matches!(r.receiver, Receiver::Namespace(_)) {
-        let prefix_exact = format!("{local}.{}", r.name);
-        let prefix_dot = format!("{prefix_exact}.");
-        f.ir.imports
-            .iter()
-            .enumerate()
-            .find_map(|(i, cand)| match &cand.shape {
-                ImportShape::Namespace { local: cl }
-                    if cl == local
-                        && (cand.specifier == prefix_exact
-                            || cand.specifier.starts_with(&prefix_dot)) =>
-                {
-                    Some(i)
-                }
-                _ => None,
-            })
-            .unwrap_or(raw_imp.index())
-    } else {
-        raw_imp.index()
-    };
-    match &f.import_resolutions[chosen_idx] {
-        ImportResolution::Files(targets) => Some(targets.as_slice()),
-        _ => None,
+) -> Vec<FileId> {
+    if let Some(idx) = r.via_import {
+        let Some(imp) = f.ir.imports.get(idx.index()) else {
+            return Vec::new();
+        };
+        let ImportShape::Namespace { local } = &imp.shape else {
+            return Vec::new();
+        };
+        let local_dot = format!("{local}.");
+        if imp.specifier == local.as_str() || !imp.specifier.starts_with(&local_dot) {
+            return match &f.import_resolutions[idx.index()] {
+                ImportResolution::Files(targets) => targets.to_vec(),
+                _ => Vec::new(),
+            };
+        }
+        return collect_exact_or_package_init_targets(graph, f, local.as_str(), local.as_str());
     }
+
+    let mut rev_segs = vec![r.name.as_str()];
+    let mut cur_recv = &r.receiver;
+    let mut root_imp = None;
+    for _ in 0..16 {
+        match cur_recv {
+            Receiver::Namespace(idx) => {
+                root_imp = Some(*idx);
+                break;
+            }
+            Receiver::ValueOf(prev_ref) => {
+                let prev = &f.ir.references[prev_ref.index()];
+                rev_segs.push(prev.name.as_str());
+                cur_recv = &prev.receiver;
+            }
+            _ => return Vec::new(),
+        }
+    }
+    let Some(root_idx) = root_imp else {
+        return Vec::new();
+    };
+    let Some(imp) = f.ir.imports.get(root_idx.index()) else {
+        return Vec::new();
+    };
+    let ImportShape::Namespace { local } = &imp.shape else {
+        return Vec::new();
+    };
+    rev_segs.reverse();
+    let full_spec = format!("{local}.{}", rev_segs.join("."));
+    collect_exact_or_package_init_targets(graph, f, local.as_str(), &full_spec)
+}
+
+fn collect_exact_or_package_init_targets(
+    graph: &CodeGraph,
+    f: &kndo_graph::GraphFile,
+    local: &str,
+    full_spec: &str,
+) -> Vec<FileId> {
+    let mut out = Vec::new();
+    for (i, cand) in f.ir.imports.iter().enumerate() {
+        let ImportShape::Namespace { local: cl } = &cand.shape else {
+            continue;
+        };
+        if cl != local {
+            continue;
+        }
+        if cand.specifier == full_spec
+            && let ImportResolution::Files(targets) = &f.import_resolutions[i]
+        {
+            out.extend_from_slice(targets.as_slice());
+        }
+    }
+    if !out.is_empty() || f.semantics.package_init_files.is_empty() {
+        out.sort();
+        out.dedup();
+        return out;
+    }
+
+    // Intermediate dotted package segment (e.g. `pymin.sub` when `import pymin.sub.mod_a`):
+    // activate ONLY the package's initializer file, never leaf sibling modules.
+    let prefix_dot = format!("{full_spec}.");
+    let prefix_slash = full_spec.replace('.', "/");
+    let slash_suffix = format!("/{prefix_slash}");
+    for (i, cand) in f.ir.imports.iter().enumerate() {
+        let ImportShape::Namespace { local: cl } = &cand.shape else {
+            continue;
+        };
+        if cl != local || !cand.specifier.starts_with(&prefix_dot) {
+            continue;
+        }
+        if let ImportResolution::Files(targets) = &f.import_resolutions[i] {
+            for &t in targets {
+                let mut cur_dir = graph.file(t).path.dir();
+                while !cur_dir.is_empty() {
+                    if cur_dir == prefix_slash || cur_dir.ends_with(&slash_suffix) {
+                        for init_name in f.semantics.package_init_files {
+                            let init_path = ProjectPath::new(format!("{cur_dir}/{init_name}"));
+                            if let Some(&init_fid) = graph.path_to_file.get(&init_path) {
+                                out.push(init_fid);
+                            }
+                        }
+                        break;
+                    }
+                    cur_dir = cur_dir.rsplit_once('/').map_or("", |(p, _)| p);
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn collect_type_expr_names(ty: &TypeExpr, out: &mut HashSet<SmolStr>) {

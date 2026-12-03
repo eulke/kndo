@@ -79,7 +79,7 @@ impl Language for CssLanguage {
 
     fn semantics(&self) -> LanguageSemantics {
         LanguageSemantics {
-            ecosystem: Some("npm"),
+            ecosystem: None,
             visibility_model: VisibilityModel::FlatGlobal,
             visibility_ladder: &[Visibility::Exported],
             ..LanguageSemantics::default()

@@ -2826,3 +2826,352 @@ struct Entry {
         "ModA.SubType.usedModA() and typed ModA.SubType receiver MUST match extension on ModA.SubType; got {swift_unused:?}"
     );
 }
+
+#[test]
+fn inline_object_type_params_ts_callables_destructured_and_reexported_ctor() {
+    // 1. Inline `object_type` params on functions/constructors/arrows, nested interface inline
+    //    `object_type`, plus `EmptyObj`, `ObjAlias`, and `UnionCheck` type aliases.
+    let bug_a_ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{
+  "name": "bug-a-contracts",
+  "version": "1.0.0",
+  "private": false,
+  "main": "src/index.ts"
+}"#
+            .as_slice(),
+        ),
+        (
+            "src/index.ts",
+            b"export { greet, SmartRouter, jwk } from './impl';\nexport type { NestedIface, EmptyObj, ObjAlias, UnionCheck, RussianSizable } from './types';\n".as_slice(),
+        ),
+        (
+            "src/types.ts",
+            br#"export interface NestedIface { nestedProp: string; }
+export type EmptyObj = {};
+export type ObjAlias = { nested: NestedIface };
+export type UnionCheck = { kind: 'a'; offset: boolean } | { kind: 'b'; other: number };
+export interface RussianSizable {
+    unit: { one: string; few: string; many: string };
+}
+export interface DeadContract { deadField: number; }
+"#.as_slice(),
+        ),
+        (
+            "src/impl.ts",
+            br#"import type { EmptyObj, ObjAlias, UnionCheck, RussianSizable } from './types';
+
+export function greet(opts: { nameUsed: string; unusedOpt?: string }): string {
+    return opts.nameUsed;
+}
+
+export class SmartRouter {
+    #routers: string[] = [];
+    constructor(init: { routers: string[] }) {
+        this.#routers = init.routers;
+    }
+    getRouters(): string[] { return this.#routers; }
+}
+
+export const jwk = (options: { allow_anon?: boolean }) => {
+    return options.allow_anon ? 1 : 0;
+};
+
+export function useContracts(
+    _e: EmptyObj,
+    _o: ObjAlias,
+    _u: UnionCheck,
+    sizing: RussianSizable,
+): string {
+    return sizing.unit.one;
+}
+"#.as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let bug_a_rep = bug_a_ws.check(CheckOptions::default());
+    let bug_a_unused: Vec<String> = bug_a_rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    for bogus in [
+        "nameUsed",
+        "unusedOpt",
+        "routers",
+        "allow_anon",
+        "one",
+        "few",
+        "many",
+        "NestedIface",
+        "UnionCheck.offset",
+        "UnionCheck.other",
+        "EmptyObj",
+    ] {
+        assert!(
+            !bug_a_unused.iter().any(|s| s.contains(bogus)),
+            "inline object_type / contract field `{bogus}` must not be flagged unused; got {bug_a_unused:?}"
+        );
+    }
+    assert!(
+        bug_a_unused
+            .iter()
+            .any(|s| s == "src/types.ts#DeadContract"),
+        "genuinely dead non-surface contract must still be flagged unused; got {bug_a_unused:?}"
+    );
+
+    // 2. Bug B: TS arrow_function, function_expression, generator_function, and destructured
+    //    `{ usedKey = "x" }: DestructOpts` params (both exported and non-exported).
+    let bug_b_ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{
+  "name": "bug-b-callables",
+  "version": "1.0.0",
+  "private": false,
+  "main": "src/index.ts"
+}"#
+            .as_slice(),
+        ),
+        (
+            "src/types.ts",
+            br#"export interface ArrowOpts { arrowProp: string; }
+export interface ArrowRet { arrowRetProp: number; }
+export interface FnExprOpts { fnExprProp: boolean; }
+export interface GenOpts { genProp: number; }
+export interface DestructOpts { usedKey: string; contractKey: number; }
+export interface InternalOpts { usedKey: string; deadKey: number; }
+"#.as_slice(),
+        ),
+        (
+            "src/index.ts",
+            br#"import type { ArrowOpts, ArrowRet, FnExprOpts, GenOpts, DestructOpts, InternalOpts } from './types';
+
+export const arrowApi = (opts: ArrowOpts): ArrowRet => {
+    return opts ? { arrowRetProp: 1 } : { arrowRetProp: 2 };
+};
+
+export const fnExprApi = function(opts: FnExprOpts): number {
+    return opts ? 1 : 0;
+};
+
+export const genExprApi = function* (opts: GenOpts): IterableIterator<number> {
+    if (opts) { yield 1; }
+};
+
+export function destructApi({ usedKey = "x" }: DestructOpts = { usedKey: "x", contractKey: 1 }): string {
+    return usedKey;
+}
+
+function internalHelper({ usedKey }: InternalOpts): string {
+    return usedKey;
+}
+
+export function runInternal(): string {
+    return internalHelper({ usedKey: "ok", deadKey: 0 });
+}
+"#.as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let bug_b_rep = bug_b_ws.check(CheckOptions::default());
+    let bug_b_unused: Vec<String> = bug_b_rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    for live in [
+        "ArrowOpts",
+        "ArrowRet",
+        "FnExprOpts",
+        "GenOpts",
+        "DestructOpts",
+        "InternalOpts.usedKey",
+    ] {
+        assert!(
+            !bug_b_unused.iter().any(|s| s.contains(live)),
+            "callable/destructured contract `{live}` must stay live; got {bug_b_unused:?}"
+        );
+    }
+    assert!(
+        bug_b_unused
+            .iter()
+            .any(|s| s == "src/types.ts#InternalOpts.deadKey"),
+        "unused field on internal destructured param interface must be flagged unused; got {bug_b_unused:?}"
+    );
+
+    // 3. Bug C: Re-exported class `constructor(opts: CtorOpts)` keeps `CtorOpts` live while
+    //    `MySvc.deadMethod` stays `unused`.
+    let bug_c_ws = Kndo::from_memory([
+        (
+            "package.json",
+            br#"{
+  "name": "bug-c-reexp-ctor",
+  "version": "1.0.0",
+  "private": false,
+  "main": "src/index.ts"
+}"#
+            .as_slice(),
+        ),
+        (
+            "src/index.ts",
+            b"export { MySvc } from './params';\n".as_slice(),
+        ),
+        (
+            "src/params.ts",
+            br#"export interface CtorOpts { ctorProp: string; }
+export class MySvc {
+    constructor(opts: CtorOpts) { void opts; }
+    deadMethod(): void {}
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let bug_c_rep = bug_c_ws.check(CheckOptions::default());
+    let bug_c_unused: Vec<String> = bug_c_rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        !bug_c_unused.iter().any(|s| s.contains("CtorOpts")),
+        "CtorOpts on re-exported class constructor must stay live; got {bug_c_unused:?}"
+    );
+    assert!(
+        bug_c_unused
+            .iter()
+            .any(|s| s == "src/params.ts#MySvc.deadMethod"),
+        "uncalled deadMethod on re-exported class must stay unused; got {bug_c_unused:?}"
+    );
+}
+
+#[test]
+fn python_three_level_dotted_imports_disambiguation_and_css_non_npm_unit() {
+    // 1. 3-level Python dotted imports (`pyadv` + `pyadv2`):
+    //    - `import pymin.sub.unused_mod_d` before `import pymin.sub.mod_a` & `import pymin.sub.empty_b`
+    //      must flag `unused_mod_d.py` as `unused` while keeping `mod_a.py`, `empty_b.py`, and `__init__.py` alive.
+    //    - `import pkg.mod_a; import pkg.mod_b` where `mod_b` defines `def mod_a()` must resolve `pkg.mod_a`
+    //      to `pkg/mod_a.py` and flag `pkg/mod_b.py` + `pkg/mod_b.py#mod_a` as `unused`.
+    let py_ws = Kndo::from_memory([
+        (
+            "pyproject.toml",
+            br#"[project]
+name = "pyadv"
+version = "0.1.0"
+
+[project.scripts]
+cli = "pymin.main:run"
+"#
+            .as_slice(),
+        ),
+        ("pymin/__init__.py", b"".as_slice()),
+        ("pymin/sub/__init__.py", b"".as_slice()),
+        (
+            "pymin/sub/unused_mod_d.py",
+            b"def dead_d():\n    return 0\n".as_slice(),
+        ),
+        (
+            "pymin/sub/mod_a.py",
+            b"def fn_a():\n    return 1\n".as_slice(),
+        ),
+        ("pymin/sub/empty_b.py", b"".as_slice()),
+        ("pkg/__init__.py", b"".as_slice()),
+        ("pkg/mod_a.py", b"def fn_a():\n    return 10\n".as_slice()),
+        ("pkg/mod_b.py", b"def mod_a():\n    return 20\n".as_slice()),
+        (
+            "pymin/main.py",
+            br#"import pymin.sub.unused_mod_d
+import pymin.sub.mod_a
+import pymin.sub.empty_b
+import pkg.mod_a
+import pkg.mod_b
+
+def accept(x):
+    return x
+
+def run():
+    return (pymin.sub.mod_a.fn_a(), accept(pymin.sub.empty_b), pkg.mod_a.fn_a())
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let py_rep = py_ws.check(CheckOptions::default());
+    let py_unused: Vec<String> = py_rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        py_unused.iter().any(|s| s == "pymin/sub/unused_mod_d.py"),
+        "unused 3-level sibling module before live import must be flagged unused; got {py_unused:?}"
+    );
+    assert!(
+        py_unused.iter().any(|s| s == "pkg/mod_b.py"),
+        "pkg/mod_b.py (whose def mod_a shadowed pkg.mod_a) must be flagged whole-file unused; got {py_unused:?}"
+    );
+    for alive in [
+        "pymin/__init__.py",
+        "pymin/sub/__init__.py",
+        "pymin/sub/mod_a.py",
+        "pymin/sub/mod_a.py#fn_a",
+        "pymin/sub/empty_b.py",
+        "pkg/__init__.py",
+        "pkg/mod_a.py",
+        "pkg/mod_a.py#fn_a",
+    ] {
+        assert!(
+            !py_unused.iter().any(|s| s == alive),
+            "live module/symbol `{alive}` must NOT be flagged unused; got {py_unused:?}"
+        );
+    }
+
+    // 2. Ecosystem-agnostic CSS in a published Python library (`[build-system]` -> AllExports)
+    //    attaches to the Python unit and is not falsely flagged whole-file unused.
+    let css_py_ws = Kndo::from_memory([
+        (
+            "pyproject.toml",
+            br#"[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pylib"
+version = "0.1.0"
+"#
+            .as_slice(),
+        ),
+        (
+            "pylib/__init__.py",
+            b"def api():\n    return 1\n".as_slice(),
+        ),
+        (
+            "docs/css/custom.css",
+            b".hero { color: #123; }\n".as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let css_py_rep = css_py_ws.check(CheckOptions::default());
+    let css_py_unused: Vec<String> = css_py_rep
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    assert!(
+        !css_py_unused.iter().any(|s| s == "docs/css/custom.css"),
+        "CSS asset in published Python library unit must attach to unit and not become whole-file unused; got {css_py_unused:?}"
+    );
+}

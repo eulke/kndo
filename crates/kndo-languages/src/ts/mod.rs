@@ -102,7 +102,7 @@ impl Language for TypeScriptLanguage {
                 "non_null_expression",
                 "await_expression",
             ],
-            type_receiver_kinds: &[],
+            type_receiver_kinds: &["type_identifier", "nested_type_identifier", "generic_type"],
             pruned_ref_kinds: &["jsx_closing_element"],
             self_keywords: &["this"],
             super_keywords: &["super"],
@@ -131,7 +131,7 @@ impl Language for TypeScriptLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        4
+        5
     }
 
     fn propose_symbol_fix(
@@ -259,6 +259,32 @@ impl Language for TypeScriptLanguage {
         false
     }
 
+    fn is_non_symbol_node(&self, decl_node: Node<'_>, _source: &[u8]) -> bool {
+        if !matches!(decl_node.kind(), "property_signature" | "method_signature") {
+            return false;
+        }
+        let Some(parent) = decl_node.parent() else {
+            return false;
+        };
+        if parent.kind() == "interface_body" {
+            return false;
+        }
+        if parent.kind() != "object_type" {
+            return true;
+        }
+        let mut cur = parent.parent();
+        while let Some(n) = cur {
+            match n.kind() {
+                "type_alias_declaration" => return false,
+                "parenthesized_type" | "readonly_type" | "intersection_type" | "union_type" => {
+                    cur = n.parent()
+                }
+                _ => return true,
+            }
+        }
+        true
+    }
+
     fn is_builtin_type(&self, name: &str) -> bool {
         crate::builtins::ts().has_type(name)
     }
@@ -324,7 +350,10 @@ impl Language for TypeScriptLanguage {
         parse_ts_type(node, source)
     }
 
-    fn expr_type_hint(&self, node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
+    fn expr_type_hint(&self, mut node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
+        while node.kind() == "parenthesized_expression" {
+            node = node.named_child(0)?;
+        }
         match node.kind() {
             "new_expression" => node
                 .child_by_field_name("constructor")
@@ -342,6 +371,12 @@ impl Language for TypeScriptLanguage {
                 qualifier: None,
                 args: Vec::new(),
                 kind: TypeExprKind::Array,
+            }),
+            "arrow_function" | "function_expression" | "generator_function" => Some(TypeExpr {
+                name: SmolStr::new_static("Function"),
+                qualifier: None,
+                args: Vec::new(),
+                kind: TypeExprKind::Function,
             }),
             _ => None,
         }
@@ -578,6 +613,32 @@ impl Language for TypeScriptLanguage {
 
         // Reclassify JS/TS `constructor` methods as `SymbolKind::Constructor` and
         // top-level arrow function constants as `SymbolKind::Function`.
+        // Also ensure `type_alias_declaration` symbols whose RHS did not parse into a named
+        // `TypeExpr` (e.g. `type Obj = { ... }`, `type Empty = {}`, mapped/conditional types)
+        // still carry `Some(TypeExpr::unknown())` so `is_contract_type` treats them as contracts
+        // without falsely resolving inline object types as `Builtin("object")`.
+        let needs_type_alias_mark = ir
+            .symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Type && s.declared_type.is_none());
+        let type_alias_spans: std::collections::HashSet<kndo_model::Span> = if needs_type_alias_mark
+        {
+            let mut spans = std::collections::HashSet::new();
+            let mut stack = vec![root];
+            while let Some(node) = stack.pop() {
+                if node.kind() == "type_alias_declaration" {
+                    spans.insert(node_span(node));
+                }
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    stack.push(ch);
+                }
+            }
+            spans
+        } else {
+            std::collections::HashSet::new()
+        };
+
         for sym in &mut ir.symbols {
             if sym.kind == SymbolKind::Method && sym.name == "constructor" {
                 sym.kind = SymbolKind::Constructor;
@@ -586,6 +647,11 @@ impl Language for TypeScriptLanguage {
                 && ty.kind == TypeExprKind::Function
             {
                 sym.kind = SymbolKind::Function;
+            } else if sym.kind == SymbolKind::Type
+                && sym.declared_type.is_none()
+                && type_alias_spans.contains(&sym.span)
+            {
+                sym.declared_type = Some(TypeExpr::unknown());
             }
         }
     }
@@ -651,9 +717,9 @@ fn parse_ts_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
                     return Some(t);
                 }
             }
-            Some(TypeExpr::builtin("object"))
+            None
         }
-        "object_type" => Some(TypeExpr::builtin("object")),
+        "object_type" => None,
         "function_type" => Some(TypeExpr {
             name: SmolStr::new_static("Function"),
             qualifier: None,
