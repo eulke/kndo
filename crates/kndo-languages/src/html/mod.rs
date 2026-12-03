@@ -392,9 +392,10 @@ fn merge_embedded_script(path: &ProjectPath, inline: &str, base_offset: u32, ir:
     if inline.trim().is_empty() {
         return;
     }
-    let ts = crate::ts::TypeScriptLanguage::new();
+    static TS_LANG: std::sync::OnceLock<crate::ts::TypeScriptLanguage> = std::sync::OnceLock::new();
+    let ts = TS_LANG.get_or_init(crate::ts::TypeScriptLanguage::new);
     let virtual_path = ProjectPath::new(format!("{}.inline.ts", path.as_str()));
-    if let Ok(sub) = kndo_syntax::extract_file(&ts, &virtual_path, inline.as_bytes()) {
+    if let Ok(sub) = kndo_syntax::extract_file(ts, &virtual_path, inline.as_bytes()) {
         for mut imp in sub.imports {
             imp.span = Span::new(imp.span.start + base_offset, imp.span.end + base_offset);
             ir.imports.push(imp);
@@ -408,9 +409,10 @@ fn merge_embedded_style(path: &ProjectPath, inline: &str, base_offset: u32, ir: 
     if inline.trim().is_empty() {
         return;
     }
-    let css = crate::css::CssLanguage::new();
+    static CSS_LANG: std::sync::OnceLock<crate::css::CssLanguage> = std::sync::OnceLock::new();
+    let css = CSS_LANG.get_or_init(crate::css::CssLanguage::new);
     let virtual_path = ProjectPath::new(format!("{}.inline.css", path.as_str()));
-    if let Ok(sub) = kndo_syntax::extract_file(&css, &virtual_path, inline.as_bytes()) {
+    if let Ok(sub) = kndo_syntax::extract_file(css, &virtual_path, inline.as_bytes()) {
         for mut imp in sub.imports {
             imp.span = Span::new(imp.span.start + base_offset, imp.span.end + base_offset);
             ir.imports.push(imp);

@@ -16,17 +16,11 @@ const TS_QUERIES: QuerySetSource = QuerySetSource {
     refs: include_str!("refs.scm"),
 };
 
-pub struct TypeScriptLanguage {
-    ts_queries: OnceLock<CompiledQueries>,
-    tsx_queries: OnceLock<CompiledQueries>,
-}
+pub struct TypeScriptLanguage;
 
 impl TypeScriptLanguage {
     pub fn new() -> Self {
-        Self {
-            ts_queries: OnceLock::new(),
-            tsx_queries: OnceLock::new(),
-        }
+        Self
     }
 
     fn is_tsx(path: &ProjectPath) -> bool {
@@ -58,14 +52,16 @@ impl Language for TypeScriptLanguage {
     }
 
     fn queries_for(&self, path: &ProjectPath) -> &CompiledQueries {
+        static TS_QUERIES_CACHE: OnceLock<CompiledQueries> = OnceLock::new();
+        static TSX_QUERIES_CACHE: OnceLock<CompiledQueries> = OnceLock::new();
         if Self::is_tsx(path) {
-            self.tsx_queries.get_or_init(|| {
+            TSX_QUERIES_CACHE.get_or_init(|| {
                 CompiledQueries::compile(&self.grammar_for(path), TS_QUERIES).expect(
                     "built-in TSX .scm queries must match tree-sitter-typescript TSX grammar",
                 )
             })
         } else {
-            self.ts_queries.get_or_init(|| {
+            TS_QUERIES_CACHE.get_or_init(|| {
                 CompiledQueries::compile(&self.grammar_for(path), TS_QUERIES)
                     .expect("built-in TS .scm queries must match tree-sitter-typescript TS grammar")
             })

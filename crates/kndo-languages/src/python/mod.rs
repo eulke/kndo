@@ -16,15 +16,11 @@ const PYTHON_QUERIES: QuerySetSource = QuerySetSource {
     refs: include_str!("refs.scm"),
 };
 
-pub struct PythonLanguage {
-    queries: OnceLock<CompiledQueries>,
-}
+pub struct PythonLanguage;
 
 impl PythonLanguage {
     pub fn new() -> Self {
-        Self {
-            queries: OnceLock::new(),
-        }
+        Self
     }
 }
 
@@ -48,7 +44,8 @@ impl Language for PythonLanguage {
     }
 
     fn queries_for(&self, path: &ProjectPath) -> &CompiledQueries {
-        self.queries.get_or_init(|| {
+        static QUERIES: OnceLock<CompiledQueries> = OnceLock::new();
+        QUERIES.get_or_init(|| {
             CompiledQueries::compile(&self.grammar_for(path), PYTHON_QUERIES)
                 .expect("built-in Python .scm queries must match tree-sitter-python grammar")
         })

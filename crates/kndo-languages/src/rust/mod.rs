@@ -20,15 +20,11 @@ const RUST_QUERIES: QuerySetSource = QuerySetSource {
     refs: include_str!("refs.scm"),
 };
 
-pub struct RustLanguage {
-    queries: OnceLock<CompiledQueries>,
-}
+pub struct RustLanguage;
 
 impl RustLanguage {
     pub fn new() -> Self {
-        Self {
-            queries: OnceLock::new(),
-        }
+        Self
     }
 }
 
@@ -52,7 +48,8 @@ impl Language for RustLanguage {
     }
 
     fn queries_for(&self, path: &ProjectPath) -> &CompiledQueries {
-        self.queries.get_or_init(|| {
+        static QUERIES: OnceLock<CompiledQueries> = OnceLock::new();
+        QUERIES.get_or_init(|| {
             CompiledQueries::compile(&self.grammar_for(path), RUST_QUERIES)
                 .expect("built-in Rust .scm queries must match tree-sitter-rust grammar")
         })

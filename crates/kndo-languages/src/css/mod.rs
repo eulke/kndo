@@ -15,15 +15,11 @@ const CSS_QUERIES: QuerySetSource = QuerySetSource {
     refs: include_str!("refs.scm"),
 };
 
-pub struct CssLanguage {
-    queries: OnceLock<CompiledQueries>,
-}
+pub struct CssLanguage;
 
 impl CssLanguage {
     pub fn new() -> Self {
-        Self {
-            queries: OnceLock::new(),
-        }
+        Self
     }
 }
 
@@ -47,7 +43,8 @@ impl Language for CssLanguage {
     }
 
     fn queries_for(&self, path: &ProjectPath) -> &CompiledQueries {
-        self.queries.get_or_init(|| {
+        static QUERIES: OnceLock<CompiledQueries> = OnceLock::new();
+        QUERIES.get_or_init(|| {
             CompiledQueries::compile(&self.grammar_for(path), CSS_QUERIES)
                 .expect("built-in CSS .scm queries must match tree-sitter-css grammar")
         })

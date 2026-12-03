@@ -541,3 +541,92 @@ fn unified_builtin_catalogs_load_and_cover_all_languages() {
     assert!(builtins::html().has_stdlib("https://example.com"));
     assert!(builtins::html().has_stdlib("mailto:test@example.com"));
 }
+
+#[test]
+fn html_embedded_script_and_style_extract_imports_and_refs() {
+    let html = HtmlLanguage::new();
+    let html_src = br#"<!doctype html>
+<html>
+<head>
+  <style>
+    @import "./theme.css";
+    .card { color: var(--card-fg); }
+  </style>
+  <style>
+    .badge { gap: var(--badge-gap); }
+  </style>
+</head>
+<body>
+  <div class="card badge"></div>
+  <script type="module">import { init } from "./app.ts"; init();</script>
+  <script type="module">import { track } from "./metrics.js"; track();</script>
+</body>
+</html>
+"#;
+    let ir = extract_file(&html, &ProjectPath::new("index.html"), html_src).unwrap();
+    assert!(ir.imports.iter().any(|i| i.specifier == "./theme.css"));
+    assert!(ir.imports.iter().any(|i| i.specifier == "./app.ts"));
+    assert!(ir.imports.iter().any(|i| i.specifier == "./metrics.js"));
+    assert!(ir.references.iter().any(|r| r.name == "--card-fg"));
+    assert!(ir.references.iter().any(|r| r.name == "--badge-gap"));
+    assert!(ir.references.iter().any(|r| r.name == "card"));
+    assert!(ir.references.iter().any(|r| r.name == "badge"));
+}
+
+#[test]
+fn compiled_queries_are_shared_across_language_instances() {
+    use kndo_syntax::Language;
+
+    let ts_path = ProjectPath::new("src/index.ts");
+    let tsx_path = ProjectPath::new("src/App.tsx");
+    assert!(std::ptr::eq(
+        TypeScriptLanguage::new().queries_for(&ts_path),
+        TypeScriptLanguage::new().queries_for(&ts_path),
+    ));
+    assert!(std::ptr::eq(
+        TypeScriptLanguage::new().queries_for(&tsx_path),
+        TypeScriptLanguage::new().queries_for(&tsx_path),
+    ));
+
+    let css_path = ProjectPath::new("src/app.css");
+    assert!(std::ptr::eq(
+        CssLanguage::new().queries_for(&css_path),
+        CssLanguage::new().queries_for(&css_path),
+    ));
+
+    let go_path = ProjectPath::new("main.go");
+    assert!(std::ptr::eq(
+        GoLanguage::new().queries_for(&go_path),
+        GoLanguage::new().queries_for(&go_path),
+    ));
+
+    let py_path = ProjectPath::new("app.py");
+    assert!(std::ptr::eq(
+        PythonLanguage::new().queries_for(&py_path),
+        PythonLanguage::new().queries_for(&py_path),
+    ));
+
+    let rs_path = ProjectPath::new("src/lib.rs");
+    assert!(std::ptr::eq(
+        RustLanguage::new().queries_for(&rs_path),
+        RustLanguage::new().queries_for(&rs_path),
+    ));
+
+    let java_path = ProjectPath::new("Main.java");
+    assert!(std::ptr::eq(
+        JavaLanguage::new().queries_for(&java_path),
+        JavaLanguage::new().queries_for(&java_path),
+    ));
+
+    let kt_path = ProjectPath::new("Main.kt");
+    assert!(std::ptr::eq(
+        KotlinLanguage::new().queries_for(&kt_path),
+        KotlinLanguage::new().queries_for(&kt_path),
+    ));
+
+    let swift_path = ProjectPath::new("Sources/App.swift");
+    assert!(std::ptr::eq(
+        SwiftLanguage::new().queries_for(&swift_path),
+        SwiftLanguage::new().queries_for(&swift_path),
+    ));
+}

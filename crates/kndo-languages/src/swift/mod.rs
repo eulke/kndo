@@ -16,15 +16,11 @@ const SWIFT_QUERIES: QuerySetSource = QuerySetSource {
     refs: include_str!("refs.scm"),
 };
 
-pub struct SwiftLanguage {
-    queries: OnceLock<CompiledQueries>,
-}
+pub struct SwiftLanguage;
 
 impl SwiftLanguage {
     pub fn new() -> Self {
-        Self {
-            queries: OnceLock::new(),
-        }
+        Self
     }
 }
 
@@ -48,7 +44,8 @@ impl Language for SwiftLanguage {
     }
 
     fn queries_for(&self, path: &ProjectPath) -> &CompiledQueries {
-        self.queries.get_or_init(|| {
+        static QUERIES: OnceLock<CompiledQueries> = OnceLock::new();
+        QUERIES.get_or_init(|| {
             CompiledQueries::compile(&self.grammar_for(path), SWIFT_QUERIES)
                 .expect("built-in Swift .scm queries must match tree-sitter-swift grammar")
         })
