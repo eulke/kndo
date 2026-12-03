@@ -29,6 +29,7 @@ fn main() {
                     Receiver::Namespace(_) => "Namespace",
                     Receiver::Unbound(_) => "Unbound(qual)",
                     Receiver::UntypedLocal(_) => "UntypedLocal",
+                    Receiver::Implicit => "Implicit",
                     Receiver::Unknown => "Unknown(recv)",
                 };
                 *by_recv_kind.entry(rk).or_insert(0) += 1;

@@ -127,7 +127,7 @@ impl Language for TypeScriptLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        5
+        6
     }
 
     fn propose_symbol_fix(
@@ -516,7 +516,10 @@ impl Language for TypeScriptLanguage {
         ImportResolution::ExternalPackage(SmolStr::new(npm_package_name(specifier)))
     }
 
-    fn post_extract(&self, _path: &ProjectPath, source: &[u8], root: Node<'_>, ir: &mut FileIR) {
+    fn post_extract(&self, path: &ProjectPath, source: &[u8], root: Node<'_>, ir: &mut FileIR) {
+        if !ir.is_generated && is_generated_or_minified_js(path, source) {
+            ir.is_generated = true;
+        }
         // Handle `export { local }` and `export { local as alias }` clauses without `from`:
         // promote local top-level symbols to `Visibility::Exported` and record `exported_as`.
         let mut clause_exports: BTreeMap<String, String> = BTreeMap::new();
@@ -956,4 +959,48 @@ fn npm_package_name(specifier: &str) -> &str {
 
 fn unquote(raw: &str) -> &str {
     raw.trim_matches(|c| matches!(c, '\'' | '"' | '`'))
+}
+
+fn is_generated_or_minified_js(path: &ProjectPath, source: &[u8]) -> bool {
+    let p = path.as_str();
+    if p.ends_with(".min.js")
+        || p.ends_with(".min.mjs")
+        || p.ends_with(".min.cjs")
+        || p.contains(".docset/")
+    {
+        return true;
+    }
+    let Ok(text) = std::str::from_utf8(source) else {
+        return false;
+    };
+    let in_docs_js = p.starts_with("docs/js/") || p.contains("/docs/js/");
+    for line in text.lines().take(15) {
+        if line.contains("// Jazzy -") || line.contains("github.com/realm/jazzy") {
+            return true;
+        }
+        if in_docs_js
+            && (line.contains("typeahead.js")
+                || line.contains("jQuery")
+                || line.contains("lunrjs.com"))
+        {
+            return true;
+        }
+    }
+    if matches!(path.extension(), Some("js" | "mjs" | "cjs")) {
+        let mut line_count = 0usize;
+        let mut max_line = 0usize;
+        for line in text.lines() {
+            line_count += 1;
+            if line.len() > max_line {
+                max_line = line.len();
+            }
+            if line_count > 50 {
+                break;
+            }
+        }
+        if line_count <= 50 && max_line > 4000 {
+            return true;
+        }
+    }
+    false
 }

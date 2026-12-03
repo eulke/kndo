@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 use tree_sitter::Node;
 
-const HTML_EXTRACTOR_TAG: &[u8] = b"kndo-html-scanner-v5";
+const HTML_EXTRACTOR_TAG: &[u8] = b"kndo-html-scanner-v6";
 
 pub struct HtmlLanguage;
 
@@ -57,6 +57,10 @@ impl Language for HtmlLanguage {
             visibility_ladder: &[Visibility::Exported],
             ..LanguageSemantics::default()
         }
+    }
+
+    fn extractor_version(&self) -> u32 {
+        1
     }
 
     fn is_test_file(&self, path: &ProjectPath) -> bool {
@@ -225,6 +229,7 @@ fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
             body_lines: ir.line_count,
             body_fingerprint: None,
             cyclomatic: 0,
+            is_static: false,
         });
     }
 
@@ -283,9 +288,28 @@ fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
         let self_closing = tag_end > p && bytes[tag_end - 1] == b'/';
 
         match tag_name.as_str() {
+            "meta" => {
+                if let Some((name_val, _)) = find_attr(&attrs, "name")
+                    && name_val.eq_ignore_ascii_case("generator")
+                    && let Some((content_val, _)) = find_attr(&attrs, "content")
+                    && is_doc_generator_name(content_val)
+                {
+                    ir.is_generated = true;
+                }
+            }
+            "a" => {
+                if let Some((href, _)) = find_attr(&attrs, "href")
+                    && is_generated_doc_url(href)
+                {
+                    ir.is_generated = true;
+                }
+            }
             "script" => {
                 has_style_or_script = true;
                 if let Some((src_val, _)) = find_attr(&attrs, "src") {
+                    if is_jazzy_asset_path(src_val) {
+                        ir.is_generated = true;
+                    }
                     ir.imports.push(Import {
                         specifier: SmolStr::new(src_val),
                         shape: ImportShape::SideEffect,
@@ -311,6 +335,9 @@ fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
                     .map(|(v, _)| v.to_ascii_lowercase())
                     .unwrap_or_default();
                 if let Some((href, _)) = find_attr(&attrs, "href") {
+                    if is_jazzy_asset_path(href) {
+                        ir.is_generated = true;
+                    }
                     let is_stylesheet = rel.split_whitespace().any(|r| r == "stylesheet");
                     if is_stylesheet {
                         has_style_or_script = true;
@@ -380,11 +407,59 @@ fn extract_html(path: &ProjectPath, source: &[u8]) -> FileIR {
         i = tag_end + 1;
     }
 
-    if has_style_or_script {
+    if has_style_or_script && !ir.is_generated {
         ir.references.extend(pending_class_refs);
     }
 
     ir
+}
+
+fn is_doc_generator_name(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    [
+        "jazzy",
+        "doxygen",
+        "docc",
+        "sphinx",
+        "typedoc",
+        "mkdocs",
+        "javadoc",
+        "rustdoc",
+        "hugo",
+        "jekyll",
+        "docusaurus",
+        "vitepress",
+        "vuepress",
+        "gitbook",
+        "pdoc",
+        "yard",
+        "rdoc",
+        "exdoc",
+        "haddock",
+        "godoc",
+    ]
+    .iter()
+    .any(|g| lower.contains(g))
+}
+
+fn is_jazzy_asset_path(raw: &str) -> bool {
+    let clean = raw
+        .trim()
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    clean == "jazzy.css"
+        || clean == "jazzy.js"
+        || clean == "jazzy.search.js"
+        || clean.ends_with("/jazzy.css")
+        || clean.ends_with("/jazzy.js")
+        || clean.ends_with("/jazzy.search.js")
+}
+
+fn is_generated_doc_url(href: &str) -> bool {
+    let lower = href.to_ascii_lowercase();
+    lower.contains("github.com/realm/jazzy")
 }
 
 #[cfg(feature = "lang-ts")]

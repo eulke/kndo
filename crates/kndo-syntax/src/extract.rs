@@ -234,7 +234,7 @@ fn extract_symbols_and_relations(
             let param_type_node = queries.cap_sym_param_type.and_then(|c| find_cap(m, c));
             if param_name_node.is_some() || param_type_node.is_some() {
                 let p_name = param_name_node
-                    .map(|pn| node_text(pn, source))
+                    .map(|pn| lang.normalize_ident(node_text(pn, source)))
                     .unwrap_or("");
                 let p_ty = param_type_node.and_then(|t| lang.parse_type_expr(t, source));
                 if let Some(pn) = param_name_node
@@ -260,7 +260,7 @@ fn extract_symbols_and_relations(
                 extra_type_params
                     .entry(decl_span)
                     .or_default()
-                    .push(SmolStr::new(node_text(tp, source)));
+                    .push(SmolStr::new(lang.normalize_ident(node_text(tp, source))));
             }
             if let Some(mk_cap) = queries.cap_sym_marker
                 && let Some(mk) = find_cap(m, mk_cap)
@@ -283,7 +283,7 @@ fn extract_symbols_and_relations(
             .and_then(|c| find_cap(m, c))
             .unwrap_or(name_node);
 
-        let name = node_text(name_node, source);
+        let name = lang.normalize_ident(node_text(name_node, source));
         let profile = lang.syntax_profile();
         if name.is_empty()
             || profile.blank_idents.contains(&name)
@@ -358,6 +358,7 @@ fn extract_symbols_and_relations(
             body_lines,
             body_fingerprint,
             cyclomatic,
+            is_static: false,
         });
     }
 
@@ -426,9 +427,11 @@ fn extract_symbols_and_relations(
         }
     }
 
-    // Attach relations to their declaring type symbol.
+    // Attach relations to their declaring type symbol (or first out-of-body extension member).
     for (rel_span, kind, target, target_span) in pending_relations {
-        if let Some(owner_idx) = find_enclosing_type_symbol(&ir.symbols, rel_span) {
+        if let Some(owner_idx) = find_enclosing_type_symbol(&ir.symbols, rel_span)
+            .or_else(|| find_out_of_body_member_symbol(&ir.symbols, rel_span))
+        {
             ir.relations.push(Relation {
                 from: owner_idx,
                 kind,
@@ -544,8 +547,27 @@ fn collect_scopes_and_bindings(
         if let Some(sc_cap) = queries.cap_scope
             && let Some(sc) = find_cap(m, sc_cap)
             && let Some(mapped) = span_map.map(node_span(sc))
+            && let std::collections::btree_map::Entry::Vacant(e) = raw_scopes.entry(mapped)
         {
-            raw_scopes.entry(mapped).or_insert(false);
+            e.insert(false);
+            for (bname, bspan, bty) in lang.implicit_scope_bindings(sc, source) {
+                if let Some(mapped_bspan) = span_map.map(bspan) {
+                    if mapped_bspan.start != mapped_bspan.end {
+                        binder_spans.insert(mapped_bspan);
+                    }
+                    raw_bindings.push(LocalBinding {
+                        local_id: 0,
+                        name: bname,
+                        name_span: mapped_bspan,
+                        declared_type: bty,
+                        init_span: None,
+                        iter_span: None,
+                        iter_ident: None,
+                        rhs_span: None,
+                        decl_start: mapped.start,
+                    });
+                }
+            }
         }
         if let Some(sc_cap) = queries.cap_scope_hoisted
             && let Some(sc) = find_cap(m, sc_cap)
@@ -556,7 +578,7 @@ fn collect_scopes_and_bindings(
         if let Some(bn_cap) = queries.cap_bind_name
             && let Some(bn) = find_cap(m, bn_cap)
         {
-            let name = node_text(bn, source);
+            let name = lang.normalize_ident(node_text(bn, source));
             if name.is_empty() || profile.blank_idents.contains(&name) {
                 continue;
             }
@@ -584,9 +606,9 @@ fn collect_scopes_and_bindings(
                     lang.unwrap_container_expr_kinds(),
                 )
             });
-            let init_node = raw_init.map(|n| unwrap_parens(n, profile.unwrap_expr_kinds));
+            let init_node = raw_init.map(|n| unwrap_parens(lang, n, profile.unwrap_expr_kinds));
             let raw_iter = queries.cap_bind_iter.and_then(|c| find_cap(m, c));
-            let iter_node = raw_iter.map(|n| unwrap_parens(n, profile.unwrap_expr_kinds));
+            let iter_node = raw_iter.map(|n| unwrap_parens(lang, n, profile.unwrap_expr_kinds));
             if declared_type.is_none()
                 && !container_unwrapped
                 && let Some(init) = init_node
@@ -645,18 +667,29 @@ fn attach_bindings_to_scopes(
 ) {
     // Deduplicate bindings by name_span, preferring matches that carry a type, initializer,
     // iterable, or later decl_start (so destructured `if let`/`let` patterns keep RHS ordering).
-    raw_bindings.sort_by_key(|b| {
+    raw_bindings.sort_by(|a, b| {
         (
-            b.name_span.start,
-            b.name_span.end,
-            b.declared_type.is_none(),
-            b.init_span.is_none() && b.iter_span.is_none(),
-            b.init_span.is_none(),
-            b.iter_span.is_none(),
-            std::cmp::Reverse(b.decl_start),
+            a.name_span.start,
+            a.name_span.end,
+            a.name.as_str(),
+            a.declared_type.is_none(),
+            a.init_span.is_none() && a.iter_span.is_none(),
+            a.init_span.is_none(),
+            a.iter_span.is_none(),
+            std::cmp::Reverse(a.decl_start),
         )
+            .cmp(&(
+                b.name_span.start,
+                b.name_span.end,
+                b.name.as_str(),
+                b.declared_type.is_none(),
+                b.init_span.is_none() && b.iter_span.is_none(),
+                b.init_span.is_none(),
+                b.iter_span.is_none(),
+                std::cmp::Reverse(b.decl_start),
+            ))
     });
-    raw_bindings.dedup_by_key(|b| b.name_span);
+    raw_bindings.dedup_by(|a, b| a.name_span == b.name_span && a.name == b.name);
 
     for mut binding in raw_bindings {
         binding.local_id = *next_local_id;
@@ -703,6 +736,11 @@ enum RawRef<'t> {
     Bare {
         name_node: Node<'t>,
     },
+    Implicit {
+        expr_span: Span,
+        name_node: Node<'t>,
+        arity: Option<u16>,
+    },
 }
 
 impl<'t> RawRef<'t> {
@@ -719,9 +757,10 @@ impl<'t> RawRef<'t> {
                 name_node.start_byte() as u32,
                 1,
             ),
-            Self::Construct { expr_span, .. } => (expr_span.end, expr_span.start, 2),
-            Self::Call { expr_span, .. } => (expr_span.end, expr_span.start, 3),
-            Self::Member { expr_span, .. } => (expr_span.end, expr_span.start, 4),
+            Self::Implicit { expr_span, .. } => (expr_span.end, expr_span.start, 2),
+            Self::Construct { expr_span, .. } => (expr_span.end, expr_span.start, 3),
+            Self::Call { expr_span, .. } => (expr_span.end, expr_span.start, 4),
+            Self::Member { expr_span, .. } => (expr_span.end, expr_span.start, 5),
         }
     }
 }
@@ -899,6 +938,7 @@ fn extract_references_into(
     let mut raw_members: Vec<(Span, bool, Node<'_>, Node<'_>)> = Vec::new();
     let path_member_kinds = lang.path_member_kinds();
     let mut raw_calls: Vec<(Span, Node<'_>, u16)> = Vec::new();
+    let mut raw_implicits: Vec<(Span, Node<'_>, Option<u16>)> = Vec::new();
     let mut raw_constructs: Vec<(Span, Node<'_>, u16)> = Vec::new();
     let mut raw_types: Vec<Node<'_>> = Vec::new();
     let mut raw_bares: Vec<Node<'_>> = Vec::new();
@@ -920,7 +960,7 @@ fn extract_references_into(
             // If the receiver object is a namespace import alias, claim its span so it isn't
             // ALSO emitted as a spurious bare reference to a symbol inside that namespace.
             if profile.ident_kinds.contains(&obj.kind()) {
-                let obj_txt = node_text(obj, source);
+                let obj_txt = lang.normalize_ident(node_text(obj, source));
                 if import_locals.get(obj_txt).is_some_and(|il| il.is_namespace) {
                     claimed_name_spans.insert(node_span(obj));
                 }
@@ -931,6 +971,19 @@ fn extract_references_into(
                 obj,
                 nm,
             ));
+            continue;
+        }
+
+        if let (Some(in_cap), Some(name_cap)) =
+            (queries.cap_ref_implicit_node, queries.cap_ref_implicit_name)
+            && let (Some(inode), Some(nm)) = (find_cap(m, in_cap), find_cap(m, name_cap))
+        {
+            let arity = queries
+                .cap_ref_implicit_args
+                .and_then(|c| find_cap(m, c))
+                .map(count_named_children);
+            claimed_name_spans.insert(node_span(nm));
+            raw_implicits.push((node_span(inode), nm, arity));
             continue;
         }
 
@@ -960,7 +1013,9 @@ fn extract_references_into(
                 .unwrap_or(0);
             let call_span = node_span(cn);
             let callee_span = node_span(callee);
-            call_by_callee_span.insert(callee_span, (call_span, arity));
+            call_by_callee_span
+                .entry(callee_span)
+                .or_insert((call_span, arity));
             raw_calls.push((call_span, callee, arity));
             continue;
         }
@@ -1025,8 +1080,11 @@ fn extract_references_into(
     let mut bare_call_callee_spans: BTreeSet<Span> = BTreeSet::new();
     for (call_span, callee, arity) in raw_calls {
         let callee_span = node_span(callee);
-        // If the callee is a member expression, it was already merged into `RawRef::Member`.
-        if member_expr_spans.contains(&callee_span) || in_import(callee_span) {
+        // If the callee is a member or implicit-member expression, it was already merged.
+        if member_expr_spans.contains(&callee_span)
+            || claimed_name_spans.contains(&callee_span)
+            || in_import(callee_span)
+        {
             continue;
         }
         if profile.ident_kinds.contains(&callee.kind()) {
@@ -1036,6 +1094,17 @@ fn extract_references_into(
                 expr_span: call_span,
                 callee_node: callee,
                 arity: Some(arity),
+            });
+        }
+    }
+
+    for (imp_span, name_node, arity) in raw_implicits {
+        let sp = node_span(name_node);
+        if !in_import(sp) && !lang.is_non_ref_node(name_node, source) {
+            items.push(RawRef::Implicit {
+                expr_span: imp_span,
+                name_node,
+                arity,
             });
         }
     }
@@ -1056,6 +1125,7 @@ fn extract_references_into(
         if !in_import(sp)
             && mapped.is_some_and(|m| !binder_spans.contains(&m))
             && !claimed_name_spans.contains(&sp)
+            && !lang.is_non_ref_node(tn, source)
         {
             claimed_name_spans.insert(sp);
             items.push(RawRef::Type { name_node: tn });
@@ -1087,7 +1157,7 @@ fn extract_references_into(
                 if !emitted_name_spans.insert(sp) {
                     continue;
                 }
-                let name = node_text(name_node, source);
+                let name = lang.normalize_ident(node_text(name_node, source));
                 if name.is_empty()
                     || profile.blank_idents.contains(&name)
                     || profile.self_keywords.contains(&name)
@@ -1117,8 +1187,11 @@ fn extract_references_into(
                 if !emitted_name_spans.insert(sp) {
                     continue;
                 }
-                let name = node_text(name_node, source);
-                if name.is_empty() || profile.blank_idents.contains(&name) {
+                let name = lang.normalize_ident(node_text(name_node, source));
+                if name.is_empty()
+                    || profile.blank_idents.contains(&name)
+                    || profile.self_keywords.contains(&name)
+                {
                     continue;
                 }
                 // Check enclosing symbol's generic type parameters (`<T>`).
@@ -1139,6 +1212,45 @@ fn extract_references_into(
                 );
                 expr_ref_by_span.insert(sp, ref_idx);
             }
+            RawRef::Implicit {
+                expr_span,
+                name_node,
+                arity,
+            } => {
+                let Some(name_span) = span_map.map(node_span(name_node)) else {
+                    continue;
+                };
+                if !emitted_name_spans.insert(name_span) {
+                    continue;
+                }
+                let name = lang.normalize_ident(node_text(name_node, source));
+                if name.is_empty()
+                    || profile.blank_idents.contains(&name)
+                    || profile.self_keywords.contains(&name)
+                {
+                    continue;
+                }
+                let enclosing = find_enclosing_symbol(&ir.symbols, name_span);
+                let ref_idx = RefIdx(ir.references.len() as u32);
+                ir.references.push(Reference {
+                    name: SmolStr::new(name),
+                    kind: if arity.is_some() {
+                        RefKind::Call
+                    } else {
+                        RefKind::Member
+                    },
+                    enclosing,
+                    receiver: Receiver::Implicit,
+                    arity,
+                    local_target: None,
+                    via_import: None,
+                    span: name_span,
+                });
+                expr_ref_by_span.entry(name_span).or_insert(ref_idx);
+                if let Some(mapped_expr) = span_map.map(expr_span) {
+                    expr_ref_by_span.insert(mapped_expr, ref_idx);
+                }
+            }
             RawRef::Call {
                 expr_span,
                 callee_node,
@@ -1150,7 +1262,7 @@ fn extract_references_into(
                 if !emitted_name_spans.insert(sp) {
                     continue;
                 }
-                let name = node_text(callee_node, source);
+                let name = lang.normalize_ident(node_text(callee_node, source));
                 if name.is_empty()
                     || profile.blank_idents.contains(&name)
                     || profile.self_keywords.contains(&name)
@@ -1241,8 +1353,11 @@ fn extract_references_into(
                 if !emitted_name_spans.insert(name_span) {
                     continue;
                 }
-                let name = node_text(name_node, source);
-                if name.is_empty() || profile.blank_idents.contains(&name) {
+                let name = lang.normalize_ident(node_text(name_node, source));
+                if name.is_empty()
+                    || profile.blank_idents.contains(&name)
+                    || profile.self_keywords.contains(&name)
+                {
                     continue;
                 }
                 let enclosing = find_enclosing_symbol(&ir.symbols, name_span);
@@ -1369,9 +1484,9 @@ fn classify_receiver(
     ir: &FileIR,
 ) -> Receiver {
     // Unwrap transparent wrapper expressions declared by the language's SyntaxProfile.
-    let obj = unwrap_parens(object, profile.unwrap_expr_kinds);
+    let obj = unwrap_parens(lang, object, profile.unwrap_expr_kinds);
     let obj_span = span_map.map(node_span(obj));
-    let obj_text = node_text(obj, source);
+    let obj_text = lang.normalize_ident(node_text(obj, source));
 
     // 1. Self / super keywords declared by the language.
     if profile.self_keywords.contains(&obj_text) {
@@ -1518,7 +1633,7 @@ fn classify_receiver(
     // 4b. Indexed/subscripted container receiver (`container[idx].member`): unwrap the container's
     //     element/value type via `Receiver::ElementOf` on its target expression.
     if let Some(target_node) = lang.index_target_expr(obj) {
-        let target = unwrap_parens(target_node, profile.unwrap_expr_kinds);
+        let target = unwrap_parens(lang, target_node, profile.unwrap_expr_kinds);
         if let Some(tsp) = span_map.map(node_span(target)) {
             if let Some(&prev_ref) = expr_ref_by_span.get(&tsp) {
                 return Receiver::ElementOf(prev_ref);
@@ -1569,11 +1684,21 @@ fn contains_unwrap_container_wrapper(
     }
 }
 
-fn unwrap_parens<'t>(mut node: Node<'t>, unwrap_kinds: &[&str]) -> Node<'t> {
-    while unwrap_kinds.contains(&node.kind())
-        && let Some(inner) = node.named_child(0)
-    {
-        node = inner;
+fn unwrap_parens<'t>(lang: &dyn Language, mut node: Node<'t>, unwrap_kinds: &[&str]) -> Node<'t> {
+    loop {
+        if let Some(custom) = lang.unwrap_expr(node) {
+            node = custom;
+            continue;
+        }
+        if unwrap_kinds.contains(&node.kind())
+            && let Some(inner) = node
+                .child_by_field_name("expr")
+                .or_else(|| node.named_child(0))
+        {
+            node = inner;
+            continue;
+        }
+        break;
     }
     node
 }
@@ -1620,6 +1745,14 @@ fn find_enclosing_symbol(symbols: &[Symbol], span: Span) -> Option<DeclIdx> {
         }
     }
     best.map(|(i, _)| DeclIdx(i as u32))
+}
+
+fn find_out_of_body_member_symbol(symbols: &[Symbol], span: Span) -> Option<DeclIdx> {
+    symbols
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.owner_type.is_some() && span.encloses(s.span))
+        .map(|(i, _)| DeclIdx(i as u32))
 }
 
 fn find_enclosing_type_symbol(symbols: &[Symbol], span: Span) -> Option<DeclIdx> {
