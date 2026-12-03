@@ -426,15 +426,33 @@ impl<'a> Resolver<'a> {
         }
 
         // 2. Type relations (`extends`, `implements`, `embeds`).
+        //    When a relation originates from an out-of-body method (e.g. cross-file
+        //    `impl Trait for Type`), lift it onto the resolved owner type if it is a project
+        //    type, or keep it on the method itself for implementations on external/builtin types.
         for ef in self.files {
             for rel in &ef.ir.relations {
-                let from_id = SymbolId::new(ef.id, rel.from);
+                let raw_from = SymbolId::new(ef.id, rel.from);
+                let from_id =
+                    if ef.ir.symbols[rel.from.index()].kind == kndo_model::SymbolKind::Method {
+                        self.resolved_owner
+                            .get(&raw_from)
+                            .copied()
+                            .unwrap_or(raw_from)
+                    } else {
+                        raw_from
+                    };
                 match self.resolve_type_expr(ef.id, &rel.target) {
                     ResolvedType::Project(targets) => {
                         for target_id in targets {
                             if target_id != from_id {
-                                self.supertypes.entry(from_id).or_default().push(target_id);
-                                self.subtypes.entry(target_id).or_default().push(from_id);
+                                let sups = self.supertypes.entry(from_id).or_default();
+                                if !sups.contains(&target_id) {
+                                    sups.push(target_id);
+                                }
+                                let subs = self.subtypes.entry(target_id).or_default();
+                                if !subs.contains(&from_id) {
+                                    subs.push(from_id);
+                                }
                             }
                         }
                     }
@@ -443,10 +461,10 @@ impl<'a> Resolver<'a> {
                             Some(q) => SmolStr::new(format!("{q}.{}", rel.target.name)),
                             None => rel.target.name.clone(),
                         };
-                        self.external_supertypes
-                            .entry(from_id)
-                            .or_default()
-                            .push(base_name);
+                        let ext = self.external_supertypes.entry(from_id).or_default();
+                        if !ext.contains(&base_name) {
+                            ext.push(base_name);
+                        }
                     }
                 }
             }
@@ -572,12 +590,26 @@ impl<'a> Resolver<'a> {
                 continue;
             };
 
-            // For a single member access, require a unique project-wide declarer and a non-trivial
+            // For a single member access, require a unique root declarer (collapsing inheritance
+            // chains so a trait + its implementors collapse to the trait) and a non-trivial
             // identifier length (`>= 4`) to avoid matching generic names like `id`, `get`, `ok`.
             if names.len() == 1 {
-                if seed_declaring.len() == 1 && names[0].len() >= 4 {
-                    self.inferred_local_types
-                        .insert((file_id, local_id), seed_declaring[0]);
+                if names[0].len() >= 4 {
+                    if seed_declaring.len() == 1 {
+                        self.inferred_local_types
+                            .insert((file_id, local_id), seed_declaring[0]);
+                    } else if seed_declaring.len() > 1 {
+                        let cand_set: HashSet<SymbolId> = seed_declaring.iter().copied().collect();
+                        let roots: Vec<SymbolId> = seed_declaring
+                            .iter()
+                            .copied()
+                            .filter(|&cid| !self.has_ancestor_in_set(cid, &cand_set))
+                            .collect();
+                        if roots.len() == 1 {
+                            self.inferred_local_types
+                                .insert((file_id, local_id), roots[0]);
+                        }
+                    }
                 }
                 continue;
             }
@@ -1033,7 +1065,7 @@ impl<'a> Resolver<'a> {
         let ef = &self.files[file_id.index()];
         let imp = &ef.ir.imports[imp_idx.index()];
         let imported_name = match &imp.shape {
-            ImportShape::Bindings(bs) => bs
+            ImportShape::Bindings(bs) | ImportShape::Reexport(bs) => bs
                 .iter()
                 .find(|b| b.local == local_name)
                 .map_or(local_name, |b| b.imported.as_str()),
@@ -1178,7 +1210,8 @@ impl<'a> Resolver<'a> {
     }
 
     /// Resolve the resulting value type of an expression reference, transparently unwrapping
-    /// language-declared wrapper methods (e.g. `.unwrap()`, `.clone()`, `.iter()`, `.orElse()`).
+    /// language-declared wrapper methods (e.g. `.unwrap()`, `.clone()`, `.iter()`, `.orElse()`)
+    /// when the reference does not resolve to a project-defined symbol with its own return type.
     fn type_of_ref(
         &self,
         file_id: FileId,
@@ -1192,26 +1225,28 @@ impl<'a> Resolver<'a> {
             .transparent_member_wrappers()
             .contains(&r.name.as_str());
 
-        if is_wrapper {
-            let recv = r.receiver.clone();
-            // First try extracting an inner generic element type (e.g. `Option<Client>.unwrap()` -> `Client`),
-            // then fall back to preserving the receiver's own type (e.g. `client.clone()` -> `Client`).
-            let unwrapped = self.element_type_of_receiver(file_id, &recv, scratch);
-            if !matches!(unwrapped, ResolvedType::Unknown) {
-                return unwrapped;
-            }
-            let same = self.type_of_receiver(file_id, &recv, scratch);
-            if !matches!(same, ResolvedType::Unknown) {
-                return same;
-            }
-        }
-
+        let mut resolved_ext = false;
         match self.resolve_ref(file_id, ref_idx, scratch) {
             Resolution::Project(targets) => {
+                let is_member_ref = r.kind == kndo_model::RefKind::Member;
+                let member_name = r.name.clone();
                 let mut tids = SmallVec::new();
                 let mut saw_ext = false;
                 for t in targets {
-                    match self.type_of_symbol(t, scratch) {
+                    let resolved = if is_member_ref {
+                        let t_sym = &self.files[t.file.index()].ir.symbols[t.index.index()];
+                        if !t_sym.kind.is_callable()
+                            && let Some(param) = t_sym.params.iter().find(|p| p.name == member_name)
+                            && let Some(pty) = &param.ty
+                        {
+                            self.resolve_type_expr(t.file, pty)
+                        } else {
+                            self.type_of_symbol(t, scratch)
+                        }
+                    } else {
+                        self.type_of_symbol(t, scratch)
+                    };
+                    match resolved {
                         ResolvedType::Project(ts) => tids.extend(ts),
                         ResolvedType::External => saw_ext = true,
                         ResolvedType::Unknown => {}
@@ -1220,15 +1255,42 @@ impl<'a> Resolver<'a> {
                 if !tids.is_empty() {
                     tids.sort();
                     tids.dedup();
-                    ResolvedType::Project(tids)
-                } else if saw_ext {
-                    ResolvedType::External
-                } else {
-                    ResolvedType::Unknown
+                    return ResolvedType::Project(tids);
+                }
+                if saw_ext {
+                    resolved_ext = true;
                 }
             }
-            Resolution::External => ResolvedType::External,
-            Resolution::Ambiguous { .. } => ResolvedType::Unknown,
+            Resolution::External => {
+                resolved_ext = true;
+            }
+            Resolution::Ambiguous { .. } => {}
+        }
+
+        if is_wrapper {
+            let recv = r.receiver.clone();
+            // First try extracting an inner generic element type (e.g. `Option<Client>.unwrap()` -> `Client`),
+            // then fall back to preserving the receiver's own type (e.g. `self.0.lock().unwrap()` -> `Inner`).
+            // Only accept `External` after both checks fail to yield a `Project` type, so multi-step
+            // wrapper chains (`.lock().unwrap()`, `.as_ref().cloned()`) never drop the inner project type.
+            let unwrapped = self.element_type_of_receiver(file_id, &recv, scratch);
+            if matches!(unwrapped, ResolvedType::Project(_)) {
+                return unwrapped;
+            }
+            let same = self.type_of_receiver(file_id, &recv, scratch);
+            if matches!(same, ResolvedType::Project(_)) {
+                return same;
+            }
+            if matches!(unwrapped, ResolvedType::External) || matches!(same, ResolvedType::External)
+            {
+                return ResolvedType::External;
+            }
+        }
+
+        if resolved_ext {
+            ResolvedType::External
+        } else {
+            ResolvedType::Unknown
         }
     }
 
@@ -1527,6 +1589,14 @@ impl<'a> Resolver<'a> {
             return self.resolve_type_expr(sid.file, &decl_ty);
         }
 
+        // Non-callable symbols carrying named/positional payload fields (e.g. struct-like enum
+        // variants) act as their own field container during pattern destructuring.
+        if sym.kind == kndo_model::SymbolKind::EnumVariant && !sym.params.is_empty() {
+            let mut v = SmallVec::new();
+            v.push(sid);
+            return ResolvedType::Project(v);
+        }
+
         if let Some(init_ref) = sym.init_ref {
             match self.resolve_ref(sid.file, init_ref, scratch) {
                 Resolution::Project(targets) => {
@@ -1655,9 +1725,9 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        // 3. Explicit imported type binding in this file (also shadows builtins!).
+        // 3. Explicit imported (or re-exported) type binding in this file (also shadows builtins!).
         for (i, imp) in ef.ir.imports.iter().enumerate() {
-            if let ImportShape::Bindings(bs) = &imp.shape
+            if let ImportShape::Bindings(bs) | ImportShape::Reexport(bs) = &imp.shape
                 && let Some(b) = bs.iter().find(|b| b.local == ty.name)
             {
                 return match &self.import_resolutions[file_id.index()][i] {
@@ -1751,30 +1821,39 @@ impl<'a> Resolver<'a> {
         member_name: &str,
         arity: Option<u16>,
     ) -> Option<SmallVec<[SymbolId; 1]>> {
-        let direct = self
+        if let Some(direct) = self
             .type_member_index
             .get(&type_id)
-            .and_then(|m| m.get(member_name))?;
-        if direct.is_empty() {
-            return None;
-        }
-        // Narrow overloads by argument count when multiple same-named callables exist.
-        if direct.len() > 1
-            && let Some(arg_count) = arity
+            .and_then(|m| m.get(member_name))
+            && !direct.is_empty()
         {
-            let narrowed: SmallVec<[SymbolId; 1]> = direct
-                .iter()
-                .copied()
-                .filter(|&mid| {
-                    let sym = &self.files[mid.file.index()].ir.symbols[mid.index.index()];
-                    sym.params.len() as u16 == arg_count
-                })
-                .collect();
-            if !narrowed.is_empty() {
-                return Some(narrowed);
+            // Narrow overloads by argument count when multiple same-named callables exist.
+            if direct.len() > 1
+                && let Some(arg_count) = arity
+            {
+                let narrowed: SmallVec<[SymbolId; 1]> = direct
+                    .iter()
+                    .copied()
+                    .filter(|&mid| {
+                        let sym = &self.files[mid.file.index()].ir.symbols[mid.index.index()];
+                        sym.params.len() as u16 == arg_count
+                    })
+                    .collect();
+                if !narrowed.is_empty() {
+                    return Some(narrowed);
+                }
             }
+            return Some(direct.clone());
         }
-        Some(direct.clone())
+        // Fallback: positional/named payload fields stored on non-callable types or enum variants
+        // (e.g. tuple-struct `.0`/`.1` fields and struct-variant pattern fields).
+        let sym = &self.files[type_id.file.index()].ir.symbols[type_id.index.index()];
+        if !sym.kind.is_callable() && sym.params.iter().any(|p| p.name == member_name) {
+            let mut v = SmallVec::new();
+            v.push(type_id);
+            return Some(v);
+        }
+        None
     }
 
     fn lookup_inherited_member(

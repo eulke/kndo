@@ -1,7 +1,11 @@
-; Field & method access: `a.b`, `a.b().c`, `self.x`
+; Field & method access: `a.b`, `a.b().c`, `self.x`, and tuple fields `self.0`
 (field_expression
   value: (_) @ref.member.object
   field: (field_identifier) @ref.member.name) @ref.member.node
+
+(field_expression
+  value: (_) @ref.member.object
+  field: (integer_literal) @ref.member.name) @ref.member.node
 
 ; Path-qualified value/method/variant access: `Foo::new`, `crate::a::b`, `std::io::Error`
 (scoped_identifier

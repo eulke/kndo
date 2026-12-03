@@ -340,6 +340,60 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                     file_queue.push_back((t.file, tf_added));
                 }
             }
+            // Method-level interface/trait dispatch propagation:
+            // - A live concrete method overriding a supertype interface method keeps that
+            //   interface method alive with the same color.
+            // - A live interface method propagates its color to direct method-level implementors
+            //   (e.g. `impl Trait for BuiltinType` where no project owner type exists).
+            let cur_sym = graph.symbol(sid);
+            if cur_sym.kind == SymbolKind::Method
+                && let Some(owner) = graph.symbol_owner(sid)
+            {
+                let cur_name = cur_sym.name.as_str();
+                if graph.symbol(owner).kind == SymbolKind::Interface {
+                    if let Some(subs) = graph.subtypes.get(&owner) {
+                        for &sub in subs {
+                            let sub_sym = graph.symbol(sub);
+                            if sub_sym.kind == SymbolKind::Method && sub_sym.name == cur_name {
+                                witnesses.insert(sub);
+                                let s_added =
+                                    color - symbol_colors[sub.file.index()][sub.index.index()];
+                                if !s_added.is_empty() {
+                                    symbol_colors[sub.file.index()][sub.index.index()] |= s_added;
+                                    sym_queue.push_back((sub, s_added));
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(sups) = graph.supertypes.get(&owner) {
+                    let mut sup_stack: Vec<SymbolId> = sups.clone();
+                    let mut seen_sups = HashSet::new();
+                    while let Some(sup) = sup_stack.pop() {
+                        if !seen_sups.insert(sup) {
+                            continue;
+                        }
+                        if graph.symbol(sup).kind == SymbolKind::Interface
+                            && let Some(sup_members) = graph.type_members.get(&sup)
+                        {
+                            for &sm in sup_members {
+                                let sm_sym = graph.symbol(sm);
+                                if sm_sym.kind == SymbolKind::Method && sm_sym.name == cur_name {
+                                    let sm_added =
+                                        color - symbol_colors[sm.file.index()][sm.index.index()];
+                                    if !sm_added.is_empty() {
+                                        symbol_colors[sm.file.index()][sm.index.index()] |=
+                                            sm_added;
+                                        sym_queue.push_back((sm, sm_added));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(next_sups) = graph.supertypes.get(&sup) {
+                            sup_stack.extend(next_sups.iter().copied());
+                        }
+                    }
+                }
+            }
             // If `sid` is a live type, check witnesses:
             // - members overriding a supertype member (internal or external) stay alive with their owner;
             // - if the owner type itself is a witness (e.g. serialization/CLI derive macro), its

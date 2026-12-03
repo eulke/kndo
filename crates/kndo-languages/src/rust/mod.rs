@@ -1,7 +1,7 @@
 use kndo_model::{
     DeclIdx, FileIR, Import, ImportBinding, ImportIdx, ImportResolution, ImportShape, ImportTiming,
-    Marker, ProjectPath, Receiver, RefKind, Reference, Relation, RelationKind, Rule, RuleEffect,
-    RuleTrigger, Span, SymbolKind, TypeExpr, TypeExprKind, Visibility,
+    Marker, Param, ProjectPath, Receiver, RefKind, Reference, Relation, RelationKind, Rule,
+    RuleEffect, RuleTrigger, Span, SymbolKind, TypeExpr, TypeExprKind, Visibility,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{
@@ -127,7 +127,7 @@ impl Language for RustLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        8
+        10
     }
 
     fn propose_symbol_fix(
@@ -198,6 +198,11 @@ impl Language for RustLanguage {
             "first",
             "last",
             "next",
+            "take",
+            "entry",
+            "or_default",
+            "or_insert",
+            "or_insert_with",
         ]
     }
 
@@ -285,6 +290,22 @@ impl Language for RustLanguage {
             "reference_expression" => node
                 .child_by_field_name("value")
                 .and_then(|v| self.expr_type_hint(v, source)),
+            "call_expression" => {
+                // `Arc::clone(self)` / `Rc::clone(self)` preserves `Self` type!
+                let callee = node.child_by_field_name("function")?;
+                let callee_txt = node_text(callee, source).trim();
+                if matches!(
+                    callee_txt,
+                    "Arc::clone" | "Rc::clone" | "std::sync::Arc::clone" | "std::rc::Rc::clone"
+                ) && let Some(args) = node.child_by_field_name("arguments")
+                    && args.named_child_count() == 1
+                    && let Some(arg) = args.named_child(0)
+                    && node_text(arg, source).trim() == "self"
+                {
+                    return Some(TypeExpr::self_type());
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -426,6 +447,27 @@ impl Language for RustLanguage {
                 v.push(fid);
                 return ImportResolution::Files(v);
             }
+            // If a parent module imported a sibling/ancestor module (`use super::code_words;`)
+            // and a child accesses `super::code_words::items::fn`, walk up enclosing directories
+            // within the same crate's source root to resolve the multi-segment module path.
+            if segments.len() > idx + 1 {
+                let src_root = find_crate_src_root(from_file, ctx);
+                let src_str = src_root.as_str();
+                let mut anc = ProjectPath::new(dir.dir());
+                while !anc.as_str().is_empty()
+                    && (anc.as_str() == src_str || anc.as_str().starts_with(src_str))
+                {
+                    if let Some(fid) = resolve_mod_path(&anc, &segments[idx..], ctx) {
+                        let mut v = SmallVec::new();
+                        v.push(fid);
+                        return ImportResolution::Files(v);
+                    }
+                    if anc.as_str() == src_str {
+                        break;
+                    }
+                    anc = ProjectPath::new(anc.dir());
+                }
+            }
             // Could be a sibling symbol in parent `mod.rs` / `lib.rs` / `main.rs`!
             for root_file in ["mod.rs", "lib.rs", "main.rs"] {
                 if let Some(fid) = ctx.file_id(&dir.join(root_file)) {
@@ -548,6 +590,11 @@ impl Language for RustLanguage {
                 trigger: RuleTrigger::Marker(SmolStr::new_static("global_allocator")),
                 effect: RuleEffect::ProductionRoot,
             },
+            Rule {
+                id: SmolStr::new_static("rust:from-variant"),
+                trigger: RuleTrigger::Marker(SmolStr::new_static("rust:from-variant")),
+                effect: RuleEffect::Witness,
+            },
         ]
     }
 
@@ -607,77 +654,13 @@ impl Language for RustLanguage {
             }
         }
 
-        // Mark functions/modules referenced by string name in `#[serde(... = "fn_name")]`
-        // and emit cross-file references for qualified paths like `super::is_false`.
-        let serde_callbacks = collect_serde_callback_paths(source);
-        if !serde_callbacks.is_empty() {
-            let mut imp_bindings: HashMap<SmolStr, ImportIdx> = HashMap::new();
-            for (i, imp) in ir.imports.iter().enumerate() {
-                if let ImportShape::Bindings(bs) = &imp.shape {
-                    for b in bs {
-                        imp_bindings
-                            .entry(b.local.clone())
-                            .or_insert(ImportIdx(i as u32));
-                    }
-                }
-            }
-            let mut serde_ns_imports: HashMap<String, ImportIdx> = HashMap::new();
-            for cb_path in &serde_callbacks {
-                let leaf = cb_path.rsplit("::").next().unwrap_or(cb_path.as_str());
-                let mut matched_local = false;
-                for sym in &mut ir.symbols {
-                    if sym.name.as_str() == leaf {
-                        sym.markers.push(Marker {
-                            name: SmolStr::new_static("rust:serde-callback"),
-                            args: None,
-                            span: sym.name_span,
-                        });
-                        matched_local = true;
-                    }
-                }
-                if matched_local {
-                    continue;
-                }
-                if let Some((mod_part, fn_name)) = cb_path.rsplit_once("::") {
-                    let imp_idx =
-                        *serde_ns_imports
-                            .entry(mod_part.to_string())
-                            .or_insert_with(|| {
-                                let idx = ImportIdx(ir.imports.len() as u32);
-                                ir.imports.push(Import {
-                                    specifier: SmolStr::new(mod_part),
-                                    shape: ImportShape::Namespace {
-                                        local: SmolStr::new(format!("__serde:{mod_part}")),
-                                    },
-                                    timing: ImportTiming::Lazy,
-                                    span: Span::new(0, 0),
-                                });
-                                idx
-                            });
-                    ir.references.push(Reference {
-                        name: SmolStr::new(fn_name),
-                        kind: RefKind::Member,
-                        enclosing: None,
-                        receiver: Receiver::Namespace(imp_idx),
-                        arity: None,
-                        local_target: None,
-                        via_import: None,
-                        span: Span::new(0, 0),
-                    });
-                } else if let Some(&imp_idx) = imp_bindings.get(leaf) {
-                    ir.references.push(Reference {
-                        name: SmolStr::new(leaf),
-                        kind: RefKind::Bare,
-                        enclosing: None,
-                        receiver: Receiver::None,
-                        arity: None,
-                        local_target: None,
-                        via_import: Some(imp_idx),
-                        span: Span::new(0, 0),
-                    });
-                }
-            }
-        }
+        // Extract positional tuple-struct fields, enum-variant payloads/fields, and `#[from]` markers.
+        enrich_tuple_and_variant_fields(root, source, ir);
+
+        // Emit references for callback functions/paths named inside proc-macro attributes
+        // (e.g. `#[serde(default = "fn_name")]`, `#[schemars(transform = fn_name)]`,
+        // `#[clap(value_parser = parse_fn)]`).
+        collect_attribute_callback_refs(root, source, ir);
 
         // In Rust, private items in a module that mounts child submodules (`mod foo;`) are
         // visible to all descendant submodules via `use super::*` or `use crate::...`.
@@ -725,11 +708,12 @@ impl Language for RustLanguage {
             }
         }
         cap_trait_impl_header_visibility(root, source, &type_vis, ir);
-        collect_trait_impl_relations(root, source, &type_by_name, &mut ir.relations);
+        collect_trait_impl_relations(root, source, &type_by_name, ir);
 
         // 3. Rewrite multi-segment module-qualified paths (`crate::code::compared`,
-        //    `other_crate::mod::item`, `use crate::action; action::of_command`) to synthetic
-        //    `Receiver::Namespace` imports so cross-module calls resolve without a `use`.
+        //    `other_crate::mod::item`, `use crate::action; action::of_command`) and qualified
+        //    type expressions (`super::BirthBaseline`, `crate::run_tools::RunToolsHost`) to
+        //    synthetic `Namespace` imports so cross-module calls and types resolve cleanly.
         rewrite_qualified_module_paths(root, source, ir);
 
         // 4. Extract inline format captures (`format!("{CONST_NAME}")`) and `$crate::...`
@@ -770,8 +754,9 @@ fn parse_rust_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
                     }
                 }
             }
-            // Smart pointers & interior-mutability wrappers transparently unwrap to `T`;
-            // keep `Result`/`Option`/`Vec` intact so `.unwrap()`, `.iter()`, `.map()` resolve to External!
+            // Smart pointers, interior-mutability wrappers, and lock/borrow guards transparently
+            // unwrap to `T`; keep `Result`/`Option`/`Vec` intact so `.unwrap()`, `.iter()`, `.map()`
+            // resolve to External!
             if matches!(
                 base.name.as_str(),
                 "Box"
@@ -786,9 +771,22 @@ fn parse_rust_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
                     | "OnceCell"
                     | "LazyLock"
                     | "Pin"
+                    | "MutexGuard"
+                    | "RwLockReadGuard"
+                    | "RwLockWriteGuard"
+                    | "OwnedMutexGuard"
+                    | "MappedMutexGuard"
+                    | "Ref"
+                    | "RefMut"
             ) && let Some(inner) = base.args.first().cloned()
             {
                 return Some(inner);
+            }
+            if matches!(
+                base.name.as_str(),
+                "HashMap" | "BTreeMap" | "IndexMap" | "FxHashMap"
+            ) {
+                base.kind = TypeExprKind::Map;
             }
             Some(base)
         }
@@ -823,7 +821,7 @@ fn parse_rust_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
             args: Vec::new(),
             kind: TypeExprKind::Function,
         }),
-        "trait_bounds" => {
+        "trait_bounds" | "bounded_type" => {
             let mut c = node.walk();
             for ch in node.named_children(&mut c) {
                 if ch.kind() == "lifetime" {
@@ -1404,6 +1402,31 @@ fn collect_macro_fragments(root: Node<'_>, source: &[u8], out: &mut Vec<Embedded
                 }
                 continue;
             }
+            "attribute" => {
+                // `thiserror`'s `#[error("fmt", expr1, expr2)]` evaluates real Rust format
+                // argument expressions after the first comma — parse them as embedded fragments!
+                let mut c = node.walk();
+                let mut is_error_attr = false;
+                let mut tt_node = None;
+                for ch in node.named_children(&mut c) {
+                    if matches!(ch.kind(), "identifier" | "scoped_identifier") {
+                        let name = node_text(ch, source);
+                        if name == "error" || name.ends_with("::error") {
+                            is_error_attr = true;
+                        }
+                    } else if ch.kind() == "token_tree" {
+                        tt_node = Some(ch);
+                    }
+                }
+                if is_error_attr
+                    && let Some(tt) = tt_node
+                    && node_text(tt, source).contains(',')
+                    && let Some(frag) = macro_token_tree_fragment(tt, source)
+                {
+                    out.push(frag);
+                }
+                continue;
+            }
             _ => {}
         }
         let mut c = node.walk();
@@ -1494,46 +1517,424 @@ fn leading_ident_then_closure_start(tt: Node<'_>, source: &[u8]) -> Option<usize
     None
 }
 
-/// Extract function/module paths referenced via string literals in `#[serde(...)]` attributes
-/// such as `skip_serializing_if = "super::is_false"`, `default = "default_fn"`, `serialize_with = "..."`.
-fn collect_serde_callback_paths(source: &[u8]) -> Vec<SmolStr> {
-    let Ok(text) = std::str::from_utf8(source) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for key in [
-        "skip_serializing_if",
-        "deserialize_with",
-        "serialize_with",
-        "default",
-        "with",
-    ] {
-        let mut search = text;
-        while let Some(pos) = search.find(key) {
-            let after = &search[pos + key.len()..];
-            search = after;
-            let trimmed = after.trim_start();
-            let Some(after_eq) = trimmed.strip_prefix('=') else {
-                continue;
-            };
-            let after_eq = after_eq.trim_start();
-            let Some(after_quote) = after_eq.strip_prefix('"') else {
-                continue;
-            };
-            let Some(end_quote) = after_quote.find('"') else {
-                continue;
-            };
-            let val = after_quote[..end_quote].trim();
-            if !val.is_empty()
-                && val
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
-            {
-                out.push(SmolStr::new(val));
+/// Populate positional fields on tuple structs (`struct Foo(Bar)` -> `params["0"] = Bar`),
+/// payload/named fields on enum variants (`Block::Table(Table)`, `Setting::Fetching { rows: Rows }`),
+/// and `rust:from-variant` markers on `#[from]` error variants (e.g. `thiserror`).
+fn enrich_tuple_and_variant_fields(root: Node<'_>, source: &[u8], ir: &mut FileIR) {
+    let mut sym_by_span: HashMap<Span, usize> = HashMap::new();
+    for (i, sym) in ir.symbols.iter().enumerate() {
+        if matches!(sym.kind, SymbolKind::Type | SymbolKind::EnumVariant) {
+            sym_by_span.insert(sym.span, i);
+        }
+    }
+    if sym_by_span.is_empty() {
+        return;
+    }
+
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "struct_item" => {
+                if let Some(body) = node.child_by_field_name("body")
+                    && body.kind() == "ordered_field_declaration_list"
+                    && let Some(&sym_idx) = sym_by_span.get(&node_span(node))
+                {
+                    let mut c = body.walk();
+                    for (pos, ty_node) in body.children_by_field_name("type", &mut c).enumerate() {
+                        ir.symbols[sym_idx].params.push(Param {
+                            name: SmolStr::new(pos.to_string()),
+                            ty: parse_rust_type(ty_node, source),
+                        });
+                    }
+                }
+            }
+            "enum_variant" => {
+                if let Some(&sym_idx) = sym_by_span.get(&node_span(node)) {
+                    let mut has_from_attr = ir.symbols[sym_idx]
+                        .markers
+                        .iter()
+                        .any(|m| m.name == "from" || m.name.starts_with("from("));
+                    if let Some(body) = node.child_by_field_name("body") {
+                        match body.kind() {
+                            "ordered_field_declaration_list" => {
+                                let mut tc = body.walk();
+                                let mut field_types: Vec<Option<TypeExpr>> = Vec::new();
+                                for ch in body.named_children(&mut tc) {
+                                    if ch.kind() == "attribute_item" {
+                                        let txt = node_text(ch, source).trim();
+                                        if txt == "#[from]" || txt.starts_with("#[from(") {
+                                            has_from_attr = true;
+                                        }
+                                    }
+                                }
+                                let mut fc = body.walk();
+                                for (pos, ty_node) in
+                                    body.children_by_field_name("type", &mut fc).enumerate()
+                                {
+                                    let parsed = parse_rust_type(ty_node, source);
+                                    field_types.push(parsed.clone());
+                                    ir.symbols[sym_idx].params.push(Param {
+                                        name: SmolStr::new(pos.to_string()),
+                                        ty: parsed,
+                                    });
+                                }
+                                if field_types.len() == 1
+                                    && ir.symbols[sym_idx].declared_type.is_none()
+                                {
+                                    ir.symbols[sym_idx].declared_type =
+                                        field_types.into_iter().next().flatten();
+                                }
+                            }
+                            "field_declaration_list" => {
+                                let mut fc = body.walk();
+                                for ch in body.named_children(&mut fc) {
+                                    if ch.kind() == "attribute_item" {
+                                        let txt = node_text(ch, source).trim();
+                                        if txt == "#[from]" || txt.starts_with("#[from(") {
+                                            has_from_attr = true;
+                                        }
+                                    } else if ch.kind() == "field_declaration" {
+                                        let mut ac = ch.walk();
+                                        for fch in ch.named_children(&mut ac) {
+                                            if fch.kind() == "attribute_item" {
+                                                let txt = node_text(fch, source).trim();
+                                                if txt == "#[from]" || txt.starts_with("#[from(") {
+                                                    has_from_attr = true;
+                                                }
+                                            }
+                                        }
+                                        if let (Some(nm), Some(ty)) = (
+                                            ch.child_by_field_name("name"),
+                                            ch.child_by_field_name("type"),
+                                        ) {
+                                            ir.symbols[sym_idx].params.push(Param {
+                                                name: SmolStr::new(node_text(nm, source)),
+                                                ty: parse_rust_type(ty, source),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if has_from_attr {
+                        let sp = ir.symbols[sym_idx].name_span;
+                        ir.symbols[sym_idx].markers.push(Marker {
+                            name: SmolStr::new_static("rust:from-variant"),
+                            args: None,
+                            span: sp,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            if !matches!(
+                ch.kind(),
+                "function_item" | "macro_definition" | "macro_rule"
+            ) {
+                stack.push(ch);
             }
         }
     }
-    out
+}
+
+/// Extract function/module paths referenced inside proc-macro attributes such as
+/// `#[serde(skip_serializing_if = "super::is_false")]`, `#[serde(default = "default_fn")]`,
+/// `#[schemars(transform = without_legacy_reason)]`, or `#[clap(value_parser = parse_port)]`,
+/// emitting real references anchored to the attributed symbol.
+fn collect_attribute_callback_refs(root: Node<'_>, source: &[u8], ir: &mut FileIR) {
+    let mut top_syms: HashMap<SmolStr, DeclIdx> = HashMap::new();
+    let mut sym_by_start: HashMap<u32, DeclIdx> = HashMap::new();
+    for (i, sym) in ir.symbols.iter().enumerate() {
+        let decl = DeclIdx(i as u32);
+        sym_by_start.entry(sym.span.start).or_insert(decl);
+        if sym.owner.is_none() && sym.owner_type.is_none() {
+            top_syms.entry(sym.name.clone()).or_insert(decl);
+        }
+    }
+    let mut imp_bindings: HashMap<SmolStr, ImportIdx> = HashMap::new();
+    for (i, imp) in ir.imports.iter().enumerate() {
+        if let ImportShape::Bindings(bs) | ImportShape::Reexport(bs) = &imp.shape {
+            for b in bs {
+                imp_bindings
+                    .entry(b.local.clone())
+                    .or_insert(ImportIdx(i as u32));
+            }
+        }
+    }
+
+    let mut pairs: Vec<(Option<DeclIdx>, SmolStr)> = Vec::new();
+    collect_attr_callbacks_walk(root, source, &sym_by_start, None, &mut pairs);
+    if pairs.is_empty() {
+        return;
+    }
+
+    let mut attr_ns_imports: HashMap<String, ImportIdx> = HashMap::new();
+    for (enclosing, cb_path) in pairs {
+        if let Some((mod_part, fn_name)) = cb_path.rsplit_once("::") {
+            let imp_idx = *attr_ns_imports
+                .entry(mod_part.to_string())
+                .or_insert_with(|| {
+                    let idx = ImportIdx(ir.imports.len() as u32);
+                    ir.imports.push(Import {
+                        specifier: SmolStr::new(mod_part),
+                        shape: ImportShape::Namespace {
+                            local: SmolStr::new(format!("__attr:{mod_part}")),
+                        },
+                        timing: ImportTiming::Lazy,
+                        span: Span::new(0, 0),
+                    });
+                    idx
+                });
+            ir.references.push(Reference {
+                name: SmolStr::new(fn_name),
+                kind: RefKind::Member,
+                enclosing,
+                receiver: Receiver::Namespace(imp_idx),
+                arity: None,
+                local_target: None,
+                via_import: None,
+                span: Span::new(0, 0),
+            });
+        } else if let Some(&local_decl) = top_syms.get(cb_path.as_str()) {
+            ir.references.push(Reference {
+                name: cb_path,
+                kind: RefKind::Bare,
+                enclosing,
+                receiver: Receiver::None,
+                arity: None,
+                local_target: Some(local_decl),
+                via_import: None,
+                span: Span::new(0, 0),
+            });
+        } else if let Some(&imp_idx) = imp_bindings.get(cb_path.as_str()) {
+            ir.references.push(Reference {
+                name: cb_path,
+                kind: RefKind::Bare,
+                enclosing,
+                receiver: Receiver::None,
+                arity: None,
+                local_target: None,
+                via_import: Some(imp_idx),
+                span: Span::new(0, 0),
+            });
+        }
+    }
+}
+
+fn collect_attr_callbacks_walk(
+    container: Node<'_>,
+    source: &[u8],
+    sym_by_start: &HashMap<u32, DeclIdx>,
+    enclosing_sym: Option<DeclIdx>,
+    out: &mut Vec<(Option<DeclIdx>, SmolStr)>,
+) {
+    let mut c = container.walk();
+    let children: Vec<Node<'_>> = container.named_children(&mut c).collect();
+    let mut pending_attrs: Vec<Node<'_>> = Vec::new();
+    for ch in children {
+        match ch.kind() {
+            "attribute_item" => {
+                pending_attrs.push(ch);
+                continue;
+            }
+            "line_comment" | "block_comment" => continue,
+            _ => {}
+        }
+        let item_decl = sym_by_start
+            .get(&(ch.start_byte() as u32))
+            .copied()
+            .or(enclosing_sym);
+        for attr_node in pending_attrs.drain(..) {
+            extract_callbacks_from_attribute(attr_node, source, item_decl, out);
+        }
+        if !matches!(ch.kind(), "macro_definition" | "macro_rule" | "token_tree") {
+            collect_attr_callbacks_walk(ch, source, sym_by_start, item_decl, out);
+        }
+    }
+    for attr_node in pending_attrs {
+        extract_callbacks_from_attribute(attr_node, source, enclosing_sym, out);
+    }
+}
+
+fn extract_callbacks_from_attribute(
+    attr_item: Node<'_>,
+    source: &[u8],
+    enclosing: Option<DeclIdx>,
+    out: &mut Vec<(Option<DeclIdx>, SmolStr)>,
+) {
+    let mut c = attr_item.walk();
+    let Some(attr) = attr_item
+        .named_children(&mut c)
+        .find(|n| n.kind() == "attribute")
+    else {
+        return;
+    };
+    let mut ac = attr.walk();
+    let mut attr_name: Option<&str> = None;
+    let mut args_tt: Option<Node<'_>> = None;
+    for ch in attr.named_children(&mut ac) {
+        if attr_name.is_none() && matches!(ch.kind(), "identifier" | "scoped_identifier") {
+            attr_name = Some(node_text(ch, source));
+        } else if ch.kind() == "token_tree" {
+            args_tt = Some(ch);
+        }
+    }
+    let Some(name) = attr_name else {
+        return;
+    };
+    let leaf_attr = name.rsplit("::").next().unwrap_or(name);
+    if matches!(
+        leaf_attr,
+        "doc"
+            | "cfg"
+            | "cfg_attr"
+            | "allow"
+            | "deny"
+            | "warn"
+            | "expect"
+            | "derive"
+            | "path"
+            | "error"
+            | "repr"
+            | "must_use"
+            | "deprecated"
+            | "inline"
+            | "cold"
+            | "track_caller"
+            | "no_mangle"
+            | "export_name"
+            | "link_name"
+            | "link_section"
+            | "target_feature"
+            | "feature"
+            | "test"
+            | "bench"
+            | "ignore"
+            | "should_panic"
+            | "automatically_derived"
+            | "diagnostic"
+    ) {
+        return;
+    }
+    let Some(tt) = args_tt else {
+        return;
+    };
+    scan_attr_token_tree(tt, source, enclosing, out);
+}
+
+fn scan_attr_token_tree(
+    tt: Node<'_>,
+    source: &[u8],
+    enclosing: Option<DeclIdx>,
+    out: &mut Vec<(Option<DeclIdx>, SmolStr)>,
+) {
+    let mut c = tt.walk();
+    let kids: Vec<Node<'_>> = tt.children(&mut c).collect();
+    let mut i = 0;
+    while i < kids.len() {
+        let cur = kids[i];
+        if cur.kind() == "token_tree" {
+            scan_attr_token_tree(cur, source, enclosing, out);
+            i += 1;
+            continue;
+        }
+        let key = node_text(cur, source);
+        let is_key_token = !key.is_empty()
+            && key
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if is_key_token && i + 2 < kids.len() && node_text(kids[i + 1], source) == "=" {
+            let skip_key = matches!(
+                key,
+                "rename"
+                    | "rename_all"
+                    | "rename_all_fields"
+                    | "tag"
+                    | "content"
+                    | "alias"
+                    | "name"
+                    | "about"
+                    | "long_about"
+                    | "help"
+                    | "long_help"
+                    | "long"
+                    | "short"
+                    | "env"
+                    | "default_value"
+                    | "default_value_t"
+                    | "value_name"
+                    | "format"
+                    | "title"
+                    | "description"
+                    | "example"
+                    | "version"
+                    | "author"
+                    | "id"
+                    | "kind"
+                    | "key"
+                    | "msg"
+                    | "message"
+                    | "code"
+                    | "url"
+                    | "crate"
+                    | "bound"
+                    | "expecting"
+                    | "variant_identifier"
+                    | "field_identifier"
+            );
+            let val_node = kids[i + 2];
+            if !skip_key {
+                if matches!(val_node.kind(), "string_literal" | "raw_string_literal") {
+                    if let Some(val) = strip_rust_string_delims(node_text(val_node, source)) {
+                        let trimmed = val.trim();
+                        if is_valid_rust_callback_path(trimmed) {
+                            out.push((enclosing, SmolStr::new(trimmed)));
+                        }
+                    }
+                    i += 3;
+                    continue;
+                } else if matches!(val_node.kind(), "identifier" | "crate" | "super" | "self") {
+                    let mut path = node_text(val_node, source).to_string();
+                    let mut j = i + 3;
+                    while j + 1 < kids.len() && node_text(kids[j], source) == "::" {
+                        let seg = kids[j + 1];
+                        if matches!(seg.kind(), "identifier" | "crate" | "super" | "self") {
+                            path.push_str("::");
+                            path.push_str(node_text(seg, source));
+                            j += 2;
+                        } else {
+                            break;
+                        }
+                    }
+                    if !matches!(path.as_str(), "true" | "false")
+                        && is_valid_rust_callback_path(&path)
+                    {
+                        out.push((enclosing, SmolStr::new(path)));
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn is_valid_rust_callback_path(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
+        && !s.ends_with(':')
 }
 
 fn resolve_mod_path(
@@ -1610,7 +2011,7 @@ fn collect_trait_impl_relations(
     root: Node<'_>,
     source: &[u8],
     type_by_name: &HashMap<SmolStr, DeclIdx>,
-    relations: &mut Vec<Relation>,
+    ir: &mut FileIR,
 ) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -1623,14 +2024,31 @@ fn collect_trait_impl_relations(
                 parse_rust_type(trait_node, source),
                 parse_rust_type(ty_node, source),
             )
-            && let Some(&from_decl) = type_by_name.get(&for_ty.name)
         {
-            relations.push(Relation {
-                from: from_decl,
-                kind: RelationKind::Implements,
-                target: target_ty,
-                span: node_span(trait_node),
-            });
+            if let Some(&from_decl) = type_by_name.get(&for_ty.name) {
+                ir.relations.push(Relation {
+                    from: from_decl,
+                    kind: RelationKind::Implements,
+                    target: target_ty,
+                    span: node_span(trait_node),
+                });
+            } else if let Some(body) = node.child_by_field_name("body") {
+                // Cross-file `impl Trait for OtherFileType` or `impl Trait for BuiltinType`:
+                // attach the relation to each method declared in this impl block so the graph
+                // lifts it onto the resolved owner type (if project-defined) or keeps it on the
+                // method itself (if implementing for a builtin/external type like `String`).
+                let body_span = node_span(body);
+                for (i, sym) in ir.symbols.iter().enumerate() {
+                    if sym.kind == SymbolKind::Method && body_span.encloses(sym.span) {
+                        ir.relations.push(Relation {
+                            from: DeclIdx(i as u32),
+                            kind: RelationKind::Implements,
+                            target: target_ty.clone(),
+                            span: node_span(trait_node),
+                        });
+                    }
+                }
+            }
         }
         let mut c = node.walk();
         for ch in node.named_children(&mut c) {
@@ -1722,7 +2140,7 @@ fn rewrite_qualified_module_paths(root: Node<'_>, source: &[u8], ir: &mut FileIR
             ImportShape::Namespace { local } => {
                 namespace_locals.insert(local.clone());
             }
-            ImportShape::Bindings(bs) => {
+            ImportShape::Bindings(bs) | ImportShape::Reexport(bs) => {
                 for b in bs {
                     if !imp.specifier.starts_with("self_file:") {
                         let full = if imp.specifier.is_empty() {
@@ -1767,6 +2185,133 @@ fn rewrite_qualified_module_paths(root: Node<'_>, source: &[u8], ir: &mut FileIR
         &mut get_or_insert_ns,
         ir,
     );
+
+    // Also rewrite qualified module paths inside re-parsed macro invocations (e.g.
+    // `err_message!("{}", crate::messages::stderr_error(err))`), where the outer AST only sees
+    // an unparsed `token_tree`, by inspecting the `path::` text immediately preceding `r.span`.
+    let mod_spans: Vec<(Span, SmolStr)> = ir
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Module)
+        .map(|s| (s.span, s.name.clone()))
+        .collect();
+    for ri in 0..ir.references.len() {
+        let sp = ir.references[ri].span;
+        if sp.start < 3 || sp.start as usize > source.len() {
+            continue;
+        }
+        let rewritable = match &ir.references[ri].receiver {
+            Receiver::ValueOf(_) | Receiver::Unknown | Receiver::Unbound(_) => true,
+            Receiver::Namespace(old_idx) => !matches!(
+                ir.imports[old_idx.index()].shape,
+                ImportShape::Namespace { .. }
+            ),
+            _ => false,
+        };
+        if !rewritable {
+            continue;
+        }
+        let Some(path_raw) = preceding_rust_module_path(source, sp.start as usize) else {
+            continue;
+        };
+        let enc_mods: Vec<String> = mod_spans
+            .iter()
+            .filter(|(ms, _)| ms.encloses(sp) && *ms != sp)
+            .map(|(_, nm)| nm.to_string())
+            .collect();
+        if let Some(spec) =
+            classify_module_path_spec(path_raw, &enc_mods, &binding_full_path, &namespace_locals)
+        {
+            let imp_idx = get_or_insert_ns(spec, ir);
+            ir.references[ri].receiver = Receiver::Namespace(imp_idx);
+        }
+    }
+
+    // Also register synthetic zero-span `ImportShape::Namespace { local: qual }` entries for
+    // module-qualified `TypeExpr`s (`super::BirthBaseline`, `crate::run_tools::RunToolsHost`,
+    // `super::rail::SessionRails`, `impl crate::task_cycle::KeepsOutput`) so `resolve_type_expr`
+    // resolves them through the exact same namespace table.
+    let mut type_quals: Vec<SmolStr> = Vec::new();
+    for sym in &ir.symbols {
+        if let Some(ty) = &sym.declared_type {
+            collect_type_expr_qualifiers(ty, &mut type_quals);
+        }
+        if let Some(ty) = &sym.return_type {
+            collect_type_expr_qualifiers(ty, &mut type_quals);
+        }
+        if let Some(ty) = &sym.owner_type {
+            collect_type_expr_qualifiers(ty, &mut type_quals);
+        }
+        for p in &sym.params {
+            if let Some(ty) = &p.ty {
+                collect_type_expr_qualifiers(ty, &mut type_quals);
+            }
+        }
+    }
+    for rel in &ir.relations {
+        collect_type_expr_qualifiers(&rel.target, &mut type_quals);
+    }
+    for r in &ir.references {
+        if let Receiver::Type(ty) = &r.receiver {
+            collect_type_expr_qualifiers(ty, &mut type_quals);
+        }
+    }
+    let mut added_type_ns: HashSet<SmolStr> = namespace_locals;
+    for qual in type_quals {
+        if added_type_ns.contains(&qual) {
+            continue;
+        }
+        if let Some(spec) =
+            classify_module_path_spec(qual.as_str(), &[], &binding_full_path, &added_type_ns)
+        {
+            added_type_ns.insert(qual.clone());
+            ir.imports.push(Import {
+                specifier: SmolStr::new(spec),
+                shape: ImportShape::Namespace { local: qual },
+                timing: ImportTiming::Lazy,
+                span: Span::new(0, 0),
+            });
+        }
+    }
+}
+
+fn collect_type_expr_qualifiers(ty: &TypeExpr, out: &mut Vec<SmolStr>) {
+    if let Some(q) = &ty.qualifier {
+        out.push(q.clone());
+    }
+    for arg in &ty.args {
+        collect_type_expr_qualifiers(arg, out);
+    }
+}
+
+/// Inspect bytes immediately preceding `name_start` for a `path::` Rust module qualifier
+/// (used for references extracted from re-parsed macro `token_tree`s).
+fn preceding_rust_module_path(source: &[u8], name_start: usize) -> Option<&str> {
+    let mut end = name_start;
+    while end > 0 && source[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if end < 2 || &source[end - 2..end] != b"::" {
+        return None;
+    }
+    end -= 2;
+    while end > 0 && source[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let path_end = end;
+    let mut start = path_end;
+    while start > 0 {
+        let b = source[start - 1];
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b':' {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    if start >= path_end {
+        return None;
+    }
+    std::str::from_utf8(&source[start..path_end]).ok()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1821,19 +2366,21 @@ fn rewrite_paths_walk(
                         namespace_locals,
                     )
                 {
-                    let needs_rewrite = ref_indices.iter().any(|&ri| {
-                        matches!(
-                            ir.references[ri].receiver,
-                            Receiver::ValueOf(_) | Receiver::Unknown | Receiver::Unbound(_)
-                        )
-                    });
+                    let is_rewritable = |recv: &Receiver, imports: &[Import]| match recv {
+                        Receiver::ValueOf(_) | Receiver::Unknown | Receiver::Unbound(_) => true,
+                        Receiver::Namespace(old_idx) => !matches!(
+                            imports[old_idx.index()].shape,
+                            ImportShape::Namespace { .. }
+                        ),
+                        _ => false,
+                    };
+                    let needs_rewrite = ref_indices
+                        .iter()
+                        .any(|&ri| is_rewritable(&ir.references[ri].receiver, &ir.imports));
                     if needs_rewrite {
                         let imp_idx = get_or_insert_ns(spec, ir);
                         for &ri in ref_indices {
-                            if matches!(
-                                ir.references[ri].receiver,
-                                Receiver::ValueOf(_) | Receiver::Unknown | Receiver::Unbound(_)
-                            ) {
+                            if is_rewritable(&ir.references[ri].receiver, &ir.imports) {
                                 ir.references[ri].receiver = Receiver::Namespace(imp_idx);
                             }
                         }
@@ -1947,7 +2494,7 @@ fn collect_format_string_captures(root: Node<'_>, source: &[u8], ir: &mut FileIR
     }
     let mut imp_bindings: HashMap<SmolStr, ImportIdx> = HashMap::new();
     for (i, imp) in ir.imports.iter().enumerate() {
-        if let ImportShape::Bindings(bs) = &imp.shape {
+        if let ImportShape::Bindings(bs) | ImportShape::Reexport(bs) = &imp.shape {
             for b in bs {
                 imp_bindings
                     .entry(b.local.clone())

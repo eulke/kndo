@@ -424,7 +424,7 @@ fn index_import_locals(
     for (i, imp) in imports.iter().enumerate() {
         let idx = ImportIdx(i as u32);
         match &imp.shape {
-            ImportShape::Bindings(bs) => {
+            ImportShape::Bindings(bs) | ImportShape::Reexport(bs) => {
                 for b in bs {
                     binder_spans.insert(b.span);
                     map.insert(
@@ -552,10 +552,8 @@ fn collect_scopes_and_bindings(
                 )
             });
             let init_node = raw_init.map(|n| unwrap_parens(n, profile.unwrap_expr_kinds));
-            let iter_node = queries
-                .cap_bind_iter
-                .and_then(|c| find_cap(m, c))
-                .map(|n| unwrap_parens(n, profile.unwrap_expr_kinds));
+            let raw_iter = queries.cap_bind_iter.and_then(|c| find_cap(m, c));
+            let iter_node = raw_iter.map(|n| unwrap_parens(n, profile.unwrap_expr_kinds));
             if declared_type.is_none()
                 && !container_unwrapped
                 && let Some(init) = init_node
@@ -582,9 +580,16 @@ fn collect_scopes_and_bindings(
             };
             // A local binding is never in scope inside its own initializer or iterable expression
             // (e.g. `let x = x(...)`, `if let Some(t) = t(...)`, `for item in item(...)`).
-            let raw_rhs_end = raw_init
+            let raw_init_end = raw_init
                 .and_then(|n| span_map.map(node_span(n)))
                 .map(|sp| sp.end);
+            let raw_iter_end = raw_iter
+                .and_then(|n| span_map.map(node_span(n)))
+                .map(|sp| sp.end);
+            let raw_rhs_end = match (raw_init_end, raw_iter_end) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
             let decl_start = raw_rhs_end
                 .or_else(|| init_span.or(iter_span).map(|sp| sp.end))
                 .map_or(name_span.start, |end| end.max(name_span.end));
@@ -607,14 +612,17 @@ fn attach_bindings_to_scopes(
     scopes: &mut [Scope],
     next_local_id: &mut u32,
 ) {
-    // Deduplicate bindings by name_span, preferring matches that carry a type, initializer, or iterable.
+    // Deduplicate bindings by name_span, preferring matches that carry a type, initializer,
+    // iterable, or later decl_start (so destructured `if let`/`let` patterns keep RHS ordering).
     raw_bindings.sort_by_key(|b| {
         (
             b.name_span.start,
             b.name_span.end,
             b.declared_type.is_none(),
+            b.init_span.is_none() && b.iter_span.is_none(),
             b.init_span.is_none(),
             b.iter_span.is_none(),
+            std::cmp::Reverse(b.decl_start),
         )
     });
     raw_bindings.dedup_by_key(|b| b.name_span);
@@ -1235,7 +1243,9 @@ fn extract_references_into(
                     via_import: None,
                     span: name_span,
                 });
-                // Map both the member node span and the outer call span (if called) so chains link!
+                // Map member name, member node, and outer call span (if called) so chains and
+                // destructured field patterns link cleanly.
+                expr_ref_by_span.entry(name_span).or_insert(ref_idx);
                 if let Some(parent) = name_node.parent()
                     && let Some(mapped_parent) = span_map.map(node_span(parent))
                 {
@@ -1343,14 +1353,26 @@ fn classify_receiver(
 
     // 2. Direct syntactic type hint (constructors, literals, casts).
     if let Some(ty) = lang.expr_type_hint(obj, source) {
+        if ty.kind == kndo_model::TypeExprKind::SelfType {
+            let owner = enclosing.and_then(|d| ir.symbols[d.index()].owner.or(Some(d)));
+            return Receiver::SelfType(owner);
+        }
         return Receiver::Type(ty);
     }
 
     // 2b. Type node kinds that can appear directly as a member receiver.
-    if profile.type_receiver_kinds.contains(&obj.kind())
-        && let Some(ty) = lang.parse_type_expr(obj, source)
-    {
-        return Receiver::Type(ty);
+    //     If the node was already emitted as an earlier member/path reference (e.g. `Self::Text`
+    //     or `Setting::Fetching` in a struct pattern), prefer `Receiver::ValueOf(prev_ref)` so
+    //     `Self::Variant` and qualified enum variants resolve through their actual symbol!
+    if profile.type_receiver_kinds.contains(&obj.kind()) {
+        if let Some(sp) = obj_span
+            && let Some(&prev_ref) = expr_ref_by_span.get(&sp)
+        {
+            return Receiver::ValueOf(prev_ref);
+        }
+        if let Some(ty) = lang.parse_type_expr(obj, source) {
+            return Receiver::Type(ty);
+        }
     }
 
     // 3. Simple identifier receiver: check local scope -> import -> same-file symbol -> unbound.
@@ -1364,6 +1386,10 @@ fn classify_receiver(
             && let Some(binding) = resolve_local(scopes, obj_text, sp)
         {
             if let Some(ty) = &binding.declared_type {
+                if ty.kind == kndo_model::TypeExprKind::SelfType {
+                    let owner = enclosing.and_then(|d| ir.symbols[d.index()].owner.or(Some(d)));
+                    return Receiver::SelfType(owner);
+                }
                 // One-hop generic type parameter substitution: if `x: T` and `T: SomeTrait`
                 // is bound in an enclosing scope, resolve members against `SomeTrait`.
                 if ty.qualifier.is_none()
