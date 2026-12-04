@@ -615,3 +615,111 @@ sys.exit(0 if rc != 0 else 1)
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[cfg(unix)]
+fn assert_mid_session_closed_pty_exits_promptly(cwd: &Path, args: &[&str], label: &str) {
+    let py = r#"
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+exe, cwd, label = sys.argv[1], sys.argv[2], sys.argv[3]
+cmd_args = sys.argv[4:]
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+env["LC_ALL"] = "en_US.UTF-8"
+
+def child_setup():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+proc = subprocess.Popen(
+    [exe] + cmd_args,
+    cwd=cwd,
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    preexec_fn=child_setup,
+    close_fds=True,
+)
+os.close(slave)
+os.set_blocking(master, False)
+
+buf = bytearray()
+deadline = time.monotonic() + 10.0
+rendered = False
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        while True:
+            try:
+                chunk = os.read(master, 4096)
+            except (BlockingIOError, OSError):
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if b"\x1b[?2026l" in buf:
+            rendered = True
+            break
+    if proc.poll() is not None:
+        break
+
+if not rendered:
+    os.close(master)
+    proc.kill()
+    proc.wait()
+    sys.stderr.write(f"{label}: never saw sync end marker \\x1b[?2026l; bytes={len(buf)}\n")
+    sys.exit(2)
+
+# Let child enter blocking poll_event / held_sync before closing master_fd.
+time.sleep(0.05)
+t0 = time.monotonic()
+os.close(master)
+try:
+    rc = proc.wait(timeout=3.0)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    proc.wait()
+    sys.stderr.write(f"{label}: hung/spun >3s after mid-session PTY close\n")
+    sys.exit(3)
+
+elapsed = time.monotonic() - t0
+if rc == 0:
+    sys.stderr.write(f"{label}: unexpected zero exit rc=0 after PTY close\n")
+    sys.exit(4)
+if rc < 0 or rc == 101:
+    sys.stderr.write(f"{label}: panicked/aborted on closed PTY stderr (rc={rc})\n")
+    sys.exit(5)
+print(f"{label}: rc={rc} elapsed={elapsed:.3f}s")
+"#;
+
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .arg(bin())
+        .arg(cwd)
+        .arg(label)
+        .args(args)
+        .output()
+        .expect("spawn mid-session closed-pty helper");
+    assert!(
+        out.status.success(),
+        "mid-session closed-pty `{label}` failed: status={:?}, stdout={}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_mid_poll_closed_master_exits_promptly_on_fix_i_and_explore() {
+    let dir = create_fixable_repo();
+    let root = dir.path();
+
+    assert_mid_session_closed_pty_exits_promptly(root, &["fix", ".", "-i"], "kndo fix -i");
+    assert_mid_session_closed_pty_exits_promptly(root, &["explore", "."], "kndo explore");
+}

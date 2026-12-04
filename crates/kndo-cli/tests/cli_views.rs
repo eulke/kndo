@@ -1557,3 +1557,81 @@ fn packs_full_shows_unclipped_inheritance_at_80_columns() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn init_force_rejects_symlink_target_without_overwriting_outside_file() {
+    use std::os::unix::fs::symlink;
+
+    let outer = TempDir::new().expect("tempdir");
+    let ws = outer.path().join("ws");
+    let outside = outer.path().join("outside");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    fs::write(
+        ws.join("package.json"),
+        r#"{"name": "symlink-init", "version": "1.0.0", "private": true}"#,
+    )
+    .expect("write package.json");
+    fs::write(
+        ws.join("index.ts"),
+        "export function main(): number { return 1; }\n",
+    )
+    .expect("write index.ts");
+
+    let secret = outside.join("secret.toml");
+    fs::write(&secret, "keep = true\n").expect("write secret.toml");
+    let target_link = ws.join("kndo.toml");
+    symlink(&secret, &target_link).expect("create valid symlink");
+
+    let out = run_kndo(&ws, &["init", ".", "--force"], &[]);
+    assert!(
+        !out.status.success(),
+        "`kndo init --force` must reject symlink target; status={:?}, stdout={}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("symlink"),
+        "expected error mentioning symlink, got: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&secret).expect("read secret.toml"),
+        "keep = true\n",
+        "outside file must remain untouched"
+    );
+
+    // Also verify dangling symlinks are rejected even without `--force`.
+    fs::remove_file(&target_link).expect("remove valid symlink");
+    let dangling = outside.join("dangling.toml");
+    symlink(&dangling, &target_link).expect("create dangling symlink");
+
+    let out_dangling = run_kndo(&ws, &["init", "."], &[]);
+    assert!(
+        !out_dangling.status.success(),
+        "`kndo init` must reject dangling symlink target"
+    );
+    let stderr_dangling = String::from_utf8_lossy(&out_dangling.stderr);
+    assert!(
+        stderr_dangling.contains("symlink"),
+        "expected error mentioning symlink for dangling link, got: {stderr_dangling}"
+    );
+    assert!(
+        !dangling.exists(),
+        "dangling symlink target must not be created"
+    );
+
+    // Replacing the symlink with a regular file allows `--force` to overwrite normally.
+    fs::remove_file(&target_link).expect("remove dangling symlink");
+    fs::write(&target_link, "# old config\n").expect("write regular kndo.toml");
+    let out_regular = run_kndo(&ws, &["init", ".", "--force"], &[]);
+    assert!(
+        out_regular.status.success(),
+        "`kndo init --force` should overwrite regular file: {}",
+        String::from_utf8_lossy(&out_regular.stderr)
+    );
+    let written = fs::read_to_string(&target_link).expect("read overwritten kndo.toml");
+    assert!(written.contains("kndo project configuration"), "{written}");
+}

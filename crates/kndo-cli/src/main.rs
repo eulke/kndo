@@ -306,7 +306,7 @@ fn main() -> ExitCode {
                     return match res {
                         Ok(()) => ExitCode::SUCCESS,
                         Err(e) => {
-                            eprintln!("kndo: {e}");
+                            write_stderr_error(&e);
                             ExitCode::from(2)
                         }
                     };
@@ -364,7 +364,7 @@ fn main() -> ExitCode {
             }
         }
         Err(err) => {
-            eprintln!("kndo: {err}");
+            write_stderr_error(&err);
             ExitCode::from(2)
         }
     }
@@ -427,6 +427,13 @@ fn scan_help_output_flags(args: &[String]) -> (OutputFormat, ColorWhen) {
         i += 1;
     }
     (fmt, color)
+}
+
+/// Write an error message to stderr, ignoring `BrokenPipe` or closed-PTY errors
+/// so callers exit cleanly with `ExitCode::from(2)` instead of panicking.
+fn write_stderr_error(err: &str) {
+    let mut out = std::io::stderr().lock();
+    let _ = writeln!(out, "kndo: {err}");
 }
 
 /// Write to stdout, treating `BrokenPipe` (e.g. `kndo packs | grep -q ...` or
@@ -834,22 +841,20 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
             force,
             dry_run,
         } => {
+            let target = path.join("kndo.toml");
+            if !dry_run && path.exists() {
+                ensure_safe_init_target(&path, &target, force)?;
+            }
             let ws = open_workspace(&path, ctx.no_cache)?;
             let detected = ws.detect_presets();
             let toml_text = render_init_toml(&detected);
-            let target = path.join("kndo.toml");
 
             if dry_run && ctx.format == OutputFormat::Text {
                 write_stdout(&toml_text)?;
                 return Ok(false);
             }
             if !dry_run {
-                if target.exists() && !force {
-                    return Err(format!(
-                        "{} already exists (pass `--force` to overwrite or `--dry-run` to preview)",
-                        target.display()
-                    ));
-                }
+                ensure_safe_init_target(&path, &target, force)?;
                 std::fs::write(&target, &toml_text).map_err(|e| e.to_string())?;
             }
 
@@ -1153,6 +1158,50 @@ fn clone_check_options(opts: &CheckOptions) -> CheckOptions {
         coverage: opts.coverage.clone(),
         crap_threshold: opts.crap_threshold,
     }
+}
+
+fn ensure_safe_init_target(root: &Path, target: &Path, force: bool) -> Result<(), String> {
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write through symlink target `{}`",
+                    target.display()
+                ));
+            }
+            if !force {
+                return Err(format!(
+                    "{} already exists (pass `--force` to overwrite or `--dry-run` to preview)",
+                    target.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "refusing to overwrite non-regular file `{}`",
+                    target.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("failed to inspect `{}`: {e}", target.display())),
+    }
+
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| format!("failed to canonicalize `{}`: {e}", root.display()))?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(root);
+    let canon_parent = std::fs::canonicalize(parent)
+        .map_err(|e| format!("failed to canonicalize `{}`: {e}", parent.display()))?;
+    if !canon_parent.starts_with(&canon_root) {
+        return Err(format!(
+            "refusing to write `{}` outside workspace root `{}`",
+            target.display(),
+            canon_root.display()
+        ));
+    }
+    Ok(())
 }
 
 fn render_init_toml(presets: &[&str]) -> String {
