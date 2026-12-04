@@ -1,0 +1,34 @@
+[pack]
+id = "playwright"
+name = "Playwright"
+description = "Playwright configs, E2E test suites, and script invocations"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["@playwright/test", "playwright"]
+
+[[files]]
+id = "playwright:config"
+pattern = "*playwright.config.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[files]]
+id = "playwright:e2e-file"
+pattern = "*.e2e.*"
+role = "test"
+effect = "test-root"
+
+[[files]]
+id = "playwright:e2e-dir"
+pattern = "**/e2e/**"
+role = "test"
+effect = "test-root"
+
+[[configs]]
+id = "playwright:pkg-script"
+files = ["package.json", "**/package.json"]
+extractor = "source-imports-and-strings"
+paths = ["playwright", "playwright *", "* playwright *"]
+emit = "tool-invocation"
+emit_value = "@playwright/test"

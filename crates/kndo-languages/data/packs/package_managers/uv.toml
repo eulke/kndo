@@ -1,0 +1,13 @@
+[pack]
+id = "uv"
+name = "uv"
+description = "uv workspace member discovery and virtualenv ignores"
+ecosystem = "python"
+
+[pack.detect]
+any_files = ["uv.lock", "uv.toml"]
+
+[workspace]
+config_files = ["pyproject.toml"]
+member_paths = ["tool.uv.workspace.members.*"]
+ignore_dirs = [".venv"]

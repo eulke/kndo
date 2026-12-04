@@ -1,0 +1,38 @@
+[pack]
+id = "pyo3"
+name = "PyO3"
+description = "PyO3 Python extension module, class, methods, and function macros"
+ecosystem = "rust"
+
+[pack.detect]
+any_dependencies = ["pyo3"]
+
+[[liveness]]
+id = "pyo3:pymodule"
+effect = "production-root"
+[liveness.trigger]
+marker = "*pymodule*"
+
+[[liveness]]
+id = "pyo3:pyclass"
+effect = "production-root"
+[liveness.trigger]
+marker = "*pyclass*"
+
+[[liveness]]
+id = "pyo3:pymethods"
+effect = "production-root"
+[liveness.trigger]
+marker = "*pymethods*"
+
+[[liveness]]
+id = "pyo3:pyfunction"
+effect = "production-root"
+[liveness.trigger]
+marker = "*pyfunction*"
+
+[[liveness]]
+id = "pyo3:pyo3-attr"
+effect = "witness"
+[liveness.trigger]
+marker = "*pyo3(*"

@@ -1,0 +1,92 @@
+[pack]
+id = "svelte"
+name = "Svelte / SvelteKit"
+description = "SvelteKit route conventions (+page, +layout, +server) and request handlers"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["svelte", "@sveltejs/kit"]
+
+[[files]]
+id = "svelte:config"
+pattern = "*svelte.config.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[liveness]]
+id = "svelte:route-page"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*routes/*+page.*"
+
+[[liveness]]
+id = "svelte:route-layout"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*routes/*+layout.*"
+
+[[liveness]]
+id = "svelte:route-server"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*routes/*+server.*"
+
+[[liveness]]
+id = "svelte:route-error"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*routes/*+error.*"
+
+[[liveness]]
+id = "svelte:hooks"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*hooks.*"
+
+[[liveness]]
+id = "svelte:load"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "load"
+
+[[liveness]]
+id = "svelte:actions"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "actions"
+
+[[liveness]]
+id = "svelte:handle"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "handle"
+
+[[liveness]]
+id = "svelte:get"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "GET"
+
+[[liveness]]
+id = "svelte:post"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "POST"
+
+[[liveness]]
+id = "svelte:put"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "PUT"
+
+[[liveness]]
+id = "svelte:patch"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "PATCH"
+
+[[liveness]]
+id = "svelte:delete"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "DELETE"

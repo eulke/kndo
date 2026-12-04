@@ -1,0 +1,76 @@
+[pack]
+id = "junit"
+name = "JUnit"
+description = "JUnit 4/5 test and lifecycle annotation roots"
+ecosystem = "jvm"
+
+[pack.detect]
+any_dependencies = ["org.junit*", "junit:*"]
+
+[[liveness]]
+id = "junit:test"
+effect = "test-root"
+[liveness.trigger]
+marker = "*Test"
+
+[[liveness]]
+id = "junit:parameterized-test"
+effect = "test-root"
+[liveness.trigger]
+marker = "*ParameterizedTest"
+
+[[liveness]]
+id = "junit:repeated-test"
+effect = "test-root"
+[liveness.trigger]
+marker = "*RepeatedTest"
+
+[[liveness]]
+id = "junit:before-each"
+effect = "test-root"
+[liveness.trigger]
+marker = "*BeforeEach"
+
+[[liveness]]
+id = "junit:after-each"
+effect = "test-root"
+[liveness.trigger]
+marker = "*AfterEach"
+
+[[liveness]]
+id = "junit:before-all"
+effect = "test-root"
+[liveness.trigger]
+marker = "*BeforeAll"
+
+[[liveness]]
+id = "junit:after-all"
+effect = "test-root"
+[liveness.trigger]
+marker = "*AfterAll"
+
+[[liveness]]
+id = "junit:before"
+effect = "test-root"
+[liveness.trigger]
+marker = "*Before"
+
+[[liveness]]
+id = "junit:after"
+effect = "test-root"
+[liveness.trigger]
+marker = "*After"
+
+[[implied_deps]]
+id = "junit:junit4-packages"
+when_dep = "junit:junit"
+implies = ["org.junit*", "org.hamcrest*"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "junit:jupiter-packages"
+when_dep = "org.junit.jupiter:*"
+implies = ["org.junit.jupiter*", "org.junit.platform*"]
+satisfies_unused = false
+satisfies_undeclared = true

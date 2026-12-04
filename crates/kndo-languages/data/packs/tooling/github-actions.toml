@@ -1,0 +1,20 @@
+[pack]
+id = "github-actions"
+name = "GitHub Actions"
+description = "GitHub Actions workflow files and launched script extraction"
+
+[pack.detect]
+any_files = [".github/workflows/*.yml", ".github/workflows/*.yaml"]
+
+[[files]]
+id = "github-actions:workflows"
+pattern = ".github/workflows/*.y*ml"
+role = "tooling"
+effect = "tooling-root"
+
+[[configs]]
+id = "github-actions:run-scripts"
+files = [".github/workflows/*.yml", ".github/workflows/*.yaml"]
+extractor = "yaml"
+paths = ["jobs.*.steps.*.run"]
+emit = "launched-file"

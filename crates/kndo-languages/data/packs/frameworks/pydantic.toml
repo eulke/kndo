@@ -1,0 +1,34 @@
+[pack]
+id = "pydantic"
+name = "Pydantic"
+description = "Pydantic model/field validators, computed fields, model_config, and pydantic-ai aliases"
+ecosystem = "python"
+
+[pack.detect]
+any_dependencies = ["pydantic"]
+
+[[liveness]]
+id = "pydantic:validator"
+effect = "witness"
+[liveness.trigger]
+marker = "*validator*"
+
+[[liveness]]
+id = "pydantic:computed-field"
+effect = "witness"
+[liveness.trigger]
+marker = "*computed_field*"
+
+[[liveness]]
+id = "pydantic:model-config"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "BaseModel"
+member = "model_config"
+
+[[implied_deps]]
+id = "pydantic:pydantic-ai"
+when_dep = "pydantic-ai*"
+implies = ["pydantic_ai"]
+satisfies_unused = false
+satisfies_undeclared = true

@@ -1,62 +1,86 @@
-use kndo_model::{Check, RulePack};
+use kndo_model::RulePack;
 use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
+use std::path::Path;
 
-/// Declarative `kndo.toml` project configuration, loaded through `FileSource`
-/// so CLI, MCP, git diffs, and embedded clients all honor the exact same config.
+const ALLOWED_KNDO_TOML_KEYS: &[&str] = &[
+    "pack",
+    "workspace",
+    "runtime",
+    "files",
+    "configs",
+    "implied_deps",
+    "liveness",
+    "boundaries",
+    "metrics",
+    "patterns",
+    "overrides",
+    "auto_packs",
+    "disable_packs",
+    "crap_threshold",
+];
+
+/// Declarative `kndo.toml` project configuration (`RulePack`), loaded through
+/// `FileSource` so CLI, MCP, git diffs, and embedded clients all honor the exact same config.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
+    #[serde(flatten)]
+    pub root: RulePack,
+    /// Automatically enable built-in packs whose `[pack.detect]` matches this workspace
+    /// (enabled by default; set `auto_packs = false` in `kndo.toml` to opt out).
+    #[serde(default = "default_true")]
+    pub auto_packs: bool,
+    /// Specific auto-detected or `.kndo/packs/*.toml` pack IDs to disable.
     #[serde(default)]
-    pub checks: ChecksConfig,
-    /// Named built-in framework rule packs (e.g. `["react", "spring", "fastapi"]`).
+    pub disable_packs: Vec<String>,
+    /// Optional CRAP score threshold override for `Check::Crap` (default: 30.0).
     #[serde(default)]
-    pub presets: Vec<String>,
-    /// Automatically enable recommended built-in presets detected from manifests and imports
-    /// (enabled by default; set `auto_presets = false` in `kndo.toml` to opt out).
-    #[serde(default = "default_auto_presets")]
-    pub auto_presets: bool,
-    /// External `.toml` or `.json` `RulePack` files (local paths or installed package paths
-    /// such as `node_modules/@acme/kndo-pack/kndo-pack.toml`).
-    #[serde(default)]
-    pub pack_files: Vec<String>,
-    #[serde(default)]
-    pub rules: Vec<RulePack>,
+    pub crap_threshold: Option<f64>,
 }
 
-fn default_auto_presets() -> bool {
+fn default_true() -> bool {
     true
 }
 
 impl Default for ProjectConfig {
     fn default() -> Self {
         Self {
-            checks: ChecksConfig::default(),
-            presets: Vec::new(),
-            auto_presets: default_auto_presets(),
-            pack_files: Vec::new(),
-            rules: Vec::new(),
+            root: RulePack::default(),
+            auto_packs: true,
+            disable_packs: Vec::new(),
+            crap_threshold: None,
         }
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChecksConfig {
-    #[serde(default)]
-    pub disabled: Vec<Check>,
-    /// Optional CRAP score threshold override for `Check::Crap` (default: 30.0).
-    #[serde(default)]
-    pub crap_threshold: Option<f64>,
+/// Parse and strictly validate `kndo.toml`, rejecting unknown top-level keys.
+pub fn parse_project_config(content: &str) -> Result<ProjectConfig, String> {
+    let table: toml::Table = toml::from_str(content).map_err(|e| e.to_string())?;
+    for key in table.keys() {
+        if !ALLOWED_KNDO_TOML_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "unknown key `{key}` in kndo.toml (allowed keys: {})",
+                ALLOWED_KNDO_TOML_KEYS.join(", ")
+            ));
+        }
+    }
+    toml::from_str::<ProjectConfig>(content).map_err(|e| e.to_string())
 }
 
-/// Parse a standalone `RulePack` from TOML or JSON (chosen by extension or leading `{`).
+/// Parse a standalone `RulePack` from TOML or JSON (chosen by extension or leading `{`),
+/// defaulting an empty `[pack].id` to the filename stem of `path_hint`.
 pub fn parse_rule_pack(content: &str, path_hint: &str) -> Result<RulePack, String> {
     let trimmed = content.trim_start();
-    if path_hint.ends_with(".json") || trimmed.starts_with('{') {
-        serde_json::from_str::<RulePack>(trimmed)
-            .map_err(|e| format!("invalid JSON rule pack `{path_hint}`: {e}"))
+    let mut pack: RulePack = if path_hint.ends_with(".json") || trimmed.starts_with('{') {
+        serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid JSON rule pack `{path_hint}`: {e}"))?
     } else {
-        toml::from_str::<RulePack>(trimmed)
-            .map_err(|e| format!("invalid TOML rule pack `{path_hint}`: {e}"))
+        toml::from_str(trimmed).map_err(|e| format!("invalid TOML rule pack `{path_hint}`: {e}"))?
+    };
+    if pack.pack.id.is_empty()
+        && let Some(stem) = Path::new(path_hint).file_stem().and_then(|s| s.to_str())
+    {
+        pack.pack.id = SmolStr::new(stem);
     }
+    Ok(pack)
 }

@@ -1,0 +1,25 @@
+[pack]
+id = "mkdocs"
+name = "MkDocs"
+description = "MkDocs documentation sites, generated site/ output, and YAML plugins"
+ecosystem = "python"
+
+[pack.detect]
+any_files = ["**/mkdocs.yml", "**/mkdocs.yaml"]
+
+[[files]]
+id = "mkdocs:docs"
+pattern = "**/docs/**"
+role = "docs"
+
+[[files]]
+id = "mkdocs:site"
+pattern = "**/site/**"
+role = "generated"
+
+[[configs]]
+id = "mkdocs:plugins"
+files = ["**/mkdocs.yml", "**/mkdocs.yaml"]
+extractor = "yaml"
+paths = ["plugins.*", "theme.name"]
+emit = "tool-invocation"

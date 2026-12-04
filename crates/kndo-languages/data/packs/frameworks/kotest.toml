@@ -1,0 +1,82 @@
+[pack]
+id = "kotest"
+name = "Kotest"
+description = "Kotest Spec classes and ProjectConfig roots"
+ecosystem = "jvm"
+
+[pack.detect]
+any_dependencies = ["io.kotest:*"]
+
+[[liveness]]
+id = "kotest:spec-suffix"
+effect = "test-root"
+roles = ["test"]
+[liveness.trigger.name]
+pattern = "*Spec"
+roles = ["test"]
+
+[[liveness]]
+id = "kotest:fun-spec"
+effect = "test-root"
+[liveness.trigger.inherits-from]
+base = "FunSpec"
+
+[[liveness]]
+id = "kotest:string-spec"
+effect = "test-root"
+[liveness.trigger.inherits-from]
+base = "StringSpec"
+
+[[liveness]]
+id = "kotest:behavior-spec"
+effect = "test-root"
+[liveness.trigger.inherits-from]
+base = "BehaviorSpec"
+
+[[liveness]]
+id = "kotest:describe-spec"
+effect = "test-root"
+[liveness.trigger.inherits-from]
+base = "DescribeSpec"
+
+[[liveness]]
+id = "kotest:word-spec"
+effect = "test-root"
+[liveness.trigger.inherits-from]
+base = "WordSpec"
+
+[[liveness]]
+id = "kotest:free-spec"
+effect = "test-root"
+[liveness.trigger.inherits-from]
+base = "FreeSpec"
+
+[[liveness]]
+id = "kotest:feature-spec"
+effect = "test-root"
+[liveness.trigger.inherits-from]
+base = "FeatureSpec"
+
+[[liveness]]
+id = "kotest:expect-spec"
+effect = "test-root"
+[liveness.trigger.inherits-from]
+base = "ExpectSpec"
+
+[[liveness]]
+id = "kotest:should-spec"
+effect = "test-root"
+[liveness.trigger.inherits-from]
+base = "ShouldSpec"
+
+[[liveness]]
+id = "kotest:annotation-spec"
+effect = "test-root"
+[liveness.trigger.inherits-from]
+base = "AnnotationSpec"
+
+[[liveness]]
+id = "kotest:project-config"
+effect = "test-root"
+[liveness.trigger.inherits-from]
+base = "AbstractProjectConfig"

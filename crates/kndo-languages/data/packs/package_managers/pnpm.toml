@@ -1,0 +1,20 @@
+[pack]
+id = "pnpm"
+name = "pnpm"
+description = "pnpm workspaces and store directory rules"
+ecosystem = "js"
+
+[pack.detect]
+any_files = ["pnpm-workspace.yaml", "pnpm-lock.yaml"]
+
+[workspace]
+config_files = ["pnpm-workspace.yaml"]
+member_paths = ["packages.*"]
+dep_policy = "inherit-root-dev-deps"
+ignore_dirs = [".pnpm-store"]
+
+[[files]]
+id = "pnpm:workspace-yaml"
+pattern = "*pnpm-workspace.yaml"
+role = "tooling"
+effect = "tooling-root"

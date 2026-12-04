@@ -1,0 +1,20 @@
+[pack]
+id = "tokio"
+name = "Tokio"
+description = "Tokio async main and test attribute macros"
+ecosystem = "rust"
+
+[pack.detect]
+any_dependencies = ["tokio"]
+
+[[liveness]]
+id = "tokio:main"
+effect = "production-root"
+[liveness.trigger]
+marker = "*tokio::main"
+
+[[liveness]]
+id = "tokio:test"
+effect = "test-root"
+[liveness.trigger]
+marker = "*tokio::test"

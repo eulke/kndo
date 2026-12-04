@@ -1,0 +1,87 @@
+[pack]
+id = "django"
+name = "Django"
+description = "Django apps, migrations, signals, admin/management hooks, and URL patterns"
+ecosystem = "python"
+
+[pack.detect]
+any_dependencies = ["django", "Django"]
+
+[[files]]
+id = "django:migrations"
+pattern = "**/migrations/**"
+role = "generated"
+
+[[files]]
+id = "django:manage"
+pattern = "**/manage.py"
+role = "production"
+effect = "production-root"
+
+[[files]]
+id = "django:settings"
+pattern = "**/settings.py"
+role = "production"
+effect = "production-root"
+
+[[files]]
+id = "django:urls"
+pattern = "**/urls.py"
+role = "production"
+effect = "production-root"
+
+[[files]]
+id = "django:wsgi"
+pattern = "**/wsgi.py"
+role = "production"
+effect = "production-root"
+
+[[files]]
+id = "django:asgi"
+pattern = "**/asgi.py"
+role = "production"
+effect = "production-root"
+
+[[files]]
+id = "django:admin"
+pattern = "**/admin.py"
+role = "production"
+effect = "production-root"
+
+[[files]]
+id = "django:apps"
+pattern = "**/apps.py"
+role = "production"
+effect = "production-root"
+
+[[liveness]]
+id = "django:urlpatterns"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "urlpatterns"
+
+[[liveness]]
+id = "django:app-config-ready"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "AppConfig"
+member = "ready"
+
+[[liveness]]
+id = "django:command-handle"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "BaseCommand"
+member = "handle"
+
+[[liveness]]
+id = "django:receiver"
+effect = "production-root"
+[liveness.trigger]
+marker = "*receiver"
+
+[[liveness]]
+id = "django:register"
+effect = "production-root"
+[liveness.trigger]
+marker = "*register.*"

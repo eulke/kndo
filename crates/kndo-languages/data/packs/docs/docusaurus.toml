@@ -1,0 +1,31 @@
+[pack]
+id = "docusaurus"
+name = "Docusaurus"
+description = "Docusaurus documentation sites and generated .docusaurus assets"
+ecosystem = "js"
+
+[pack.detect]
+any_files = ["**/docusaurus.config.*"]
+
+[[files]]
+id = "docusaurus:config"
+pattern = "**/docusaurus.config.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[files]]
+id = "docusaurus:generated"
+pattern = "**/.docusaurus/**"
+role = "generated"
+
+[[files]]
+id = "docusaurus:website"
+pattern = "**/website/**"
+role = "docs"
+effect = "tooling-root"
+
+[[files]]
+id = "docusaurus:docs"
+pattern = "**/docs/**"
+role = "docs"
+effect = "tooling-root"

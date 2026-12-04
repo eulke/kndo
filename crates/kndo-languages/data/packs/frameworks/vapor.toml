@@ -1,0 +1,77 @@
+[pack]
+id = "vapor"
+name = "Vapor"
+description = "Vapor RouteCollection boot, configure/routes hooks, and route macros"
+ecosystem = "swift"
+
+[pack.detect]
+any_imports = ["Vapor"]
+
+[[liveness]]
+id = "vapor:route-collection"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "RouteCollection"
+member = "boot"
+
+[[liveness]]
+id = "vapor:configure"
+effect = "production-root"
+roles = ["production"]
+[liveness.trigger.name]
+pattern = "configure"
+roles = ["production"]
+
+[[liveness]]
+id = "vapor:routes"
+effect = "production-root"
+roles = ["production"]
+[liveness.trigger.name]
+pattern = "routes"
+roles = ["production"]
+
+[[liveness]]
+id = "vapor:lifecycle-handler"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "LifecycleHandler"
+
+[[liveness]]
+id = "vapor:async-middleware"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "AsyncMiddleware"
+member = "respond"
+
+[[liveness]]
+id = "vapor:middleware"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "Middleware"
+member = "respond"
+
+[[liveness]]
+id = "vapor:async-migration"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "AsyncMigration"
+
+[[liveness]]
+id = "vapor:migration"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "Migration"
+
+[[liveness]]
+id = "vapor:async-command"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "AsyncCommand"
+member = "run"
+
+[[liveness]]
+id = "vapor:command"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "Command"
+member = "run"

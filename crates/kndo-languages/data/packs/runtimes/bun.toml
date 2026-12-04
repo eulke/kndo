@@ -1,0 +1,13 @@
+[pack]
+id = "bun"
+name = "Bun"
+description = "Bun runtime globals and bun: built-in modules"
+ecosystem = "js"
+
+[pack.detect]
+any_files = ["bun.lock", "bun.lockb", "bunfig.toml"]
+
+[runtime]
+stdlib_prefixes = ["bun:", "node:"]
+stdlib_modules = ["bun"]
+builtin_values = ["Bun"]

@@ -1,0 +1,32 @@
+[pack]
+id = "clap"
+name = "Clap"
+description = "Clap CLI Parser, Subcommand, Args, and ValueEnum derive macros"
+ecosystem = "rust"
+
+[pack.detect]
+any_dependencies = ["clap"]
+
+[[liveness]]
+id = "clap:parser"
+effect = "witness"
+[liveness.trigger]
+marker = "*Parser*"
+
+[[liveness]]
+id = "clap:subcommand"
+effect = "witness"
+[liveness.trigger]
+marker = "*Subcommand*"
+
+[[liveness]]
+id = "clap:args"
+effect = "witness"
+[liveness.trigger]
+marker = "*Args*"
+
+[[liveness]]
+id = "clap:value-enum"
+effect = "witness"
+[liveness.trigger]
+marker = "*ValueEnum*"

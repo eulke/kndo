@@ -1,4 +1,5 @@
 use crate::id::{LineSpan, ProjectPath};
+use crate::ir::FileRole;
 use crate::resolution::ResolutionStats;
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,9 @@ pub enum Check {
     PrivateTypeLeak,
     Untested,
     Crap,
+    Boundary,
+    Metric,
+    Pattern,
 }
 
 impl Check {
@@ -38,6 +42,9 @@ impl Check {
         Check::PrivateTypeLeak,
         Check::Untested,
         Check::Crap,
+        Check::Boundary,
+        Check::Metric,
+        Check::Pattern,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -54,6 +61,9 @@ impl Check {
             Self::PrivateTypeLeak => "private-type-leak",
             Self::Untested => "untested",
             Self::Crap => "crap",
+            Self::Boundary => "boundary",
+            Self::Metric => "metric",
+            Self::Pattern => "pattern",
         }
     }
 }
@@ -147,6 +157,13 @@ pub enum Subject {
     Cycle {
         files: Vec<ProjectPath>,
     },
+    Unit {
+        unit: SmolStr,
+    },
+    Dir {
+        path: ProjectPath,
+    },
+    Repo,
 }
 
 fn is_zero(v: &u32) -> bool {
@@ -179,16 +196,20 @@ impl Subject {
                 .map(|p| p.as_str())
                 .collect::<Vec<_>>()
                 .join(" -> "),
+            Self::Unit { unit } => unit.to_string(),
+            Self::Dir { path } => path.to_string(),
+            Self::Repo => "repo".to_string(),
         }
     }
 
     pub fn path(&self) -> Option<&ProjectPath> {
         match self {
-            Self::File { path } | Self::Symbol { path, .. } | Self::Import { path, .. } => {
-                Some(path)
-            }
+            Self::File { path }
+            | Self::Symbol { path, .. }
+            | Self::Import { path, .. }
+            | Self::Dir { path } => Some(path),
             Self::Cycle { files } => files.first(),
-            Self::Dependency { .. } => None,
+            Self::Dependency { .. } | Self::Unit { .. } | Self::Repo => None,
         }
     }
 }
@@ -200,10 +221,25 @@ impl Subject {
 pub struct FindingId(SmolStr);
 
 impl FindingId {
-    pub fn derive(check: Check, subject: &Subject) -> Self {
+    pub fn derive(check: Check, rule_id: Option<&str>, subject: &Subject) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(check.as_str().as_bytes());
         h.update(&[0]);
+        if let Some(rid) = rule_id {
+            h.update(rid.as_bytes());
+            h.update(&[0]);
+        }
+        let kind_tag: &[u8] = match subject {
+            Subject::File { .. } => b"file:",
+            Subject::Symbol { .. } => b"sym:",
+            Subject::Dependency { .. } => b"dep:",
+            Subject::Import { .. } => b"imp:",
+            Subject::Cycle { .. } => b"cyc:",
+            Subject::Unit { .. } => b"unit:",
+            Subject::Dir { .. } => b"dir:",
+            Subject::Repo => b"repo:",
+        };
+        h.update(kind_tag);
         h.update(subject.render().as_bytes());
         let hex = h.finalize().to_hex();
         Self(SmolStr::new(&hex[..16]))
@@ -225,6 +261,10 @@ pub struct Finding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lines: Option<LineSpan>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<SmolStr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<SmolStr>,
 }
 
 impl Finding {
@@ -236,7 +276,7 @@ impl Finding {
         lines: Option<LineSpan>,
         message: impl Into<String>,
     ) -> Self {
-        let id = FindingId::derive(check, &subject);
+        let id = FindingId::derive(check, None, &subject);
         Self {
             id,
             check,
@@ -245,6 +285,34 @@ impl Finding {
             subject,
             lines,
             message: message.into(),
+            rule_id: None,
+            pack: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_rule(
+        check: Check,
+        rule_id: impl Into<SmolStr>,
+        pack: Option<SmolStr>,
+        severity: Severity,
+        confidence: Confidence,
+        subject: Subject,
+        lines: Option<LineSpan>,
+        message: impl Into<String>,
+    ) -> Self {
+        let rule_id = rule_id.into();
+        let id = FindingId::derive(check, Some(rule_id.as_str()), &subject);
+        Self {
+            id,
+            check,
+            severity,
+            confidence,
+            subject,
+            lines,
+            message: message.into(),
+            rule_id: Some(rule_id),
+            pack,
         }
     }
 }
@@ -294,43 +362,17 @@ pub struct DiffReport {
     pub unchanged: u64,
 }
 
-/// Declarative framework rule pack: pure data, zero code execution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct RulePack {
-    pub name: SmolStr,
-    /// Optional human-readable description shown in pack catalogs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<SmolStr>,
-    /// Optional ecosystem tag (e.g. `"npm"`, `"python"`, `"jvm"`, `"cargo"`, `"go"`, `"swift"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ecosystem: Option<SmolStr>,
-    /// Parent rule packs to compose before this pack's own rules (resolved recursively, cycle-safe).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extends: Vec<SmolStr>,
-    #[serde(default)]
-    pub rules: Vec<Rule>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct Rule {
-    pub id: SmolStr,
-    pub trigger: RuleTrigger,
-    pub effect: RuleEffect,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum RuleTrigger {
     /// Symbol carries a marker/decorator/attribute matching `pattern` (`*` wildcard).
     Marker(SmolStr),
-    /// Symbol name matches `pattern` (optionally only in test files).
+    /// Symbol name matches `pattern` (optionally restricted to specific `FileRole`s; empty = all roles).
     Name {
         pattern: SmolStr,
-        #[serde(default)]
-        test_files_only: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        roles: Vec<FileRole>,
     },
     /// Symbol's owner extends/implements a type matching `base`.
     InheritsFrom {

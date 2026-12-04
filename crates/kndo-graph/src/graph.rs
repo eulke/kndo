@@ -52,6 +52,8 @@ impl GraphFile {
 pub struct CodeGraph {
     pub files: Vec<GraphFile>,
     pub path_to_file: BTreeMap<ProjectPath, FileId>,
+    /// Full discovered non-ignored workspace file inventory (including non-source files).
+    pub project_files: Vec<ProjectPath>,
     pub units: Vec<UnitSpec>,
     pub manifest_incomplete: Vec<ManifestIncomplete>,
     pub launched_files: Vec<FileId>,
@@ -74,7 +76,7 @@ pub struct CodeGraph {
     /// External base type names for symbols implementing/extending types outside the project.
     pub external_supertypes: HashMap<SymbolId, Vec<SmolStr>>,
     /// Built-in language rules collected from active languages.
-    pub language_rules: Vec<kndo_model::Rule>,
+    pub language_rules: Vec<kndo_model::LivenessRule>,
     /// Aggregate resolution telemetry.
     pub stats: ResolutionStats,
     /// Per-build incremental IR cache telemetry (never included in serialized reports).

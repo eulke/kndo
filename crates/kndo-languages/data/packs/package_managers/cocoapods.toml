@@ -1,0 +1,16 @@
+[pack]
+id = "cocoapods"
+name = "CocoaPods"
+description = "CocoaPods Podfile and Pods directory exclusion"
+ecosystem = "swift"
+
+[pack.detect]
+any_files = ["Podfile", "*.podspec"]
+
+[workspace]
+ignore_dirs = ["Pods"]
+
+[[files]]
+id = "cocoapods:podfile"
+pattern = "*Podfile"
+role = "tooling"

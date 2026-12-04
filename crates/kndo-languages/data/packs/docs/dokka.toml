@@ -1,0 +1,23 @@
+[pack]
+id = "dokka"
+name = "Dokka"
+description = "Kotlin Dokka generated documentation"
+ecosystem = "jvm"
+
+[pack.detect]
+any_files = ["**/dokka/**", "**/docs/api/**/sourceset_dependencies.js"]
+
+[[files]]
+id = "dokka:output"
+pattern = "**/dokka/**"
+role = "generated"
+
+[[files]]
+id = "dokka:api"
+pattern = "**/docs/api/**"
+role = "generated"
+
+[[files]]
+id = "dokka:docs-html"
+pattern = "docs/*.html"
+role = "generated"

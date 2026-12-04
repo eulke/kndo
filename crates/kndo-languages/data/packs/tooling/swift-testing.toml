@@ -1,0 +1,20 @@
+[pack]
+id = "swift-testing"
+name = "Swift Testing"
+description = "Swift Testing @Test and @Suite attribute roots"
+ecosystem = "swift"
+
+[pack.detect]
+any_imports = ["Testing"]
+
+[[liveness]]
+id = "swift-testing:test"
+effect = "test-root"
+[liveness.trigger]
+marker = "*Test"
+
+[[liveness]]
+id = "swift-testing:suite"
+effect = "test-root"
+[liveness.trigger]
+marker = "*Suite"

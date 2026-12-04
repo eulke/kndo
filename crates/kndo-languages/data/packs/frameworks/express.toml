@@ -1,0 +1,15 @@
+[pack]
+id = "express"
+name = "Express"
+description = "Express view engine implied dependencies"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["express"]
+
+[[implied_deps]]
+id = "express:view-engines"
+when_dep = "express"
+implies = ["hbs", "ejs", "pug"]
+satisfies_unused = true
+satisfies_undeclared = false

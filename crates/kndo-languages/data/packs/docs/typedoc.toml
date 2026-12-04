@@ -1,0 +1,25 @@
+[pack]
+id = "typedoc"
+name = "TypeDoc"
+description = "TypeDoc configuration and generated API documentation"
+ecosystem = "js"
+
+[pack.detect]
+any_files = ["**/typedoc.json", "**/typedoc.config.*"]
+
+[[files]]
+id = "typedoc:config"
+pattern = "**/typedoc.json"
+role = "tooling"
+effect = "tooling-root"
+
+[[files]]
+id = "typedoc:config-js"
+pattern = "**/typedoc.config.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[files]]
+id = "typedoc:api"
+pattern = "**/docs/api/**"
+role = "generated"

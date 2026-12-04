@@ -1,8 +1,9 @@
 use crate::unread::{collect_suppressions, collect_unread, is_generated_header};
-use crate::{Language, SyntaxError, SyntaxProfile};
+use crate::{Language, LocalBindingSummary, SyntaxError, SyntaxProfile};
 use kndo_model::{
-    DeclIdx, FileIR, Import, ImportIdx, ImportShape, Marker, Param, ProjectPath, Receiver, RefIdx,
-    RefKind, Reference, Relation, RelationKind, Span, Symbol, SymbolKind, TypeExpr,
+    CallbackHintSource, DeclIdx, FileIR, FileRole, Import, ImportIdx, ImportShape, Marker, Param,
+    ProjectPath, Receiver, RefIdx, RefKind, Reference, Relation, RelationKind, Span, Symbol,
+    SymbolKind, TypeExpr,
 };
 use smol_str::SmolStr;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -74,7 +75,7 @@ pub fn extract_file(
     if let Some(custom) = lang.extract_custom(path, source) {
         return custom;
     }
-    let grammar = lang.grammar_for(path);
+    let mut grammar = lang.grammar_for(path);
     let mut parser = Parser::new();
     parser.set_language(&grammar)?;
     let mut tree = parser
@@ -94,13 +95,31 @@ pub fn extract_file(
         }
     }
     let parse_src = recovered_buf.as_deref().unwrap_or(source);
+    if tree.root_node().has_error()
+        && let Some(fb_grammar) = lang.fallback_grammar_for(path, parse_src, tree.root_node())
+    {
+        let mut fb_parser = Parser::new();
+        fb_parser.set_language(&fb_grammar)?;
+        if let Some(fb_tree) = fb_parser.parse(parse_src, None) {
+            let orig_err = collect_unread(tree.root_node(), parse_src).len();
+            let fb_err = collect_unread(fb_tree.root_node(), parse_src).len();
+            if !fb_tree.root_node().has_error() || fb_err < orig_err {
+                tree = fb_tree;
+                grammar = fb_grammar;
+                parser.set_language(&grammar)?;
+            }
+        }
+    }
     let root = tree.root_node();
-    let queries = lang.queries_for(path);
+    let queries = lang.queries_for_grammar(path, &grammar);
 
     let mut ir = FileIR::empty(lang.id());
     ir.namespace = lang.namespace_for(path, parse_src, root);
-    ir.is_test_file = lang.is_test_file(path);
-    ir.is_generated = is_generated_header(source);
+    ir.role = if is_generated_header(source) {
+        FileRole::Generated
+    } else {
+        lang.file_role(path, source)
+    };
     ir.suppressions = collect_suppressions(source);
     ir.unread = collect_unread(root, source);
     ir.line_count = source.iter().filter(|&&b| b == b'\n').count() as u32 + 1;
@@ -136,6 +155,18 @@ pub fn extract_file(
         &mut binder_spans,
         &mut next_local_id,
     );
+    let mut binding_summaries: Vec<LocalBindingSummary> = scopes
+        .iter()
+        .flat_map(|s| s.bindings.iter())
+        .map(|b| LocalBindingSummary {
+            local_id: b.local_id,
+            name: b.name.clone(),
+            name_span: b.name_span,
+            has_declared_type: b.declared_type.is_some(),
+        })
+        .collect();
+    binding_summaries.sort_by_key(|b| b.local_id);
+    ir.callback_hints = lang.collect_callback_hints(root, parse_src, &binding_summaries);
 
     // --- PASS 4: References & Structured Receivers (refs.scm) ---
     let mut expr_ref_by_span: HashMap<Span, RefIdx> = HashMap::new();
@@ -178,6 +209,17 @@ pub fn extract_file(
     for (decl_idx, init_span) in sym_init_spans {
         if let Some(&ref_idx) = expr_ref_by_span.get(&init_span) {
             ir.symbols[decl_idx.index()].init_ref = Some(ref_idx);
+        }
+    }
+
+    // Normalize callback `CallArg` spans to the emitted `Reference::span` when mapped
+    // via `expr_ref_by_span` (allows language hooks to report either the call expression
+    // span or the callee identifier span).
+    for hint in &mut ir.callback_hints {
+        if let CallbackHintSource::CallArg { ref_span, .. } = &mut hint.source
+            && let Some(&ridx) = expr_ref_by_span.get(ref_span)
+        {
+            *ref_span = ir.references[ridx.index()].span;
         }
     }
 
@@ -619,14 +661,14 @@ fn collect_scopes_and_bindings(
                 .and_then(|c| find_cap(m, c))
                 .and_then(|t| lang.parse_type_expr(t, source));
             if declared_type.is_none() {
-                declared_type = lang.binding_type_hint(ir.is_test_file, bn, name, source);
+                declared_type = lang.binding_type_hint(ir.role, bn, name, source);
             }
             let raw_init = queries.cap_bind_init.and_then(|c| find_cap(m, c));
             let container_unwrapped = raw_init.is_some_and(|n| {
                 contains_unwrap_container_wrapper(
                     n,
                     profile.unwrap_expr_kinds,
-                    lang.unwrap_container_expr_kinds(),
+                    profile.unwrap_container_expr_kinds,
                 )
             });
             let init_node = raw_init.map(|n| unwrap_parens(lang, n, profile.unwrap_expr_kinds));
@@ -959,7 +1001,7 @@ fn extract_references_into(
     // Map call expression spans -> argument counts & callee spans so member calls merge cleanly.
     let mut call_by_callee_span: HashMap<Span, (Span, u16)> = HashMap::new();
     let mut raw_members: Vec<(Span, bool, Node<'_>, Node<'_>)> = Vec::new();
-    let path_member_kinds = lang.path_member_kinds();
+    let path_member_kinds = profile.path_member_kinds;
     let mut raw_calls: Vec<(Span, Node<'_>, u16)> = Vec::new();
     let mut raw_implicits: Vec<(Span, Node<'_>, Option<u16>)> = Vec::new();
     let mut raw_constructs: Vec<(Span, Node<'_>, u16)> = Vec::new();
@@ -1169,6 +1211,7 @@ fn extract_references_into(
         }
     }
 
+    let allows_self_rhs = lang.allows_self_rhs_capture();
     items.sort_by_key(RawRef::sort_key);
 
     for item in items {
@@ -1188,7 +1231,7 @@ fn extract_references_into(
                 {
                     continue;
                 }
-                if resolve_local(scopes, name, sp).is_some() {
+                if resolve_local(scopes, name, sp, allows_self_rhs).is_some() {
                     ir.locals_discarded += 1;
                     continue;
                 }
@@ -1219,7 +1262,7 @@ fn extract_references_into(
                 }
                 // Check enclosing symbol's generic type parameters (`<T>`).
                 if is_enclosing_type_param(&ir.symbols, name, sp)
-                    || resolve_local(scopes, name, sp).is_some()
+                    || resolve_local(scopes, name, sp, allows_self_rhs).is_some()
                 {
                     ir.locals_discarded += 1;
                     continue;
@@ -1293,7 +1336,7 @@ fn extract_references_into(
                 {
                     continue;
                 }
-                if resolve_local(scopes, name, sp).is_some() {
+                if resolve_local(scopes, name, sp, allows_self_rhs).is_some() {
                     ir.locals_discarded += 1;
                     continue;
                 }
@@ -1349,7 +1392,8 @@ fn extract_references_into(
                         if ty.qualifier.is_none()
                             && !top_symbols.contains_key(ty.name.as_str())
                             && !import_locals.contains_key(ty.name.as_str())
-                            && resolve_local(scopes, ty.name.as_str(), sp).is_some()
+                            && resolve_local(scopes, ty.name.as_str(), sp, allows_self_rhs)
+                                .is_some()
                         {
                             ir.locals_discarded += 1;
                             continue;
@@ -1452,11 +1496,25 @@ fn emit_bare_or_call(
     let owner_member = enclosing
         .and_then(|enc| ir.symbols[enc.index()].owner.or(Some(enc)))
         .and_then(|owner_decl| {
-            ir.symbols
-                .iter()
-                .enumerate()
-                .find(|(_, s)| s.owner == Some(owner_decl) && s.name == name)
-                .map(|(i, _)| DeclIdx(i as u32))
+            let matching = || {
+                ir.symbols
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.owner == Some(owner_decl) && s.name == name)
+            };
+            if kind == RefKind::Call {
+                arity
+                    .and_then(|a| {
+                        matching().find(|(_, s)| s.kind.is_callable() && s.params.len() as u16 == a)
+                    })
+                    .or_else(|| matching().find(|(_, s)| s.kind.is_callable()))
+                    .or_else(|| matching().next())
+            } else {
+                matching()
+                    .find(|(_, s)| !s.kind.is_callable())
+                    .or_else(|| matching().next())
+            }
+            .map(|(i, _)| DeclIdx(i as u32))
         });
     // Also match local symbols (e.g. helper functions or type aliases) declared inside the
     // enclosing callable/block span.
@@ -1499,6 +1557,18 @@ fn emit_bare_or_call(
     ref_idx
 }
 
+fn self_owner_decl(ir: &FileIR, enclosing: Option<DeclIdx>) -> Option<DeclIdx> {
+    let d = enclosing?;
+    let s = &ir.symbols[d.index()];
+    match s.owner {
+        Some(o) if s.owner_type.is_some() && ir.symbols[o.index()].kind == SymbolKind::Module => {
+            Some(d)
+        }
+        Some(o) => Some(o),
+        None => Some(d),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn classify_receiver(
     lang: &dyn Language,
@@ -1521,23 +1591,19 @@ fn classify_receiver(
 
     // 1. Self / super keywords declared by the language.
     if profile.self_keywords.contains(&obj_text) {
-        let owner = enclosing.and_then(|d| ir.symbols[d.index()].owner.or(Some(d)));
-        return Receiver::SelfType(owner);
+        return Receiver::SelfType(self_owner_decl(ir, enclosing));
     }
     if profile.super_keywords.contains(&obj_text) {
-        let owner = enclosing.and_then(|d| ir.symbols[d.index()].owner.or(Some(d)));
-        return Receiver::SuperType(owner);
+        return Receiver::SuperType(self_owner_decl(ir, enclosing));
     }
 
     // 2. Direct syntactic type hint (constructors, literals, casts).
     if let Some(ty) = lang.expr_type_hint(obj, source) {
         if ty.kind == kndo_model::TypeExprKind::SelfType {
-            let owner = enclosing.and_then(|d| ir.symbols[d.index()].owner.or(Some(d)));
-            return Receiver::SelfType(owner);
+            return Receiver::SelfType(self_owner_decl(ir, enclosing));
         }
         if ty.kind == kndo_model::TypeExprKind::SuperType {
-            let owner = enclosing.and_then(|d| ir.symbols[d.index()].owner.or(Some(d)));
-            return Receiver::SuperType(owner);
+            return Receiver::SuperType(self_owner_decl(ir, enclosing));
         }
         return Receiver::Type(ty);
     }
@@ -1561,21 +1627,22 @@ fn classify_receiver(
     //    For path/namespace accesses (`is_path_member`), skip local value variables when the
     //    qualifier matches an explicit import (so a local variable never shadows a module or
     //    imported type qualifier, while generic type parameters like `W::Output` still resolve).
+    let allows_self_rhs = lang.allows_self_rhs_capture();
     if profile.ident_kinds.contains(&obj.kind()) {
         let shadowed_by_import = is_path_member && import_locals.contains_key(obj_text);
         if !shadowed_by_import
             && let Some(sp) = obj_span
-            && let Some(binding) = resolve_local(scopes, obj_text, sp)
+            && let Some(binding) = resolve_local(scopes, obj_text, sp, allows_self_rhs)
         {
             if let Some(ty) = &binding.declared_type {
                 if ty.kind == kndo_model::TypeExprKind::SelfType {
-                    let owner = enclosing.and_then(|d| ir.symbols[d.index()].owner.or(Some(d)));
-                    return Receiver::SelfType(owner);
+                    return Receiver::SelfType(self_owner_decl(ir, enclosing));
                 }
                 // One-hop generic type parameter substitution: if `x: T` and `T: SomeTrait`
                 // is bound in an enclosing scope, resolve members against `SomeTrait`.
                 if ty.qualifier.is_none()
-                    && let Some(tp_bind) = resolve_local(scopes, ty.name.as_str(), sp)
+                    && let Some(tp_bind) =
+                        resolve_local(scopes, ty.name.as_str(), sp, allows_self_rhs)
                     && let Some(bound_ty) = &tp_bind.declared_type
                 {
                     return Receiver::Type(bound_ty.clone());
@@ -1592,7 +1659,8 @@ fn classify_receiver(
                     return Receiver::ElementOf(coll_ref);
                 }
                 if let Some(ref coll_name) = binding.iter_ident
-                    && let Some(coll_bind) = resolve_local(scopes, coll_name.as_str(), iter_sp)
+                    && let Some(coll_bind) =
+                        resolve_local(scopes, coll_name.as_str(), iter_sp, allows_self_rhs)
                     && let Some(coll_ty) = &coll_bind.declared_type
                     && let Some(elem_ty) = coll_ty.args.last()
                 {
@@ -1607,7 +1675,8 @@ fn classify_receiver(
             && let Some(member) = ir
                 .symbols
                 .iter()
-                .find(|s| s.owner == Some(owner_decl) && s.name == obj_text)
+                .filter(|s| s.owner == Some(owner_decl) && s.name == obj_text)
+                .min_by_key(|s| u8::from(s.kind.is_callable()))
         {
             if let Some(ty) = &member.declared_type {
                 return Receiver::Type(ty.clone());
@@ -1654,7 +1723,7 @@ fn classify_receiver(
         if contains_unwrap_container_wrapper(
             object,
             profile.unwrap_expr_kinds,
-            lang.unwrap_container_expr_kinds(),
+            profile.unwrap_container_expr_kinds,
         ) {
             return Receiver::ElementOf(prev_ref);
         }
@@ -1671,7 +1740,7 @@ fn classify_receiver(
             }
             if profile.ident_kinds.contains(&target.kind()) {
                 let tname = node_text(target, source);
-                if let Some(binding) = resolve_local(scopes, tname, tsp)
+                if let Some(binding) = resolve_local(scopes, tname, tsp, allows_self_rhs)
                     && let Some(ty) = &binding.declared_type
                 {
                     if let Some(elem_ty) = ty.args.last() {
@@ -1747,7 +1816,12 @@ fn innermost_scope(scopes: &[Scope], span: Span) -> Option<usize> {
     best
 }
 
-fn resolve_local<'a>(scopes: &'a [Scope], name: &str, use_span: Span) -> Option<&'a LocalBinding> {
+fn resolve_local<'a>(
+    scopes: &'a [Scope],
+    name: &str,
+    use_span: Span,
+    allows_self_rhs: bool,
+) -> Option<&'a LocalBinding> {
     let use_scope = innermost_scope(scopes, use_span);
     let mut cur = use_scope;
     while let Some(idx) = cur {
@@ -1771,12 +1845,12 @@ fn resolve_local<'a>(scopes: &'a [Scope], name: &str, use_span: Span) -> Option<
     let mut cur = use_scope.and_then(|idx| scopes[idx].parent);
     while let Some(idx) = cur {
         let scope = &scopes[idx];
-        if let Some(b) = scope
-            .bindings
-            .iter()
-            .rev()
-            .find(|b| b.name == name && !b.name_span.encloses(use_span))
-        {
+        if let Some(b) = scope.bindings.iter().rev().find(|b| {
+            b.name == name
+                && !b.name_span.encloses(use_span)
+                && (allows_self_rhs || !b.rhs_span.is_some_and(|rhs| rhs.encloses(use_span)))
+                && (allows_self_rhs || scope.hoisted || b.decl_start <= use_span.start)
+        }) {
             return Some(b);
         }
         cur = scope.parent;
@@ -1922,7 +1996,12 @@ fn emit_dsl_known_symbol_hits(
             let is_top = top_symbols.contains_key(ident);
             let is_self = profile.self_keywords.contains(&ident);
             let local_binding = if !is_self {
-                resolve_local(outer_scopes, ident, ident_sp)
+                resolve_local(
+                    outer_scopes,
+                    ident,
+                    ident_sp,
+                    lang.allows_self_rhs_capture(),
+                )
             } else {
                 None
             };
@@ -1961,9 +2040,7 @@ fn emit_dsl_known_symbol_hits(
                         let m_sp = Span::new(host_base + m_start as u32, host_base + m_end as u32);
                         let enclosing = find_enclosing_symbol(&ir.symbols, m_sp);
                         let receiver = if is_self && sep_len == 1 {
-                            let owner =
-                                enclosing.and_then(|d| ir.symbols[d.index()].owner.or(Some(d)));
-                            Some(Receiver::SelfType(owner))
+                            Some(Receiver::SelfType(self_owner_decl(ir, enclosing)))
                         } else if let Some(bind) = local_binding
                             && sep_len == 1
                         {
@@ -2203,4 +2280,116 @@ pub fn node_span(node: Node<'_>) -> Span {
 #[inline]
 pub fn node_text<'a>(node: Node<'_>, source: &'a [u8]) -> &'a str {
     node.utf8_text(source).unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_local_respects_allows_self_rhs_capture_flag() {
+        // Outer scope (0..100) contains `let f = if cond { f(1) } else { 0 };`
+        // where `rhs_span = Some(8..50)` and `decl_start = 50`.
+        // Inner branch scope (12..45) encloses `use_span = (20..21)`.
+        let scopes = vec![
+            Scope {
+                span: Span::new(0, 100),
+                parent: None,
+                hoisted: false,
+                bindings: vec![LocalBinding {
+                    local_id: 0,
+                    name: SmolStr::new_static("f"),
+                    name_span: Span::new(4, 5),
+                    declared_type: None,
+                    init_span: Some(Span::new(8, 50)),
+                    iter_span: None,
+                    iter_ident: None,
+                    rhs_span: Some(Span::new(8, 50)),
+                    decl_start: 50,
+                }],
+            },
+            Scope {
+                span: Span::new(12, 45),
+                parent: Some(0),
+                hoisted: false,
+                bindings: Vec::new(),
+            },
+        ];
+
+        let use_span = Span::new(20, 21);
+        assert!(resolve_local(&scopes, "f", use_span, true).is_some());
+        assert!(resolve_local(&scopes, "f", use_span, false).is_none());
+
+        // When an earlier outer binding `let f` exists before `rhs_span`, `!allows_self_rhs`
+        // falls back to the earlier binding rather than capturing the shadowed RHS binding.
+        let scopes_with_prior = vec![
+            Scope {
+                span: Span::new(0, 120),
+                parent: None,
+                hoisted: false,
+                bindings: vec![
+                    LocalBinding {
+                        local_id: 10,
+                        name: SmolStr::new_static("f"),
+                        name_span: Span::new(1, 2),
+                        declared_type: None,
+                        init_span: None,
+                        iter_span: None,
+                        iter_ident: None,
+                        rhs_span: None,
+                        decl_start: 3,
+                    },
+                    LocalBinding {
+                        local_id: 11,
+                        name: SmolStr::new_static("f"),
+                        name_span: Span::new(14, 15),
+                        declared_type: None,
+                        init_span: Some(Span::new(18, 60)),
+                        iter_span: None,
+                        iter_ident: None,
+                        rhs_span: Some(Span::new(18, 60)),
+                        decl_start: 60,
+                    },
+                ],
+            },
+            Scope {
+                span: Span::new(22, 55),
+                parent: Some(0),
+                hoisted: false,
+                bindings: Vec::new(),
+            },
+        ];
+        let found = resolve_local(&scopes_with_prior, "f", Span::new(30, 31), false)
+            .expect("should resolve to earlier outer binding");
+        assert_eq!(found.local_id, 10);
+
+        // Later-line shadowing `let f = ...` (decl_start > use_span.start) must NOT be captured
+        // in non-hoisted `!allows_self_rhs` scopes even from an inner closure/match-arm scope.
+        let scopes_with_later = vec![
+            Scope {
+                span: Span::new(0, 140),
+                parent: None,
+                hoisted: false,
+                bindings: vec![LocalBinding {
+                    local_id: 20,
+                    name: SmolStr::new_static("f"),
+                    name_span: Span::new(90, 91),
+                    declared_type: None,
+                    init_span: Some(Span::new(94, 120)),
+                    iter_span: None,
+                    iter_ident: None,
+                    rhs_span: Some(Span::new(94, 120)),
+                    decl_start: 120,
+                }],
+            },
+            Scope {
+                span: Span::new(10, 50),
+                parent: Some(0),
+                hoisted: false,
+                bindings: Vec::new(),
+            },
+        ];
+        assert!(resolve_local(&scopes_with_later, "f", Span::new(20, 21), false).is_none());
+        assert!(resolve_local(&scopes_with_later, "f", Span::new(20, 21), true).is_some());
+    }
 }

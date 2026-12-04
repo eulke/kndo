@@ -1,0 +1,41 @@
+[pack]
+id = "mocha"
+name = "Mocha"
+description = "Mocha test runner globals and config files"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["mocha", "@types/mocha"]
+
+[runtime]
+builtin_values = [
+  "after",
+  "afterEach",
+  "before",
+  "beforeEach",
+  "context",
+  "describe",
+  "it",
+  "setup",
+  "specify",
+  "suite",
+  "teardown",
+  "test",
+  "xcontext",
+  "xdescribe",
+  "xit",
+  "xspecify",
+]
+
+[[files]]
+id = "mocha:config"
+pattern = ".mocharc.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[implied_deps]]
+id = "mocha:plugins"
+when_dep = "mocha"
+implies = ["@types/mocha", "mocha-*"]
+satisfies_unused = true
+satisfies_undeclared = false

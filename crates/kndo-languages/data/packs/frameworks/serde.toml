@@ -1,0 +1,20 @@
+[pack]
+id = "serde"
+name = "Serde"
+description = "Serde Serialize/Deserialize derive macros"
+ecosystem = "rust"
+
+[pack.detect]
+any_dependencies = ["serde"]
+
+[[liveness]]
+id = "serde:serialize"
+effect = "witness"
+[liveness.trigger]
+marker = "*Serialize*"
+
+[[liveness]]
+id = "serde:deserialize"
+effect = "witness"
+[liveness.trigger]
+marker = "*Deserialize*"

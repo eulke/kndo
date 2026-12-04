@@ -1,0 +1,66 @@
+[pack]
+id = "flask"
+name = "Flask"
+description = "Flask route, blueprint, lifecycle, errorhandler, and CLI decorators"
+ecosystem = "python"
+
+[pack.detect]
+any_dependencies = ["flask", "Flask"]
+
+[[files]]
+id = "flask:templates"
+pattern = "**/templates/**"
+role = "production"
+
+[[files]]
+id = "flask:static"
+pattern = "**/static/**"
+role = "production"
+
+[[liveness]]
+id = "flask:app-route"
+effect = "production-root"
+[liveness.trigger]
+marker = "app.*"
+
+[[liveness]]
+id = "flask:bp-route"
+effect = "production-root"
+[liveness.trigger]
+marker = "bp.*"
+
+[[liveness]]
+id = "flask:blueprint-route"
+effect = "production-root"
+[liveness.trigger]
+marker = "blueprint.*"
+
+[[liveness]]
+id = "flask:route-suffix"
+effect = "production-root"
+[liveness.trigger]
+marker = "*route"
+
+[[liveness]]
+id = "flask:before-request"
+effect = "production-root"
+[liveness.trigger]
+marker = "*before_request"
+
+[[liveness]]
+id = "flask:after-request"
+effect = "production-root"
+[liveness.trigger]
+marker = "*after_request"
+
+[[liveness]]
+id = "flask:errorhandler"
+effect = "production-root"
+[liveness.trigger]
+marker = "*errorhandler"
+
+[[liveness]]
+id = "flask:cli-command"
+effect = "production-root"
+[liveness.trigger]
+marker = "*cli.command"

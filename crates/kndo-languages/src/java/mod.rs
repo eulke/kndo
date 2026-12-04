@@ -1,8 +1,8 @@
 use crate::manifests::jvm::resolve_jvm_import;
 use kndo_model::{
-    FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming, LanguageSemantics,
-    Marker, ProjectPath, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr, TypeExprKind,
-    Visibility, VisibilityModel,
+    FileIR, FileRole, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming,
+    LanguageSemantics, LivenessRule, Marker, ProjectPath, RuleEffect, RuleTrigger, SymbolKind,
+    TypeExpr, TypeExprKind, Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
@@ -76,6 +76,8 @@ impl Language for JavaLanguage {
                 "ternary_expression",
             ],
             branch_operators: &["&&", "||"],
+            path_member_kinds: &[],
+            unwrap_container_expr_kinds: &[],
         }
     }
 
@@ -89,6 +91,7 @@ impl Language for JavaLanguage {
                 Visibility::Exported,
             ],
             co_compiles_namespace: true,
+            strict_signature_visibility: true,
             ..LanguageSemantics::default()
         }
     }
@@ -109,7 +112,7 @@ impl Language for JavaLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        1
+        2
     }
 
     fn propose_symbol_fix(
@@ -143,12 +146,49 @@ impl Language for JavaLanguage {
         }
     }
 
-    fn is_test_file(&self, path: &ProjectPath) -> bool {
+    fn file_role(&self, path: &ProjectPath, _source: &[u8]) -> FileRole {
         let s = path.as_str();
-        s.contains("/src/test/")
+        let fname = path.file_name();
+        if s.starts_with("buildSrc/")
+            || s.contains("/buildSrc/")
+            || s.starts_with("build-logic/")
+            || s.contains("/build-logic/")
+        {
+            return FileRole::Tooling;
+        }
+        if s.starts_with("testData/")
+            || s.contains("/testData/")
+            || s.starts_with("testdata/")
+            || s.contains("/testdata/")
+        {
+            return FileRole::Fixture;
+        }
+        if s.starts_with("src/jmh/")
+            || s.contains("/src/jmh/")
+            || s.starts_with("benchmarks/")
+            || s.contains("/benchmarks/")
+        {
+            return FileRole::Bench;
+        }
+        if s.starts_with("examples/")
+            || s.contains("/examples/")
+            || s.starts_with("samples/")
+            || s.contains("/samples/")
+        {
+            return FileRole::Example;
+        }
+        if s.starts_with("src/site/") || s.contains("/src/site/") {
+            return FileRole::Docs;
+        }
+        if s.contains("/src/test/")
             || s.starts_with("src/test/")
-            || path.file_name().ends_with("Test.java")
-            || path.file_name().ends_with("Tests.java")
+            || fname.ends_with("Test.java")
+            || fname.ends_with("Tests.java")
+        {
+            FileRole::Test
+        } else {
+            FileRole::Production
+        }
     }
 
     fn is_builtin_type(&self, name: &str) -> bool {
@@ -284,45 +324,34 @@ impl Language for JavaLanguage {
         resolve_jvm_import(specifier, from_file, ctx, |s| self.is_stdlib(s))
     }
 
-    fn built_in_rules(&self) -> Vec<Rule> {
+    fn built_in_rules(&self) -> Vec<LivenessRule> {
         vec![
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("java:main"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("java:main")),
                 effect: RuleEffect::ProductionRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("java:override"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("Override")),
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
-                id: SmolStr::new_static("java:junit-test"),
-                trigger: RuleTrigger::Marker(SmolStr::new_static("*Test*")),
-                effect: RuleEffect::TestRoot,
-            },
-            Rule {
-                id: SmolStr::new_static("java:junit-lifecycle"),
-                trigger: RuleTrigger::Marker(SmolStr::new_static("Before*")),
-                effect: RuleEffect::TestRoot,
-            },
-            Rule {
-                id: SmolStr::new_static("java:junit-after"),
-                trigger: RuleTrigger::Marker(SmolStr::new_static("After*")),
-                effect: RuleEffect::TestRoot,
-            },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("java:suppress-unused"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("SuppressWarnings")),
                 effect: RuleEffect::Exempt,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("java:serial-version-uid"),
                 trigger: RuleTrigger::Name {
                     pattern: SmolStr::new_static("serialVersionUID"),
-                    test_files_only: false,
+                    roles: Vec::new(),
                 },
                 effect: RuleEffect::Exempt,
+                roles: Vec::new(),
             },
         ]
     }
@@ -396,5 +425,43 @@ fn parse_java_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
             Some(inner)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn java_file_roles_classify_non_prod_dirs() {
+        let lang = JavaLanguage::new();
+        assert_eq!(
+            lang.file_role(&ProjectPath::new("testData/Foo.java"), b""),
+            FileRole::Fixture
+        );
+        assert_eq!(
+            lang.file_role(&ProjectPath::new("src/jmh/java/Bench.java"), b""),
+            FileRole::Bench
+        );
+        assert_eq!(
+            lang.file_role(&ProjectPath::new("examples/Demo.java"), b""),
+            FileRole::Example
+        );
+        assert_eq!(
+            lang.file_role(&ProjectPath::new("src/site/Demo.java"), b""),
+            FileRole::Docs
+        );
+        assert_eq!(
+            lang.file_role(&ProjectPath::new("buildSrc/src/main/java/Task.java"), b""),
+            FileRole::Tooling
+        );
+        assert_eq!(
+            lang.file_role(&ProjectPath::new("src/test/java/AppTest.java"), b""),
+            FileRole::Test
+        );
+        assert_eq!(
+            lang.file_role(&ProjectPath::new("src/main/java/App.java"), b""),
+            FileRole::Production
+        );
     }
 }

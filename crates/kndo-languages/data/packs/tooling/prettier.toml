@@ -1,0 +1,41 @@
+[pack]
+id = "prettier"
+name = "Prettier"
+description = "Prettier config files, package.json#prettier, and plugin implied deps"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["prettier"]
+
+[[files]]
+id = "prettier:config"
+pattern = "*prettier.config.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[files]]
+id = "prettier:rc"
+pattern = "*.prettierrc*"
+role = "tooling"
+effect = "tooling-root"
+
+[[configs]]
+id = "prettier:pkg-json"
+files = ["package.json", "**/package.json"]
+extractor = "json"
+paths = ["prettier"]
+emit = "tool-invocation"
+emit_value = "prettier"
+
+[[configs]]
+id = "prettier:config-imports"
+files = ["*prettier.config.*", "*.prettierrc*"]
+extractor = "source-imports-and-strings"
+emit = "tool-invocation"
+
+[[implied_deps]]
+id = "prettier:plugins"
+when_dep = "prettier"
+implies = ["prettier-plugin-*", "@prettier/*"]
+satisfies_unused = true
+satisfies_undeclared = false

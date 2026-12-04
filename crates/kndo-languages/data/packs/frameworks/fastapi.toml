@@ -1,0 +1,27 @@
+[pack]
+id = "fastapi"
+name = "FastAPI"
+description = "FastAPI route decorators, lifespan hooks, and Pydantic validators"
+ecosystem = "python"
+extends = ["pydantic"]
+
+[pack.detect]
+any_dependencies = ["fastapi"]
+
+[[liveness]]
+id = "fastapi:app-route"
+effect = "production-root"
+[liveness.trigger]
+marker = "app.*"
+
+[[liveness]]
+id = "fastapi:router-route"
+effect = "production-root"
+[liveness.trigger]
+marker = "router.*"
+
+[[liveness]]
+id = "fastapi:lifespan"
+effect = "production-root"
+[liveness.trigger]
+marker = "*asynccontextmanager"

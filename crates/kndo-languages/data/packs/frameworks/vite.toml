@@ -1,0 +1,23 @@
+[pack]
+id = "vite"
+name = "Vite"
+description = "Vite config files and ambient environment declarations"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["vite"]
+
+[workspace]
+ignore_dirs = [".vite"]
+
+[[files]]
+id = "vite:config"
+pattern = "*vite.config.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[files]]
+id = "vite:env-dts"
+pattern = "*vite-env.d.ts"
+role = "tooling"
+effect = "tooling-root"

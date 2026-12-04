@@ -1,0 +1,148 @@
+[pack]
+id = "pypi-aliases"
+name = "PyPI Import Aliases"
+description = "Standard PyPI distribution-to-import module aliases"
+ecosystem = "python"
+
+[pack.detect]
+any_ecosystems = ["python"]
+
+[[implied_deps]]
+id = "pypi:pyyaml"
+when_dep = "PyYAML"
+implies = ["yaml"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:pillow"
+when_dep = "Pillow"
+implies = ["PIL"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:scikit-learn"
+when_dep = "scikit-learn"
+implies = ["sklearn"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:beautifulsoup4"
+when_dep = "beautifulsoup4"
+implies = ["bs4"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:python-dateutil"
+when_dep = "python-dateutil"
+implies = ["dateutil"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:attrs"
+when_dep = "attrs"
+implies = ["attr"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:pyjwt"
+when_dep = "PyJWT"
+implies = ["jwt"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:psycopg2-binary"
+when_dep = "psycopg2-binary"
+implies = ["psycopg2"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:opencv-python"
+when_dep = "opencv-python*"
+implies = ["cv2"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:python-dotenv"
+when_dep = "python-dotenv"
+implies = ["dotenv"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:pycryptodome"
+when_dep = "pycryptodome*"
+implies = ["Crypto"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:protobuf"
+when_dep = "protobuf"
+implies = ["google"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:pyopenssl"
+when_dep = "pyOpenSSL"
+implies = ["OpenSSL"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:msgpack-python"
+when_dep = "msgpack-python"
+implies = ["msgpack"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:python-multipart"
+when_dep = "python-multipart"
+implies = ["multipart"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:pygithub"
+when_dep = "PyGithub"
+implies = ["github"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:gitpython"
+when_dep = "GitPython"
+implies = ["git"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:python-slugify"
+when_dep = "python-slugify"
+implies = ["slugify"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:opentelemetry"
+when_dep = "opentelemetry-*"
+implies = ["opentelemetry"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "pypi:pydantic-ai"
+when_dep = "pydantic-ai*"
+implies = ["pydantic_ai"]
+satisfies_unused = false
+satisfies_undeclared = true

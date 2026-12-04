@@ -1,0 +1,32 @@
+[pack]
+id = "qwik"
+name = "Qwik"
+description = "Qwik City routes and $-suffixed lazy handler conventions"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["@builder.io/qwik", "@builder.io/qwik-city"]
+
+[[liveness]]
+id = "qwik:routes"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*routes/*"
+
+[[liveness]]
+id = "qwik:dollar-exports"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "*$"
+
+[[liveness]]
+id = "qwik:on-get"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "onGet"
+
+[[liveness]]
+id = "qwik:on-post"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "onPost"

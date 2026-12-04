@@ -1,0 +1,40 @@
+[pack]
+id = "tailwind"
+name = "Tailwind CSS"
+description = "Tailwind CSS config files, CSS @plugin/@config rules, and plugin implied deps"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["tailwindcss"]
+
+[[files]]
+id = "tailwind:config"
+pattern = "*tailwind.config.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[configs]]
+id = "tailwind:css-at-rule"
+files = ["**/*.css"]
+extractor = "css_at_rule"
+paths = ["plugin", "config"]
+emit = "tool-invocation"
+
+[[configs]]
+id = "tailwind:config-imports"
+files = ["*tailwind.config.*"]
+extractor = "source-imports-and-strings"
+emit = "tool-invocation"
+
+[[implied_deps]]
+id = "tailwind:plugins"
+when_dep = "tailwindcss"
+implies = ["@tailwindcss/*", "tailwindcss-*"]
+satisfies_unused = true
+satisfies_undeclared = false
+
+[[liveness]]
+id = "tailwind:theme-tokens"
+effect = "witness"
+[liveness.trigger]
+marker = "css:at-rule:theme"
