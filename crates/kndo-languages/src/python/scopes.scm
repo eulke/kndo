@@ -9,6 +9,8 @@
 ; Function parameters (simple, typed, default, typed-default, *args, **kwargs)
 (parameters (identifier) @bind.name)
 (typed_parameter (identifier) @bind.name type: (_) @bind.type)
+(typed_parameter (dictionary_splat_pattern (identifier) @bind.name) type: (_) @bind.type)
+(typed_parameter (list_splat_pattern (identifier) @bind.name) type: (_) @bind.type)
 (default_parameter name: (identifier) @bind.name value: (_) @bind.init)
 (typed_default_parameter name: (identifier) @bind.name type: (_) @bind.type value: (_) @bind.init)
 (list_splat_pattern (identifier) @bind.name)

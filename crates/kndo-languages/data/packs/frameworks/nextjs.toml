@@ -1,0 +1,174 @@
+[pack]
+id = "nextjs"
+name = "Next.js"
+description = "Next.js App Router, Pages Router, middleware, route handlers, and loaders"
+ecosystem = "js"
+extends = ["react"]
+
+[pack.detect]
+any_dependencies = ["next"]
+
+[workspace]
+ignore_dirs = [".next", "out"]
+
+[[files]]
+id = "nextjs:config"
+pattern = "*next.config.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[liveness]]
+id = "nextjs:app-page"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*app/*page.*"
+
+[[liveness]]
+id = "nextjs:app-layout"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*app/*layout.*"
+
+[[liveness]]
+id = "nextjs:app-route"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*app/*route.*"
+
+[[liveness]]
+id = "nextjs:app-loading"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*app/*loading.*"
+
+[[liveness]]
+id = "nextjs:app-error"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*app/*error.*"
+
+[[liveness]]
+id = "nextjs:app-not-found"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*app/*not-found.*"
+
+[[liveness]]
+id = "nextjs:app-opengraph"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*app/*opengraph-image*"
+
+[[liveness]]
+id = "nextjs:app-sitemap"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*app/*sitemap*"
+
+[[liveness]]
+id = "nextjs:app-robots"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*app/*robots*"
+
+[[liveness]]
+id = "nextjs:pages-dir"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*pages/*"
+
+[[liveness]]
+id = "nextjs:middleware-file"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*middleware.*"
+
+[[liveness]]
+id = "nextjs:instrumentation-file"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*instrumentation.*"
+
+[[liveness]]
+id = "nextjs:proxy-file"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*proxy.*"
+
+[[liveness]]
+id = "nextjs:get"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "GET"
+
+[[liveness]]
+id = "nextjs:post"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "POST"
+
+[[liveness]]
+id = "nextjs:put"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "PUT"
+
+[[liveness]]
+id = "nextjs:patch"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "PATCH"
+
+[[liveness]]
+id = "nextjs:delete"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "DELETE"
+
+[[liveness]]
+id = "nextjs:head"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "HEAD"
+
+[[liveness]]
+id = "nextjs:options"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "OPTIONS"
+
+[[liveness]]
+id = "nextjs:middleware"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "middleware"
+
+[[liveness]]
+id = "nextjs:generate-metadata"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "generateMetadata"
+
+[[liveness]]
+id = "nextjs:generate-static-params"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "generateStaticParams"
+
+[[liveness]]
+id = "nextjs:get-server-side-props"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "getServerSideProps"
+
+[[liveness]]
+id = "nextjs:get-static-props"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "getStaticProps"
+
+[[liveness]]
+id = "nextjs:get-static-paths"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "getStaticPaths"

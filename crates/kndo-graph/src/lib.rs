@@ -6,6 +6,7 @@
 //! queries (`find`, `describe`, `uses`, `used_by`, `trace`, `impact`).
 
 pub mod cache;
+pub mod config_extract;
 pub mod graph;
 pub mod project;
 pub mod query;
@@ -16,6 +17,6 @@ pub use cache::{
     CacheConfig, CacheKey, CacheStats, CachedFile, DiskIrCache, IrCache, MemoryIrCache,
 };
 pub use graph::{CodeGraph, GraphFile, ResolvedEdge};
-pub use project::{GraphBuilder, GraphError};
+pub use project::{BuiltGraphParts, GraphBuilder, GraphError, PackResolveInput, PackResolver};
 pub use query::{EdgeView, ImpactResult, NodeDescription, NodeRef, SearchHit};
 pub use source::{DiskSource, FileSource, GitSource, MemorySource};

@@ -64,11 +64,15 @@ impl McpServer {
 
         match name {
             "check" => {
+                let check_options = match parse_only_checks(&args) {
+                    Ok(opts) => opts,
+                    Err(e) => return Ok(tool_text(e, true)),
+                };
                 let ws = match self.workspace_for(path) {
                     Ok(w) => w,
                     Err(e) => return Ok(tool_text(e, true)),
                 };
-                let mut report = ws.check(CheckOptions::default());
+                let mut report = ws.check(check_options);
                 if let Some(mc) = args.get("min_confidence").and_then(Value::as_str) {
                     let conf = match mc.to_ascii_lowercase().as_str() {
                         "certain" => Some(Confidence::Certain),
@@ -104,19 +108,9 @@ impl McpServer {
                     .get("delete_files")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let check_options = match args.get("only").and_then(Value::as_str) {
-                    Some(raw) => {
-                        let mut selected = Vec::new();
-                        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                            let Some(c) = Check::ALL.iter().copied().find(|c| c.as_str() == part)
-                            else {
-                                return Ok(tool_text(format!("unknown check `{part}`"), true));
-                            };
-                            selected.push(c);
-                        }
-                        CheckOptions::only(selected)
-                    }
-                    None => CheckOptions::default(),
+                let check_options = match parse_only_checks(&args) {
+                    Ok(opts) => opts,
+                    Err(e) => return Ok(tool_text(e, true)),
                 };
                 let min_confidence = match args
                     .get("min_confidence")
@@ -168,23 +162,48 @@ impl McpServer {
                 }
             }
             "packs" => {
-                let detected_set: HashSet<&str> = match self.workspace_for(path) {
-                    Ok(ws) => ws.detect_presets().into_iter().collect(),
-                    Err(_) => HashSet::new(),
+                let (detected_set, active_set, local_packs) = match self.workspace_for(path) {
+                    Ok(ws) => {
+                        let detected: HashSet<String> = ws
+                            .detected_pack_ids()
+                            .into_iter()
+                            .map(|s| s.to_string())
+                            .collect();
+                        let active: HashSet<String> = ws
+                            .active_packs()
+                            .iter()
+                            .filter(|p| !p.pack.id.is_empty())
+                            .map(|p| p.pack.id.to_ascii_lowercase())
+                            .collect();
+                        (detected, active, ws.local_packs().to_vec())
+                    }
+                    Err(_) => (HashSet::new(), HashSet::new(), Vec::new()),
                 };
-                let mut lines = Vec::new();
-                for p in rule_packs::catalog() {
-                    let tag = if detected_set.contains(p.name.as_str()) {
-                        " [detected]"
-                    } else {
-                        ""
-                    };
-                    lines.push(format!(
-                        "{:<12} {:<8} ({:>2} rules){} — {}",
-                        p.name, p.ecosystem, p.rule_count, tag, p.description
+                let text = format::render_pack_catalog_text(
+                    &rule_packs::catalog(),
+                    &local_packs,
+                    &detected_set,
+                    &active_set,
+                    false,
+                );
+                Ok(tool_text(text, false))
+            }
+            "packs_inspect" => {
+                let id = args.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                if id.is_empty() {
+                    return Ok(tool_text(
+                        "missing required parameter `id`".to_string(),
+                        true,
                     ));
                 }
-                Ok(tool_text(format!("{}\n", lines.join("\n")), false))
+                let ws = match self.workspace_for(path) {
+                    Ok(w) => w,
+                    Err(e) => return Ok(tool_text(e, true)),
+                };
+                match ws.inspect_pack(id) {
+                    Ok(inspect) => Ok(tool_text(format::render_pack_inspect_text(&inspect), false)),
+                    Err(e) => Ok(tool_text(format!("error: {e}"), true)),
+                }
             }
             "health" => {
                 let ws = match self.workspace_for(path) {
@@ -290,14 +309,17 @@ impl McpServer {
     }
 }
 
-/// Fast stat-only FNV-1a fingerprint over discovered project files (`path`, `len`, `mtime`).
+/// Fast stat-only FNV-1a fingerprint over discovered project files and `.kndo/packs/*.toml` (`path`, `len`, `mtime`).
 fn compute_disk_fingerprint(root: &Path) -> u64 {
     let Ok(src) = DiskSource::new(root) else {
         return 0;
     };
-    let Ok(files) = src.list_files() else {
+    let Ok(mut files) = src.list_files() else {
         return 0;
     };
+    if let Ok(local_packs) = src.list_local_packs() {
+        files.extend(local_packs);
+    }
     let mut h: u64 = 0xcbf29ce484222325;
     let mix = |h: &mut u64, bytes: &[u8]| {
         for &b in bytes {
@@ -339,6 +361,22 @@ pub fn serve(reader: impl BufRead, mut writer: impl Write) -> std::io::Result<()
     Ok(())
 }
 
+fn parse_only_checks(args: &Value) -> Result<CheckOptions, String> {
+    match args.get("only").and_then(Value::as_str) {
+        Some(raw) => {
+            let mut selected = Vec::new();
+            for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let Some(c) = Check::ALL.iter().copied().find(|c| c.as_str() == part) else {
+                    return Err(format!("unknown check `{part}`"));
+                };
+                selected.push(c);
+            }
+            Ok(CheckOptions::only(selected))
+        }
+        None => Ok(CheckOptions::default()),
+    }
+}
+
 fn canonical_key(path: &str) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path))
 }
@@ -354,10 +392,11 @@ fn err_resp(id: Value, code: i64, message: &str) -> Value {
 fn tools_list() -> Value {
     json!({
         "tools": [
-            { "name": "check", "description": "Analyze project (auto-reloads on disk edits; supports min_confidence and since git ref)", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "min_confidence": { "type": "string", "enum": ["certain", "probable", "possible"] }, "since": { "type": "string" } } } },
+            { "name": "check", "description": "Analyze project (auto-reloads on disk edits; supports only, min_confidence, and since git ref)", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "only": { "type": "string" }, "min_confidence": { "type": "string", "enum": ["certain", "probable", "possible"] }, "since": { "type": "string" } } } },
             { "name": "plan_fixes", "description": "Preview deterministic autofixes and unified diff without modifying files", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "include_unsafe": { "type": "boolean" }, "delete_files": { "type": "boolean" }, "only": { "type": "string" }, "since": { "type": "string" }, "min_confidence": { "type": "string", "enum": ["certain", "probable", "possible"] } } } },
             { "name": "apply_fixes", "description": "Apply deterministic autofixes with Tree-sitter syntax verification and optional cascade", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "include_unsafe": { "type": "boolean" }, "cascade": { "type": "boolean" }, "delete_files": { "type": "boolean" }, "only": { "type": "string" }, "since": { "type": "string" }, "min_confidence": { "type": "string", "enum": ["certain", "probable", "possible"] } } } },
-            { "name": "packs", "description": "List built-in framework RulePack store and auto-detected presets for path", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } } },
+            { "name": "packs", "description": "List built-in RulePack v2 catalog and local .kndo/packs/*.toml packs with detected/active status", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } } },
+            { "name": "packs_inspect", "description": "Inspect a built-in or local RulePack v2 (DAG inheritance chain, origin, and Block A/B/C summary)", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "id": { "type": "string" } }, "required": ["id"] } },
             { "name": "health", "description": "Project health and resolution accuracy summary", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } } },
             { "name": "find", "description": "Search files and symbols by name", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "query": { "type": "string" }, "kind": { "type": "string" }, "limit": { "type": "integer" } }, "required": ["query"] } },
             { "name": "describe", "description": "Describe one file or symbol", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "selector": { "type": "string" } }, "required": ["selector"] } },

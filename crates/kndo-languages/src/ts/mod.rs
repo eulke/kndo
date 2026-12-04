@@ -1,13 +1,16 @@
 use kndo_model::{
-    DeclIdx, FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming,
-    LanguageSemantics, ProjectPath, Receiver, Relation, RelationKind, SymbolKind, TypeExpr,
+    CallbackHintSource, CallbackParamHint, DeclIdx, FileIR, FileRole, Import, ImportBinding,
+    ImportResolution, ImportShape, ImportTiming, LanguageSemantics, Marker, Param, ProjectPath,
+    Receiver, Relation, RelationKind, Rule, RuleEffect, RuleTrigger, Span, SymbolKind, TypeExpr,
     TypeExprKind, Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
-use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
+use kndo_syntax::{
+    CompiledQueries, Language, LocalBindingSummary, QuerySetSource, ResolveContext, SyntaxProfile,
+};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 use tree_sitter::Node;
 
@@ -53,17 +56,41 @@ impl Language for TypeScriptLanguage {
     }
 
     fn queries_for(&self, path: &ProjectPath) -> &CompiledQueries {
+        self.queries_for_grammar(path, &self.grammar_for(path))
+    }
+
+    fn fallback_grammar_for(
+        &self,
+        path: &ProjectPath,
+        _source: &[u8],
+        root: Node<'_>,
+    ) -> Option<tree_sitter::Language> {
+        if matches!(path.extension(), Some("js" | "mjs")) && root.has_error() {
+            Some(tree_sitter_typescript::LANGUAGE_TSX.into())
+        } else {
+            None
+        }
+    }
+
+    fn queries_for_grammar(
+        &self,
+        _path: &ProjectPath,
+        grammar: &tree_sitter::Language,
+    ) -> &CompiledQueries {
         static TS_QUERIES_CACHE: OnceLock<CompiledQueries> = OnceLock::new();
         static TSX_QUERIES_CACHE: OnceLock<CompiledQueries> = OnceLock::new();
-        if Self::is_tsx(path) {
+        let tsx_grammar: tree_sitter::Language = tree_sitter_typescript::LANGUAGE_TSX.into();
+        if *grammar == tsx_grammar {
             TSX_QUERIES_CACHE.get_or_init(|| {
-                CompiledQueries::compile(&self.grammar_for(path), TS_QUERIES).expect(
+                CompiledQueries::compile(&tsx_grammar, TS_QUERIES).expect(
                     "built-in TSX .scm queries must match tree-sitter-typescript TSX grammar",
                 )
             })
         } else {
+            let ts_grammar: tree_sitter::Language =
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
             TS_QUERIES_CACHE.get_or_init(|| {
-                CompiledQueries::compile(&self.grammar_for(path), TS_QUERIES)
+                CompiledQueries::compile(&ts_grammar, TS_QUERIES)
                     .expect("built-in TS .scm queries must match tree-sitter-typescript TS grammar")
             })
         }
@@ -75,12 +102,13 @@ impl Language for TypeScriptLanguage {
 
     fn semantics(&self) -> LanguageSemantics {
         LanguageSemantics {
-            ecosystem: Some("npm"),
+            ecosystem: Some("js"),
             visibility_model: VisibilityModel::ExplicitExport,
             visibility_ladder: &[Visibility::Owner, Visibility::File, Visibility::Exported],
             has_load_time_cycles: true,
             contract_type_members_are_surface: true,
             namespace_is_value: true,
+            strict_signature_visibility: true,
             ..LanguageSemantics::default()
         }
     }
@@ -115,21 +143,63 @@ impl Language for TypeScriptLanguage {
                 "ternary_expression",
             ],
             branch_operators: &["&&", "||", "??"],
+            path_member_kinds: &["nested_type_identifier", "nested_identifier"],
+            unwrap_container_expr_kinds: &[],
         }
     }
 
-    fn is_test_file(&self, path: &ProjectPath) -> bool {
+    fn file_role(&self, path: &ProjectPath, source: &[u8]) -> FileRole {
+        if is_generated_or_minified_js(path, source) {
+            return FileRole::Generated;
+        }
         let s = path.as_str();
-        for seg in ["__tests__/", "test/", "tests/"] {
-            if s.starts_with(seg) || s.contains(&format!("/{seg}")) {
-                return true;
+        let has_seg = |seg: &str| s.starts_with(seg) || s.contains(&format!("/{seg}"));
+        for seg in [
+            "__fixtures__/",
+            "__testfixtures__/",
+            "fixtures/",
+            "test/data/",
+            "testdata/",
+            "testData/",
+        ] {
+            if has_seg(seg) {
+                return FileRole::Fixture;
             }
         }
-        s.contains(".test.") || s.contains(".spec.")
-    }
-
-    fn path_member_kinds(&self) -> &'static [&'static str] {
-        &["nested_type_identifier", "nested_identifier"]
+        for seg in ["__tests__/", "test/", "tests/", "integration/"] {
+            if has_seg(seg) {
+                return FileRole::Test;
+            }
+        }
+        if s.contains(".test.")
+            || s.contains(".spec.")
+            || s.contains(".test-d.")
+            || s.contains(".spec-d.")
+        {
+            return FileRole::Test;
+        }
+        for seg in ["bench/", "benchmarks/"] {
+            if has_seg(seg) {
+                return FileRole::Bench;
+            }
+        }
+        for seg in ["examples/", "example/", "playground/", "templates/"] {
+            if has_seg(seg) {
+                return FileRole::Example;
+            }
+        }
+        if s.split('/').any(|seg| seg.starts_with("template-")) {
+            return FileRole::Example;
+        }
+        for seg in ["codemod/", "codemods/"] {
+            if has_seg(seg) {
+                return FileRole::Tooling;
+            }
+        }
+        if has_seg("docs/") && !s.starts_with("src/") && !s.contains("/src/") {
+            return FileRole::Docs;
+        }
+        FileRole::Production
     }
 
     fn recover_parse_source(&self, source: &[u8]) -> Option<Vec<u8>> {
@@ -147,7 +217,44 @@ impl Language for TypeScriptLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        15
+        20
+    }
+
+    fn binding_type_hint(
+        &self,
+        role: FileRole,
+        bind_node: Node<'_>,
+        name: &str,
+        _source: &[u8],
+    ) -> Option<TypeExpr> {
+        if role.is_test() && name == "assert" && is_ts_call_arg_callback_param(bind_node) {
+            return Some(TypeExpr::builtin("object"));
+        }
+        None
+    }
+
+    fn built_in_rules(&self) -> Vec<Rule> {
+        vec![
+            Rule {
+                id: SmolStr::new_static("ts:ambient-augmentation"),
+                trigger: RuleTrigger::Marker(SmolStr::new_static("ts:ambient-augmentation")),
+                effect: RuleEffect::Witness,
+            },
+            Rule {
+                id: SmolStr::new_static("ts:ambient-root"),
+                trigger: RuleTrigger::Marker(SmolStr::new_static("ts:ambient-root")),
+                effect: RuleEffect::ProductionRoot,
+            },
+        ]
+    }
+
+    fn collect_callback_hints(
+        &self,
+        root: Node<'_>,
+        source: &[u8],
+        bindings: &[LocalBindingSummary],
+    ) -> Vec<CallbackParamHint> {
+        collect_ts_callback_hints(root, source, bindings)
     }
 
     fn propose_symbol_fix(
@@ -314,7 +421,19 @@ impl Language for TypeScriptLanguage {
             return true;
         }
         if decl_node.kind() == "method_definition" {
-            return decl_node.parent().is_some_and(|p| p.kind() != "class_body");
+            let Some(parent) = decl_node.parent() else {
+                return true;
+            };
+            if parent.kind() == "class_body" {
+                return false;
+            }
+            if parent.kind() == "object" {
+                // Only extract methods on named CJS exported objects (`const cli = { m() {} }; module.exports = cli;`)
+                // which have an enclosing Constant owner; anonymous `module.exports = { create() {} }` /
+                // `export default { create() {} }` object literals stay unextracted so nested helpers inherit file reachability.
+                return !is_cjs_exported_obj_var_decl(parent, source);
+            }
+            return true;
         }
         if !matches!(decl_node.kind(), "property_signature" | "method_signature") {
             return false;
@@ -391,17 +510,53 @@ impl Language for TypeScriptLanguage {
         {
             return Visibility::Exported;
         }
-        // Top-level or namespace-exported declaration wrapped in `export_statement` / `ambient_declaration`?
+        // Top-level or namespace-exported / ambient declaration?
         let mut cur = decl_node.parent();
-        for _ in 0..3 {
-            if let Some(p) = cur {
-                match p.kind() {
-                    "export_statement" | "ambient_declaration" => return Visibility::Exported,
-                    "lexical_declaration" | "variable_declaration" => cur = p.parent(),
-                    _ => break,
-                }
-            } else {
+        let mut saw_export = false;
+        for _ in 0..64 {
+            let Some(p) = cur else {
                 break;
+            };
+            match p.kind() {
+                "ambient_declaration" => return Visibility::Exported,
+                "export_statement" => {
+                    saw_export = true;
+                    cur = p.parent();
+                }
+                "lexical_declaration" | "variable_declaration" => cur = p.parent(),
+                "expression_statement" => {
+                    if p.named_child(0)
+                        .is_some_and(|ch| matches!(ch.kind(), "internal_module" | "module"))
+                    {
+                        cur = p.parent();
+                    } else {
+                        break;
+                    }
+                }
+                "statement_block" => {
+                    if p.parent().is_some_and(|gp| {
+                        matches!(
+                            gp.kind(),
+                            "internal_module" | "module" | "ambient_declaration"
+                        )
+                    }) {
+                        cur = p.parent();
+                    } else {
+                        break;
+                    }
+                }
+                "internal_module" | "module" => {
+                    saw_export = false;
+                    cur = p.parent();
+                }
+                "program" => {
+                    return if saw_export {
+                        Visibility::Exported
+                    } else {
+                        Visibility::File
+                    };
+                }
+                _ => break,
             }
         }
         Visibility::File
@@ -471,6 +626,9 @@ impl Language for TypeScriptLanguage {
     }
 
     fn extract_imports(&self, root: Node<'_>, source: &[u8]) -> Vec<Import> {
+        let mut require_aliases: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        collect_require_aliases(root, source, &mut require_aliases);
         let mut out = Vec::new();
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
@@ -488,7 +646,9 @@ impl Language for TypeScriptLanguage {
                     }
                 }
                 "call_expression" => {
-                    if let Some(imp) = parse_dynamic_import_or_require(node, source) {
+                    if let Some(imp) =
+                        parse_dynamic_import_or_require(node, source, &require_aliases)
+                    {
                         out.push(imp);
                     }
                 }
@@ -509,11 +669,33 @@ impl Language for TypeScriptLanguage {
         from_file: &ProjectPath,
         ctx: &ResolveContext<'_>,
     ) -> ImportResolution {
-        // 1. Relative import (`./foo`, `../bar`)
+        // 1. Relative import (`./foo`, `../bar`, or dynamic dir prefix `./locale/`)
         if specifier.starts_with('.') {
             // Strip Vite/bundler query suffixes like `?raw`, `?url`, `?worker`.
             let clean_spec = specifier.split('?').next().unwrap_or(specifier);
             let base_dir = ProjectPath::new(from_file.dir());
+            if clean_spec.ends_with('/') {
+                let cand_dir = base_dir.join(clean_spec.trim_end_matches('/'));
+                let mut dir_hits = ctx.files_under_dir(cand_dir.as_str());
+                if dir_hits.is_empty() {
+                    let mut stripped = clean_spec.trim_end_matches('/');
+                    while let Some(rest) = stripped
+                        .strip_prefix("../")
+                        .or_else(|| stripped.strip_prefix("./"))
+                    {
+                        stripped = rest;
+                    }
+                    if !stripped.is_empty() {
+                        dir_hits = ctx.files_under_dir(&format!("src/{stripped}"));
+                        if dir_hits.is_empty() {
+                            dir_hits = ctx.files_under_dir(stripped);
+                        }
+                    }
+                }
+                if !dir_hits.is_empty() {
+                    return ImportResolution::Files(SmallVec::from_vec(dir_hits));
+                }
+            }
             let candidate = base_dir.join(clean_spec);
             if let Some(fid) = probe_ts_file(&candidate, ctx) {
                 let mut v = SmallVec::new();
@@ -566,7 +748,7 @@ impl Language for TypeScriptLanguage {
 
         // 3. Workspace package import (monorepo npm/pnpm package name)
         for unit in ctx.units {
-            if unit.ecosystem != "npm" {
+            if unit.ecosystem != "js" {
                 continue;
             }
             if specifier == unit.name.as_str() {
@@ -612,8 +794,8 @@ impl Language for TypeScriptLanguage {
     }
 
     fn post_extract(&self, path: &ProjectPath, source: &[u8], root: Node<'_>, ir: &mut FileIR) {
-        if !ir.is_generated && is_generated_or_minified_js(path, source) {
-            ir.is_generated = true;
+        if !ir.role.is_generated() && is_generated_or_minified_js(path, source) {
+            ir.role = FileRole::Generated;
         }
         // Handle `export { local }` and `export { local as alias }` clauses without `from`:
         // promote local top-level symbols to `Visibility::Exported` and record `exported_as` / `additional_exports`.
@@ -725,23 +907,106 @@ impl Language for TypeScriptLanguage {
             ir.imports.extend(synthesized_reexports);
         }
 
-        // Mark `export default function Foo` / `export default class Foo` with `exported_as = "default"`.
+        // Mark `export default function Foo` / `export default class Foo` and `export default ident;`
+        // with `"default"` export visibility/alias.
         let mut cursor2 = root.walk();
         for child in root.named_children(&mut cursor2) {
             if child.kind() != "export_statement" {
                 continue;
             }
-            let txt = node_text(child, source);
-            if txt.starts_with("export default ") {
-                let sp = node_span(child);
-                for sym in &mut ir.symbols {
-                    if sym.owner.is_none() && sp.encloses(sym.name_span) {
-                        sym.visibility = Visibility::Exported;
-                        sym.exported_as = Some(SmolStr::new_static("default"));
+            let has_default = {
+                let mut wc = child.walk();
+                child
+                    .children(&mut wc)
+                    .any(|n| !n.is_named() && node_text(n, source) == "default")
+            };
+            if !has_default {
+                continue;
+            }
+            let sp = node_span(child);
+            let mut matched_inline = false;
+            for sym in &mut ir.symbols {
+                if sym.owner.is_none() && sp.encloses(sym.name_span) {
+                    sym.visibility = Visibility::Exported;
+                    sym.exported_as = Some(SmolStr::new_static("default"));
+                    matched_inline = true;
+                }
+            }
+            if !matched_inline {
+                let val_node = child
+                    .child_by_field_name("value")
+                    .or_else(|| child.named_child(0));
+                if let Some(val) = val_node
+                    && val.kind() == "identifier"
+                {
+                    let target_name = node_text(val, source).trim();
+                    let mut matched_local = false;
+                    for sym in &mut ir.symbols {
+                        if sym.owner.is_none() && sym.name == target_name {
+                            matched_local = true;
+                            if sym.visibility == Visibility::Exported && sym.exported_as.is_none() {
+                                let def = SmolStr::new_static("default");
+                                if !sym.additional_exports.contains(&def) {
+                                    sym.additional_exports.push(def);
+                                }
+                            } else {
+                                sym.visibility = Visibility::Exported;
+                                sym.exported_as = Some(SmolStr::new_static("default"));
+                            }
+                        }
+                    }
+                    if !matched_local {
+                        let mut synthesized = None;
+                        for imp in &ir.imports {
+                            match &imp.shape {
+                                ImportShape::Bindings(bs) => {
+                                    if let Some(b) = bs.iter().find(|b| b.local == target_name) {
+                                        synthesized = Some(Import {
+                                            specifier: imp.specifier.clone(),
+                                            shape: ImportShape::Reexport(vec![ImportBinding {
+                                                imported: b.imported.clone(),
+                                                local: SmolStr::new_static("default"),
+                                                span: node_span(val),
+                                            }]),
+                                            timing: imp.timing,
+                                            span: sp,
+                                        });
+                                        break;
+                                    }
+                                }
+                                ImportShape::Namespace { local } if local == target_name => {
+                                    synthesized = Some(Import {
+                                        specifier: imp.specifier.clone(),
+                                        shape: ImportShape::Reexport(vec![ImportBinding {
+                                            imported: SmolStr::new_static("*"),
+                                            local: SmolStr::new_static("default"),
+                                            span: node_span(val),
+                                        }]),
+                                        timing: imp.timing,
+                                        span: sp,
+                                    });
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(reexp) = synthesized {
+                            ir.imports.push(reexp);
+                        }
                     }
                 }
             }
         }
+
+        // Tag declarations inside string-named `declare module "..."` / `declare global`
+        // and non-test `.d.ts` declaration files.
+        tag_ambient_module_augmentations(path, source, root, ir);
+
+        // Extract callable params & return types through higher-order function wrappers (`wrapper((...) => ...)`).
+        extract_hof_callable_wrappers(source, root, ir);
+
+        // Extract leading `/** ... @deprecated ... */` JSDoc markers onto symbols.
+        extract_jsdoc_deprecated_markers(source, root, ir);
 
         // Handle CommonJS `module.exports = X`, `exports = module.exports = X`,
         // `var app = exports = module.exports = {}`, `exports.foo = X`, `module.exports.foo = X`.
@@ -821,6 +1086,18 @@ impl Language for TypeScriptLanguage {
         // `Router.prototype.use = ...`) to their owner object and emit `Object.create(...)` +
         // union/intersection type-alias heritage relations.
         apply_js_object_members_and_type_aliases(source, root, ir);
+
+        // In JS/TS test files, non-class `function() { this.x = ... }` callbacks passed to
+        // test-runner calls (`describe`, `it`, `beforeEach`, `QUnit.test`, etc.) bind `this` to
+        // the runner's external context object.
+        if ir.role.is_test()
+            && ir
+                .references
+                .iter()
+                .any(|r| matches!(r.receiver, Receiver::SelfType(None)))
+        {
+            apply_test_callback_this_context(root, ir);
+        }
     }
 }
 
@@ -878,24 +1155,51 @@ fn parse_ts_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
             node.named_child(0).and_then(|n| parse_ts_type(n, source))
         }
         "intersection_type" => {
+            let mut members = Vec::new();
             let mut c = node.walk();
             for child in node.named_children(&mut c) {
                 if let Some(t) = parse_ts_type(child, source) {
-                    return Some(t);
+                    members.push(t);
                 }
             }
-            None
+            if members.len() == 1 {
+                members.into_iter().next()
+            } else if !members.is_empty() {
+                Some(TypeExpr {
+                    name: SmolStr::new_static(""),
+                    qualifier: None,
+                    args: members,
+                    kind: TypeExprKind::Intersection,
+                })
+            } else {
+                None
+            }
         }
-        "type_query" => node
+        "conditional_type" => {
+            let is_trivial =
+                |t: &TypeExpr| matches!(t.name.as_str(), "never" | "null" | "undefined" | "void");
+            let cons = node
+                .child_by_field_name("consequence")
+                .and_then(|n| parse_ts_type(n, source));
+            let alt = node
+                .child_by_field_name("alternative")
+                .and_then(|n| parse_ts_type(n, source));
+            match (cons, alt) {
+                (Some(c), Some(a)) => {
+                    if is_trivial(&c) && !is_trivial(&a) {
+                        Some(a)
+                    } else {
+                        Some(c)
+                    }
+                }
+                (c, a) => c.or(a),
+            }
+        }
+        "type_query" | "index_type_query" | "lookup_type" => node
             .named_child(0)
-            .and_then(|n| parse_ts_expr_type_name(n, source)),
-        "object_type" => None,
-        "function_type" => Some(TypeExpr {
-            name: SmolStr::new_static("Function"),
-            qualifier: None,
-            args: Vec::new(),
-            kind: TypeExprKind::Function,
-        }),
+            .and_then(|n| parse_ts_type_or_expr(n, source)),
+        "object_type" => parse_ts_mapped_object_type(node, source),
+        "function_type" => parse_ts_function_type(node, source),
         _ => None,
     }
 }
@@ -1082,24 +1386,109 @@ fn parse_reexport_statement(node: Node<'_>, source: &[u8]) -> Option<Import> {
     })
 }
 
-fn parse_dynamic_import_or_require(node: Node<'_>, source: &[u8]) -> Option<Import> {
+fn collect_require_aliases(
+    root: Node<'_>,
+    source: &[u8],
+    out: &mut std::collections::HashSet<String>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "variable_declarator"
+            && let (Some(name), Some(val)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("value"),
+            )
+            && name.kind() == "identifier"
+            && val.kind() == "identifier"
+            && node_text(val, source).trim() == "require"
+        {
+            out.insert(node_text(name, source).trim().to_string());
+        } else if node.kind() == "assignment_expression"
+            && let (Some(left), Some(right)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            )
+            && left.kind() == "identifier"
+            && right.kind() == "identifier"
+            && node_text(right, source).trim() == "require"
+        {
+            out.insert(node_text(left, source).trim().to_string());
+        }
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+}
+
+fn extract_dynamic_dir_prefix(node: Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "binary_expression" => {
+            let op = node.child_by_field_name("operator")?;
+            if node_text(op, source).trim() != "+" {
+                return None;
+            }
+            let left = node.child_by_field_name("left")?;
+            if left.kind() == "string" {
+                let spec = unquote(node_text(left, source));
+                if spec.starts_with('.') && spec.ends_with('/') {
+                    return Some(spec.to_string());
+                }
+            } else if left.kind() == "binary_expression" {
+                return extract_dynamic_dir_prefix(left, source);
+            }
+            None
+        }
+        "template_string" => {
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                if ch.kind() == "string_fragment" {
+                    let spec = node_text(ch, source);
+                    if spec.starts_with('.') && spec.ends_with('/') {
+                        return Some(spec.to_string());
+                    }
+                    break;
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn parse_dynamic_import_or_require(
+    node: Node<'_>,
+    source: &[u8],
+    require_aliases: &std::collections::HashSet<String>,
+) -> Option<Import> {
     let func = node.child_by_field_name("function")?;
     let func_text = node_text(func, source);
-    if !matches!(func_text, "import" | "require") {
+    let is_require = func_text == "require" || require_aliases.contains(func_text);
+    if !is_require && func_text != "import" {
         return None;
     }
     let args = node.child_by_field_name("arguments")?;
     let first_arg = args.named_child(0)?;
     if first_arg.kind() != "string" {
+        if let Some(dir_prefix) = extract_dynamic_dir_prefix(first_arg, source) {
+            return Some(Import {
+                specifier: SmolStr::new(dir_prefix),
+                shape: ImportShape::SideEffect,
+                timing: if func_text == "import" {
+                    ImportTiming::Lazy
+                } else {
+                    ImportTiming::Load
+                },
+                span: node_span(node),
+            });
+        }
         return None;
     }
     let spec = unquote(node_text(first_arg, source));
     if spec.is_empty() {
         return None;
     }
-    if func_text == "require"
-        && let Some(parent) = node.parent()
-    {
+    if is_require && let Some(parent) = node.parent() {
         // `const x = require('...')` / `const { a, b: c } = require('...')`
         if parent.kind() == "variable_declarator"
             && parent
@@ -1295,6 +1684,36 @@ fn require_pattern_shape(name_node: Node<'_>, source: &[u8]) -> Option<ImportSha
 }
 
 fn probe_ts_file(base: &ProjectPath, ctx: &ResolveContext<'_>) -> Option<kndo_model::FileId> {
+    if let Some(id) = probe_ts_file_exact(base, ctx) {
+        return Some(id);
+    }
+    let s = base.as_str();
+    for seg in ["dist", "build", "lib"] {
+        let needle = format!("/{seg}/");
+        if let Some(pos) = s.rfind(&needle) {
+            let replaced = format!("{}/src/{}", &s[..pos], &s[pos + needle.len()..]);
+            if let Some(id) = probe_ts_file_exact(&ProjectPath::new(replaced), ctx) {
+                return Some(id);
+            }
+            let stripped = format!("{}/{}", &s[..pos], &s[pos + needle.len()..]);
+            if let Some(id) = probe_ts_file_exact(&ProjectPath::new(stripped), ctx) {
+                return Some(id);
+            }
+        }
+        let prefix = format!("{seg}/");
+        if let Some(rest) = s.strip_prefix(&prefix) {
+            if let Some(id) = probe_ts_file_exact(&ProjectPath::new(format!("src/{rest}")), ctx) {
+                return Some(id);
+            }
+            if let Some(id) = probe_ts_file_exact(&ProjectPath::new(rest), ctx) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn probe_ts_file_exact(base: &ProjectPath, ctx: &ResolveContext<'_>) -> Option<kndo_model::FileId> {
     if let Some(id) = ctx.file_id(base) {
         return Some(id);
     }
@@ -1350,43 +1769,72 @@ fn unquote(raw: &str) -> &str {
 
 fn is_generated_or_minified_js(path: &ProjectPath, source: &[u8]) -> bool {
     let p = path.as_str();
-    if p.ends_with(".min.js")
-        || p.ends_with(".min.mjs")
-        || p.ends_with(".min.cjs")
-        || p.contains(".docset/")
-    {
+    if p.ends_with(".min.js") || p.ends_with(".min.mjs") || p.ends_with(".min.cjs") {
         return true;
+    }
+    if source.is_empty() {
+        return false;
     }
     let Ok(text) = std::str::from_utf8(source) else {
         return false;
     };
-    let in_docs_js = p.starts_with("docs/js/") || p.contains("/docs/js/");
-    for line in text.lines().take(15) {
-        if line.contains("// Jazzy -") || line.contains("github.com/realm/jazzy") {
-            return true;
-        }
-        if in_docs_js
-            && (line.contains("typeahead.js")
-                || line.contains("jQuery")
-                || line.contains("lunrjs.com"))
-        {
-            return true;
-        }
-    }
     if matches!(path.extension(), Some("js" | "mjs" | "cjs")) {
         let mut line_count = 0usize;
         let mut max_line = 0usize;
+        let mut has_long_non_data_line = false;
+        let mut has_esm_import_export = false;
         for line in text.lines() {
             line_count += 1;
-            if line.len() > max_line {
-                max_line = line.len();
+            let len = line.len();
+            if len > max_line {
+                max_line = len;
             }
-            if line_count > 50 {
-                break;
+            if len > 4000 && !line.contains("data:") {
+                has_long_non_data_line = true;
+            }
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("import ") || trimmed.starts_with("export ") {
+                has_esm_import_export = true;
             }
         }
-        if line_count <= 50 && max_line > 4000 {
+        if (line_count <= 50 && max_line > 4000)
+            || has_long_non_data_line
+            || (line_count >= 10 && text.len() / line_count > 500)
+        {
             return true;
+        }
+        let prefix_end = text
+            .char_indices()
+            .take_while(|(idx, _)| *idx < 4096)
+            .last()
+            .map_or(0, |(idx, ch)| idx + ch.len_utf8());
+        let prefix = &text[..prefix_end];
+        if !has_esm_import_export && (source.len() > 5_000 || line_count > 100) {
+            let has_cjs_stub = prefix.contains("exports: {}") || prefix.contains("exports:{}");
+            let has_module_dispatch = prefix
+                .contains(".call(module.exports, module, module.exports")
+                || prefix.contains("(module, module.exports,")
+                || prefix.contains("Cannot find module '")
+                || prefix.contains("typeof require&&require");
+            let is_minified_cjs_table =
+                prefix.contains("typeof require&&require") && prefix.contains("!e[");
+            if (has_cjs_stub && has_module_dispatch) || is_minified_cjs_table {
+                return true;
+            }
+        }
+        if !has_esm_import_export && (source.len() > 20_000 || line_count > 300) {
+            let has_exports_typeof = prefix.contains("typeof exports ===")
+                || prefix.contains("typeof exports==")
+                || prefix.contains("typeof exports===")
+                || prefix.contains("typeof exports ==");
+            let has_module_typeof = prefix.contains("typeof module !==")
+                || prefix.contains("typeof module!=")
+                || prefix.contains("typeof module ===")
+                || prefix.contains("typeof module==");
+            let has_umd_target = prefix.contains("define.amd") || prefix.contains("global.");
+            if has_exports_typeof && has_module_typeof && has_umd_target {
+                return true;
+            }
         }
     }
     false
@@ -1702,7 +2150,8 @@ fn apply_cjs_exports(source: &[u8], root: Node<'_>, ir: &mut FileIR) {
     }
 
     let mut local_sym_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for sym in &mut ir.symbols {
+    let mut exported_obj_spans: Vec<(kndo_model::Span, DeclIdx)> = Vec::new();
+    for (idx, sym) in ir.symbols.iter_mut().enumerate() {
         if sym.owner.is_none() {
             local_sym_names.insert(sym.name.to_string());
             let mut is_default = false;
@@ -1734,6 +2183,23 @@ fn apply_cjs_exports(source: &[u8], root: Node<'_>, ir: &mut FileIR) {
                         }
                     }
                 }
+            }
+            if sym.visibility == Visibility::Exported && sym.kind == SymbolKind::Constant {
+                exported_obj_spans.push((sym.span, DeclIdx(idx as u32)));
+            }
+        }
+    }
+    if !exported_obj_spans.is_empty() {
+        for sym in &mut ir.symbols {
+            if sym.kind == SymbolKind::Method
+                && sym.owner.is_none()
+                && let Some((_, owner_decl)) = exported_obj_spans
+                    .iter()
+                    .filter(|(sp, _)| sp.encloses(sym.span) && *sp != sym.span)
+                    .min_by_key(|(sp, _)| sp.end - sp.start)
+            {
+                sym.owner = Some(*owner_decl);
+                sym.visibility = Visibility::Exported;
             }
         }
     }
@@ -2418,51 +2884,6 @@ fn apply_js_object_members_and_type_aliases(source: &[u8], root: Node<'_>, ir: &
             }
         }
     }
-
-    // 5. In test files, `this` inside anonymous test-runner hooks (`describe`, `it`, `test`,
-    //    `before`, `beforeEach`, `after`, `afterEach`) is the runner's external `Context`.
-    if ir.is_test_file
-        && ir
-            .references
-            .iter()
-            .any(|r| matches!(r.receiver, Receiver::SelfType(None)))
-    {
-        let mut hook_spans: Vec<kndo_model::Span> = Vec::new();
-        let mut hstack = vec![root];
-        while let Some(node) = hstack.pop() {
-            if node.kind() == "call_expression"
-                && let Some(func) = node.child_by_field_name("function")
-                && matches!(
-                    node_text(func, source).trim(),
-                    "describe"
-                        | "context"
-                        | "suite"
-                        | "it"
-                        | "specify"
-                        | "test"
-                        | "before"
-                        | "beforeEach"
-                        | "after"
-                        | "afterEach"
-                )
-            {
-                hook_spans.push(node_span(node));
-            }
-            let mut wc = node.walk();
-            for ch in node.named_children(&mut wc) {
-                hstack.push(ch);
-            }
-        }
-        if !hook_spans.is_empty() {
-            for r in &mut ir.references {
-                if matches!(r.receiver, Receiver::SelfType(None))
-                    && hook_spans.iter().any(|sp| sp.encloses(r.span))
-                {
-                    r.receiver = Receiver::Type(TypeExpr::builtin("object"));
-                }
-            }
-        }
-    }
 }
 
 fn infer_object_literal_context_type(method_node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
@@ -3064,4 +3485,1112 @@ fn find_line_comment(line: &[u8]) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+fn is_cjs_exported_obj_var_decl(obj: Node<'_>, source: &[u8]) -> bool {
+    let Some(vd) = obj.parent() else {
+        return false;
+    };
+    if vd.kind() != "variable_declarator"
+        || !vd
+            .child_by_field_name("value")
+            .is_some_and(|v| v.id() == obj.id())
+    {
+        return false;
+    }
+    let Some(name_node) = vd.child_by_field_name("name") else {
+        return false;
+    };
+    if name_node.kind() != "identifier" {
+        return false;
+    }
+    let ident_name = node_text(name_node, source).trim();
+    if ident_name.is_empty() {
+        return false;
+    }
+    let Some(decl) = vd.parent() else {
+        return false;
+    };
+    if !matches!(decl.kind(), "lexical_declaration" | "variable_declaration") {
+        return false;
+    }
+    let Some(prog) = decl.parent() else {
+        return false;
+    };
+    if prog.kind() != "program" {
+        return false;
+    }
+    let mut c = prog.walk();
+    for ch in prog.named_children(&mut c) {
+        if ch.kind() == "expression_statement"
+            && let Some(mut assign) = ch.named_child(0)
+        {
+            let mut is_cjs_lhs = false;
+            while assign.kind() == "assignment_expression" {
+                if let Some(left) = assign.child_by_field_name("left")
+                    && (is_cjs_default_export_target(left, source)
+                        || cjs_export_member_name(left, source).is_some())
+                {
+                    is_cjs_lhs = true;
+                }
+                let Some(right) = assign.child_by_field_name("right") else {
+                    break;
+                };
+                if right.kind() == "assignment_expression" {
+                    assign = right;
+                    continue;
+                }
+                if is_cjs_lhs {
+                    if right.kind() == "identifier" && node_text(right, source).trim() == ident_name
+                    {
+                        return true;
+                    }
+                    if right.kind() == "object" {
+                        let mut oc = right.walk();
+                        for prop in right.named_children(&mut oc) {
+                            match prop.kind() {
+                                "shorthand_property_identifier"
+                                    if node_text(prop, source).trim() == ident_name =>
+                                {
+                                    return true;
+                                }
+                                "pair"
+                                    if prop.child_by_field_name("value").is_some_and(|v| {
+                                        v.kind() == "identifier"
+                                            && node_text(v, source).trim() == ident_name
+                                    }) =>
+                                {
+                                    return true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    false
+}
+
+fn is_ts_call_arg_callback_param(bind_node: Node<'_>) -> bool {
+    let mut cur = bind_node.parent();
+    let mut params_node = None;
+    while let Some(n) = cur {
+        if n.kind() == "formal_parameters" {
+            params_node = Some(n);
+            break;
+        }
+        if !matches!(
+            n.kind(),
+            "required_parameter" | "optional_parameter" | "rest_pattern"
+        ) {
+            return false;
+        }
+        cur = n.parent();
+    }
+    let Some(params) = params_node else {
+        return false;
+    };
+    let Some(cb) = params.parent() else {
+        return false;
+    };
+    if !matches!(cb.kind(), "function_expression" | "arrow_function") {
+        return false;
+    }
+    let mut outer = cb.parent();
+    while let Some(n) = outer {
+        if n.kind() == "parenthesized_expression" {
+            outer = n.parent();
+        } else {
+            return n.kind() == "arguments"
+                && n.parent().is_some_and(|p| p.kind() == "call_expression");
+        }
+    }
+    false
+}
+
+fn apply_test_callback_this_context(root: Node<'_>, ir: &mut FileIR) {
+    let mut callback_spans: Vec<Span> = Vec::new();
+    let mut class_spans: Vec<Span> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "class" | "class_declaration" => {
+                class_spans.push(node_span(node));
+            }
+            "function_expression" => {
+                let mut outer = node.parent();
+                while let Some(n) = outer {
+                    if n.kind() == "parenthesized_expression" {
+                        outer = n.parent();
+                    } else {
+                        if n.kind() == "arguments"
+                            && n.parent().is_some_and(|p| p.kind() == "call_expression")
+                        {
+                            callback_spans.push(node_span(node));
+                        }
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    if callback_spans.is_empty() {
+        return;
+    }
+    for r in &mut ir.references {
+        if matches!(r.receiver, Receiver::SelfType(None))
+            && let Some(cb_sp) = callback_spans
+                .iter()
+                .filter(|sp| sp.encloses(r.span))
+                .min_by_key(|sp| sp.end - sp.start)
+        {
+            let inside_nested_class = class_spans
+                .iter()
+                .any(|cs| cs.encloses(r.span) && cb_sp.encloses(*cs));
+            if !inside_nested_class {
+                r.receiver = Receiver::Type(TypeExpr::builtin("object"));
+            }
+        }
+    }
+}
+
+fn tag_ambient_module_augmentations(
+    path: &ProjectPath,
+    source: &[u8],
+    root: Node<'_>,
+    ir: &mut FileIR,
+) {
+    let mut aug_spans: Vec<Span> = Vec::new();
+    let mut has_ambient_root = false;
+    let mut has_module_syntax = false;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.parent().is_some_and(|p| p.id() == root.id())
+            && matches!(node.kind(), "import_statement" | "export_statement")
+        {
+            has_module_syntax = true;
+        }
+        if matches!(node.kind(), "module" | "internal_module")
+            && node
+                .child_by_field_name("name")
+                .is_some_and(|n| n.kind() == "string")
+        {
+            has_ambient_root = true;
+            aug_spans.push(node_span(node));
+            continue;
+        }
+        if node.kind() == "ambient_declaration" {
+            let txt = node_text(node, source).trim_start();
+            let is_global = node
+                .named_child(0)
+                .is_some_and(|prop| node_text(prop, source) == "global")
+                || txt.starts_with("declare global");
+            if is_global {
+                has_ambient_root = true;
+                aug_spans.push(node_span(node));
+                continue;
+            }
+        }
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    let p_str = path.as_str();
+    let is_non_test_dts = !ir.role.is_test()
+        && (p_str.ends_with(".d.ts") || p_str.ends_with(".d.mts") || p_str.ends_with(".d.cts"));
+
+    let push_marker = |sym: &mut kndo_model::Symbol, name: &'static str| {
+        let mk = SmolStr::new_static(name);
+        if !sym.markers.iter().any(|m| m.name == mk) {
+            sym.markers.push(Marker {
+                name: mk,
+                args: None,
+                span: sym.name_span,
+            });
+        }
+    };
+
+    for sym in &mut ir.symbols {
+        let in_aug = aug_spans.iter().any(|sp| sp.encloses(sym.span));
+        let in_dts_surface = is_non_test_dts
+            && (sym.visibility == Visibility::Exported || !has_module_syntax || has_ambient_root);
+        if in_aug || in_dts_surface {
+            push_marker(sym, "ts:ambient-augmentation");
+        }
+        if is_non_test_dts && (has_ambient_root || !has_module_syntax) {
+            push_marker(sym, "ts:ambient-root");
+        }
+    }
+}
+
+fn extract_hof_callable_wrappers(source: &[u8], root: Node<'_>, ir: &mut FileIR) {
+    let mut wrapped_by_span: HashMap<Span, (Vec<Param>, Option<TypeExpr>)> = HashMap::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "variable_declarator"
+            && let Some(val) = node.child_by_field_name("value")
+            && let Some(info) = unwrap_hof_wrapper_expr(val, source)
+        {
+            wrapped_by_span.insert(node_span(node), info);
+        }
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    if wrapped_by_span.is_empty() {
+        return;
+    }
+    for sym in &mut ir.symbols {
+        if let Some((params, ret_ty)) = wrapped_by_span.remove(&sym.span) {
+            if sym.params.is_empty() && !params.is_empty() {
+                sym.params = params;
+            }
+            if sym.return_type.is_none() && ret_ty.is_some() {
+                sym.return_type = ret_ty;
+            }
+            if sym.kind == SymbolKind::Constant {
+                sym.kind = SymbolKind::Function;
+            }
+        }
+    }
+}
+
+fn unwrap_hof_wrapper_expr(
+    mut node: Node<'_>,
+    source: &[u8],
+) -> Option<(Vec<Param>, Option<TypeExpr>)> {
+    let mut collected_type_args: Vec<TypeExpr> = Vec::new();
+    let mut saw_wrapper = false;
+
+    loop {
+        while node.kind() == "parenthesized_expression" {
+            node = node.named_child(0)?;
+        }
+        if node.kind() == "call_expression" {
+            let func = node.child_by_field_name("function")?;
+            if func.kind() == "member_expression"
+                && let Some(prop) = func.child_by_field_name("property")
+                && crate::builtins::ts().has_universal_member(node_text(prop, source).trim())
+            {
+                return None;
+            }
+            let args = node.child_by_field_name("arguments")?;
+            let mut ac = args.walk();
+            let mut arg_nodes = args.named_children(&mut ac);
+            let mut arg0 = arg_nodes.next()?;
+            if let Some(arg1) = arg_nodes.next()
+                && (arg_nodes.next().is_some()
+                    || !matches!(
+                        arg1.kind(),
+                        "arrow_function" | "function_expression" | "identifier"
+                    ))
+            {
+                return None;
+            }
+            while arg0.kind() == "parenthesized_expression" {
+                arg0 = arg0.named_child(0)?;
+            }
+            if !matches!(
+                arg0.kind(),
+                "arrow_function" | "function_expression" | "generator_function" | "call_expression"
+            ) {
+                return None;
+            }
+            if let Some(type_args) = node.child_by_field_name("type_arguments") {
+                let mut tc = type_args.walk();
+                let mut layer_types = Vec::new();
+                for ta in type_args.named_children(&mut tc) {
+                    if let Some(pt) = parse_ts_type(ta, source) {
+                        layer_types.push(pt);
+                    }
+                }
+                if !layer_types.is_empty() {
+                    collected_type_args = layer_types;
+                }
+            }
+            saw_wrapper = true;
+            node = arg0;
+            continue;
+        }
+        break;
+    }
+
+    if !saw_wrapper
+        || !matches!(
+            node.kind(),
+            "arrow_function" | "function_expression" | "generator_function"
+        )
+    {
+        return None;
+    }
+
+    let mut params = Vec::new();
+    if let Some(fp) = node.child_by_field_name("parameters") {
+        let mut c = fp.walk();
+        for ch in fp.named_children(&mut c) {
+            if matches!(ch.kind(), "required_parameter" | "optional_parameter") {
+                let name = ch
+                    .child_by_field_name("pattern")
+                    .or_else(|| ch.child_by_field_name("name"))
+                    .map(|n| node_text(n, source).trim())
+                    .unwrap_or("");
+                let ty = ch
+                    .child_by_field_name("type")
+                    .and_then(|t| parse_ts_type(t.named_child(0).unwrap_or(t), source));
+                params.push(Param {
+                    name: SmolStr::new(name),
+                    ty,
+                });
+            }
+        }
+    } else if node.kind() == "arrow_function"
+        && let Some(p) = node.child_by_field_name("parameter")
+    {
+        params.push(Param {
+            name: SmolStr::new(node_text(p, source).trim()),
+            ty: None,
+        });
+    }
+
+    if collected_type_args.len() == 1 {
+        if let Some(p0) = params.first_mut()
+            && p0.ty.is_none()
+        {
+            p0.ty = Some(collected_type_args[0].clone());
+        }
+    } else if collected_type_args.len() >= 2 {
+        let first_is_builtin = collected_type_args[0].qualifier.is_none()
+            && crate::builtins::ts().has_type(&collected_type_args[0].name);
+        let (p0_ty, p1_ty) = if first_is_builtin {
+            (&collected_type_args[1], &collected_type_args[0])
+        } else {
+            (&collected_type_args[0], &collected_type_args[1])
+        };
+        if let Some(p0) = params.first_mut()
+            && p0.ty.is_none()
+        {
+            p0.ty = Some(p0_ty.clone());
+        }
+        if let Some(p1) = params.get_mut(1)
+            && p1.ty.is_none()
+        {
+            p1.ty = Some(p1_ty.clone());
+        }
+    }
+
+    let ret_ty = node
+        .child_by_field_name("return_type")
+        .and_then(|rt| parse_ts_return_type_node(rt, source));
+
+    if params.is_empty() && ret_ty.is_none() && collected_type_args.is_empty() {
+        return None;
+    }
+
+    Some((params, ret_ty))
+}
+
+fn extract_jsdoc_deprecated_markers(source: &[u8], root: Node<'_>, ir: &mut FileIR) {
+    if !source.windows(11).any(|w| w == b"@deprecated") {
+        return;
+    }
+    let mut node_by_span: HashMap<Span, Node<'_>> = HashMap::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        node_by_span.entry(node_span(node)).or_insert(node);
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+
+    for sym in &mut ir.symbols {
+        let Some(&decl_node) = node_by_span.get(&sym.span) else {
+            continue;
+        };
+        if has_leading_deprecated_jsdoc(decl_node, source) {
+            let mk = SmolStr::new_static("deprecated");
+            if !sym.markers.iter().any(|m| m.name == mk) {
+                sym.markers.push(Marker {
+                    name: mk,
+                    args: None,
+                    span: sym.name_span,
+                });
+            }
+        }
+    }
+}
+
+fn has_leading_deprecated_jsdoc(decl_node: Node<'_>, source: &[u8]) -> bool {
+    let mut candidates = vec![decl_node];
+    let mut cur = decl_node.parent();
+    while let Some(p) = cur {
+        if matches!(
+            p.kind(),
+            "lexical_declaration"
+                | "variable_declaration"
+                | "export_statement"
+                | "ambient_declaration"
+        ) {
+            candidates.push(p);
+            cur = p.parent();
+        } else {
+            break;
+        }
+    }
+    for n in candidates {
+        let mut prev = n.prev_named_sibling();
+        while let Some(sib) = prev {
+            match sib.kind() {
+                "comment" => {
+                    let txt = node_text(sib, source).trim();
+                    if txt.starts_with("/**") && contains_deprecated_tag(txt) {
+                        return true;
+                    }
+                    prev = sib.prev_named_sibling();
+                }
+                "decorator" => {
+                    prev = sib.prev_named_sibling();
+                }
+                _ => break,
+            }
+        }
+    }
+    false
+}
+
+fn contains_deprecated_tag(jsdoc: &str) -> bool {
+    let mut rest = jsdoc;
+    while let Some(pos) = rest.find("@deprecated") {
+        let after = &rest[pos + "@deprecated".len()..];
+        let boundary_ok = after
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        if boundary_ok {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn parse_ts_type_or_expr(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
+    parse_ts_type(node, source).or_else(|| parse_ts_expr_type_name(node, source))
+}
+
+fn parse_ts_mapped_object_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        if ch.kind() == "index_signature" {
+            let mut ic = ch.walk();
+            let has_mapped = ch
+                .named_children(&mut ic)
+                .any(|sub| sub.kind() == "mapped_type_clause");
+            if has_mapped && let Some(ty_ann) = ch.child_by_field_name("type") {
+                let inner = ty_ann.named_child(0).unwrap_or(ty_ann);
+                if let Some(val_ty) = parse_ts_type(inner, source) {
+                    return Some(val_ty);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_ts_return_type_node(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
+    match node.kind() {
+        "type_annotation" => node.named_child(0).and_then(|n| parse_ts_type(n, source)),
+        "type_predicate_annotation" => node
+            .named_child(0)
+            .and_then(|p| p.child_by_field_name("type"))
+            .and_then(|t| parse_ts_type(t, source)),
+        "type_predicate" => node
+            .child_by_field_name("type")
+            .and_then(|t| parse_ts_type(t, source)),
+        _ => parse_ts_type(node, source),
+    }
+}
+
+fn parse_ts_function_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
+    let mut args = Vec::new();
+    let mut param_count = 0usize;
+    if let Some(fp) = node.child_by_field_name("parameters") {
+        let mut c = fp.walk();
+        for ch in fp.named_children(&mut c) {
+            if matches!(ch.kind(), "required_parameter" | "optional_parameter") {
+                param_count += 1;
+                let p_ty = ch
+                    .child_by_field_name("type")
+                    .and_then(|t| parse_ts_type(t.named_child(0).unwrap_or(t), source))
+                    .unwrap_or_else(TypeExpr::unknown);
+                args.push(p_ty);
+            }
+        }
+    }
+    if let Some(rt) = node
+        .child_by_field_name("return_type")
+        .and_then(|n| parse_ts_return_type_node(n, source))
+    {
+        if param_count == 0 {
+            // Preserve parameter index isolation: 0-arg functions place an empty Tuple at index 0
+            // before the return type so `extract_callback_param_from_type` never reads return as P0.
+            args.push(TypeExpr {
+                name: SmolStr::new_static(""),
+                qualifier: None,
+                args: Vec::new(),
+                kind: TypeExprKind::Tuple,
+            });
+        }
+        args.push(rt);
+    }
+    Some(TypeExpr {
+        name: SmolStr::new_static("Function"),
+        qualifier: None,
+        args,
+        kind: TypeExprKind::Function,
+    })
+}
+
+fn collect_ts_callback_hints(
+    root: Node<'_>,
+    source: &[u8],
+    bindings: &[LocalBindingSummary],
+) -> Vec<CallbackParamHint> {
+    let mut by_span: HashMap<Span, &LocalBindingSummary> = HashMap::new();
+    for b in bindings {
+        if !b.has_declared_type {
+            by_span.insert(b.name_span, b);
+        }
+    }
+    if by_span.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "variable_declarator" => {
+                if let (Some(ty_ann), Some(val)) = (
+                    node.child_by_field_name("type"),
+                    node.child_by_field_name("value"),
+                ) && let Some(container_ty) =
+                    parse_ts_type(ty_ann.named_child(0).unwrap_or(ty_ann), source)
+                {
+                    let mut member_path = Vec::new();
+                    collect_ts_type_member_hints(
+                        val,
+                        &container_ty,
+                        &mut member_path,
+                        source,
+                        &by_span,
+                        &mut out,
+                    );
+                }
+            }
+            "as_expression" | "satisfies_expression" => {
+                if let (Some(expr), Some(ty_node)) = (node.named_child(0), node.named_child(1))
+                    && let Some(container_ty) = parse_ts_type(ty_node, source)
+                {
+                    let mut member_path = Vec::new();
+                    collect_ts_type_member_hints(
+                        expr,
+                        &container_ty,
+                        &mut member_path,
+                        source,
+                        &by_span,
+                        &mut out,
+                    );
+                }
+            }
+            "return_statement" => {
+                if let Some(expr) = node.named_child(0)
+                    && let Some(ret_ty) = enclosing_ts_return_type(node, source)
+                {
+                    let mut member_path = Vec::new();
+                    collect_ts_type_member_hints(
+                        expr,
+                        &ret_ty,
+                        &mut member_path,
+                        source,
+                        &by_span,
+                        &mut out,
+                    );
+                }
+            }
+            "call_expression" => {
+                if let Some(args) = node.child_by_field_name("arguments") {
+                    let ref_span = node_span(node);
+                    let mut c = args.walk();
+                    for (arg_idx, mut arg) in args.named_children(&mut c).enumerate() {
+                        while arg.kind() == "parenthesized_expression" {
+                            if let Some(inner) = arg.named_child(0) {
+                                arg = inner;
+                            } else {
+                                break;
+                            }
+                        }
+                        if matches!(arg.kind(), "arrow_function" | "function_expression") {
+                            for (param_idx, param_span) in ts_callback_param_slots(arg) {
+                                if let Some(b) = by_span.get(&param_span) {
+                                    out.push(CallbackParamHint {
+                                        local_id: b.local_id,
+                                        source: CallbackHintSource::CallArg {
+                                            ref_span,
+                                            arg_index: arg_idx as u16,
+                                        },
+                                        param_index: param_idx,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+
+    out
+}
+
+fn collect_ts_type_member_hints(
+    mut expr: Node<'_>,
+    container_type: &TypeExpr,
+    member_path: &mut Vec<SmolStr>,
+    source: &[u8],
+    by_span: &HashMap<Span, &LocalBindingSummary>,
+    out: &mut Vec<CallbackParamHint>,
+) {
+    while expr.kind() == "parenthesized_expression" {
+        let Some(inner) = expr.named_child(0) else {
+            return;
+        };
+        expr = inner;
+    }
+    match expr.kind() {
+        "arrow_function" | "function_expression" | "method_definition" => {
+            for (param_idx, param_span) in ts_callback_param_slots(expr) {
+                if let Some(b) = by_span.get(&param_span) {
+                    out.push(CallbackParamHint {
+                        local_id: b.local_id,
+                        source: CallbackHintSource::TypeMember {
+                            container_type: container_type.clone(),
+                            member_path: member_path.clone(),
+                        },
+                        param_index: param_idx,
+                    });
+                }
+            }
+        }
+        "object" => {
+            let mut c = expr.walk();
+            for prop in expr.named_children(&mut c) {
+                match prop.kind() {
+                    "pair" => {
+                        if let (Some(key), Some(val)) = (
+                            prop.child_by_field_name("key"),
+                            prop.child_by_field_name("value"),
+                        ) {
+                            let key_name = unquote(node_text(key, source)).trim();
+                            if !key_name.is_empty() {
+                                member_path.push(SmolStr::new(key_name));
+                                collect_ts_type_member_hints(
+                                    val,
+                                    container_type,
+                                    member_path,
+                                    source,
+                                    by_span,
+                                    out,
+                                );
+                                member_path.pop();
+                            }
+                        }
+                    }
+                    "method_definition" => {
+                        if let Some(name_node) = prop.child_by_field_name("name") {
+                            let key_name = unquote(node_text(name_node, source)).trim();
+                            if !key_name.is_empty() {
+                                member_path.push(SmolStr::new(key_name));
+                                collect_ts_type_member_hints(
+                                    prop,
+                                    container_type,
+                                    member_path,
+                                    source,
+                                    by_span,
+                                    out,
+                                );
+                                member_path.pop();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ts_callback_param_slots(fn_node: Node<'_>) -> Vec<(u16, Span)> {
+    let mut slots = Vec::new();
+    if let Some(fp) = fn_node.child_by_field_name("parameters") {
+        let mut c = fp.walk();
+        for (idx, ch) in fp.named_children(&mut c).enumerate() {
+            if matches!(ch.kind(), "required_parameter" | "optional_parameter")
+                && let Some(pat) = ch
+                    .child_by_field_name("pattern")
+                    .or_else(|| ch.child_by_field_name("name"))
+                && pat.kind() == "identifier"
+            {
+                slots.push((idx as u16, node_span(pat)));
+            }
+        }
+    } else if fn_node.kind() == "arrow_function"
+        && let Some(p) = fn_node.child_by_field_name("parameter")
+        && p.kind() == "identifier"
+    {
+        slots.push((0, node_span(p)));
+    }
+    slots
+}
+
+fn enclosing_ts_return_type(ret_stmt: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
+    let mut cur = ret_stmt.parent();
+    while let Some(n) = cur {
+        if matches!(
+            n.kind(),
+            "function_declaration"
+                | "function_expression"
+                | "arrow_function"
+                | "generator_function_declaration"
+                | "generator_function"
+                | "method_definition"
+        ) {
+            return n
+                .child_by_field_name("return_type")
+                .and_then(|rt| parse_ts_return_type_node(rt, source));
+        }
+        cur = n.parent();
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kndo_syntax::extract_file;
+
+    #[test]
+    fn ts_dts_declare_namespace_module_and_private_namespace_visibility() {
+        let lang = TypeScriptLanguage::new();
+        let src = br#"
+declare namespace Foo {
+  interface Bar { x: string; }
+  type Baz = Bar;
+  function qux(): void;
+  const VERSION: string;
+}
+
+declare module "fastify" {
+  interface FastifyRequest {
+    userId?: string;
+  }
+  const pluginFlag: boolean;
+}
+
+export namespace ExportedNs {
+  interface Visible { ok: boolean; }
+}
+
+declare namespace OuterNs {
+  namespace NestedNs {
+    interface NestedItem { id: number; }
+  }
+}
+
+namespace LocalPrivateNs {
+  interface Hidden {}
+  export interface InnerExported {}
+  namespace InnerPrivate {
+    interface HiddenInner {}
+  }
+}
+"#;
+        let ir = extract_file(&lang, &ProjectPath::new("types/global.d.ts"), src).unwrap();
+        let vis_of = |name: &str| -> Visibility {
+            ir.symbols
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing symbol {name}"))
+                .visibility
+        };
+        assert_eq!(vis_of("Bar"), Visibility::Exported);
+        assert_eq!(vis_of("Baz"), Visibility::Exported);
+        assert_eq!(vis_of("qux"), Visibility::Exported);
+        assert_eq!(vis_of("VERSION"), Visibility::Exported);
+        assert_eq!(vis_of("FastifyRequest"), Visibility::Exported);
+        assert_eq!(vis_of("pluginFlag"), Visibility::Exported);
+        assert_eq!(vis_of("Visible"), Visibility::Exported);
+        assert_eq!(vis_of("NestedItem"), Visibility::Exported);
+        assert_eq!(vis_of("Hidden"), Visibility::File);
+        assert_eq!(vis_of("InnerExported"), Visibility::File);
+        assert_eq!(vis_of("HiddenInner"), Visibility::File);
+
+        let freq = ir
+            .symbols
+            .iter()
+            .find(|s| s.name == "FastifyRequest")
+            .unwrap();
+        assert!(
+            freq.markers
+                .iter()
+                .any(|m| m.name == "ts:ambient-augmentation")
+        );
+    }
+
+    #[test]
+    fn ts_jsx_in_js_fallback_and_count_syntax_errors() {
+        let lang = TypeScriptLanguage::new();
+        let src = br#"
+export function App({ title }) {
+  return <div className="hero"><h1>{title}</h1></div>;
+}
+"#;
+        let path = ProjectPath::new("src/App.js");
+        let ir = extract_file(&lang, &path, src).unwrap();
+        assert!(
+            ir.unread.is_empty(),
+            "expected zero unread spans for JSX in .js: {:?}",
+            ir.unread
+        );
+        assert_eq!(lang.count_syntax_errors(&path, src), Some(0));
+    }
+
+    #[test]
+    fn ts_umd_bundle_vs_cli_iife_and_roles() {
+        let lang = TypeScriptLanguage::new();
+        let umd_header = ";(function (global, factory) { typeof exports === 'object' && typeof module !== 'undefined' ? module.exports = factory() : typeof define === 'function' && define.amd ? define(factory) : global.moment = factory(); }(this, (function () {\n";
+        let mut umd_body = String::from(umd_header);
+        for i in 0..320 {
+            umd_body.push_str(&format!("  var item_{i} = {i};\n"));
+        }
+        umd_body.push_str("  return {};\n})));\n");
+        assert_eq!(
+            lang.file_role(&ProjectPath::new("moment.js"), umd_body.as_bytes()),
+            FileRole::Generated
+        );
+
+        let mut cjs_bundle = String::from(
+            "(function(modules) { function req(id) { var module = { i: id, l: false, exports: {} }; modules[id].call(module.exports, module, module.exports, req); return module.exports; }\n",
+        );
+        for i in 0..120 {
+            cjs_bundle.push_str(&format!("  var m_{i} = {i};\n"));
+        }
+        cjs_bundle.push_str("})({});\n");
+        assert_eq!(
+            lang.file_role(&ProjectPath::new("dist/bundle.js"), cjs_bundle.as_bytes()),
+            FileRole::Generated
+        );
+
+        let cli_iife = br#"#!/usr/bin/env node
+const cli = require("../lib/cli");
+(async function main() {
+  process.exitCode = await cli.execute(process.argv);
+})();
+"#;
+        assert_eq!(
+            lang.file_role(&ProjectPath::new("bin/eslint.js"), cli_iife),
+            FileRole::Production
+        );
+
+        assert_eq!(
+            lang.file_role(&ProjectPath::new("src/index.test-d.ts"), b""),
+            FileRole::Test
+        );
+        assert_eq!(
+            lang.file_role(&ProjectPath::new("codemod/__testfixtures__/a.ts"), b""),
+            FileRole::Fixture
+        );
+        assert_eq!(
+            lang.file_role(&ProjectPath::new("examples/basic/app.ts"), b""),
+            FileRole::Example
+        );
+        assert_eq!(
+            lang.file_role(&ProjectPath::new("website/worker/docs.ts"), b""),
+            FileRole::Production
+        );
+        assert_eq!(
+            lang.file_role(&ProjectPath::new("docs/guide/demo.ts"), b""),
+            FileRole::Docs
+        );
+    }
+
+    #[test]
+    fn ts_destructured_default_cjs_hof_wrapper_deprecated_and_types() {
+        let lang = TypeScriptLanguage::new();
+        let src = br#"
+/**
+ * @deprecated Use newFn instead
+ */
+export function oldFn() {}
+
+export const { handlers: { GET, POST }, auth } = createAuth();
+const { loadable } = makeExports();
+export default loadable;
+
+export const Comp = wrapRef<HTMLDivElement, Props>((props, ref): JSX.Element => {
+  return <div />;
+});
+export const Single = wrapMemo<Props>((props): JSX.Element => {
+  return <div />;
+});
+export const Arr = items.map((x) => x);
+
+export type FnType<T> = (issue: T) => string;
+export type Inter = Foo & Bar;
+export type Cond<T> = T extends Foo ? Bar : never;
+export type Mapped<T> = { [K in keyof T]: Wrapper };
+export type Lookup = Obj["prop"];
+export type Keys = keyof Obj;
+"#;
+        let ir = extract_file(&lang, &ProjectPath::new("src/mod.tsx"), src).unwrap();
+        let old_fn = ir.symbols.iter().find(|s| s.name == "oldFn").unwrap();
+        assert!(old_fn.markers.iter().any(|m| m.name == "deprecated"));
+
+        for name in ["GET", "POST", "auth", "loadable"] {
+            let sym = ir
+                .symbols
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing destructured symbol {name}"));
+            assert_eq!(
+                sym.visibility,
+                Visibility::Exported,
+                "symbol {name} visibility"
+            );
+        }
+        let loadable = ir.symbols.iter().find(|s| s.name == "loadable").unwrap();
+        assert_eq!(loadable.exported_as.as_deref(), Some("default"));
+
+        let comp = ir.symbols.iter().find(|s| s.name == "Comp").unwrap();
+        assert_eq!(comp.kind, SymbolKind::Function);
+        assert_eq!(
+            comp.params
+                .first()
+                .and_then(|p| p.ty.as_ref())
+                .map(|t| t.name.as_str()),
+            Some("Props")
+        );
+        let single = ir.symbols.iter().find(|s| s.name == "Single").unwrap();
+        assert_eq!(single.kind, SymbolKind::Function);
+        assert_eq!(
+            single
+                .params
+                .first()
+                .and_then(|p| p.ty.as_ref())
+                .map(|t| t.name.as_str()),
+            Some("Props")
+        );
+        let arr = ir.symbols.iter().find(|s| s.name == "Arr").unwrap();
+        assert_eq!(arr.kind, SymbolKind::Constant);
+
+        let fn_type = ir.symbols.iter().find(|s| s.name == "FnType").unwrap();
+        assert_eq!(
+            fn_type
+                .declared_type
+                .as_ref()
+                .map(|t| (t.kind, t.args.len())),
+            Some((TypeExprKind::Function, 2))
+        );
+        let inter = ir.symbols.iter().find(|s| s.name == "Inter").unwrap();
+        assert_eq!(
+            inter.declared_type.as_ref().map(|t| (t.kind, t.args.len())),
+            Some((TypeExprKind::Intersection, 2))
+        );
+        let cond = ir.symbols.iter().find(|s| s.name == "Cond").unwrap();
+        assert_eq!(
+            cond.declared_type.as_ref().map(|t| t.name.as_str()),
+            Some("Bar")
+        );
+        let mapped = ir.symbols.iter().find(|s| s.name == "Mapped").unwrap();
+        assert_eq!(
+            mapped.declared_type.as_ref().map(|t| t.name.as_str()),
+            Some("Wrapper")
+        );
+        let lookup = ir.symbols.iter().find(|s| s.name == "Lookup").unwrap();
+        assert_eq!(
+            lookup.declared_type.as_ref().map(|t| t.name.as_str()),
+            Some("Obj")
+        );
+        let keys = ir.symbols.iter().find(|s| s.name == "Keys").unwrap();
+        assert_eq!(
+            keys.declared_type.as_ref().map(|t| t.name.as_str()),
+            Some("Obj")
+        );
+    }
+
+    #[test]
+    fn ts_anonymous_cjs_object_methods_unextracted_while_named_cjs_object_methods_owned() {
+        let lang = TypeScriptLanguage::new();
+        let anon_src = br#"
+function sharedHelper() { return 1; }
+module.exports = {
+  meta: {},
+  create(context) {
+    function innerHelper() { return sharedHelper(); }
+    return { fn: innerHelper };
+  }
+};
+"#;
+        let anon_ir = extract_file(&lang, &ProjectPath::new("lib/rules/r.js"), anon_src).unwrap();
+        assert!(
+            !anon_ir.symbols.iter().any(|s| s.name == "create"),
+            "anonymous `module.exports = {{ create() {{}} }}` method must not be extracted as unowned Exported symbol: {:?}",
+            anon_ir.symbols
+        );
+        assert!(
+            anon_ir
+                .references
+                .iter()
+                .any(|r| r.name == "innerHelper" && r.enclosing.is_none()),
+            "references directly inside unextracted anonymous object method must remain file-level (`enclosing: None`): {:?}",
+            anon_ir.references
+        );
+
+        let named_src = br#"
+const cli = {
+  async execute(argv) { return argv.length; }
+};
+module.exports = cli;
+"#;
+        let named_ir = extract_file(&lang, &ProjectPath::new("lib/cli.js"), named_src).unwrap();
+        let cli_idx = named_ir
+            .symbols
+            .iter()
+            .position(|s| s.name == "cli")
+            .expect("named CJS object `cli`");
+        let exec_sym = named_ir
+            .symbols
+            .iter()
+            .find(|s| s.name == "execute")
+            .expect("owned method `execute` on named CJS object `cli`");
+        assert_eq!(exec_sym.owner, Some(DeclIdx(cli_idx as u32)));
+        assert_eq!(exec_sym.visibility, Visibility::Exported);
+    }
 }

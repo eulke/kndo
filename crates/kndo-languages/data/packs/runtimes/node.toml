@@ -1,0 +1,68 @@
+[pack]
+id = "node"
+name = "Node.js"
+description = "Node.js runtime globals, built-in modules, and node: prefix"
+ecosystem = "js"
+
+[pack.detect]
+any_files = ["package.json", ".nvmrc", ".node-version"]
+
+[runtime]
+stdlib_prefixes = ["node:"]
+stdlib_modules = [
+  "assert",
+  "async_hooks",
+  "buffer",
+  "child_process",
+  "cluster",
+  "console",
+  "constants",
+  "crypto",
+  "dgram",
+  "diagnostics_channel",
+  "dns",
+  "domain",
+  "events",
+  "fs",
+  "http",
+  "http2",
+  "https",
+  "inspector",
+  "module",
+  "net",
+  "os",
+  "path",
+  "perf_hooks",
+  "process",
+  "punycode",
+  "querystring",
+  "readline",
+  "repl",
+  "sqlite",
+  "stream",
+  "string_decoder",
+  "sys",
+  "test",
+  "timers",
+  "tls",
+  "trace_events",
+  "tty",
+  "url",
+  "util",
+  "v8",
+  "vm",
+  "wasi",
+  "worker_threads",
+  "zlib",
+]
+builtin_types = ["Buffer"]
+builtin_values = [
+  "Buffer",
+  "__dirname",
+  "__filename",
+  "exports",
+  "global",
+  "module",
+  "process",
+  "require",
+]

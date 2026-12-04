@@ -14,9 +14,11 @@ kndo-syntax.workspace = true
 postcard.workspace = true
 rayon.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 smallvec.workspace = true
 smol_str.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 kndo-languages.workspace = true

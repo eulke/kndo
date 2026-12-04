@@ -1,0 +1,82 @@
+[pack]
+id = "android"
+name = "Android"
+description = "Android Jetpack Compose, Hilt DI, and Activity/Fragment/ViewModel lifecycles"
+ecosystem = "jvm"
+
+[pack.detect]
+any_dependencies = ["com.google.dagger:hilt*", "androidx.*", "com.android.*"]
+
+[runtime]
+stdlib_modules = ["android"]
+stdlib_prefixes = ["android."]
+
+[[implied_deps]]
+id = "android:androidx-packages"
+when_dep = "androidx.*"
+implies = ["androidx.*"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[liveness]]
+id = "android:composable"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Composable"
+
+[[liveness]]
+id = "android:preview"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Preview"
+
+[[liveness]]
+id = "android:hilt-app"
+effect = "production-root"
+[liveness.trigger]
+marker = "*HiltAndroidApp"
+
+[[liveness]]
+id = "android:hilt-entry"
+effect = "production-root"
+[liveness.trigger]
+marker = "*AndroidEntryPoint"
+
+[[liveness]]
+id = "android:hilt-vm"
+effect = "production-root"
+[liveness.trigger]
+marker = "*HiltViewModel"
+
+[[liveness]]
+id = "android:hilt-provides"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Provides"
+
+[[liveness]]
+id = "android:hilt-binds"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Binds"
+
+[[liveness]]
+id = "android:activity-on-create"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "*Activity"
+member = "onCreate"
+
+[[liveness]]
+id = "android:fragment-on-create-view"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "*Fragment"
+member = "onCreateView"
+
+[[liveness]]
+id = "android:vm-on-cleared"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "ViewModel"
+member = "onCleared"

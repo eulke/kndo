@@ -1,0 +1,52 @@
+[pack]
+id = "pytest"
+name = "pytest"
+description = "Pytest conftest modules, test_* functions, Test* classes, fixtures, and mark decorators"
+ecosystem = "python"
+
+[pack.detect]
+any_dependencies = ["pytest"]
+
+[runtime]
+ignore_dirs = [".pytest_cache"]
+
+[[files]]
+id = "pytest:conftest"
+pattern = "**/conftest.py"
+role = "test"
+effect = "test-root"
+
+[[liveness]]
+id = "pytest:func"
+effect = "test-root"
+roles = ["test"]
+[liveness.trigger.name]
+pattern = "test_*"
+roles = ["test"]
+
+[[liveness]]
+id = "pytest:class"
+effect = "test-root"
+roles = ["test"]
+[liveness.trigger.name]
+pattern = "Test*"
+roles = ["test"]
+
+[[liveness]]
+id = "pytest:fixture"
+effect = "test-root"
+[liveness.trigger]
+marker = "*fixture*"
+
+[[liveness]]
+id = "pytest:mark"
+effect = "test-root"
+[liveness.trigger]
+marker = "*pytest.mark*"
+
+[[implied_deps]]
+id = "pytest:plugins"
+when_dep = "pytest"
+implies = ["pytest-*"]
+satisfies_unused = true
+satisfies_undeclared = false

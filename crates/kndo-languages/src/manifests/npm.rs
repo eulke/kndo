@@ -1,43 +1,31 @@
 use kndo_model::{
-    DepScope, DependencySpec, ManifestData, ManifestRole, PathAlias, ProjectPath, PublishedSurface,
+    ApiSurface, DepScope, DependencySpec, ManifestData, ManifestRole, PathAlias, ProjectPath,
     UnitKind, UnitSpec, WorkspaceDepPolicy,
 };
 use kndo_syntax::ManifestReader;
 use serde_json::Value;
 use smol_str::SmolStr;
+use std::collections::HashMap;
 
 pub struct NpmManifestReader;
 
 impl ManifestReader for NpmManifestReader {
     fn ecosystem(&self) -> &'static str {
-        "npm"
+        "js"
     }
 
     fn ignored_dirs(&self) -> &'static [&'static str] {
-        &[
-            "node_modules",
-            "dist",
-            "build",
-            ".next",
-            ".nuxt",
-            ".turbo",
-            ".cache",
-        ]
+        &["node_modules", "dist", "build"]
     }
 
     fn manifest_filenames(&self) -> &'static [&'static str] {
-        &[
-            "package.json",
-            "tsconfig.json",
-            "jsconfig.json",
-            "pnpm-workspace.yaml",
-        ]
+        &["package.json", "tsconfig.json", "jsconfig.json"]
     }
 
     fn claims(&self, path: &ProjectPath) -> bool {
         matches!(
             path.file_name(),
-            "package.json" | "tsconfig.json" | "jsconfig.json" | "pnpm-workspace.yaml"
+            "package.json" | "tsconfig.json" | "jsconfig.json"
         )
     }
 
@@ -45,9 +33,46 @@ impl ManifestReader for NpmManifestReader {
         match path.file_name() {
             "package.json" => parse_package_json(path, content),
             "tsconfig.json" | "jsconfig.json" => parse_tsconfig_json(path, content),
-            "pnpm-workspace.yaml" => parse_pnpm_workspace(content),
             _ => ManifestData::default(),
         }
+    }
+
+    fn parse_workspace(
+        &self,
+        all_paths: &[ProjectPath],
+        read_file: &dyn Fn(&ProjectPath) -> Option<Vec<u8>>,
+    ) -> ManifestData {
+        let mut data = ManifestData::default();
+        for path in all_paths {
+            if !self.claims(path) {
+                continue;
+            }
+            let Some(bytes) = read_file(path) else {
+                continue;
+            };
+            let mut md = self.parse(path, &bytes);
+            if path.file_name() == "package.json"
+                && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(exports) = val.get("exports")
+                && let Some(unit) = md.units.first_mut()
+            {
+                let root_dir = unit.root_dir.clone();
+                let mut wildcard_pats = Vec::new();
+                collect_wildcard_export_patterns(exports, &mut wildcard_pats);
+                for pat in wildcard_pats {
+                    for matched in expand_wildcard_export_pattern(&root_dir, &pat, all_paths) {
+                        push_unique_path(&mut unit.entries, matched);
+                    }
+                }
+            }
+            data.units.extend(md.units);
+            data.path_aliases.extend(md.path_aliases);
+            data.launched_files.extend(md.launched_files);
+            data.tool_invocations.extend(md.tool_invocations);
+            data.workspace_members.extend(md.workspace_members);
+            data.incomplete.extend(md.incomplete);
+        }
+        data
     }
 
     fn propose_remove_dep(
@@ -275,11 +300,12 @@ fn parse_package_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
         }
     }
 
-    let mut dependencies = Vec::new();
+    let mut dependencies: Vec<DependencySpec> = Vec::new();
+    let mut dep_index: HashMap<String, usize> = HashMap::new();
     for (field, scope) in [
         ("dependencies", DepScope::Runtime),
-        ("peerDependencies", DepScope::Runtime),
         ("devDependencies", DepScope::Dev),
+        ("peerDependencies", DepScope::Optional),
         ("optionalDependencies", DepScope::Optional),
     ] {
         if let Some(obj) = val.get(field).and_then(Value::as_object) {
@@ -293,6 +319,16 @@ fn parse_package_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
                 } else {
                     scope
                 };
+                if let Some(&idx) = dep_index.get(pkg.as_str()) {
+                    if is_workspace_local {
+                        dependencies[idx].is_workspace_local = true;
+                    }
+                    if dependencies[idx].version.is_none() {
+                        dependencies[idx].version = ver_str;
+                    }
+                    continue;
+                }
+                dep_index.insert(pkg.clone(), dependencies.len());
                 dependencies.push(DependencySpec {
                     name: SmolStr::new(pkg),
                     import_names: Vec::new(),
@@ -343,49 +379,28 @@ fn parse_package_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
             }
             for bin in extract_script_tools(cmd) {
                 push_tool(&bin);
-                for mapped in npm_cli_to_packages(&bin) {
-                    push_tool(mapped);
-                }
             }
         }
     }
-    // Top-level tool configuration blocks in `package.json`.
-    for (key, pkg) in [
-        ("eslintConfig", "eslint"),
-        ("prettier", "prettier"),
-        ("babel", "@babel/core"),
-        ("postcss", "postcss"),
-        ("lint-staged", "lint-staged"),
-        ("husky", "husky"),
-        ("simple-git-hooks", "simple-git-hooks"),
-        ("browserslist", "browserslist"),
-        ("jest", "jest"),
-        ("stylelint", "stylelint"),
-        ("commitlint", "@commitlint/cli"),
-        ("ava", "ava"),
-        ("nyc", "nyc"),
-        ("c8", "c8"),
-    ] {
-        if val.get(key).is_some() {
-            push_tool(pkg);
-        }
-    }
 
-    let kind =
+    let kind = classify_npm_unit_kind(&root_dir).unwrap_or_else(|| {
         if val.get("bin").is_some() && val.get("main").is_none() && val.get("exports").is_none() {
             UnitKind::Executable
         } else {
             UnitKind::Library
-        };
+        }
+    });
 
-    let published_surface = if entries.is_empty() {
-        PublishedSurface::AllExports
+    let surface = if private {
+        ApiSurface::Private
+    } else if entries.is_empty() {
+        ApiSurface::AllExports
     } else {
-        PublishedSurface::EntriesOnly
+        ApiSurface::EntriesOnly
     };
     data.units.push(UnitSpec {
         name,
-        ecosystem: SmolStr::new_static("npm"),
+        ecosystem: SmolStr::new_static("js"),
         kind,
         root_dir,
         source_roots: Vec::new(),
@@ -395,8 +410,7 @@ fn parse_package_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
             SmolStr::new_static("build"),
         ],
         entries,
-        published: !private,
-        published_surface,
+        surface,
         subpackage_separator: None,
         module_path: None,
         dependencies,
@@ -511,6 +525,171 @@ fn collect_export_alias_targets(
     out
 }
 
+fn classify_npm_unit_kind(root_dir: &ProjectPath) -> Option<UnitKind> {
+    if root_dir.as_str().is_empty() {
+        return None;
+    }
+    for seg in root_dir.as_str().split('/') {
+        let lower = seg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "examples" | "example" | "demos" | "demo" | "playground" | "playgrounds" | "templates"
+        ) || lower.starts_with("template-")
+        {
+            return Some(UnitKind::Example);
+        }
+        if matches!(lower.as_str(), "bench" | "benchmarks") {
+            return Some(UnitKind::Bench);
+        }
+        if matches!(
+            lower.as_str(),
+            "docs" | "website" | "tools" | "scripts" | "codemod" | "codemods"
+        ) {
+            return Some(UnitKind::Tooling);
+        }
+        if matches!(
+            lower.as_str(),
+            "__tests__"
+                | "test"
+                | "tests"
+                | "__fixtures__"
+                | "__testfixtures__"
+                | "fixtures"
+                | "integration"
+        ) {
+            return Some(UnitKind::Test);
+        }
+    }
+    None
+}
+
+fn collect_wildcard_export_patterns(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) if s.contains('*') && !s.ends_with(".json") => {
+            if !out.iter().any(|x| x == s) {
+                out.push(s.clone());
+            }
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_by_key(|k| (condition_rank(k.as_str()), k.as_str()));
+            for k in keys {
+                if let Some(v) = map.get(k) {
+                    collect_wildcard_export_patterns(v, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_wildcard_export_patterns(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expand_wildcard_export_pattern(
+    root_dir: &ProjectPath,
+    pattern: &str,
+    all_paths: &[ProjectPath],
+) -> Vec<ProjectPath> {
+    let rel_pat = pattern.trim_start_matches("./");
+    let mut candidate_globs: Vec<String> = vec![rel_pat.to_string()];
+
+    let after_dist = rel_pat
+        .strip_prefix("dist/")
+        .or_else(|| rel_pat.strip_prefix("build/"))
+        .or_else(|| rel_pat.strip_prefix("lib/"));
+    if let Some(rest) = after_dist {
+        let stem_pat = strip_js_dts_ext(rest);
+        for dir_pre in ["src/", "lib/", "js/", ""] {
+            for ext in ["ts", "tsx", "js", "jsx", "mts", "cts"] {
+                candidate_globs.push(format!("{dir_pre}{stem_pat}.{ext}"));
+                if stem_pat.ends_with("/*") || stem_pat == "*" {
+                    candidate_globs.push(format!("{dir_pre}{stem_pat}/index.{ext}"));
+                }
+            }
+        }
+        if let Some(stripped_flavor) = strip_build_flavor_subdir(rest) {
+            let f_stem = strip_js_dts_ext(stripped_flavor);
+            for dir_pre in ["src/", "lib/", "js/", ""] {
+                for ext in ["ts", "tsx", "js", "jsx", "mts", "cts"] {
+                    candidate_globs.push(format!("{dir_pre}{f_stem}.{ext}"));
+                    if f_stem.ends_with("/*") || f_stem == "*" {
+                        candidate_globs.push(format!("{dir_pre}{f_stem}/index.{ext}"));
+                    }
+                }
+            }
+        }
+    } else if rel_pat.ends_with("/*") {
+        let base = rel_pat.trim_end_matches('*');
+        for ext in ["ts", "tsx", "js", "jsx", "mts", "cts"] {
+            candidate_globs.push(format!("{base}*.{ext}"));
+            candidate_globs.push(format!("{base}*/index.{ext}"));
+        }
+    }
+
+    let mut matched = Vec::new();
+    let root = root_dir.as_str();
+    for p in all_paths {
+        let ps = p.as_str();
+        let rel = if root.is_empty() {
+            ps
+        } else if let Some(rest) = ps.strip_prefix(root).and_then(|r| r.strip_prefix('/')) {
+            rest
+        } else {
+            continue;
+        };
+        if candidate_globs
+            .iter()
+            .any(|g| simple_wildcard_match(g, rel))
+        {
+            matched.push(p.clone());
+        }
+    }
+    matched
+}
+
+fn simple_wildcard_match(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let Some(after_first) = text.strip_prefix(parts[0]) else {
+        return false;
+    };
+    let mut rest = after_first;
+    for part in &parts[1..parts.len() - 1] {
+        if part.is_empty() {
+            continue;
+        }
+        let Some(pos) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[pos + part.len()..];
+    }
+    rest.ends_with(parts[parts.len() - 1])
+}
+
+fn strip_build_flavor_subdir(rel: &str) -> Option<&str> {
+    for flavor in [
+        "cjs/",
+        "esm/",
+        "mjs/",
+        "umd/",
+        "node/",
+        "browser/",
+        "types/",
+        "production/",
+        "development/",
+    ] {
+        if let Some(rest) = rel.strip_prefix(flavor) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
 fn map_compiled_entry_to_src(root_dir: &ProjectPath, e: &ProjectPath) -> Vec<ProjectPath> {
     let rel = if root_dir.as_str().is_empty() {
         e.as_str()
@@ -527,10 +706,31 @@ fn map_compiled_entry_to_src(root_dir: &ProjectPath, e: &ProjectPath) -> Vec<Pro
         .or_else(|| rel.strip_prefix("lib/"));
     if let Some(after_dist) = candidate_rel {
         let stem = strip_js_dts_ext(after_dist);
-        for ext in ["ts", "tsx", "js", "jsx", "mts", "mjs"] {
-            mapped.push(root_dir.join(&format!("src/{stem}.{ext}")));
+        for dir_pre in ["src/", "lib/", "js/", ""] {
+            for ext in [
+                "ts", "tsx", "js", "jsx", "mts", "mjs", "cts", "d.ts", "d.mts", "d.cts",
+            ] {
+                mapped.push(root_dir.join(&format!("{dir_pre}{stem}.{ext}")));
+            }
+        }
+        if let Some(without_flavor) = strip_build_flavor_subdir(after_dist) {
+            let f_stem = strip_js_dts_ext(without_flavor);
+            for dir_pre in ["src/", "lib/", "js/", ""] {
+                for ext in [
+                    "ts", "tsx", "js", "jsx", "mts", "cts", "d.ts", "d.mts", "d.cts",
+                ] {
+                    mapped.push(root_dir.join(&format!("{dir_pre}{f_stem}.{ext}")));
+                }
+            }
+        }
+        for dir_pre in ["src/", "lib/", "js/", ""] {
+            for ext in ["ts", "tsx", "js", "jsx", "mts", "cts"] {
+                mapped.push(root_dir.join(&format!("{dir_pre}index.{ext}")));
+            }
         }
     } else if !rel.starts_with("src/")
+        && !rel.starts_with("lib/")
+        && !rel.starts_with("js/")
         && (rel.ends_with(".js")
             || rel.ends_with(".mjs")
             || rel.ends_with(".cjs")
@@ -539,8 +739,10 @@ fn map_compiled_entry_to_src(root_dir: &ProjectPath, e: &ProjectPath) -> Vec<Pro
             || rel.ends_with(".d.cts"))
     {
         let stem = strip_js_dts_ext(rel);
-        for ext in ["ts", "tsx", "mts", "cts"] {
-            mapped.push(root_dir.join(&format!("src/{stem}.{ext}")));
+        for dir_pre in ["src/", "lib/", "js/", ""] {
+            for ext in ["ts", "tsx", "mts", "cts", "d.ts", "d.mts", "d.cts"] {
+                mapped.push(root_dir.join(&format!("{dir_pre}{stem}.{ext}")));
+            }
         }
     }
     mapped
@@ -550,6 +752,13 @@ fn strip_js_dts_ext(s: &str) -> &str {
     s.strip_suffix(".d.ts")
         .or_else(|| s.strip_suffix(".d.mts"))
         .or_else(|| s.strip_suffix(".d.cts"))
+        .or_else(|| s.strip_suffix(".cjs.js"))
+        .or_else(|| s.strip_suffix(".esm.mjs"))
+        .or_else(|| s.strip_suffix(".esm.js"))
+        .or_else(|| s.strip_suffix(".umd.js"))
+        .or_else(|| s.strip_suffix(".min.js"))
+        .or_else(|| s.strip_suffix(".min.mjs"))
+        .or_else(|| s.strip_suffix(".min.cjs"))
         .or_else(|| s.strip_suffix(".mjs"))
         .or_else(|| s.strip_suffix(".cjs"))
         .or_else(|| s.strip_suffix(".js"))
@@ -629,32 +838,6 @@ fn parse_tsconfig_json(path: &ProjectPath, content: &[u8]) -> ManifestData {
     data
 }
 
-fn parse_pnpm_workspace(content: &[u8]) -> ManifestData {
-    let mut data = ManifestData::default();
-    let Ok(text) = std::str::from_utf8(content) else {
-        return data;
-    };
-    let mut in_packages = false;
-    for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or("");
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !line.starts_with(' ') && !line.starts_with('\t') {
-            in_packages = trimmed == "packages:";
-            continue;
-        }
-        if in_packages && let Some(item) = trimmed.strip_prefix('-') {
-            let clean = item.trim().trim_matches(|c| c == '\'' || c == '"');
-            if !clean.is_empty() && !clean.starts_with('!') {
-                data.workspace_members.push(SmolStr::new(clean));
-            }
-        }
-    }
-    data
-}
-
 fn npm_package_from_specifier(spec: &str) -> Option<&str> {
     if spec.starts_with('.') || spec.starts_with('/') || spec.is_empty() {
         return None;
@@ -683,33 +866,20 @@ fn extract_script_tools(cmd: &str) -> Vec<String> {
             if tok.is_empty() || tok.contains('=') || tok.starts_with('-') {
                 continue;
             }
-            // Skip shell wrappers / package-manager runners and inspect the delegated binary.
+            // Skip shell wrappers / standard npm runner and inspect the delegated binary.
             if matches!(
                 tok,
-                "env"
-                    | "cross-env"
-                    | "npx"
-                    | "pnpx"
-                    | "bunx"
-                    | "exec"
-                    | "time"
-                    | "sh"
-                    | "bash"
-                    | "node"
+                "env" | "npx" | "exec" | "time" | "sh" | "bash" | "node"
             ) {
-                if tok == "cross-env" {
-                    out.push("cross-env".to_string());
-                }
                 continue;
             }
-            if matches!(tok, "pnpm" | "npm" | "yarn" | "bun") {
+            if tok == "npm" {
                 if let Some(&next) = tokens.peek() {
-                    if matches!(next, "exec" | "dlx" | "x") {
+                    if matches!(next, "exec" | "x") {
                         tokens.next();
                         continue;
                     }
-                    if matches!(next, "run" | "run-script" | "-r" | "--filter" | "-F" | "-C") {
-                        // Invoking another workspace script, not an external CLI binary.
+                    if matches!(next, "run" | "run-script") {
                         break;
                     }
                 }
@@ -729,38 +899,6 @@ fn extract_script_tools(cmd: &str) -> Vec<String> {
         }
     }
     out
-}
-
-fn npm_cli_to_packages(bin: &str) -> &'static [&'static str] {
-    match bin {
-        "tsc" | "tsserver" => &["typescript"],
-        "biome" => &["@biomejs/biome"],
-        "playwright" => &["@playwright/test", "playwright"],
-        "changeset" => &["@changesets/cli"],
-        "attw" => &["@arethetypeswrong/cli"],
-        "commitlint" => &["@commitlint/cli"],
-        "run-p" | "run-s" | "npm-run-all" => &["npm-run-all", "npm-run-all2"],
-        "storybook" | "sb" => &["storybook", "@storybook/cli"],
-        "babel" => &["@babel/cli", "@babel/core"],
-        "postcss" => &["postcss-cli", "postcss"],
-        "ng" => &["@angular/cli"],
-        "nest" => &["@nestjs/cli"],
-        "prisma" => &["prisma"],
-        "svelte-check" => &["svelte-check"],
-        "svelte-kit" => &["@sveltejs/kit"],
-        "vue-tsc" => &["vue-tsc"],
-        "nuxt" | "nuxi" => &["nuxt", "nuxi"],
-        "next" => &["next"],
-        "astro" => &["astro"],
-        "turbo" => &["turbo"],
-        "nx" => &["nx"],
-        "lerna" => &["lerna"],
-        "cypress" => &["cypress"],
-        "esbuild" => &["esbuild"],
-        "rollup" => &["rollup"],
-        "webpack" => &["webpack", "webpack-cli"],
-        _ => &[],
-    }
 }
 
 /// Minimal JSONC comment & trailing-comma stripper for `tsconfig.json`.

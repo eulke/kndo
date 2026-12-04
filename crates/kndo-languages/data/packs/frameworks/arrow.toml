@@ -1,0 +1,35 @@
+[pack]
+id = "arrow"
+name = "Arrow (Kotlin)"
+description = "Arrow-kt Raise DSL, typed error builders, and optics markers"
+ecosystem = "jvm"
+
+[pack.detect]
+any_dependencies = ["io.arrow-kt:*"]
+
+[runtime]
+builtin_types = [
+    "Raise",
+    "Either",
+    "Option",
+    "Ior",
+    "NonEmptyList",
+    "NonEmptySet",
+]
+builtin_values = [
+    "either",
+    "option",
+    "nullable",
+    "ior",
+    "raise",
+    "ensure",
+    "ensureNotNull",
+    "bind",
+    "recover",
+]
+
+[[liveness]]
+id = "arrow:optics"
+effect = "witness"
+[liveness.trigger]
+marker = "*optics*"

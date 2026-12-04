@@ -52,6 +52,8 @@ impl GraphFile {
 pub struct CodeGraph {
     pub files: Vec<GraphFile>,
     pub path_to_file: BTreeMap<ProjectPath, FileId>,
+    /// Full discovered non-ignored workspace file inventory (including non-source files).
+    pub project_files: Vec<ProjectPath>,
     pub units: Vec<UnitSpec>,
     pub manifest_incomplete: Vec<ManifestIncomplete>,
     pub launched_files: Vec<FileId>,

@@ -57,14 +57,14 @@ kndo fix . --no-delete-files
 
 | Check | Languages / Scope | Edit performed |
 |---|---|---|
-| `unused-dependency` | `package.json`, `Cargo.toml`, `pyproject.toml`, `requirements*.txt` | Surgically removes the unused dependency entry while preserving formatting and comments |
+| `unused-dependency` | `package.json`, `Cargo.toml`, `pyproject.toml` | Surgically removes the unused dependency entry while preserving formatting and comments |
 | `unused` (fields, enum variants, decorated symbols) | All languages | Removes the member (adjusting trailing commas) or decorated declaration |
 | `internal-only` (Go) | Go | Renames `Foo` → `foo` at the declaration and every resolved package reference site (only when no collision or keyword conflict exists) |
 | `private-type-leak` | TS/JS, Rust, Java, Kotlin, Swift | Promotes the leaked private type to public (`export`, `pub`, `public`) |
 
 ### Intentionally Diagnostic-Only (Never Autofixed)
 
-- `cyclic` (runtime value cycles), `duplicate`, `test-only`, `undeclared-dependency`, `unresolved-import`, `version-skew`, `untested`, `crap` — these require an architectural or domain decision rather than a mechanical edit.
+- `cyclic` (runtime value cycles), `duplicate`, `test-only`, `undeclared-dependency`, `unresolved-import`, `version-skew`, `untested`, `crap`, `boundary`, `metric`, `pattern` — these require an architectural or domain decision rather than a mechanical edit.
 
 ---
 

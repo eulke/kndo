@@ -1,0 +1,20 @@
+[pack]
+id = "cobra"
+name = "Cobra"
+description = "Cobra CLI command constructors and Execute entrypoints"
+ecosystem = "go"
+
+[pack.detect]
+any_dependencies = ["github.com/spf13/cobra"]
+
+[[liveness]]
+id = "cobra:new-cmd"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "New*Cmd"
+
+[[liveness]]
+id = "cobra:execute"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "Execute"

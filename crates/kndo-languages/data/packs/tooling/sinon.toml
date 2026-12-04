@@ -1,0 +1,18 @@
+[pack]
+id = "sinon"
+name = "Sinon"
+description = "Sinon spy/stub/mock library globals"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["sinon", "@types/sinon"]
+
+[runtime]
+builtin_values = ["sinon"]
+
+[[implied_deps]]
+id = "sinon:types"
+when_dep = "sinon"
+implies = ["@types/sinon", "sinon-*"]
+satisfies_unused = true
+satisfies_undeclared = false

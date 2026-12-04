@@ -1,0 +1,17 @@
+[pack]
+id = "turborepo"
+name = "Turborepo"
+description = "Turborepo .turbo cache exclusion and turbo.json tooling files"
+ecosystem = "js"
+
+[pack.detect]
+any_files = ["turbo.json", "turbo.jsonc"]
+
+[workspace]
+ignore_dirs = [".turbo"]
+
+[[files]]
+id = "turborepo:config"
+pattern = "*turbo.json*"
+role = "tooling"
+effect = "tooling-root"

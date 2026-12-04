@@ -1,0 +1,53 @@
+[pack]
+id = "swift-argument-parser"
+name = "Swift Argument Parser"
+description = "swift-argument-parser ParsableCommand, @Argument, @Option, @Flag, and run/validate hooks"
+ecosystem = "swift"
+
+[pack.detect]
+any_imports = ["ArgumentParser"]
+
+[[liveness]]
+id = "sap:argument"
+effect = "witness"
+[liveness.trigger]
+marker = "Argument"
+
+[[liveness]]
+id = "sap:option"
+effect = "witness"
+[liveness.trigger]
+marker = "Option"
+
+[[liveness]]
+id = "sap:flag"
+effect = "witness"
+[liveness.trigger]
+marker = "Flag"
+
+[[liveness]]
+id = "sap:option-group"
+effect = "witness"
+[liveness.trigger]
+marker = "OptionGroup"
+
+[[liveness]]
+id = "sap:parsable-run"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "ParsableCommand"
+member = "run"
+
+[[liveness]]
+id = "sap:async-parsable-run"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "AsyncParsableCommand"
+member = "run"
+
+[[liveness]]
+id = "sap:parsable-validate"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "ParsableCommand"
+member = "validate"

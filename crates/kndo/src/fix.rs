@@ -442,7 +442,7 @@ fn plan_delete_file(
         return None;
     }
     let f = ws.graph.file_by_path(path)?;
-    if f.ir.is_generated {
+    if f.ir.role.is_generated() {
         return None;
     }
     Some(Fix {
@@ -784,7 +784,7 @@ fn atomic_write(target: &Path, content: &[u8]) -> Result<(), KndoError> {
 fn clone_check_options(opts: &CheckOptions) -> CheckOptions {
     CheckOptions {
         checks: opts.checks.clone(),
-        rule_packs: opts.rule_packs.clone(),
+        rule_packs_v2: opts.rule_packs_v2.clone(),
         custom_checks: Vec::new(),
         coverage: opts.coverage.clone(),
         crap_threshold: opts.crap_threshold,
@@ -793,13 +793,13 @@ fn clone_check_options(opts: &CheckOptions) -> CheckOptions {
 
 fn rebuild_disk_workspace(root: &Path, prev: &Workspace) -> Result<Workspace, KndoError> {
     let src = DiskSource::new(root)?;
-    let mut builder = Kndo::builder().source(src).cache(match &prev.cache_config {
-        CacheConfig::Disabled => CacheConfig::Disabled,
-        other => other.clone(),
-    });
-    for pack in &prev.rule_packs {
-        builder = builder.with_rule_pack(pack.clone());
-    }
+    let builder = Kndo::builder()
+        .source(src)
+        .cache(match &prev.cache_config {
+            CacheConfig::Disabled => CacheConfig::Disabled,
+            other => other.clone(),
+        })
+        .with_rule_packs_v2(prev.explicit_rule_packs_v2.clone());
     builder.build()
 }
 

@@ -9,7 +9,7 @@ pub mod config;
 pub mod fix;
 pub mod format;
 
-pub use config::{ProjectConfig, parse_rule_pack};
+pub use config::{ProjectConfig, parse_project_config, parse_rule_pack};
 #[cfg(feature = "analyze")]
 pub use fix::FixOptions;
 #[cfg(feature = "analyze")]
@@ -17,12 +17,14 @@ pub use kndo_analyze as analyze;
 pub use kndo_graph::{
     CacheConfig, CacheKey, CacheStats, CachedFile, CodeGraph, DiskIrCache, DiskSource, EdgeView,
     FileSource, GitSource, GraphBuilder, GraphError, ImpactResult, IrCache, MemoryIrCache,
-    MemorySource, NodeDescription, NodeRef, SearchHit,
+    MemorySource, NodeDescription, NodeRef, PackResolveInput, PackResolver, SearchHit,
 };
 pub use kndo_languages::rule_packs;
 pub use kndo_model::*;
 pub use kndo_syntax::{Language, ManifestReader};
 
+use smol_str::SmolStr;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -40,11 +42,14 @@ pub enum KndoError {
     Json(#[from] serde_json::Error),
 }
 
-/// Load a standalone `.toml` or `.json` `RulePack` file from disk.
-pub fn load_rule_pack(path: impl AsRef<std::path::Path>) -> Result<RulePack, KndoError> {
+/// Load a standalone `.toml` or `.json` `RulePackV2` file from disk,
+/// preserving its filesystem path so relative `extends` resolve from its directory.
+pub fn load_rule_pack(path: impl AsRef<std::path::Path>) -> Result<RulePackV2, KndoError> {
     let p = path.as_ref();
     let text = std::fs::read_to_string(p)?;
-    parse_rule_pack(&text, &p.display().to_string()).map_err(KndoError::Config)
+    let mut pack = parse_rule_pack(&text, &p.display().to_string()).map_err(KndoError::Config)?;
+    pack.source_path = Some(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    Ok(pack)
 }
 
 /// Entrypoint & builder for constructing a `Workspace`.
@@ -99,8 +104,7 @@ pub struct WorkspaceBuilder {
     extra_languages: Vec<Box<dyn Language>>,
     extra_manifests: Vec<Box<dyn ManifestReader>>,
     cache: CacheConfig,
-    #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
-    rule_packs: Vec<RulePack>,
+    rule_packs_v2: Vec<RulePackV2>,
 }
 
 impl WorkspaceBuilder {
@@ -139,9 +143,28 @@ impl WorkspaceBuilder {
         self
     }
 
-    /// Register a declarative framework `RulePack`.
-    pub fn with_rule_pack(mut self, pack: RulePack) -> Self {
-        self.rule_packs.push(pack);
+    /// Register a declarative `RulePackV2` (applied to graph extraction/resolution and checks).
+    pub fn with_rule_pack_v2(mut self, pack: RulePackV2) -> Self {
+        self.rule_packs_v2.push(pack);
+        self
+    }
+
+    /// Register a declarative `RulePackV2` along with the path it was loaded from,
+    /// allowing relative `extends` entries to resolve from that file's parent directory.
+    pub fn with_rule_pack_v2_with_path(
+        mut self,
+        mut pack: RulePackV2,
+        path: impl Into<PathBuf>,
+    ) -> Self {
+        let p = path.into();
+        pack.source_path = Some(std::fs::canonicalize(&p).unwrap_or(p));
+        self.rule_packs_v2.push(pack);
+        self
+    }
+
+    /// Register multiple declarative `RulePackV2` packs.
+    pub fn with_rule_packs_v2(mut self, packs: impl IntoIterator<Item = RulePackV2>) -> Self {
+        self.rule_packs_v2.extend(packs);
         self
     }
 
@@ -151,41 +174,61 @@ impl WorkspaceBuilder {
         })?;
 
         // Read `kndo.toml` through the exact same FileSource so disk/git/memory behave identically!
-        let config = match source.read_file(&ProjectPath::new("kndo.toml")) {
+        let (config, has_kndo_toml) = match source.read_file(&ProjectPath::new("kndo.toml")) {
             Ok(bytes) => {
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|e| KndoError::Config(format!("invalid UTF-8: {e}")))?;
-                toml::from_str::<ProjectConfig>(text)
-                    .map_err(|e| KndoError::Config(e.to_string()))?
+                let cfg = parse_project_config(text).map_err(KndoError::Config)?;
+                (cfg, true)
             }
-            Err(_) => ProjectConfig::default(),
+            Err(_) => (ProjectConfig::default(), false),
         };
 
-        let mut rule_packs = self.rule_packs;
         let root_dir = source.root_dir().map(PathBuf::from);
+        let explicit_rule_packs_v2 = self.rule_packs_v2;
 
-        // Load external `pack_files` declared in `kndo.toml` (via FileSource first, with
-        // disk fallback so packs inside ignored dirs like `node_modules/` resolve cleanly).
-        for pack_ref in &config.pack_files {
-            let clean_ref = pack_ref.trim_start_matches("./");
-            let bytes = match source.read_file(&ProjectPath::new(clean_ref)) {
-                Ok(b) => b,
-                Err(_) => {
-                    if let Some(ref root) = root_dir {
-                        std::fs::read(root.join(pack_ref)).map_err(|e| {
-                            KndoError::Config(format!("failed to read rule pack `{pack_ref}`: {e}"))
-                        })?
-                    } else {
-                        return Err(KndoError::Config(format!(
-                            "rule pack `{pack_ref}` not found in FileSource"
-                        )));
-                    }
-                }
-            };
-            let text = std::str::from_utf8(&bytes)
-                .map_err(|e| KndoError::Config(format!("invalid UTF-8 in `{pack_ref}`: {e}")))?;
-            let pack = parse_rule_pack(text, pack_ref).map_err(KndoError::Config)?;
-            rule_packs.push(pack);
+        // Auto-discover zero-ceremony local packs under `.kndo/packs/*.toml`.
+        let mut local_packs: Vec<rule_packs::LoadedLocalPack> = Vec::new();
+        for pack_path in source.list_local_packs()? {
+            let bytes = source.read_file(&pack_path)?;
+            let text = std::str::from_utf8(&bytes).map_err(|e| {
+                KndoError::Config(format!("invalid UTF-8 in `{}`: {e}", pack_path.as_str()))
+            })?;
+            let pack = parse_rule_pack(text, pack_path.as_str()).map_err(KndoError::Config)?;
+            local_packs.push(rule_packs::LoadedLocalPack {
+                path: Some(pack_path),
+                pack,
+                default_active: true,
+            });
+        }
+
+        if has_kndo_toml {
+            let mut root_pack = config.root.clone();
+            if root_pack.pack.id.is_empty() {
+                root_pack.pack.id = SmolStr::new_static("kndo.toml");
+            }
+            local_packs.push(rule_packs::LoadedLocalPack {
+                path: Some(ProjectPath::new("kndo.toml")),
+                pack: root_pack,
+                default_active: true,
+            });
+        }
+
+        let canon_root = root_dir
+            .as_deref()
+            .map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf()));
+        let mut ext_anchors: Vec<PathBuf> = Vec::new();
+        for pack in &explicit_rule_packs_v2 {
+            let path = resolve_explicit_pack_path(
+                pack.source_path.as_deref(),
+                canon_root.as_deref(),
+                &mut ext_anchors,
+            );
+            local_packs.push(rule_packs::LoadedLocalPack {
+                path,
+                pack: pack.clone(),
+                default_active: true,
+            });
         }
 
         let mut languages = self
@@ -199,21 +242,137 @@ impl WorkspaceBuilder {
         manifest_readers.extend(self.extra_manifests);
 
         let cache_config = self.cache.clone();
-        let (graph, languages, manifest_readers) =
+        let resolver = KndoPackResolver {
+            source: source.as_ref(),
+            root_dir: root_dir.as_deref(),
+            ext_anchors: &ext_anchors,
+            local_packs: &local_packs,
+            auto_packs: config.auto_packs,
+            disable_packs: &config.disable_packs,
+        };
+        let (graph, languages, manifest_readers, resolved_packs) =
             GraphBuilder::new(source.as_ref(), languages, manifest_readers)
                 .with_cache(self.cache)
+                .with_rule_packs_v2(explicit_rule_packs_v2.clone())
+                .with_pack_resolver(&resolver)
                 .build_with_parts()?;
 
         Ok(Workspace {
             root_dir,
+            ext_anchors,
             source,
             languages,
             manifest_readers,
             config,
             cache_config,
-            rule_packs,
+            explicit_rule_packs_v2,
+            local_packs,
+            resolved_packs,
             graph,
         })
+    }
+}
+
+fn encode_ext_pack_path(abs_path: &std::path::Path) -> Option<(ProjectPath, PathBuf)> {
+    let mut anchor = PathBuf::new();
+    let mut parts: Vec<String> = Vec::new();
+    for comp in abs_path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => anchor.push(p.as_os_str()),
+            std::path::Component::RootDir => anchor.push(std::path::MAIN_SEPARATOR_STR),
+            std::path::Component::Normal(s) => {
+                let st = s.to_str()?;
+                parts.push(st.to_string());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+        }
+    }
+    if anchor.as_os_str().is_empty() || parts.is_empty() {
+        return None;
+    }
+    Some((
+        ProjectPath::new(format!("__kndo_ext__/{}", parts.join("/"))),
+        anchor,
+    ))
+}
+
+fn resolve_explicit_pack_path(
+    source_path: Option<&std::path::Path>,
+    canon_root: Option<&std::path::Path>,
+    ext_anchors: &mut Vec<PathBuf>,
+) -> Option<ProjectPath> {
+    let sp = source_path?;
+    if sp.is_absolute() {
+        if let Some(root) = canon_root
+            && let Ok(rel) = sp.strip_prefix(root)
+            && let Some(s) = rel.to_str()
+            && !s.is_empty()
+        {
+            return Some(ProjectPath::new(s));
+        }
+        if let Some((virt, anchor)) = encode_ext_pack_path(sp) {
+            if !ext_anchors.contains(&anchor) {
+                ext_anchors.push(anchor);
+            }
+            return Some(virt);
+        }
+        None
+    } else {
+        sp.to_str().filter(|s| !s.is_empty()).map(ProjectPath::new)
+    }
+}
+
+fn read_workspace_rel_file(
+    source: &dyn FileSource,
+    root_dir: Option<&std::path::Path>,
+    ext_anchors: &[PathBuf],
+    p: &ProjectPath,
+) -> Option<Vec<u8>> {
+    if let Some(rest) = p.as_str().strip_prefix("__kndo_ext__/") {
+        for anchor in ext_anchors {
+            if let Ok(bytes) = std::fs::read(anchor.join(rest)) {
+                return Some(bytes);
+            }
+        }
+        return None;
+    }
+    if let Ok(bytes) = source.read_file(p) {
+        return Some(bytes);
+    }
+    root_dir.and_then(|root| std::fs::read(root.join(p.as_str())).ok())
+}
+
+struct KndoPackResolver<'a> {
+    source: &'a dyn FileSource,
+    root_dir: Option<&'a std::path::Path>,
+    ext_anchors: &'a [PathBuf],
+    local_packs: &'a [rule_packs::LoadedLocalPack],
+    auto_packs: bool,
+    disable_packs: &'a [String],
+}
+
+impl PackResolver for KndoPackResolver<'_> {
+    fn resolve_packs(&self, input: &PackResolveInput<'_>) -> Result<Vec<RulePackV2>, String> {
+        let read_rel_file = |p: &ProjectPath| -> Option<Vec<u8>> {
+            read_workspace_rel_file(self.source, self.root_dir, self.ext_anchors, p)
+        };
+        let ctx = rule_packs::DetectContext {
+            paths: input.paths,
+            units: input.units,
+            imports: input.imports,
+            markers: input.markers,
+        };
+        rule_packs::resolve_workspace_packs(
+            self.local_packs,
+            self.auto_packs,
+            self.disable_packs,
+            &ctx,
+            &read_rel_file,
+        )
+        .map(|res| res.active_packs)
     }
 }
 
@@ -224,6 +383,7 @@ impl WorkspaceBuilder {
 /// from one single graph.
 pub struct Workspace {
     root_dir: Option<PathBuf>,
+    ext_anchors: Vec<PathBuf>,
     #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
     pub(crate) source: Box<dyn FileSource>,
     #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
@@ -234,7 +394,10 @@ pub struct Workspace {
     #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
     pub(crate) cache_config: CacheConfig,
     #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
-    pub(crate) rule_packs: Vec<RulePack>,
+    pub(crate) explicit_rule_packs_v2: Vec<RulePackV2>,
+    local_packs: Vec<rule_packs::LoadedLocalPack>,
+    #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
+    pub(crate) resolved_packs: Vec<RulePackV2>,
     graph: CodeGraph,
 }
 
@@ -251,39 +414,72 @@ impl Workspace {
         self.root_dir.as_deref()
     }
 
-    /// Auto-detect recommended built-in framework presets from this workspace's
-    /// manifests, tool invocations, and external imports.
-    pub fn detect_presets(&self) -> Vec<&'static str> {
-        let mut external_imports = std::collections::HashSet::new();
-        for f in &self.graph.files {
-            for res in &f.import_resolutions {
-                if let ImportResolution::ExternalPackage(pkg) = res {
-                    external_imports.insert(pkg.clone());
-                }
-            }
-        }
-        rule_packs::detect_recommended_presets(&self.graph.units, &external_imports)
+    /// All resolved active `RulePackV2` packs (parents before children, deduped).
+    pub fn active_packs(&self) -> &[RulePackV2] {
+        &self.resolved_packs
     }
 
-    #[cfg(feature = "analyze")]
-    fn effective_rule_packs(&self, extra: Vec<RulePack>) -> Vec<RulePack> {
-        let mut packs = Vec::new();
-        if self.config.auto_presets {
-            for preset in self.detect_presets() {
-                if let Some(pack) = rule_packs::by_name(preset) {
-                    packs.push(pack);
+    /// Discovered local packs (`.kndo/packs/*.toml`, `kndo.toml`, and explicit programmatic packs).
+    pub fn local_packs(&self) -> &[rule_packs::LoadedLocalPack] {
+        &self.local_packs
+    }
+
+    /// Auto-detect recommended built-in `RulePackV2` IDs matching this workspace's
+    /// discovered files, manifest dependencies, imports, and symbol markers.
+    pub fn detected_pack_ids(&self) -> Vec<SmolStr> {
+        let mut import_set: HashSet<SmolStr> = HashSet::new();
+        let mut marker_set: HashSet<SmolStr> = HashSet::new();
+        for f in &self.graph.files {
+            for imp in &f.ir.imports {
+                import_set.insert(imp.specifier.clone());
+            }
+            for sym in &f.ir.symbols {
+                for m in &sym.markers {
+                    marker_set.insert(m.name.clone());
                 }
             }
         }
-        for preset in &self.config.presets {
-            if let Some(pack) = rule_packs::by_name(preset) {
-                packs.push(pack);
-            }
-        }
-        packs.extend(self.rule_packs.iter().cloned());
-        packs.extend(self.config.rules.iter().cloned());
-        packs.extend(extra);
-        rule_packs::expand_packs(packs)
+        let mut imports: Vec<SmolStr> = import_set.into_iter().collect();
+        imports.sort();
+        let mut markers: Vec<SmolStr> = marker_set.into_iter().collect();
+        markers.sort();
+
+        let ctx = rule_packs::DetectContext {
+            paths: &self.graph.project_files,
+            units: &self.graph.units,
+            imports: &imports,
+            markers: &markers,
+        };
+        let read_rel_file = |p: &ProjectPath| -> Option<Vec<u8>> {
+            read_workspace_rel_file(
+                self.source.as_ref(),
+                self.root_dir.as_deref(),
+                &self.ext_anchors,
+                p,
+            )
+        };
+        rule_packs::resolve_workspace_packs(
+            &self.local_packs,
+            true,
+            &self.config.disable_packs,
+            &ctx,
+            &read_rel_file,
+        )
+        .map(|r| r.detected_ids)
+        .unwrap_or_default()
+    }
+
+    /// Inspect a built-in or local pack by ID or relative path, expanding its `extends` DAG.
+    pub fn inspect_pack(&self, id_or_path: &str) -> Result<rule_packs::PackInspect, String> {
+        let read_rel_file = |p: &ProjectPath| -> Option<Vec<u8>> {
+            read_workspace_rel_file(
+                self.source.as_ref(),
+                self.root_dir.as_deref(),
+                &self.ext_anchors,
+                p,
+            )
+        };
+        rule_packs::inspect_pack(id_or_path, &self.local_packs, &read_rel_file)
     }
 
     // --- Direct graph & navigation delegates ---
@@ -316,24 +512,33 @@ impl Workspace {
 
     #[cfg(feature = "analyze")]
     pub fn check(&self, mut opts: analyze::CheckOptions) -> Report {
-        if !self.config.checks.disabled.is_empty() {
-            for c in &self.config.checks.disabled {
-                opts.checks.remove(c);
-            }
-        }
-        if let Some(th) = self.config.checks.crap_threshold
+        if let Some(th) = self.config.crap_threshold
             && (opts.crap_threshold - analyze::DEFAULT_CRAP_THRESHOLD).abs() < f64::EPSILON
         {
             opts.crap_threshold = th;
         }
-        opts.rule_packs = self.effective_rule_packs(opts.rule_packs);
+        if !self.resolved_packs.is_empty() {
+            let mut merged = self.resolved_packs.clone();
+            if !opts.rule_packs_v2.is_empty() {
+                if let Ok(extra) = rule_packs::expand_v2_packs(opts.rule_packs_v2.clone()) {
+                    merged.extend(extra);
+                } else {
+                    merged.extend(opts.rule_packs_v2);
+                }
+                rule_packs::dedup_named_rules(&mut merged);
+            }
+            opts.rule_packs_v2 = merged;
+        } else if !opts.rule_packs_v2.is_empty()
+            && let Ok(extra) = rule_packs::expand_v2_packs(opts.rule_packs_v2.clone())
+        {
+            opts.rule_packs_v2 = extra;
+        }
         analyze::run_checks(&self.graph, &opts)
     }
 
     #[cfg(feature = "analyze")]
     pub fn health(&self) -> Health {
-        let packs = self.effective_rule_packs(Vec::new());
-        let liveness = analyze::compute_liveness(&self.graph, &packs);
+        let liveness = analyze::compute_liveness(&self.graph, &self.resolved_packs);
         analyze::compute_health(&self.graph, &liveness)
     }
 
@@ -347,10 +552,11 @@ impl Workspace {
         let base_ws = Kndo::builder()
             .source(GitSource::tree(root, base_ref))
             .cache(self.cache_config.clone())
+            .with_rule_packs_v2(self.explicit_rule_packs_v2.clone())
             .build()?;
         let base_report = base_ws.check(analyze::CheckOptions {
             checks: opts.checks.clone(),
-            rule_packs: opts.rule_packs.clone(),
+            rule_packs_v2: opts.rule_packs_v2.clone(),
             custom_checks: Vec::new(),
             coverage: opts.coverage.clone(),
             crap_threshold: opts.crap_threshold,
@@ -443,6 +649,14 @@ pub fn filter_report_by_confidence(report: &mut Report, min: Confidence) {
 pub fn filter_report_by_paths(report: &mut Report, paths: &std::collections::HashSet<ProjectPath>) {
     report.findings.retain(|f| match &f.subject {
         Subject::Cycle { files } => files.iter().any(|p| paths.contains(p)),
+        Subject::Dir { path: dir } => {
+            let ds = dir.as_str();
+            ds.is_empty()
+                || paths.iter().any(|p| {
+                    let ps = p.as_str();
+                    ps == ds || (ps.starts_with(ds) && ps.as_bytes().get(ds.len()) == Some(&b'/'))
+                })
+        }
         other => other.path().is_some_and(|p| paths.contains(p)),
     });
     recompute_counts(report);

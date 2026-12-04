@@ -1,0 +1,106 @@
+[pack]
+id = "nestjs"
+name = "NestJS"
+description = "NestJS controllers, providers, modules, route decorators, and lifecycle hooks"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["@nestjs/common", "@nestjs/core"]
+
+[[liveness]]
+id = "nestjs:controller"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Controller"
+
+[[liveness]]
+id = "nestjs:injectable"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Injectable"
+
+[[liveness]]
+id = "nestjs:module"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Module"
+
+[[liveness]]
+id = "nestjs:guard"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Guard"
+
+[[liveness]]
+id = "nestjs:interceptor"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Interceptor"
+
+[[liveness]]
+id = "nestjs:get"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Get"
+
+[[liveness]]
+id = "nestjs:post"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Post"
+
+[[liveness]]
+id = "nestjs:put"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Put"
+
+[[liveness]]
+id = "nestjs:patch"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Patch"
+
+[[liveness]]
+id = "nestjs:delete"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Delete"
+
+[[liveness]]
+id = "nestjs:message-pattern"
+effect = "production-root"
+[liveness.trigger]
+marker = "*MessagePattern"
+
+[[liveness]]
+id = "nestjs:event-pattern"
+effect = "production-root"
+[liveness.trigger]
+marker = "*EventPattern"
+
+[[liveness]]
+id = "nestjs:on-module-init"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "onModuleInit"
+
+[[liveness]]
+id = "nestjs:on-module-destroy"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "onModuleDestroy"
+
+[[liveness]]
+id = "nestjs:on-app-bootstrap"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "onApplicationBootstrap"
+
+[[configs]]
+id = "nestjs:cli-script"
+files = ["package.json", "**/package.json"]
+extractor = "source-imports-and-strings"
+paths = ["nest", "nest *", "* nest *"]
+emit = "tool-invocation"
+emit_value = "@nestjs/cli"

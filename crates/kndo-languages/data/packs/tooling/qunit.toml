@@ -1,0 +1,23 @@
+[pack]
+id = "qunit"
+name = "QUnit"
+description = "QUnit test runner globals and config files"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["qunit", "@types/qunit"]
+any_imports = ["qunit", "qunit/*"]
+
+[runtime]
+builtin_values = [
+  "QUnit",
+  "module",
+  "test",
+]
+
+[[implied_deps]]
+id = "qunit:types"
+when_dep = "qunit"
+implies = ["@types/qunit", "qunit-*"]
+satisfies_unused = true
+satisfies_undeclared = false

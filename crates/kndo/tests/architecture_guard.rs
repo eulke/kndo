@@ -16,6 +16,10 @@ const FORBIDDEN_LITERALS: &[&str] = &[
     "\"kotlin\"",
     "\"python\"",
     "\"swift\"",
+    "\"js\"",
+    "\"css\"",
+    "\"html\"",
+    "\"jvm\"",
     "\"npm\"",
     "\"cargo\"",
     "\"maven\"",
@@ -79,6 +83,35 @@ fn shared_crates_contain_zero_language_or_grammar_coupling() {
         "Language/grammar coupling leaked into agnostic shared crates:\n{}",
         violations.join("\n")
     );
+}
+
+#[test]
+fn workspace_cargo_tomls_do_not_depend_on_level2_scripting() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let crates_dir = manifest_dir.parent().expect("crates dir");
+    let workspace_root = crates_dir.parent().expect("workspace root");
+
+    let mut tomls = vec![workspace_root.join("Cargo.toml")];
+    for entry in std::fs::read_dir(crates_dir).expect("read crates dir") {
+        let entry = entry.expect("dir entry");
+        let cargo_toml = entry.path().join("Cargo.toml");
+        if cargo_toml.is_file() {
+            tomls.push(cargo_toml);
+        }
+    }
+
+    for path in tomls {
+        let content = std::fs::read_to_string(&path).expect("read Cargo.toml");
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            assert!(
+                !trimmed.to_ascii_lowercase().contains("rhai"),
+                "{}:{}: Level 2 scripting dependency (`rhai`) is forbidden in Pass 2: {trimmed}",
+                path.display(),
+                idx + 1
+            );
+        }
+    }
 }
 
 fn strip_line_comment(line: &str) -> &str {

@@ -213,8 +213,8 @@ fn dead_helper() -> i32 {
         "file-only pub should become private:\n{util_after}"
     );
     assert!(
-        util_after.contains("pub struct Hidden"),
-        "leaked private type should be promoted to pub in --unsafe mode:\n{util_after}"
+        util_after.contains("struct Hidden(i32)"),
+        "unpublished crate must NOT emit PrivateTypeLeak on private type:\n{util_after}"
     );
 
     let cargo_after = std::fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
@@ -225,6 +225,64 @@ fn dead_helper() -> i32 {
     assert!(
         toml::from_str::<toml::Value>(&cargo_after).is_ok(),
         "Cargo.toml must remain valid TOML:\n{cargo_after}"
+    );
+
+    // Published Rust library crate emits PrivateTypeLeak and promotes leaked type in --unsafe mode.
+    let lib_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(lib_dir.path().join("src")).unwrap();
+    std::fs::write(
+        lib_dir.path().join("Cargo.toml"),
+        r#"[package]
+name = "rust-pub-leak-demo"
+version = "0.1.0"
+edition = "2024"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        lib_dir.path().join("src/lib.rs"),
+        r#"struct Hidden(i32);
+
+pub fn expose() -> Hidden {
+    Hidden(1)
+}
+
+pub struct Api;
+
+impl Api {
+    pub fn leak_method(&self) -> Hidden {
+        Hidden(2)
+    }
+}
+"#,
+    )
+    .unwrap();
+    let lib_ws = Kndo::builder()
+        .source(DiskSource::new(lib_dir.path()).unwrap())
+        .no_cache()
+        .build()
+        .unwrap();
+    let lib_rep = lib_ws.check(CheckOptions::only([Check::PrivateTypeLeak]));
+    assert_eq!(
+        lib_rep.findings.len(),
+        2,
+        "expected both free function and method PrivateTypeLeak findings in published library: {:?}",
+        lib_rep.findings
+    );
+    assert!(
+        lib_rep.findings.iter().any(|f| matches!(
+            &f.subject,
+            kndo::Subject::Symbol { owner: Some(o), name, .. } if o == "Api" && name == "leak_method"
+        )),
+        "method PrivateTypeLeak must populate owner on Subject::Symbol: {:?}",
+        lib_rep.findings
+    );
+    let lib_outcome = lib_ws.apply_fixes(&opts, false).unwrap();
+    assert!(!lib_outcome.applied.is_empty());
+    let lib_after = std::fs::read_to_string(lib_dir.path().join("src/lib.rs")).unwrap();
+    assert!(
+        lib_after.contains("pub struct Hidden"),
+        "leaked private type in published library should be promoted to pub in --unsafe mode:\n{lib_after}"
     );
 }
 
@@ -487,6 +545,7 @@ fn syntax_guard_rejects_broken_edit_and_preserves_file_intact() {
     let bad_fix = Fix {
         finding_id: FindingId::derive(
             Check::Unused,
+            None,
             &Subject::File {
                 path: ProjectPath::new("src/index.ts"),
             },

@@ -2,7 +2,7 @@
 
 `kndo-mcp` is a zero-daemon stdio JSON-RPC [Model Context Protocol](https://modelcontextprotocol.io/) server backed by the exact same `kndo::Workspace` API as the CLI.
 
-- **Automatic live reload.** Before every tool call, `kndo-mcp` computes a fast stat-only fingerprint (`path + size + mtime`) of discovered project files. When an agent edits a file on disk, the server incrementally refreshes its held `Workspace` via `.kndo/cache/ir-v1.bin` (~15–30 ms warm) — no server restarts required.
+- **Automatic live reload.** Before every tool call, `kndo-mcp` computes a fast stat-only fingerprint (`path + size + mtime`) across discovered project files and `.kndo/packs/*.toml`. When an agent edits source files, `kndo.toml`, or local rule packs on disk, the server incrementally refreshes its held `Workspace` via `.kndo/cache/ir-v1.bin` (~15–30 ms warm) — no server restarts required.
 - **Deterministic edits in one tool call.** Agents can inspect exact unified diffs with `plan_fixes` and apply syntax-verified edits with `apply_fixes` instead of manually editing dozens of files.
 
 ---
@@ -34,14 +34,15 @@ If `kndo-mcp` is installed to `~/.local/bin` and your GUI editor doesn't inherit
 
 ---
 
-## Available Tools (11)
+## Available Tools (12)
 
 | Tool | Arguments | Purpose |
 |---|---|---|
-| `check` | `path?`, `min_confidence?`, `since?` | Run static analysis checks (optionally scoped to PR changes via `since`) |
+| `check` | `path?`, `only?`, `min_confidence?`, `since?` | Run static analysis checks (supports all 15 checks including `boundary`, `metric`, `pattern`, emitting `{check}/{rule_id}`) |
 | `plan_fixes` | `path?`, `include_unsafe?`, `delete_files?`, `only?`, `since?`, `min_confidence?` | Preview deterministic fixes and unified diff without touching disk |
 | `apply_fixes` | `path?`, `include_unsafe?`, `cascade?`, `delete_files?`, `only?`, `since?`, `min_confidence?` | Apply deterministic fixes with Tree-sitter syntax guard and optional fixed-point cascade |
-| `packs` | `path?` | List all 36 built-in RulePacks and highlight packs auto-detected for `path` |
+| `packs` | `path?` | List built-in `RulePack v2` catalog and local `.kndo/packs/*.toml` packs with `[detected]` / `[active]` / `[local]` status |
+| `packs_inspect` | `id`, `path?` | Inspect a built-in or local `RulePack v2` (DAG inheritance chain, origin, and Block A/B/C rules summary) |
 | `health` | `path?` | File/symbol counts, dead-code totals, cycles, and resolution accuracy |
 | `find` | `query`, `path?`, `kind?`, `limit?` | Search files and symbols by name |
 | `describe` | `selector`, `path?` | Inspect one file or symbol (`path`, `path#name`, `path#Owner.name`) |
@@ -55,5 +56,6 @@ If `kndo-mcp` is installed to `~/.local/bin` and your GUI editor doesn't inherit
 ## Recommended Agent Workflows
 
 1. **Before refactoring or deleting a symbol:** call `used_by` and `impact` to see every caller and transitively affected file without grepping blindly.
-2. **After implementing a feature:** call `check` with `since: "main"` and `min_confidence: "probable"` to verify you introduced zero dead code, cycles, or phantom dependencies.
-3. **Cleaning up dead code safely:** call `plan_fixes` to review the exact unified diff, then call `apply_fixes` (with `cascade: true` if desired) — `kndo-mcp` verifies syntax with Tree-sitter and invalidates its workspace cache automatically.
+2. **After implementing a feature:** call `check` with `since: "main"` and `min_confidence: "probable"` (or `only: "boundary,metric,pattern"` for architecture checks) to verify you introduced zero dead code, cycles, phantom dependencies, or rule violations.
+3. **Inspecting project conventions:** call `packs` and `packs_inspect` to discover which built-in and `.kndo/packs/*.toml` rules are active before adding new modules.
+4. **Cleaning up dead code safely:** call `plan_fixes` to review the exact unified diff, then call `apply_fixes` (with `cascade: true` if desired) — `kndo-mcp` verifies syntax with Tree-sitter and invalidates its workspace cache automatically.

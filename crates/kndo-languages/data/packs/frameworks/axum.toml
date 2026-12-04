@@ -1,0 +1,21 @@
+[pack]
+id = "axum"
+name = "Axum"
+description = "Axum HTTP handlers and FromRef extractors"
+ecosystem = "rust"
+extends = ["tokio"]
+
+[pack.detect]
+any_dependencies = ["axum"]
+
+[[liveness]]
+id = "axum:debug-handler"
+effect = "production-root"
+[liveness.trigger]
+marker = "*debug_handler"
+
+[[liveness]]
+id = "axum:from-ref"
+effect = "witness"
+[liveness.trigger]
+marker = "*FromRef*"

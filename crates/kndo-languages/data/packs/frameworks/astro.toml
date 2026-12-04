@@ -1,0 +1,56 @@
+[pack]
+id = "astro"
+name = "Astro"
+description = "Astro pages, endpoints, middleware, and config files"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["astro"]
+
+[[files]]
+id = "astro:config"
+pattern = "*astro.config.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[liveness]]
+id = "astro:pages"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*pages/*"
+
+[[liveness]]
+id = "astro:get"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "GET"
+
+[[liveness]]
+id = "astro:post"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "POST"
+
+[[liveness]]
+id = "astro:put"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "PUT"
+
+[[liveness]]
+id = "astro:delete"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "DELETE"
+
+[[liveness]]
+id = "astro:static-paths"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "getStaticPaths"
+
+[[liveness]]
+id = "astro:on-request"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "onRequest"

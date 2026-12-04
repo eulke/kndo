@@ -1,0 +1,31 @@
+[pack]
+id = "nx"
+name = "Nx"
+description = "Nx monorepo .nx cache exclusion and executor/plugin extraction"
+ecosystem = "js"
+
+[pack.detect]
+any_files = ["nx.json", "**/project.json"]
+
+[workspace]
+ignore_dirs = [".nx"]
+
+[[files]]
+id = "nx:config"
+pattern = "*nx.json"
+role = "tooling"
+effect = "tooling-root"
+
+[[configs]]
+id = "nx:plugins"
+files = ["nx.json"]
+extractor = "json"
+paths = ["plugins.*"]
+emit = "tool-invocation"
+
+[[configs]]
+id = "nx:executors"
+files = ["**/project.json"]
+extractor = "json"
+paths = ["targets.*.executor"]
+emit = "tool-invocation"

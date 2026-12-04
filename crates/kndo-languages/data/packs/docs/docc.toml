@@ -1,0 +1,14 @@
+[pack]
+id = "docc"
+name = "DocC"
+description = "Swift DocC documentation catalogs"
+ecosystem = "swift"
+
+[pack.detect]
+any_files = ["**/*.docc/**"]
+
+[[files]]
+id = "docc:catalog"
+pattern = "**/*.docc/**"
+role = "docs"
+effect = "tooling-root"

@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 bitflags.workspace = true
+globset.workspace = true
 kndo-graph.workspace = true
 kndo-model.workspace = true
 serde.workspace = true

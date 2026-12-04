@@ -1,0 +1,56 @@
+[pack]
+id = "actix"
+name = "Actix Web"
+description = "Actix Web route and main/test attribute macros"
+ecosystem = "rust"
+
+[pack.detect]
+any_dependencies = ["actix-web", "actix-rt"]
+
+[[liveness]]
+id = "actix:get"
+effect = "production-root"
+[liveness.trigger]
+marker = "*get"
+
+[[liveness]]
+id = "actix:post"
+effect = "production-root"
+[liveness.trigger]
+marker = "*post"
+
+[[liveness]]
+id = "actix:put"
+effect = "production-root"
+[liveness.trigger]
+marker = "*put"
+
+[[liveness]]
+id = "actix:delete"
+effect = "production-root"
+[liveness.trigger]
+marker = "*delete"
+
+[[liveness]]
+id = "actix:patch"
+effect = "production-root"
+[liveness.trigger]
+marker = "*patch"
+
+[[liveness]]
+id = "actix:route"
+effect = "production-root"
+[liveness.trigger]
+marker = "*route"
+
+[[liveness]]
+id = "actix:main"
+effect = "production-root"
+[liveness.trigger]
+marker = "*actix_web::main"
+
+[[liveness]]
+id = "actix:test"
+effect = "test-root"
+[liveness.trigger]
+marker = "*actix_web::test"

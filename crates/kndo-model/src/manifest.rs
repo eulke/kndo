@@ -26,16 +26,24 @@ pub enum DepScope {
     Ambient,
 }
 
-/// Which exported declarations of a published unit constitute its external public API.
+/// External API surface exposed by a compilation unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub enum PublishedSurface {
-    /// Every exported non-test declaration in the unit is published surface.
+pub enum ApiSurface {
+    /// Internal/private unit whose exports are not externally consumed.
     #[default]
-    AllExports,
+    Private,
     /// Only exports reachable from the unit's explicit `entries` are published surface.
     EntriesOnly,
+    /// Every exported non-test declaration in the unit is published surface.
+    AllExports,
+}
+
+impl ApiSurface {
+    pub const fn is_published(self) -> bool {
+        !matches!(self, Self::Private)
+    }
 }
 
 /// Priority role of the manifest that declared a compilation unit.
@@ -133,11 +141,9 @@ pub struct UnitSpec {
     /// Entrypoint files (`main`, `bin`, `exports` targets).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<ProjectPath>,
-    /// Whether this unit's exported surface is consumed externally.
-    pub published: bool,
-    /// Which exports of this unit form its public API when `published == true`.
+    /// External API surface exposed by this unit.
     #[serde(default)]
-    pub published_surface: PublishedSurface,
+    pub surface: ApiSurface,
     /// Separator used when an imported subpackage belongs to a parent dependency (e.g. `'/'` or `'.'`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subpackage_separator: Option<char>,

@@ -277,7 +277,7 @@ fn inline_suppression_and_config_work_through_file_source() {
     let ws = Kndo::from_memory([
         (
             "kndo.toml",
-            b"[checks]\ndisabled = [\"internal-only\"]\n".as_slice(),
+            b"[overrides]\ndisable_checks = [\"internal-only\"]\n".as_slice(),
         ),
         (
             "package.json",
@@ -1112,9 +1112,9 @@ end_of_record
 }
 
 #[test]
-fn framework_rule_packs_work_via_kndo_toml_presets_and_rust_api() {
+fn framework_rule_packs_work_via_kndo_toml_extends_and_rust_api() {
     let ws = Kndo::from_memory([
-        ("kndo.toml", b"presets = [\"fastapi\"]\n".as_slice()),
+        ("kndo.toml", b"[pack]\nextends = [\"fastapi\"]\n".as_slice()),
         ("pyproject.toml", b"[project]\nname = \"api\"\n".as_slice()),
         (
             "src/api/routes.py",
@@ -1140,7 +1140,7 @@ def _truly_dead() -> None:
         !unused
             .iter()
             .any(|s| s.contains("health_endpoint") || s.contains("_helper")),
-        "FastAPI preset must keep @app.get handler and its callee alive; got {unused:?}"
+        "FastAPI pack must keep @app.get handler and its callee alive; got {unused:?}"
     );
     assert!(
         unused.iter().any(|s| s == "src/api/routes.py#_truly_dead"),
@@ -1148,31 +1148,32 @@ def _truly_dead() -> None:
     );
 
     // Also verify programmatic lookup of built-in packs works cleanly.
-    assert!(kndo::rule_packs::by_name("spring").is_some());
-    assert!(kndo::rule_packs::by_name("swiftui").is_some());
+    assert!(kndo::rule_packs::by_id("spring").is_some());
+    assert!(kndo::rule_packs::by_id("swiftui").is_some());
 }
 
 #[test]
 fn external_rule_packs_load_from_toml_and_json_files() {
-    let toml_pack = br#"name = "acme-jobs"
+    let toml_pack = br#"[pack]
+id = "acme-jobs"
 
-[[rules]]
+[[liveness]]
 id = "acme:cron-job"
 effect = "production-root"
-[rules.trigger]
+[liveness.trigger]
 marker = "*CronJob*"
 
-[[rules]]
+[[liveness]]
 id = "acme:handler-name"
 effect = "production-root"
-[rules.trigger.name]
+[liveness.trigger.name]
 pattern = "handle_*"
-test_files_only = false
+roles = []
 "#;
 
     let json_pack = r#"{
-  "name": "acme-json",
-  "rules": [
+  "pack": { "id": "acme-json" },
+  "liveness": [
     {
       "id": "acme:json-root",
       "trigger": { "marker": "*Webhook*" },
@@ -1181,13 +1182,13 @@ test_files_only = false
   ]
 }"#;
     let parsed_json = kndo::parse_rule_pack(json_pack, "acme.json").unwrap();
-    assert_eq!(parsed_json.name, "acme-json");
-    assert_eq!(parsed_json.rules.len(), 1);
+    assert_eq!(parsed_json.pack.id, "acme-json");
+    assert_eq!(parsed_json.liveness.len(), 1);
 
     let ws = Kndo::from_memory([
         (
             "kndo.toml",
-            b"pack_files = [\"./packs/acme-jobs.toml\"]\n".as_slice(),
+            b"[pack]\nextends = [\"./packs/acme-jobs.toml\"]\n".as_slice(),
         ),
         ("packs/acme-jobs.toml", toml_pack.as_slice()),
         ("pyproject.toml", b"[project]\nname = \"jobs\"\n".as_slice()),
@@ -1218,7 +1219,7 @@ def _orphan() -> None:
         !unused.iter().any(|s| s.contains("sync_billing")
             || s.contains("_run_sync")
             || s.contains("handle_event")),
-        "external TOML RulePack must keep decorated and name-matched roots alive; got {unused:?}"
+        "external TOML RulePackV2 must keep decorated and name-matched roots alive; got {unused:?}"
     );
     assert!(
         unused.iter().any(|s| s == "src/jobs/worker.py#_orphan"),
@@ -2319,7 +2320,7 @@ export type ClientResult = {
             "src/client.ts",
             br#"export class Client {
     liveMethod(): void {}
-    deadMethod(): void {}
+    private deadMethod(): void {}
 }
 "#
             .as_slice(),
@@ -3027,7 +3028,7 @@ export function runInternal(): string {
             br#"export interface CtorOpts { ctorProp: string; }
 export class MySvc {
     constructor(opts: CtorOpts) { void opts; }
-    deadMethod(): void {}
+    private deadMethod(): void {}
 }
 "#
             .as_slice(),
@@ -3179,7 +3180,8 @@ version = "0.1.0"
 #[test]
 fn python_shims_fstrings_dunder_all_supplemental_reqs_and_aliases() {
     // 1. Non-`__init__.py` shim re-exports, f-strings, `__all__` Visibility::Unit,
-    //    supplemental `requirements.txt` co-located with `pyproject.toml`, PyPI aliases,
+    //    `requirements.txt` via `pip-requirements` (`LineList`), PyPI aliases via `pypi-aliases`/`strawberry` packs,
+    //    PEP 503 normalization (`pydantic-settings` -> `pydantic_settings`),
     //    `_typeshed` stdlib, comprehension hoisting, `with ... as`, `super()`, `self.attr` in `if`,
     //    `import pkg.sub` root binding, and `from . import var` fallback.
     let ws = Kndo::from_memory([
@@ -3193,6 +3195,7 @@ build-backend = "hatchling.build"
 name = "pyprec"
 version = "0.1.0"
 dependencies = [
+    "pydantic-settings",
     "python-multipart",
     "PyGithub",
     "GitPython",
@@ -3212,7 +3215,6 @@ pyprec = "pyprec.main:run"
         (
             "requirements.txt",
             br#"pytest==8.0.0
-ruff==0.5.0
 "#
             .as_slice(),
         ),
@@ -3304,6 +3306,7 @@ class Client(BaseClient):
         (
             "pyprec/main.py",
             br#"import _typeshed
+import pydantic_settings
 import multipart
 import github
 import git
@@ -3319,7 +3322,7 @@ from .pure_shim import pure_target
 from .classes import Client
 
 def run(items: list[str]) -> str:
-    _ = (_typeshed, multipart, github, git, PIL, opentelemetry, slugify, strawberry, pydantic_ai, ExtType)
+    _ = (_typeshed, pydantic_settings, multipart, github, git, PIL, opentelemetry, slugify, strawberry, pydantic_ai, ExtType)
     _ = pyprec.submod.sub_fn()
     _ = pyprec.app_inst.route("/")
     cleaned = [item.strip() for item in items]
@@ -3335,7 +3338,7 @@ def run(items: list[str]) -> str:
             br#"import pytest
 from pyprec.main import run
 
-def test_run(monkeypatch):
+def test_run(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("X", "1")
     assert run(["a"]) != ""
 "#
@@ -3372,11 +3375,11 @@ def test_run(monkeypatch):
 
     assert!(
         unused_deps.is_empty(),
-        "PyPI aliases and co-located supplemental requirements.txt must produce zero unused-dependency findings; got {unused_deps:?}"
+        "PEP 503 deps, PyPI aliases, and pytest from requirements.txt must produce zero unused-dependency findings; got {unused_deps:?}"
     );
     assert!(
         undeclared_deps.is_empty(),
-        "_typeshed, PyPI aliases, and pytest in supplemental requirements.txt must produce zero undeclared-dependency findings; got {undeclared_deps:?}"
+        "_typeshed, PyPI aliases (via packs), and pytest in requirements.txt must produce zero undeclared-dependency findings; got {undeclared_deps:?}"
     );
     for live in [
         "pyprec/impl.py#PublicApi",
@@ -4190,4 +4193,309 @@ export function run(): unknown {
     ])
     .unwrap();
     let _ = multihop_entry_ws.check(CheckOptions::default());
+}
+
+#[test]
+fn rust_self_calls_assoc_types_dsl_macro_let_shadow_and_unwrap_or_else_inference() {
+    let ws = Kndo::from_memory([
+        (
+            "Cargo.toml",
+            br#"[package]
+name = "repro-rust"
+version = "0.1.0"
+edition = "2021"
+"#
+            .as_slice(),
+        ),
+        (
+            "src/lib.rs",
+            br#"pub fn lib_entry() -> usize { 1 }
+"#
+            .as_slice(),
+        ),
+        (
+            "src/cli.rs",
+            br#"pub struct Cli {
+    pub color: bool,
+}
+
+impl Cli {
+    pub(crate) fn mode(&self) -> u8 {
+        if self.color { 1 } else { 0 }
+    }
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/events/mod.rs",
+            br#"pub mod registry;
+pub mod samples;
+"#
+            .as_slice(),
+        ),
+        (
+            "src/events/samples.rs",
+            br#"pub(crate) fn run_created() -> &'static str {
+    "run_created"
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/events/registry.rs",
+            br#"use super::samples;
+
+macro_rules! event_kinds {
+    ($($tt:tt)*) => {};
+}
+
+pub fn register_all() {
+    event_kinds! {
+        sample samples::run_created;
+    }
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/iter_repro.rs",
+            br#"pub trait Folder<Item> {
+    fn consume(self, item: Item) -> Self;
+    fn complete(self) -> String;
+}
+
+pub trait Consumer<Item> {
+    type Folder;
+    fn into_folder(self) -> Self::Folder;
+}
+
+pub trait IntoParallelIterator {
+    type Iter;
+    fn into_par_iter(self) -> Self::Iter;
+}
+
+pub struct Heap<T>(T);
+pub struct IntoIter<T> {
+    inner: T,
+}
+impl<T> IntoParallelIterator for Heap<T> {
+    type Iter = IntoIter<T>;
+    fn into_par_iter(self) -> Self::Iter {
+        IntoIter { inner: self.0 }
+    }
+}
+
+pub struct Iter<T> {
+    inner: T,
+}
+impl<T: Clone> Clone for Iter<T> {
+    fn clone(&self) -> Self {
+        Iter {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+pub fn make_iter<T>(v: T) -> Iter<T> {
+    Iter { inner: v }
+}
+
+pub struct ListStringFolder(String);
+impl Folder<char> for ListStringFolder {
+    fn consume(mut self, item: char) -> Self {
+        self.0.push(item);
+        self
+    }
+    fn complete(self) -> String {
+        self.0
+    }
+}
+
+pub struct ListStringConsumer;
+impl Consumer<char> for ListStringConsumer {
+    type Folder = ListStringFolder;
+    fn into_folder(self) -> Self::Folder {
+        ListStringFolder(String::new())
+    }
+}
+
+pub fn use_consumer(c: ListStringConsumer) -> String {
+    let f = c.into_folder();
+    let f = f.consume('a');
+    f.complete()
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/main.rs",
+            br#"mod cli;
+mod events;
+mod iter_repro;
+
+fn helper(x: usize) -> usize {
+    x + 1
+}
+
+mod inline {
+    fn inner_helper(x: usize) -> usize {
+        x + 2
+    }
+    pub fn call_inner(x: usize) -> usize {
+        self::inner_helper(x)
+    }
+}
+
+fn turned(x: usize) -> bool {
+    x > 0
+}
+
+fn count_turned(xs: &[usize]) -> usize {
+    let turned = xs.iter().filter(|&&x| turned(x));
+    let turned = turned.count();
+    turned
+}
+
+fn main() {
+    let cli = cli::Cli::from_arg_matches().unwrap_or_else(|_| panic!("fail"));
+    let _ = cli.color;
+    let _ = cli.mode();
+    events::registry::register_all();
+    let h = iter_repro::Heap(1u32);
+    let _ = iter_repro::IntoParallelIterator::into_par_iter(h);
+    let it = iter_repro::make_iter(1u32);
+    let _ = it.clone();
+    let _ = iter_repro::use_consumer(iter_repro::ListStringConsumer);
+    let _ = self::helper(1);
+    let _ = inline::call_inner(2);
+    let _ = count_turned(&[1, 2]);
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let rep = ws.check(CheckOptions::only([Check::Unused]));
+    let unused: Vec<String> = rep.findings.iter().map(|f| f.subject.render()).collect();
+    for expected_live in [
+        "src/main.rs#helper",
+        "src/main.rs#inner_helper",
+        "src/main.rs#turned",
+        "src/cli.rs#Cli.mode",
+        "src/events/samples.rs#run_created",
+        "src/iter_repro.rs#Iter.inner",
+        "src/iter_repro.rs#IntoIter.inner",
+        "src/iter_repro.rs#ListStringFolder.complete",
+    ] {
+        assert!(
+            !unused.iter().any(|u| u.ends_with(expected_live)),
+            "expected `{expected_live}` to be live (not unused); unused={unused:?}"
+        );
+    }
+}
+
+#[test]
+fn java_same_name_field_and_method_disambiguate_calls_vs_field_reads() {
+    let ws = Kndo::from_memory([
+        (
+            "pom.xml",
+            br#"<project><modelVersion>4.0.0</modelVersion><groupId>ex</groupId><artifactId>demo</artifactId><version>1.0</version></project>"#.as_slice(),
+        ),
+        (
+            "src/main/java/ex/Adapter.java",
+            br#"package ex;
+
+public class Adapter {
+    private String delegate = "val";
+
+    String delegate() {
+        return this.delegate;
+    }
+
+    public String callBare() {
+        return delegate();
+    }
+
+    public String callThis() {
+        return this.delegate();
+    }
+
+    public String callOther(Adapter other) {
+        return other.delegate();
+    }
+
+    public String readBareField() {
+        return delegate;
+    }
+}
+"#
+            .as_slice(),
+        ),
+        (
+            "src/main/java/ex/Main.java",
+            br#"package ex;
+
+public class Main {
+    public static void main(String[] args) {
+        Adapter a = new Adapter();
+        String s = a.callBare() + a.callThis() + a.callOther(a) + a.readBareField();
+        System.out.println(s);
+    }
+}
+"#
+            .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let rep = ws.check(CheckOptions::only([Check::Unused]));
+    assert!(
+        rep.findings.is_empty(),
+        "both Adapter.delegate field and Adapter.delegate() method should be live; got {:?}",
+        rep.findings
+    );
+
+    // Verify `Adapter.delegate()` (method) has incoming edges from `callBare`, `callThis`, `callOther`.
+    let g = ws.graph();
+    let adapter_fid = g
+        .files
+        .iter()
+        .position(|f| f.path.as_str().ends_with("Adapter.java"))
+        .unwrap();
+    let method_idx = g.files[adapter_fid]
+        .ir
+        .symbols
+        .iter()
+        .position(|s| s.name == "delegate" && s.kind == kndo_model::SymbolKind::Method)
+        .unwrap();
+    let field_idx = g.files[adapter_fid]
+        .ir
+        .symbols
+        .iter()
+        .position(|s| s.name == "delegate" && s.kind == kndo_model::SymbolKind::Field)
+        .unwrap();
+    let method_sym = kndo_model::SymbolId::new(
+        kndo_model::FileId(adapter_fid as u32),
+        kndo_model::DeclIdx(method_idx as u32),
+    );
+    let field_sym = kndo_model::SymbolId::new(
+        kndo_model::FileId(adapter_fid as u32),
+        kndo_model::DeclIdx(field_idx as u32),
+    );
+    let method_used_by = g
+        .used_by(&g.format_symbol(method_sym))
+        .expect("method used_by");
+    assert!(
+        method_used_by.len() >= 3,
+        "expected >=3 call edges on Adapter.delegate() (bare, this, other), got {method_used_by:?}"
+    );
+    let field_used_by = g
+        .used_by(&g.format_symbol(field_sym))
+        .expect("field used_by");
+    assert!(
+        field_used_by.len() >= 2,
+        "expected >=2 field-read edges on Adapter.delegate, got {field_used_by:?}"
+    );
 }

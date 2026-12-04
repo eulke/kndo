@@ -1,0 +1,67 @@
+[pack]
+id = "koin"
+name = "Koin"
+description = "Koin dependency injection annotations and DSL"
+ecosystem = "jvm"
+
+[pack.detect]
+any_dependencies = ["io.insert-koin:*"]
+
+[runtime]
+builtin_values = [
+    "koinApplication",
+    "startKoin",
+    "module",
+    "single",
+    "factory",
+    "scoped",
+    "viewModel",
+    "worker",
+    "androidContext",
+    "androidLogger",
+    "named",
+    "bind",
+    "binds",
+]
+
+[[liveness]]
+id = "koin:single"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Single"
+
+[[liveness]]
+id = "koin:factory"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Factory"
+
+[[liveness]]
+id = "koin:scoped"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Scoped"
+
+[[liveness]]
+id = "koin:viewmodel"
+effect = "production-root"
+[liveness.trigger]
+marker = "*KoinViewModel"
+
+[[liveness]]
+id = "koin:worker"
+effect = "production-root"
+[liveness.trigger]
+marker = "*KoinWorker"
+
+[[liveness]]
+id = "koin:module"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Module"
+
+[[liveness]]
+id = "koin:koin-component"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "KoinComponent"

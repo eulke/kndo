@@ -20,6 +20,7 @@ lang-ts = ["dep:tree-sitter-typescript"]
 
 [dependencies]
 blake3.workspace = true
+globset.workspace = true
 kndo-model.workspace = true
 kndo-syntax.workspace = true
 serde.workspace = true

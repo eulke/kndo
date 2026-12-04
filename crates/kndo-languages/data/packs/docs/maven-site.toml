@@ -1,0 +1,19 @@
+[pack]
+id = "maven-site"
+name = "Maven Site"
+description = "Maven Site source and generated target/site output"
+ecosystem = "jvm"
+
+[pack.detect]
+any_files = ["**/src/site/**", "**/target/site/**"]
+
+[[files]]
+id = "maven-site:src"
+pattern = "**/src/site/**"
+role = "docs"
+effect = "tooling-root"
+
+[[files]]
+id = "maven-site:target"
+pattern = "**/target/site/**"
+role = "generated"

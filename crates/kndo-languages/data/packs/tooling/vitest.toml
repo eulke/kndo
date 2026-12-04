@@ -1,0 +1,40 @@
+[pack]
+id = "vitest"
+name = "Vitest"
+description = "Vitest globals, config files, and benchmark suites"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["vitest"]
+
+[runtime]
+builtin_values = [
+  "afterAll",
+  "afterEach",
+  "beforeAll",
+  "beforeEach",
+  "describe",
+  "expect",
+  "it",
+  "suite",
+  "test",
+  "vi",
+]
+
+[[files]]
+id = "vitest:config"
+pattern = "*vitest.config.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[files]]
+id = "vitest:workspace"
+pattern = "*vitest.workspace.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[files]]
+id = "vitest:bench"
+pattern = "*.bench.*"
+role = "bench"
+effect = "test-root"

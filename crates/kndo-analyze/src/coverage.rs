@@ -242,7 +242,7 @@ pub fn untested(graph: &CodeGraph, liveness: &Liveness, coverage: &CoverageMap) 
     }
     let mut out = Vec::new();
     for f in &graph.files {
-        if f.ir.is_test_file || !liveness.file_colors(f.id).contains(ReachColors::PRODUCTION) {
+        if f.ir.role.is_test() || !liveness.file_colors(f.id).contains(ReachColors::PRODUCTION) {
             continue;
         }
         for (i, sym) in f.ir.symbols.iter().enumerate() {
@@ -299,7 +299,7 @@ pub fn crap(
     }
     let mut out = Vec::new();
     for f in &graph.files {
-        if f.ir.is_test_file || !liveness.file_colors(f.id).contains(ReachColors::PRODUCTION) {
+        if f.ir.role.is_test() || !liveness.file_colors(f.id).contains(ReachColors::PRODUCTION) {
             continue;
         }
         for (i, sym) in f.ir.symbols.iter().enumerate() {

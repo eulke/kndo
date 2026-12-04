@@ -172,7 +172,7 @@ fn manifests_parse_go_and_npm() {
     let pkg = br#"{"name":"@acme/web","private":true,"main":"src/index.ts","dependencies":{"react":"^18.0.0"}}"#;
     let md = npm.parse(&ProjectPath::new("package.json"), pkg);
     assert_eq!(md.units.len(), 1);
-    assert!(!md.units[0].published);
+    assert!(!md.units[0].surface.is_published());
     assert_eq!(md.units[0].dependencies.len(), 1);
 
     let tsconfig = br#"// comment
@@ -193,7 +193,7 @@ local-lib = { path = "../local-lib" }
 "#;
     let md3 = cargo.parse(&ProjectPath::new("Cargo.toml"), cargo_toml);
     assert_eq!(md3.units.len(), 1);
-    assert!(!md3.units[0].published);
+    assert!(!md3.units[0].surface.is_published());
     assert_eq!(md3.units[0].dependencies.len(), 2);
 }
 
@@ -371,12 +371,12 @@ requires = ["hatchling"]
 
 [project]
 name = "demo"
-dependencies = ["werkzeug>=3.1", "PyYAML>=6.0"]
+dependencies = ["werkzeug>=3.1", "pydantic-settings>=2.0"]
 "#;
     let md = reader.parse(&ProjectPath::new("pyproject.toml"), pyproject);
     assert_eq!(md.units.len(), 1);
     assert_eq!(md.units[0].dependencies.len(), 2);
-    assert!(md.units[0].dependencies[1].matches_import("yaml", Some('.')));
+    assert!(md.units[0].dependencies[1].matches_import("pydantic_settings", Some('.')));
 }
 
 #[test]
@@ -418,22 +418,22 @@ fn python_fstring_shim_builtins_and_supplemental_manifest() {
     );
 
     let reader = manifests::python::PythonManifestReader;
-    let req_md = reader.parse(&ProjectPath::new("requirements.txt"), b"pytest==8.0.0\n");
-    assert_eq!(req_md.units.len(), 1);
-    assert_eq!(req_md.units[0].role, kndo_model::ManifestRole::Supplemental);
+    assert!(!reader.claims(&ProjectPath::new("requirements.txt")));
+    let pip_pack = kndo_languages::rule_packs::by_id("pip-requirements")
+        .expect("pip-requirements built-in pack");
+    assert!(pip_pack.configs.iter().any(|c| {
+        c.extractor == kndo_model::ConfigExtractorKind::LineList
+            && c.emit == kndo_model::ConfigEmitKind::Dependency
+    }));
 
     let pyproj = br#"[project]
 name = "demo"
 version = "0.1.0"
 dependencies = [
     "python-multipart",
-    "PyGithub",
-    "GitPython",
-    "Pillow",
-    "opentelemetry-api",
-    "python-slugify",
+    "pydantic-settings",
     "strawberry-graphql",
-    "pydantic-ai-slim",
+    "types-requests",
 ]
 "#;
     let proj_md = reader.parse(&ProjectPath::new("pyproject.toml"), pyproj);
@@ -441,21 +441,28 @@ dependencies = [
     assert_eq!(proj_md.units[0].role, kndo_model::ManifestRole::Primary);
     let deps = &proj_md.units[0].dependencies;
     for (pkg, expected_imp) in [
-        ("python-multipart", "multipart"),
-        ("PyGithub", "github"),
-        ("GitPython", "git"),
-        ("Pillow", "PIL"),
-        ("opentelemetry-api", "opentelemetry"),
-        ("python-slugify", "slugify"),
-        ("strawberry-graphql", "strawberry"),
-        ("pydantic-ai-slim", "pydantic_ai"),
+        ("python-multipart", "python_multipart"),
+        ("pydantic-settings", "pydantic_settings"),
+        ("strawberry-graphql", "strawberry_graphql"),
     ] {
         assert!(
             deps.iter()
                 .any(|d| d.name == pkg && d.matches_import(expected_imp, Some('.'))),
-            "expected `{pkg}` to match `{expected_imp}` in {deps:?}"
+            "expected `{pkg}` to match PEP 503 `{expected_imp}` in {deps:?}"
         );
     }
+    assert!(
+        deps.iter()
+            .any(|d| d.name == "types-requests" && d.scope == kndo_model::DepScope::Ambient)
+    );
+    let pypi_pack =
+        kndo_languages::rule_packs::by_id("pypi-aliases").expect("pypi-aliases built-in pack");
+    assert!(
+        pypi_pack
+            .implied_deps
+            .iter()
+            .any(|r| r.implies.iter().any(|i| i == "PIL"))
+    );
 }
 
 #[test]
@@ -587,9 +594,27 @@ fn unified_builtin_catalogs_load_and_cover_all_languages() {
 
     assert!(builtins::ts().has_type("Promise"));
     assert!(builtins::ts().has_value("console"));
-    assert!(builtins::ts().has_stdlib("node:fs"));
-    assert!(builtins::ts().has_stdlib("fs/promises"));
+    assert!(!builtins::ts().has_stdlib("node:fs"));
+    assert!(!builtins::ts().has_stdlib("fs/promises"));
+    assert!(!builtins::ts().has_value("Buffer"));
     assert!(builtins::ts().has_universal_member("toString"));
+
+    let node_pack = kndo_languages::rule_packs::by_id("node").expect("node runtime pack");
+    assert!(
+        node_pack
+            .runtime
+            .stdlib_prefixes
+            .iter()
+            .any(|p| p == "node:")
+    );
+    assert!(node_pack.runtime.stdlib_modules.iter().any(|m| m == "fs"));
+    assert!(
+        node_pack
+            .runtime
+            .builtin_values
+            .iter()
+            .any(|v| v == "Buffer")
+    );
 
     assert!(builtins::rust().has_type("Vec"));
     assert!(builtins::rust().has_type("Future"));
@@ -931,43 +956,27 @@ let package = Package(
         test_nio.import_names
     );
 
-    // Jazzy HTML detection (both <meta name="generator"> and Alamofire-style CSS/JS/footer markers without meta)
+    // Pure HTML/TS extractors stay free of Jazzy doc-generator rules (moved to `docs/jazzy.toml`),
+    // while structural minification (`*.min.js`) remains pure in `ts/mod.rs`.
     let html = HtmlLanguage::new();
-    let jazzy_meta = br#"<!DOCTYPE html><html><head><meta name="generator" content="Jazzy 0.15.0"></head><body class="jazzy-body"></body></html>"#;
     let jazzy_no_meta = br#"<!DOCTYPE html><html><head><link rel="stylesheet" type="text/css" href="css/jazzy.css" /><script src="js/jazzy.js" defer></script></head><body><section id="footer"><p>Generated by <a href="https://github.com/realm/jazzy">jazzy</a></p></section><div class="section-name"></div></body></html>"#;
-    let ir_meta = extract_file(&html, &ProjectPath::new("docs/index.html"), jazzy_meta).unwrap();
     let ir_no_meta =
         extract_file(&html, &ProjectPath::new("docs/Classes.html"), jazzy_no_meta).unwrap();
-    assert!(
-        ir_meta.is_generated,
-        "Jazzy <meta> HTML must be marked is_generated"
-    );
-    assert!(
-        ir_no_meta.is_generated,
-        "Jazzy CSS/JS/footer HTML must be marked is_generated"
-    );
-    assert!(
-        ir_no_meta.references.is_empty(),
-        "generated Jazzy HTML must emit zero class refs"
-    );
+    assert!(!ir_no_meta.role.is_generated());
 
-    // Minified & Jazzy JS assets marked `is_generated = true`
     let ts = TypeScriptLanguage::new();
-    let jazzy_js = br#"// Jazzy - https://github.com/realm/jazzy
-window.jazzy = {'docset': false};
-"#;
     let min_js = b"/*! jQuery */\n!function(e){return e}(window);\n";
-    let jazzy_js_ir = extract_file(&ts, &ProjectPath::new("docs/js/jazzy.js"), jazzy_js).unwrap();
     let min_js_ir = extract_file(&ts, &ProjectPath::new("docs/js/jquery.min.js"), min_js).unwrap();
-    let docset_js_ir = extract_file(
-        &ts,
-        &ProjectPath::new("docs/docsets/Pkg.docset/Contents/Resources/Documents/js/app.js"),
-        b"export function helper() {}\n",
-    )
-    .unwrap();
-    assert!(jazzy_js_ir.is_generated);
-    assert!(min_js_ir.is_generated);
-    assert!(docset_js_ir.is_generated);
+    assert!(min_js_ir.role.is_generated());
+
+    let jazzy_pack = kndo_languages::rule_packs::by_id("jazzy").expect("jazzy docs pack");
+    assert!(jazzy_pack.files.iter().any(|f| f.pattern == "**/jazzy.js"));
+    assert!(
+        jazzy_pack
+            .files
+            .iter()
+            .any(|f| f.pattern == "**/*.docset/**")
+    );
 }
 
 #[test]
@@ -1182,13 +1191,31 @@ module.exports = {
         cjs_obj_ir.references
     );
 
-    assert!(ts.is_test_file(&ProjectPath::new("test/router.js")));
-    assert!(ts.is_test_file(&ProjectPath::new("pkg/tests/app.ts")));
+    assert!(
+        ts.file_role(&ProjectPath::new("test/router.js"), b"")
+            .is_test()
+    );
+    assert!(
+        ts.file_role(&ProjectPath::new("pkg/tests/app.ts"), b"")
+            .is_test()
+    );
     let css = CssLanguage::new();
-    assert!(css.is_test_file(&ProjectPath::new("test/styles.css")));
-    assert!(css.is_test_file(&ProjectPath::new("pkg/tests/theme.css")));
-    assert!(css.is_test_file(&ProjectPath::new("__tests__/a.css")));
-    assert!(css.is_test_file(&ProjectPath::new("fixtures/b.css")));
+    assert!(
+        css.file_role(&ProjectPath::new("test/styles.css"), b"")
+            .is_test()
+    );
+    assert!(
+        css.file_role(&ProjectPath::new("pkg/tests/theme.css"), b"")
+            .is_test()
+    );
+    assert!(
+        css.file_role(&ProjectPath::new("__tests__/a.css"), b"")
+            .is_test()
+    );
+    assert!(
+        css.file_role(&ProjectPath::new("fixtures/b.css"), b"")
+            .is_test()
+    );
 
     // 3. `npm.rs` custom `exports` conditions (`@zod/source`, `"."` priority over `"./client"`).
     let npm = manifests::npm::NpmManifestReader;
@@ -1225,4 +1252,476 @@ module.exports = {
         "`./v4` export must emit PathAlias; got {:?}",
         md.path_aliases
     );
+}
+
+#[test]
+fn pure_manifest_upgrades_workspace_and_single_file_coverage() {
+    use kndo_model::{DepScope, ManifestRole, UnitKind};
+    use kndo_syntax::ManifestReader;
+    use std::collections::HashMap;
+
+    // Helper to build an in-memory workspace `read_file` closure.
+    fn make_ws(entries: &[(&str, &[u8])]) -> (Vec<ProjectPath>, HashMap<ProjectPath, Vec<u8>>) {
+        let mut paths = Vec::new();
+        let mut map = HashMap::new();
+        for (p, bytes) in entries {
+            let pp = ProjectPath::new(*p);
+            paths.push(pp.clone());
+            map.insert(pp, bytes.to_vec());
+        }
+        (paths, map)
+    }
+
+    // 1. JVM: Maven `<dependencyManagement>` & `<build><plugins>` stripped, `<parent>` + `<properties>` `${...}`,
+    //    pure coordinate mapping, Gradle `libs.versions.toml` + `projects.*` + `buildFileName` + KMP,
+    //    and dual `pom.xml` + `build.gradle.kts` `ManifestRole::Supplemental`.
+    let jvm_reader = manifests::jvm::JvmManifestReader;
+    let (jvm_paths, jvm_map) = make_ws(&[
+        (
+            "pom.xml",
+            br#"<project>
+  <groupId>com.example</groupId>
+  <artifactId>parent-bom</artifactId>
+  <version>2.0.0</version>
+  <packaging>pom</packaging>
+  <properties>
+    <jackson.version>2.17.0</jackson.version>
+  </properties>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.apache.commons</groupId>
+        <artifactId>commons-lang3</artifactId>
+        <version>3.14.0</version>
+      </dependency>
+      <dependency>
+        <groupId>managed.only</groupId>
+        <artifactId>managed-bom</artifactId>
+        <version>9.9.9</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>"#,
+        ),
+        (
+            "app/pom.xml",
+            br#"<project>
+  <parent>
+    <groupId>com.example</groupId>
+    <artifactId>parent-bom</artifactId>
+    <version>2.0.0</version>
+  </parent>
+  <artifactId>app</artifactId>
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <dependencies>
+          <dependency>
+            <groupId>plugin.only</groupId>
+            <artifactId>compiler-ext</artifactId>
+            <version>1.0.0</version>
+          </dependency>
+        </dependencies>
+      </plugin>
+    </plugins>
+  </build>
+  <dependencies>
+    <dependency>
+      <groupId>com.fasterxml.jackson.core</groupId>
+      <artifactId>jackson-databind</artifactId>
+      <version>${jackson.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.commons</groupId>
+      <artifactId>commons-lang3</artifactId>
+    </dependency>
+  </dependencies>
+</project>"#,
+        ),
+        // Co-located Gradle alongside `app/pom.xml` -> demoted to Supplemental.
+        (
+            "app/build.gradle.kts",
+            b"dependencies {\n  implementation(\"io.ktor:ktor-core:2.3.0\")\n}\n",
+        ),
+        // Gradle version catalog + custom `buildFileName = "${name}.gradle.kts"` + KMP source sets.
+        (
+            "gradle/libs.versions.toml",
+            br#"[versions]
+kotlinx = "1.6.3"
+[libraries]
+kotlinx-serialization-core = { module = "org.jetbrains.kotlinx:kotlinx-serialization-core", version.ref = "kotlinx" }
+[bundles]
+ser = ["kotlinx-serialization-core"]
+"#,
+        ),
+        (
+            "settings.gradle.kts",
+            b"rootProject.buildFileName = \"${name}.gradle.kts\"\ninclude(\":kmp-mod\")\n",
+        ),
+        (
+            "kmp-mod/kmp-mod.gradle.kts",
+            br#"kotlin {
+  val apiVersion = "1.9"
+  sourceSets {
+    commonMain.dependencies {
+      implementation(libs.bundles.ser)
+      implementation(projects.sharedCore)
+    }
+    jvmTest {
+      dependencies {
+        implementation("org.junit.jupiter:junit-jupiter-api:5.10.0")
+      }
+    }
+  }
+}
+dependencies {
+  commonMainImplementation("io.ktor:ktor-client-core:2.3.0")
+  jvmMainApi(libs.kotlinx.serialization.core)
+  commonTestImplementation("org.jetbrains.kotlin:kotlin-test:1.9.22")
+  kspJvm("com.example:gen:1.0.0")
+  kspTest("com.example:test-gen:1.0.0")
+}
+"#,
+        ),
+        (
+            "kmp-mod/src/commonMain/kotlin/demo/Kmp.kt",
+            b"package demo\n",
+        ),
+    ]);
+    let jvm_md = jvm_reader.parse_workspace(&jvm_paths, &|p| jvm_map.get(p).cloned());
+    let app_pom = jvm_md
+        .units
+        .iter()
+        .find(|u| u.root_dir == ProjectPath::new("app") && u.role == ManifestRole::Primary)
+        .expect("app pom unit");
+    assert!(
+        !app_pom
+            .dependencies
+            .iter()
+            .any(|d| d.name.contains("managed-bom") || d.name.contains("compiler-ext")),
+        "dependencyManagement & build.plugins must be stripped before <dependencies>: {:?}",
+        app_pom.dependencies
+    );
+    let jackson = app_pom
+        .dependencies
+        .iter()
+        .find(|d| d.name == "com.fasterxml.jackson.core:jackson-databind")
+        .expect("jackson dep");
+    assert_eq!(jackson.version.as_deref(), Some("2.17.0"));
+    assert!(jackson.matches_import("com.fasterxml.jackson.databind", Some('.')));
+    let commons = app_pom
+        .dependencies
+        .iter()
+        .find(|d| d.name == "org.apache.commons:commons-lang3")
+        .expect("commons-lang3 from parent managed deps");
+    assert_eq!(commons.version.as_deref(), Some("3.14.0"));
+    assert!(commons.matches_import("org.apache.commons.lang3", Some('.')));
+
+    let app_gradle = jvm_md
+        .units
+        .iter()
+        .find(|u| u.root_dir == ProjectPath::new("app") && u.role == ManifestRole::Supplemental)
+        .expect("co-located Gradle unit demoted to Supplemental");
+    assert_eq!(app_gradle.role, ManifestRole::Supplemental);
+
+    let kmp_unit = jvm_md
+        .units
+        .iter()
+        .find(|u| u.root_dir == ProjectPath::new("kmp-mod"))
+        .expect("custom buildFileName kmp-mod unit");
+    assert!(kmp_unit.dependencies.iter().any(|d| {
+        d.name == "org.jetbrains.kotlinx:kotlinx-serialization-core"
+            && d.version.as_deref() == Some("1.6.3")
+            && d.scope == DepScope::Runtime
+    }));
+    assert!(
+        kmp_unit
+            .dependencies
+            .iter()
+            .any(|d| d.name == "shared-core" && d.is_workspace_local)
+    );
+    assert!(
+        kmp_unit.dependencies.iter().any(|d| {
+            d.name == "org.junit.jupiter:junit-jupiter-api" && d.scope == DepScope::Dev
+        })
+    );
+    assert!(
+        kmp_unit
+            .dependencies
+            .iter()
+            .any(|d| { d.name == "io.ktor:ktor-client-core" && d.scope == DepScope::Runtime }),
+        "expected commonMainImplementation dep, got {:?}",
+        kmp_unit.dependencies
+    );
+    assert!(
+        kmp_unit
+            .dependencies
+            .iter()
+            .any(|d| { d.name == "org.jetbrains.kotlin:kotlin-test" && d.scope == DepScope::Dev }),
+        "expected commonTestImplementation dep as Dev, got {:?}",
+        kmp_unit.dependencies
+    );
+    assert!(
+        kmp_unit
+            .dependencies
+            .iter()
+            .any(|d| d.name == "com.example:gen" && d.scope == DepScope::Build)
+    );
+    assert!(
+        kmp_unit
+            .dependencies
+            .iter()
+            .any(|d| d.name == "com.example:test-gen" && d.scope == DepScope::Build)
+    );
+    assert!(
+        !kmp_unit
+            .dependencies
+            .iter()
+            .any(|d| d.name.contains("1.9") || d.name.contains("apiVersion")),
+        "apiVersion = \"1.9\" must not be treated as dependency: {:?}",
+        kmp_unit.dependencies
+    );
+    assert!(
+        app_pom
+            .source_roots
+            .contains(&ProjectPath::new("app/src/main/resources")),
+        "expected app/src/main/resources in Maven unit source_roots, got {:?}",
+        app_pom.source_roots
+    );
+    assert!(
+        kmp_unit
+            .source_roots
+            .contains(&ProjectPath::new("kmp-mod/src/main/resources")),
+        "expected kmp-mod/src/main/resources in Gradle unit source_roots, got {:?}",
+        kmp_unit.source_roots
+    );
+
+    // 2. Swift: `let` vars/arrays, `Context.environment` stripping, `@_exported import` forwarding, `Source/`.
+    let swift_reader = manifests::swift::SwiftManifestReader;
+    assert!(!swift_reader.ignored_dirs().contains(&"Pods"));
+    let (sw_paths, sw_map) = make_ws(&[
+        (
+            "Package.swift",
+            br#"// swift-tools-version: 5.9
+import PackageDescription
+let collections = Target.Dependency.product(name: "DequeModule", package: "swift-collections")
+let sharedDeps: [Target.Dependency] = [collections]
+let package = Package(
+    name: "Demo",
+    products: [.library(name: "Vapor", targets: ["Vapor"])],
+    dependencies: [
+        .package(url: "https://github.com/apple/swift-collections.git", from: "1.1.0"),
+        .package(url: "https://github.com/vapor/routing-kit.git", from: "4.0.0"),
+    ],
+    targets: [
+        .target(name: "Vapor", dependencies: [
+            .product(name: "RoutingKit", package: "routing-kit"),
+            collections,
+        ]),
+        .target(name: "Core", dependencies: sharedDeps),
+        .testTarget(name: "VaporTests", dependencies: [.target(name: "Vapor")]),
+    ]
+)
+if Context.environment["ENABLE_BENCH"] != nil {
+    package.dependencies.append(.package(url: "https://github.com/ordo-one/package-benchmark", from: "1.0.0"))
+}
+"#,
+        ),
+        (
+            "Sources/Vapor/Exports.swift",
+            b"@_exported import RoutingKit\npublic func start() {}\n",
+        ),
+        ("Source/Core/Core.swift", b"public struct Core {}\n"),
+        (
+            "Tests/VaporTests/Tests.swift",
+            b"import Vapor\nimport RoutingKit\n",
+        ),
+    ]);
+    let sw_md = swift_reader.parse_workspace(&sw_paths, &|p| sw_map.get(p).cloned());
+    let vapor = sw_md.units.iter().find(|u| u.name == "Vapor").unwrap();
+    assert!(
+        !vapor
+            .dependencies
+            .iter()
+            .any(|d| d.name == "package-benchmark"),
+        "Context.environment conditional package must not be attached unconditionally: {:?}",
+        vapor.dependencies
+    );
+    assert!(vapor.dependencies.iter().any(|d| {
+        d.name == "swift-collections" && d.import_names.iter().any(|n| n == "DequeModule")
+    }));
+    let core = sw_md.units.iter().find(|u| u.name == "Core").unwrap();
+    assert_eq!(core.root_dir, ProjectPath::new("Source/Core"));
+    assert!(core.dependencies.iter().any(|d| {
+        d.name == "swift-collections" && d.import_names.iter().any(|n| n == "DequeModule")
+    }));
+    let vapor_tests = sw_md.units.iter().find(|u| u.name == "VaporTests").unwrap();
+    assert!(
+        vapor_tests
+            .dependencies
+            .iter()
+            .any(|d| d.name == "RoutingKit" && d.scope == DepScope::Optional),
+        "`@_exported import RoutingKit` must forward to friend target VaporTests: {:?}",
+        vapor_tests.dependencies
+    );
+
+    // 3. npm: wildcard `exports`, flavor-aware `dist/cjs/*.cjs.js` -> `src/`, subpackage `UnitKind`, `peerDependencies`.
+    let npm_reader = manifests::npm::NpmManifestReader;
+    assert!(!npm_reader.claims(&ProjectPath::new("pnpm-workspace.yaml")));
+    assert!(!npm_reader.ignored_dirs().contains(&".next"));
+    let (npm_paths, npm_map) = make_ws(&[
+        (
+            "package.json",
+            br#"{
+  "name": "my-lib",
+  "main": "./dist/cjs/loadable.cjs.js",
+  "exports": {
+    "./adapter/*": "./dist/adapter/*.js"
+  },
+  "dependencies": { "zod": "^3.0.0" },
+  "peerDependencies": { "react": "^18.0.0", "zod": "^3.0.0" }
+}"#,
+        ),
+        ("src/loadable.ts", b"export const load = () => 1;\n"),
+        ("src/adapter/aws/index.ts", b"export const aws = () => 1;\n"),
+        (
+            "examples/demo/package.json",
+            br#"{"name": "demo-app", "private": true}"#,
+        ),
+        (
+            "benchmarks/perf/package.json",
+            br#"{"name": "perf-bench", "private": true}"#,
+        ),
+    ]);
+    let npm_md = npm_reader.parse_workspace(&npm_paths, &|p| npm_map.get(p).cloned());
+    let my_lib = npm_md.units.iter().find(|u| u.name == "my-lib").unwrap();
+    assert!(
+        my_lib
+            .entries
+            .contains(&ProjectPath::new("src/loadable.ts")),
+        "dist/cjs/loadable.cjs.js must map to src/loadable.ts: {:?}",
+        my_lib.entries
+    );
+    assert!(
+        my_lib
+            .entries
+            .contains(&ProjectPath::new("src/adapter/aws/index.ts")),
+        "wildcard `./adapter/*` must expand to src/adapter/aws/index.ts: {:?}",
+        my_lib.entries
+    );
+    assert!(
+        my_lib
+            .dependencies
+            .iter()
+            .any(|d| d.name == "react" && d.scope == DepScope::Optional)
+    );
+    assert_eq!(
+        my_lib
+            .dependencies
+            .iter()
+            .filter(|d| d.name == "zod")
+            .map(|d| d.scope)
+            .collect::<Vec<_>>(),
+        vec![DepScope::Runtime]
+    );
+    assert_eq!(
+        npm_md
+            .units
+            .iter()
+            .find(|u| u.name == "demo-app")
+            .unwrap()
+            .kind,
+        UnitKind::Example
+    );
+    assert_eq!(
+        npm_md
+            .units
+            .iter()
+            .find(|u| u.name == "perf-bench")
+            .unwrap()
+            .kind,
+        UnitKind::Bench
+    );
+
+    // 4. Go: `/vN` suffix stripping and `go.work` + `replace` `is_workspace_local = true`.
+    let go_reader = manifests::go::GoManifestReader;
+    let (go_paths, go_map) = make_ws(&[
+        ("go.work", b"go 1.22\nuse (\n  ./svc\n  ./lib\n)\n"),
+        (
+            "svc/go.mod",
+            b"module go.etcd.io/etcd/v3\nrequire (\n  example.com/lib v0.1.0\n  example.com/ext v1.0.0\n)\n",
+        ),
+        ("lib/go.mod", b"module example.com/lib\n"),
+    ]);
+    let go_md = go_reader.parse_workspace(&go_paths, &|p| go_map.get(p).cloned());
+    let etcd = go_md
+        .units
+        .iter()
+        .find(|u| u.name == "etcd")
+        .expect("/v3 stripped");
+    assert_eq!(etcd.module_path.as_deref(), Some("go.etcd.io/etcd/v3"));
+    assert!(
+        etcd.dependencies
+            .iter()
+            .any(|d| d.name == "example.com/lib" && d.is_workspace_local)
+    );
+    assert!(
+        etcd.dependencies
+            .iter()
+            .any(|d| d.name == "example.com/ext" && !d.is_workspace_local)
+    );
+
+    // 5. Python: intra-file `[dependency-groups]` vs `[project.optional-dependencies]` dedup,
+    //    `**/__main__.py` entrypoints, and `types-*` / `*-stubs` -> `DepScope::Ambient`.
+    let py_reader = manifests::python::PythonManifestReader;
+    let (py_paths, py_map) = make_ws(&[
+        (
+            "pyproject.toml",
+            br#"[project]
+name = "svc"
+dependencies = ["fastapi>=0.100.0", "types-requests>=2.31", "sqlalchemy-stubs>=0.4"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "FastAPI>=0.110.0"]
+
+[dependency-groups]
+test = ["pytest>=8.2", "httpx>=0.27"]
+"#,
+        ),
+        ("svc/__main__.py", b"print('hi')\n"),
+        ("tests/__main__.py", b"print('skip')\n"),
+    ]);
+    let py_md = py_reader.parse_workspace(&py_paths, &|p| py_map.get(p).cloned());
+    let svc = &py_md.units[0];
+    assert_eq!(
+        svc.dependencies
+            .iter()
+            .filter(|d| d.name.eq_ignore_ascii_case("fastapi"))
+            .count(),
+        1,
+        "FastAPI must be deduplicated across sections: {:?}",
+        svc.dependencies
+    );
+    assert_eq!(
+        svc.dependencies
+            .iter()
+            .filter(|d| d.name.eq_ignore_ascii_case("pytest"))
+            .count(),
+        1,
+        "pytest must be deduplicated across optional-dependencies and dependency-groups"
+    );
+    assert!(
+        svc.dependencies
+            .iter()
+            .any(|d| d.name == "types-requests" && d.scope == DepScope::Ambient)
+    );
+    assert!(
+        svc.dependencies
+            .iter()
+            .any(|d| d.name == "sqlalchemy-stubs" && d.scope == DepScope::Ambient)
+    );
+    assert!(svc.entries.contains(&ProjectPath::new("svc/__main__.py")));
+    assert!(!svc.entries.contains(&ProjectPath::new("tests/__main__.py")));
 }

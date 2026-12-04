@@ -1,0 +1,146 @@
+[pack]
+id = "spring"
+name = "Spring"
+description = "Spring / Spring Boot DI beans, web controllers, templates, and starter implied deps"
+ecosystem = "jvm"
+
+[pack.detect]
+any_dependencies = ["org.springframework*"]
+
+[[files]]
+id = "spring:templates"
+pattern = "**/src/main/resources/templates/**"
+role = "production"
+effect = "production-root"
+
+[[liveness]]
+id = "spring:application"
+effect = "production-root"
+[liveness.trigger]
+marker = "*SpringBootApplication"
+
+[[liveness]]
+id = "spring:controller"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Controller"
+
+[[liveness]]
+id = "spring:rest-controller"
+effect = "production-root"
+[liveness.trigger]
+marker = "*RestController"
+
+[[liveness]]
+id = "spring:service"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Service"
+
+[[liveness]]
+id = "spring:repository"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Repository"
+
+[[liveness]]
+id = "spring:component"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Component"
+
+[[liveness]]
+id = "spring:configuration"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Configuration"
+
+[[liveness]]
+id = "spring:bean"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Bean"
+
+[[liveness]]
+id = "spring:request-mapping"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Mapping"
+
+[[liveness]]
+id = "spring:init-binder"
+effect = "production-root"
+[liveness.trigger]
+marker = "*InitBinder"
+
+[[liveness]]
+id = "spring:model-attribute"
+effect = "production-root"
+[liveness.trigger]
+marker = "*ModelAttribute"
+
+[[liveness]]
+id = "spring:scheduled"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Scheduled"
+
+[[liveness]]
+id = "spring:event-listener"
+effect = "production-root"
+[liveness.trigger]
+marker = "*EventListener"
+
+[[liveness]]
+id = "spring:entity"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Entity"
+
+[[liveness]]
+id = "spring:exception-handler"
+effect = "production-root"
+[liveness.trigger]
+marker = "*ExceptionHandler"
+
+[[implied_deps]]
+id = "spring:starter-core"
+when_dep = "org.springframework.boot:spring-boot-starter*"
+implies = ["org.springframework", "org.springframework.boot", "org.slf4j"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "spring:starter-web"
+when_dep = "org.springframework.boot:spring-boot-starter-web*"
+implies = ["org.springframework.web", "com.fasterxml.jackson*", "jakarta.servlet*"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "spring:starter-data-jpa"
+when_dep = "org.springframework.boot:spring-boot-starter-data-jpa"
+implies = ["jakarta.persistence*", "org.hibernate*", "org.springframework.data*"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "spring:starter-validation"
+when_dep = "org.springframework.boot:spring-boot-starter-validation"
+implies = ["jakarta.validation*", "org.hibernate.validator*"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "spring:starter-jdbc"
+when_dep = "org.springframework.boot:spring-boot-starter-jdbc"
+implies = ["org.springframework.jdbc*", "com.zaxxer*"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "spring:starter-test"
+when_dep = "org.springframework.boot:spring-boot-starter-*test*"
+implies = ["org.junit*", "org.mockito*", "org.assertj*", "org.hamcrest*"]
+satisfies_unused = false
+satisfies_undeclared = true

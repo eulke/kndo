@@ -1,13 +1,19 @@
 use crate::cache::{CacheCommitEntry, CacheConfig, CacheKey, CacheStats, DiskIrCache, IrCache};
+use crate::config_extract::{
+    FileRoleOverrides, apply_post_cache_rules, apply_pre_extract_configs, apply_workspace_hooks,
+    collect_pack_ignore_dirs,
+};
 use crate::graph::{CodeGraph, compute_line_starts};
 use crate::resolve::{ExtractedFile, assemble_and_resolve};
 use crate::source::{FileSource, MAX_SOURCE_FILE_BYTES, discover_gitignored_manifests};
 use kndo_model::{
-    DepScope, FileId, ManifestIncomplete, ManifestRole, PathAlias, ProjectPath, UnitId, UnitKind,
-    UnitSpec,
+    DepScope, FileId, FileRole, ManifestIncomplete, ManifestRole, PathAlias, ProjectPath,
+    RulePackV2, UnitId, UnitKind, UnitSpec,
 };
 use kndo_syntax::{Language, ManifestReader, SyntaxError, extract_file};
 use rayon::prelude::*;
+use smol_str::SmolStr;
+use std::collections::HashSet;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -23,6 +29,22 @@ pub enum GraphError {
     Git { message: String },
     #[error("syntax error: {0}")]
     Syntax(#[from] SyntaxError),
+    #[error("configuration error: {0}")]
+    Config(String),
+}
+
+/// Pure graph-state snapshot passed to `PackResolver` during `GraphBuilder::build_with_parts`.
+pub struct PackResolveInput<'a> {
+    pub paths: &'a [ProjectPath],
+    pub units: &'a [UnitSpec],
+    pub imports: &'a [SmolStr],
+    pub markers: &'a [SmolStr],
+}
+
+/// Language-agnostic callback resolving active `RulePackV2` packs (including `[detect]`
+/// and `extends` DAG expansion) from workspace state.
+pub trait PackResolver: Send + Sync {
+    fn resolve_packs(&self, input: &PackResolveInput<'_>) -> Result<Vec<RulePackV2>, String>;
 }
 
 /// Result parts returned by `GraphBuilder::build_with_parts`.
@@ -30,6 +52,7 @@ pub type BuiltGraphParts = (
     CodeGraph,
     Vec<Box<dyn Language>>,
     Vec<Box<dyn ManifestReader>>,
+    Vec<RulePackV2>,
 );
 
 /// Builds a resolved `CodeGraph` from any `FileSource`, registered languages, and manifest readers.
@@ -38,6 +61,8 @@ pub struct GraphBuilder<'a> {
     languages: Vec<Box<dyn Language>>,
     manifest_readers: Vec<Box<dyn ManifestReader>>,
     cache: CacheConfig,
+    rule_packs_v2: Vec<RulePackV2>,
+    pack_resolver: Option<&'a dyn PackResolver>,
 }
 
 impl<'a> GraphBuilder<'a> {
@@ -51,11 +76,23 @@ impl<'a> GraphBuilder<'a> {
             languages,
             manifest_readers,
             cache: CacheConfig::Default,
+            rule_packs_v2: Vec::new(),
+            pack_resolver: None,
         }
     }
 
     pub fn with_cache(mut self, cache: CacheConfig) -> Self {
         self.cache = cache;
+        self
+    }
+
+    pub fn with_rule_packs_v2(mut self, rule_packs_v2: Vec<RulePackV2>) -> Self {
+        self.rule_packs_v2 = rule_packs_v2;
+        self
+    }
+
+    pub fn with_pack_resolver(mut self, resolver: &'a dyn PackResolver) -> Self {
+        self.pack_resolver = Some(resolver);
         self
     }
 
@@ -71,7 +108,7 @@ impl<'a> GraphBuilder<'a> {
     }
 
     pub fn build(self) -> Result<CodeGraph, GraphError> {
-        let (graph, _, _) = self.build_with_parts()?;
+        let (graph, _, _, _) = self.build_with_parts()?;
         Ok(graph)
     }
 
@@ -164,7 +201,7 @@ impl<'a> GraphBuilder<'a> {
         active_lang_ignores.sort_unstable();
         active_lang_ignores.dedup();
 
-        let all_paths: Vec<ProjectPath> = raw_paths
+        let prelim_paths: Vec<ProjectPath> = raw_paths
             .into_iter()
             .filter(|p| {
                 !is_manifest_ignored(p)
@@ -175,34 +212,56 @@ impl<'a> GraphBuilder<'a> {
             })
             .collect();
 
-        // 1. Parse all claimed manifests deterministically.
+        // Stage 0 pack resolution (pre-manifest: explicit, kndo.toml, .kndo/packs, file-based [detect]).
+        let stage0_packs = if let Some(resolver) = self.pack_resolver {
+            resolver
+                .resolve_packs(&PackResolveInput {
+                    paths: &prelim_paths,
+                    units: &[],
+                    imports: &[],
+                    markers: &[],
+                })
+                .map_err(GraphError::Config)?
+        } else {
+            self.rule_packs_v2.clone()
+        };
+        let mut pack_ignores = collect_pack_ignore_dirs(&stage0_packs);
+
+        let mut all_paths: Vec<ProjectPath> = prelim_paths
+            .into_iter()
+            .filter(|p| {
+                !p.as_str().split('/').any(|seg| {
+                    pack_ignores
+                        .binary_search_by(|d| d.as_str().cmp(seg))
+                        .is_ok()
+                })
+            })
+            .collect();
+
+        // 1. Parse all claimed manifests deterministically (via workspace-aware hook).
         let mut units: Vec<UnitSpec> = Vec::new();
         let mut path_aliases: Vec<PathAlias> = Vec::new();
         let mut launched_paths: Vec<ProjectPath> = Vec::new();
         let mut manifest_tools: Vec<(ProjectPath, smol_str::SmolStr, &'static str)> = Vec::new();
         let mut manifest_incomplete: Vec<ManifestIncomplete> = Vec::new();
 
-        for path in &all_paths {
+        {
+            let read_file = |p: &ProjectPath| self.source.read_file(p).ok();
             for reader in &self.manifest_readers {
-                if reader.claims(path)
-                    && let Ok(bytes) = self.source.read_file(path)
-                {
-                    let md = reader.parse(path, &bytes);
-                    let eco = reader.ecosystem();
-                    units.extend(md.units);
-                    path_aliases.extend(md.path_aliases);
-                    launched_paths.extend(md.launched_files);
-                    for (dir, tool) in md.tool_invocations {
-                        manifest_tools.push((dir, tool, eco));
-                    }
-                    manifest_incomplete.extend(md.incomplete);
+                let md = reader.parse_workspace(&all_paths, &read_file);
+                let eco = reader.ecosystem();
+                units.extend(md.units);
+                path_aliases.extend(md.path_aliases);
+                launched_paths.extend(md.launched_files);
+                for (dir, tool) in md.tool_invocations {
+                    manifest_tools.push((dir, tool, eco));
                 }
+                manifest_incomplete.extend(md.incomplete);
             }
         }
         units.sort_by(|a, b| {
             (a.root_dir.as_str(), a.name.as_str()).cmp(&(b.root_dir.as_str(), b.name.as_str()))
         });
-        reclassify_dev_only_units(&mut units);
         for (dir, tool, eco) in manifest_tools {
             let probe = if dir.as_str().is_empty() {
                 ProjectPath::new("__manifest__")
@@ -216,6 +275,54 @@ impl<'a> GraphBuilder<'a> {
                 }
             }
         }
+
+        // Stage 1 pack resolution (post-manifest: dependency & ecosystem [detect]).
+        let stage1_packs = if let Some(resolver) = self.pack_resolver {
+            resolver
+                .resolve_packs(&PackResolveInput {
+                    paths: &all_paths,
+                    units: &units,
+                    imports: &[],
+                    markers: &[],
+                })
+                .map_err(GraphError::Config)?
+        } else {
+            stage0_packs
+        };
+        let stage1_ignores = collect_pack_ignore_dirs(&stage1_packs);
+        if stage1_ignores != pack_ignores {
+            pack_ignores = stage1_ignores;
+            all_paths.retain(|p| {
+                !p.as_str().split('/').any(|seg| {
+                    pack_ignores
+                        .binary_search_by(|d| d.as_str().cmp(seg))
+                        .is_ok()
+                })
+            });
+        }
+
+        let pre_stage1_units = units.clone();
+        let pre_stage1_path_aliases = path_aliases.clone();
+        let pre_stage1_launched_paths = launched_paths.clone();
+
+        let mut role_overrides = FileRoleOverrides::new();
+        apply_workspace_hooks(
+            &all_paths,
+            self.source,
+            &mut units,
+            &mut launched_paths,
+            &stage1_packs,
+        );
+        apply_pre_extract_configs(
+            &all_paths,
+            self.source,
+            &mut units,
+            &mut path_aliases,
+            &mut launched_paths,
+            &mut role_overrides,
+            &stage1_packs,
+        );
+        reclassify_dev_only_units(&mut units);
         launched_paths.sort();
         launched_paths.dedup();
 
@@ -251,7 +358,7 @@ impl<'a> GraphBuilder<'a> {
                     || bytes.iter().take(8192).any(|&b| b == 0)
                 {
                     let mut ir = kndo_model::FileIR::empty(lang.id());
-                    ir.is_generated = true;
+                    ir.role = FileRole::Generated;
                     return Ok((
                         ExtractedFile {
                             id,
@@ -338,8 +445,124 @@ impl<'a> GraphBuilder<'a> {
             cache_stats.misses = extracted_with_meta.len();
         }
 
-        let extracted: Vec<ExtractedFile> =
+        let mut extracted: Vec<ExtractedFile> =
             extracted_with_meta.into_iter().map(|(f, _)| f).collect();
+
+        // Stage 2 pack resolution (post-extract: imports & markers [detect]).
+        let final_packs = if let Some(resolver) = self.pack_resolver {
+            let mut import_set: HashSet<SmolStr> = HashSet::new();
+            let mut marker_set: HashSet<SmolStr> = HashSet::new();
+            for ef in &extracted {
+                for imp in &ef.ir.imports {
+                    import_set.insert(imp.specifier.clone());
+                }
+                for sym in &ef.ir.symbols {
+                    for m in &sym.markers {
+                        marker_set.insert(m.name.clone());
+                    }
+                }
+            }
+            let mut imports_vec: Vec<SmolStr> = import_set.into_iter().collect();
+            imports_vec.sort();
+            let mut markers_vec: Vec<SmolStr> = marker_set.into_iter().collect();
+            markers_vec.sort();
+
+            let resolved = resolver
+                .resolve_packs(&PackResolveInput {
+                    paths: &all_paths,
+                    units: &units,
+                    imports: &imports_vec,
+                    markers: &markers_vec,
+                })
+                .map_err(GraphError::Config)?;
+
+            let stage1_disables: HashSet<&str> = stage1_packs
+                .iter()
+                .flat_map(|p| {
+                    p.overrides
+                        .disable_rules
+                        .iter()
+                        .chain(p.pack.disable.iter())
+                        .map(|s| s.as_str())
+                })
+                .collect();
+            let stage2_disables: HashSet<&str> = resolved
+                .iter()
+                .flat_map(|p| {
+                    p.overrides
+                        .disable_rules
+                        .iter()
+                        .chain(p.pack.disable.iter())
+                        .map(|s| s.as_str())
+                })
+                .collect();
+            let has_pack_changes = resolved != stage1_packs || stage2_disables != stage1_disables;
+            if has_pack_changes {
+                let stage2_ignores = collect_pack_ignore_dirs(&resolved);
+                if stage2_ignores != pack_ignores {
+                    pack_ignores = stage2_ignores;
+                    all_paths.retain(|p| {
+                        !p.as_str().split('/').any(|seg| {
+                            pack_ignores
+                                .binary_search_by(|d| d.as_str().cmp(seg))
+                                .is_ok()
+                        })
+                    });
+                    extracted.retain(|ef| {
+                        !ef.path.as_str().split('/').any(|seg| {
+                            pack_ignores
+                                .binary_search_by(|d| d.as_str().cmp(seg))
+                                .is_ok()
+                        })
+                    });
+                    for (idx, ef) in extracted.iter_mut().enumerate() {
+                        ef.id = FileId(idx as u32);
+                    }
+                }
+                // Replay Stage 1 workspace/pre-extract hooks from the clean pre-Stage-1 snapshot
+                // against `resolved` so Stage 2 `[overrides] disable_rules` / `pack.disable`
+                // cleanly suppress Stage 1 `ConfigRule.id` emissions.
+                units = pre_stage1_units;
+                path_aliases = pre_stage1_path_aliases;
+                launched_paths = pre_stage1_launched_paths;
+                role_overrides.clear();
+                apply_workspace_hooks(
+                    &all_paths,
+                    self.source,
+                    &mut units,
+                    &mut launched_paths,
+                    &resolved,
+                );
+                apply_pre_extract_configs(
+                    &all_paths,
+                    self.source,
+                    &mut units,
+                    &mut path_aliases,
+                    &mut launched_paths,
+                    &mut role_overrides,
+                    &resolved,
+                );
+                reclassify_dev_only_units(&mut units);
+                launched_paths.sort();
+                launched_paths.dedup();
+            }
+            resolved
+        } else {
+            stage1_packs
+        };
+
+        apply_post_cache_rules(
+            &all_paths,
+            self.source,
+            &mut extracted,
+            &mut units,
+            &mut path_aliases,
+            &mut launched_paths,
+            &mut role_overrides,
+            &final_packs,
+        );
+        launched_paths.sort();
+        launched_paths.dedup();
 
         // 4. Assemble and resolve cross-file references into `CodeGraph`.
         let mut graph = assemble_and_resolve(
@@ -350,9 +573,10 @@ impl<'a> GraphBuilder<'a> {
             &path_aliases,
             manifest_incomplete,
             &launched_paths,
+            &final_packs,
         );
         graph.cache_stats = cache_stats;
-        Ok((graph, self.languages, self.manifest_readers))
+        Ok((graph, self.languages, self.manifest_readers, final_packs))
     }
 }
 
@@ -411,7 +635,7 @@ fn reclassify_dev_only_units(units: &mut [UnitSpec]) {
     loop {
         let mut changed = false;
         for i in 0..units.len() {
-            if units[i].kind != UnitKind::Library || units[i].published {
+            if units[i].kind != UnitKind::Library || units[i].surface.is_published() {
                 continue;
             }
             let target_eco = units[i].ecosystem.as_str();
@@ -463,7 +687,7 @@ fn reclassify_dev_only_units(units: &mut [UnitSpec]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kndo_model::{PublishedSurface, WorkspaceDepPolicy};
+    use kndo_model::{ApiSurface, WorkspaceDepPolicy};
     use smol_str::SmolStr;
 
     fn unit(name: &str, ecosystem: &str, root_dir: &str, role: ManifestRole) -> UnitSpec {
@@ -475,8 +699,7 @@ mod tests {
             source_roots: Vec::new(),
             excludes: Vec::new(),
             entries: Vec::new(),
-            published: false,
-            published_surface: PublishedSurface::AllExports,
+            surface: ApiSurface::Private,
             subpackage_separator: None,
             module_path: None,
             dependencies: Vec::new(),

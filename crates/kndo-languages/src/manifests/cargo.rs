@@ -1,5 +1,5 @@
 use kndo_model::{
-    DepScope, DependencySpec, ManifestData, ManifestRole, ProjectPath, PublishedSurface, UnitKind,
+    ApiSurface, DepScope, DependencySpec, ManifestData, ManifestRole, ProjectPath, UnitKind,
     UnitSpec, WorkspaceDepPolicy,
 };
 use kndo_syntax::ManifestReader;
@@ -10,7 +10,7 @@ pub struct CargoManifestReader;
 
 impl ManifestReader for CargoManifestReader {
     fn ecosystem(&self) -> &'static str {
-        "cargo"
+        "rust"
     }
 
     fn ignored_dirs(&self) -> &'static [&'static str] {
@@ -214,14 +214,17 @@ impl ManifestReader for CargoManifestReader {
 
         data.units.push(UnitSpec {
             name: SmolStr::new(pkg_name),
-            ecosystem: SmolStr::new_static("cargo"),
+            ecosystem: SmolStr::new_static("rust"),
             kind,
             root_dir,
             source_roots,
             excludes: vec![SmolStr::new_static("target")],
             entries,
-            published,
-            published_surface: PublishedSurface::AllExports,
+            surface: if published {
+                ApiSurface::AllExports
+            } else {
+                ApiSurface::Private
+            },
             subpackage_separator: None,
             module_path: Some(SmolStr::new(module_ident)),
             dependencies,

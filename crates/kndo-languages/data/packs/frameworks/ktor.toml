@@ -1,0 +1,22 @@
+[pack]
+id = "ktor"
+name = "Ktor"
+description = "Ktor Application.module entrypoints and kotlinx.serialization markers"
+ecosystem = "jvm"
+
+[pack.detect]
+any_dependencies = ["io.ktor:*"]
+
+[[liveness]]
+id = "ktor:module"
+effect = "production-root"
+roles = ["production"]
+[liveness.trigger.name]
+pattern = "module"
+roles = ["production"]
+
+[[liveness]]
+id = "ktor:serializable"
+effect = "witness"
+[liveness.trigger]
+marker = "*Serializable"

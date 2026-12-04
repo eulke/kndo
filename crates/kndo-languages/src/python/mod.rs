@@ -1,12 +1,12 @@
 use kndo_model::{
-    FileIR, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming, LanguageSemantics,
-    Marker, ProjectPath, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr, TypeExprKind,
-    Visibility, VisibilityModel,
+    FileIR, FileRole, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming,
+    LanguageSemantics, Marker, ProjectPath, Receiver, RelationKind, Rule, RuleEffect, RuleTrigger,
+    Span, SymbolKind, TypeExpr, TypeExprKind, Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
 use smol_str::SmolStr;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 use tree_sitter::Node;
 
@@ -82,6 +82,8 @@ impl Language for PythonLanguage {
                 "if_clause",
             ],
             branch_operators: &["and", "or"],
+            path_member_kinds: &[],
+            unwrap_container_expr_kinds: &[],
         }
     }
 
@@ -98,12 +100,13 @@ impl Language for PythonLanguage {
             has_load_time_cycles: true,
             namespace_is_value: true,
             package_init_files: &["__init__.py", "__init__.pyi"],
+            strict_signature_visibility: false,
             ..LanguageSemantics::default()
         }
     }
 
     fn extractor_version(&self) -> u32 {
-        4
+        9
     }
 
     fn propose_symbol_fix(
@@ -131,15 +134,7 @@ impl Language for PythonLanguage {
     }
 
     fn ignored_dirs(&self) -> &'static [&'static str] {
-        &[
-            "__pycache__",
-            ".venv",
-            "venv",
-            ".tox",
-            ".mypy_cache",
-            ".pytest_cache",
-            ".ruff_cache",
-        ]
+        &["__pycache__", ".venv", "venv"]
     }
 
     fn is_non_symbol_node(&self, decl_node: Node<'_>, source: &[u8]) -> bool {
@@ -154,16 +149,20 @@ impl Language for PythonLanguage {
         false
     }
 
-    fn is_test_file(&self, path: &ProjectPath) -> bool {
+    fn file_role(&self, path: &ProjectPath, _source: &[u8]) -> FileRole {
         let name = path.file_name();
         let s = path.as_str();
-        name.starts_with("test_")
+        if name.starts_with("test_")
             || name.ends_with("_test.py")
-            || name == "conftest.py"
             || s.starts_with("tests/")
             || s.contains("/tests/")
             || s.starts_with("test/")
             || s.contains("/test/")
+        {
+            FileRole::Test
+        } else {
+            FileRole::Production
+        }
     }
 
     fn is_universal_member(&self, name: &str) -> bool {
@@ -199,6 +198,12 @@ impl Language for PythonLanguage {
         name: &str,
         _source: &[u8],
     ) -> Visibility {
+        // Nested functions/classes inside a function body are file-local closures, never exported.
+        if matches!(decl_node.kind(), "function_definition" | "class_definition")
+            && is_inside_function(decl_node)
+        {
+            return Visibility::File;
+        }
         // Dunder names (`__init__`, `__repr__`, etc.) are part of Python's public protocol.
         if name.starts_with("__") && name.ends_with("__") && name.len() > 4 {
             return Visibility::Exported;
@@ -209,11 +214,7 @@ impl Language for PythonLanguage {
         }
         // Single leading underscore = PEP 8 internal convention (importable within the package).
         if name.starts_with('_') {
-            return if is_inside_class(decl_node) {
-                Visibility::Owner
-            } else {
-                Visibility::Unit
-            };
+            return Visibility::Unit;
         }
         Visibility::Exported
     }
@@ -281,10 +282,10 @@ impl Language for PythonLanguage {
 
     fn binding_type_hint(
         &self,
-        is_test_file: bool,
+        _role: FileRole,
         bind_node: Node<'_>,
-        name: &str,
-        source: &[u8],
+        _name: &str,
+        _source: &[u8],
     ) -> Option<TypeExpr> {
         if let Some(parent) = bind_node.parent() {
             if parent.kind() == "dictionary_splat_pattern" {
@@ -303,12 +304,6 @@ impl Language for PythonLanguage {
                     kind: TypeExprKind::Array,
                 });
             }
-        }
-        if is_test_file
-            && is_pytest_builtin_fixture_name(name)
-            && is_pytest_func_or_fixture_param(bind_node, source)
-        {
-            return Some(TypeExpr::builtin(name));
         }
         None
     }
@@ -362,13 +357,22 @@ impl Language for PythonLanguage {
                 v.push(fid);
                 return ImportResolution::Files(v);
             }
-            // Fallback: `from . import app` where `app` is a symbol defined/re-exported in `__init__.py`
-            // rather than a sibling `app.py` submodule.
-            let init_path = join_dir(&base, "__init__.py");
-            if let Some(fid) = ctx.file_id(&init_path) {
+            if let Some((parent_rel, _)) = rel.rsplit_once('/')
+                && let Some(fid) = probe_python_module(&base, parent_rel, ctx)
+            {
                 let mut v = smallvec::SmallVec::new();
                 v.push(fid);
                 return ImportResolution::Files(v);
+            }
+            // Fallback: `from . import app` where `app` is a symbol defined/re-exported in `__init__.py`
+            // rather than a sibling `app.py` submodule.
+            for init_name in ["__init__.py", "__init__.pyi"] {
+                let init_path = join_dir(&base, init_name);
+                if let Some(fid) = ctx.file_id(&init_path) {
+                    let mut v = smallvec::SmallVec::new();
+                    v.push(fid);
+                    return ImportResolution::Files(v);
+                }
             }
             return ImportResolution::Unresolved;
         }
@@ -418,6 +422,22 @@ impl Language for PythonLanguage {
                 return ImportResolution::Files(v);
             }
         }
+        if let Some((parent_rel, _)) = rel.rsplit_once('/') {
+            for root in &roots {
+                if let Some(fid) = probe_python_init_only(root, parent_rel, ctx) {
+                    let mut v = smallvec::SmallVec::new();
+                    v.push(fid);
+                    return ImportResolution::Files(v);
+                }
+            }
+            for root in &roots {
+                if let Some(fid) = probe_python_module(root, parent_rel, ctx) {
+                    let mut v = smallvec::SmallVec::new();
+                    v.push(fid);
+                    return ImportResolution::Files(v);
+                }
+            }
+        }
 
         ImportResolution::ExternalPackage(SmolStr::new(top))
     }
@@ -442,30 +462,19 @@ impl Language for PythonLanguage {
                 effect: RuleEffect::ProductionRoot,
             },
             Rule {
-                id: SmolStr::new_static("py:pytest_func"),
-                trigger: RuleTrigger::Name {
-                    pattern: SmolStr::new_static("test_*"),
-                    test_files_only: true,
-                },
-                effect: RuleEffect::TestRoot,
-            },
-            Rule {
-                id: SmolStr::new_static("py:pytest_class"),
-                trigger: RuleTrigger::Name {
-                    pattern: SmolStr::new_static("Test*"),
-                    test_files_only: true,
-                },
-                effect: RuleEffect::TestRoot,
-            },
-            Rule {
-                id: SmolStr::new_static("py:pytest_fixture"),
-                trigger: RuleTrigger::Marker(SmolStr::new_static("*fixture*")),
-                effect: RuleEffect::TestRoot,
-            },
-            Rule {
                 id: SmolStr::new_static("py:overload"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("*overload")),
                 effect: RuleEffect::Exempt,
+            },
+            Rule {
+                id: SmolStr::new_static("py:dataclass"),
+                trigger: RuleTrigger::Marker(SmolStr::new_static("py:dataclass")),
+                effect: RuleEffect::Witness,
+            },
+            Rule {
+                id: SmolStr::new_static("py:importlib-abc"),
+                trigger: RuleTrigger::Marker(SmolStr::new_static("py:importlib-abc")),
+                effect: RuleEffect::Witness,
             },
         ]
     }
@@ -537,13 +546,64 @@ impl Language for PythonLanguage {
             {
                 sym.kind = SymbolKind::Constant;
             }
+            let mut extra_deprecated = false;
             for m in &mut sym.markers {
                 if m.name.starts_with("py:") {
                     continue;
                 }
                 let cleaned = m.name.trim_start_matches('@');
                 let head = cleaned.split('(').next().unwrap_or(cleaned).trim();
+                if head.ends_with(".deprecated") {
+                    extra_deprecated = true;
+                }
                 m.name = SmolStr::new(head);
+            }
+            if extra_deprecated && !sym.markers.iter().any(|m| m.name == "deprecated") {
+                sym.markers.push(Marker {
+                    name: SmolStr::new_static("deprecated"),
+                    args: None,
+                    span: sym.name_span,
+                });
+            }
+            if sym.kind == SymbolKind::Type
+                && sym
+                    .markers
+                    .iter()
+                    .any(|m| m.name == "dataclass" || m.name.ends_with(".dataclass"))
+            {
+                sym.markers.push(Marker {
+                    name: SmolStr::new_static("py:dataclass"),
+                    args: None,
+                    span: sym.name_span,
+                });
+            }
+        }
+
+        // Tag `importlib.abc` `*Finder` / `*Loader` protocol methods (`find_spec`, `create_module`, `exec_module`).
+        let mut importlib_classes: HashSet<usize> = HashSet::new();
+        for rel in &ir.relations {
+            if rel.kind == RelationKind::Extends
+                && (rel.target.name.ends_with("Finder") || rel.target.name.ends_with("Loader"))
+            {
+                importlib_classes.insert(rel.from.index());
+            }
+        }
+        if !importlib_classes.is_empty() {
+            for sym in &mut ir.symbols {
+                if sym.kind == SymbolKind::Method
+                    && let Some(owner_idx) = sym.owner
+                    && importlib_classes.contains(&owner_idx.index())
+                    && matches!(
+                        sym.name.as_str(),
+                        "find_spec" | "create_module" | "exec_module"
+                    )
+                {
+                    sym.markers.push(Marker {
+                        name: SmolStr::new_static("py:importlib-abc"),
+                        args: None,
+                        span: sym.name_span,
+                    });
+                }
             }
         }
 
@@ -553,7 +613,10 @@ impl Language for PythonLanguage {
         let dunder_all = extract_dunder_all(root, source);
         if let Some(ref exported_names) = dunder_all {
             for sym in &mut ir.symbols {
-                if sym.owner.is_none() && sym.name != "__all__" {
+                if sym.owner.is_none()
+                    && sym.name != "__all__"
+                    && !matches!(sym.visibility, Visibility::File | Visibility::Owner)
+                {
                     if exported_names.contains(sym.name.as_str()) {
                         sym.visibility = Visibility::Exported;
                     } else {
@@ -561,6 +624,25 @@ impl Language for PythonLanguage {
                     }
                 }
             }
+        }
+
+        // 3b. Cap every member's visibility by its enclosing owner chain (after `__all__` is applied)
+        //     so methods/dunders on `_PrivateClass` or non-`__all__` classes stay capped to `Unit`.
+        let raw_vis: Vec<Visibility> = ir.symbols.iter().map(|s| s.visibility).collect();
+        let owners: Vec<Option<kndo_model::DeclIdx>> = ir.symbols.iter().map(|s| s.owner).collect();
+        for (i, sym) in ir.symbols.iter_mut().enumerate() {
+            let mut cap = raw_vis[i];
+            let mut cur = owners[i];
+            let mut depth = 0usize;
+            while let Some(owner_idx) = cur {
+                if depth >= 16 || owner_idx.index() >= raw_vis.len() {
+                    break;
+                }
+                cap = cap.min(raw_vis[owner_idx.index()]);
+                cur = owners[owner_idx.index()];
+                depth += 1;
+            }
+            sym.visibility = cap;
         }
 
         // 4. Synthesize re-exports for `__init__.py` package barrels AND non-`__init__.py`
@@ -572,6 +654,7 @@ impl Language for PythonLanguage {
         } else {
             collect_self_aliased_import_spans(root, source)
         };
+        let from_import_ns_spans = collect_from_import_ns_spans(root, source);
         let is_pure_shim = !is_pkg_init
             && ir
                 .symbols
@@ -579,7 +662,9 @@ impl Language for PythonLanguage {
                 .all(|s| s.owner.is_none() && s.name == "__all__")
             && ir.imports.iter().any(|imp| {
                 imp.timing == ImportTiming::Load
-                    && matches!(imp.shape, ImportShape::Bindings(_) | ImportShape::Glob)
+                    && (matches!(imp.shape, ImportShape::Bindings(_) | ImportShape::Glob)
+                        || (matches!(imp.shape, ImportShape::Namespace { .. })
+                            && from_import_ns_spans.contains_key(&(imp.span.start, imp.span.end))))
             });
 
         if is_pkg_init || is_pure_shim || dunder_all.is_some() || !self_aliased_spans.is_empty() {
@@ -617,6 +702,53 @@ impl Language for PythonLanguage {
                             });
                         }
                     }
+                    ImportShape::Namespace { local } => {
+                        if let Some(base_spec) =
+                            from_import_ns_spans.get(&(imp.span.start, imp.span.end))
+                        {
+                            let is_all_dots = base_spec.bytes().all(|b| b == b'.');
+                            if is_all_dots
+                                && !is_pkg_init
+                                && !self_aliased_spans.contains(&(imp.span.start, imp.span.end))
+                            {
+                                continue;
+                            }
+                            let keep = if is_pkg_init {
+                                match &dunder_all {
+                                    Some(all) => all.contains(local.as_str()),
+                                    None => !local.starts_with('_'),
+                                }
+                            } else {
+                                self_aliased_spans.contains(&(imp.span.start, imp.span.end))
+                                    || dunder_all
+                                        .as_ref()
+                                        .is_some_and(|all| all.contains(local.as_str()))
+                                    || (is_pure_shim && !local.starts_with('_'))
+                            };
+                            if keep {
+                                let (reexp_spec, imported) = if is_all_dots {
+                                    (imp.specifier.clone(), SmolStr::new_static("*"))
+                                } else {
+                                    let imported_name = imp
+                                        .specifier
+                                        .strip_prefix(base_spec.as_str())
+                                        .and_then(|s| s.strip_prefix('.'))
+                                        .unwrap_or(local.as_str());
+                                    (SmolStr::new(base_spec), SmolStr::new(imported_name))
+                                };
+                                reexports.push(Import {
+                                    specifier: reexp_spec,
+                                    shape: ImportShape::Reexport(vec![ImportBinding {
+                                        imported,
+                                        local: local.clone(),
+                                        span: imp.span,
+                                    }]),
+                                    timing: ImportTiming::TypeOnly,
+                                    span: imp.span,
+                                });
+                            }
+                        }
+                    }
                     ImportShape::Glob if is_pkg_init || is_pure_shim || dunder_all.is_some() => {
                         reexports.push(Import {
                             specifier: imp.specifier.clone(),
@@ -630,59 +762,122 @@ impl Language for PythonLanguage {
             }
             ir.imports.extend(reexports);
         }
+
+        // 5. `isinstance(x, Cls)` type narrowing inside guarded blocks & early-return guards.
+        apply_isinstance_narrowing(source, root, ir);
+
+        // 6. Dynamic `getattr(..., f"prefix_{...}")` / `"prefix_%s"` dispatch prefixes.
+        collect_dynamic_getattr_prefixes(source, root, ir);
     }
 }
 
-fn is_pytest_builtin_fixture_name(name: &str) -> bool {
-    matches!(
-        name,
-        "monkeypatch"
-            | "tmp_path"
-            | "tmp_path_factory"
-            | "capsys"
-            | "capfd"
-            | "capsysbinary"
-            | "capfdbinary"
-            | "caplog"
-            | "pytestconfig"
-            | "cache"
-            | "recwarn"
-            | "doctest_namespace"
-            | "request"
-    )
-}
-
-fn is_pytest_func_or_fixture_param(bind_node: Node<'_>, source: &[u8]) -> bool {
-    let mut cur = bind_node.parent();
-    while let Some(p) = cur {
-        if p.kind() == "function_definition" {
-            let in_params = bind_node.start_byte()
-                >= p.child_by_field_name("parameters")
-                    .map_or(usize::MAX, |n| n.start_byte())
-                && bind_node.end_byte()
-                    <= p.child_by_field_name("parameters")
-                        .map_or(0, |n| n.end_byte());
-            if !in_params {
-                return false;
-            }
-            if let Some(fn_name) = p.child_by_field_name("name")
-                && node_text(fn_name, source).starts_with("test_")
+fn collect_dynamic_getattr_prefixes(source: &[u8], root: Node<'_>, ir: &mut FileIR) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "call"
+            && let Some(func) = node.child_by_field_name("function")
+            && func.kind() == "identifier"
+            && matches!(node_text(func, source), "getattr" | "hasattr")
+            && let Some(args) = node.child_by_field_name("arguments")
+        {
+            let mut ac = args.walk();
+            let named_args: Vec<Node<'_>> = args.named_children(&mut ac).collect();
+            if let Some(&attr_arg) = named_args.get(1)
+                && let Some(prefix) = extract_py_prefix_expr(attr_arg, source)
+                && prefix.len() >= 3
+                && prefix.ends_with('_')
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
             {
-                return true;
-            }
-            if let Some(parent) = p.parent()
-                && parent.kind() == "decorated_definition"
-            {
-                let mut c = parent.walk();
-                for ch in parent.named_children(&mut c) {
-                    if ch.kind() == "decorator" && node_text(ch, source).contains("fixture") {
-                        return true;
-                    }
+                let sm = SmolStr::new(prefix);
+                if !ir.dynamic_member_prefixes.contains(&sm) {
+                    ir.dynamic_member_prefixes.push(sm);
                 }
             }
-            return false;
         }
-        cur = p.parent();
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+}
+
+fn extract_py_prefix_expr(mut node: Node<'_>, source: &[u8]) -> Option<String> {
+    while node.kind() == "parenthesized_expression" {
+        node = node.named_child(0)?;
+    }
+    match node.kind() {
+        "string" => extract_py_fstring_prefix(node, source),
+        "binary_operator" => {
+            let op = node.child_by_field_name("operator")?;
+            let op_txt = node_text(op, source);
+            let left = node.child_by_field_name("left")?;
+            if op_txt == "%" && left.kind() == "string" {
+                let lit = strip_py_string_quotes(node_text(left, source))?;
+                let prefix = lit.split('%').next()?;
+                (!prefix.is_empty()).then(|| prefix.to_string())
+            } else if op_txt == "+" && left.kind() == "string" {
+                let lit = strip_py_string_quotes(node_text(left, source))?;
+                (!lit.is_empty()).then(|| lit.to_string())
+            } else {
+                None
+            }
+        }
+        "call" => {
+            let func = node.child_by_field_name("function")?;
+            if func.kind() == "attribute"
+                && let (Some(obj), Some(attr)) = (
+                    func.child_by_field_name("object"),
+                    func.child_by_field_name("attribute"),
+                )
+                && node_text(attr, source) == "format"
+                && obj.kind() == "string"
+            {
+                let lit = strip_py_string_quotes(node_text(obj, source))?;
+                let prefix = lit.split('{').next()?;
+                return (!prefix.is_empty()).then(|| prefix.to_string());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_py_fstring_prefix(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut has_interp = false;
+    let mut first_content: Option<String> = None;
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        match ch.kind() {
+            "interpolation" => has_interp = true,
+            "string_content" if first_content.is_none() && !has_interp => {
+                first_content = Some(node_text(ch, source).to_string());
+            }
+            _ => {}
+        }
+    }
+    if has_interp { first_content } else { None }
+}
+
+fn strip_py_string_quotes(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    for q in ["\"\"\"", "'''", "\"", "'"] {
+        if let Some(rest) = s.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn is_inside_function(node: Node<'_>) -> bool {
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        match p.kind() {
+            "function_definition" => return true,
+            "class_definition" | "module" => return false,
+            _ => cur = p.parent(),
+        }
     }
     false
 }
@@ -835,7 +1030,7 @@ fn parse_python_type(node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
 
 fn unwrap_python_generic(mut base: TypeExpr, args: Vec<TypeExpr>) -> TypeExpr {
     match base.name.as_str() {
-        "Optional" | "ClassVar" | "Final" | "Annotated" => {
+        "Optional" | "ClassVar" | "Final" | "Annotated" | "Unpack" => {
             if let Some(first) = args.into_iter().next() {
                 return first;
             }
@@ -890,6 +1085,23 @@ fn collect_python_imports(
     timing: ImportTiming,
     out: &mut Vec<Import>,
 ) {
+    if node.kind() == "try_statement" && try_catches_import_error(node, source) {
+        let try_timing = if timing == ImportTiming::TypeOnly {
+            ImportTiming::TypeOnly
+        } else {
+            ImportTiming::Optional
+        };
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            let child_timing = match ch.kind() {
+                "block" | "except_clause" => try_timing,
+                _ => timing,
+            };
+            collect_python_imports(ch, source, child_timing, out);
+        }
+        return;
+    }
+
     let next_timing = match node.kind() {
         "function_definition" | "lambda" => ImportTiming::Lazy,
         "if_statement" => {
@@ -1023,38 +1235,36 @@ fn collect_python_imports(
                 }
             }
             if !bindings.is_empty() {
-                // `from . import typing as ft` vs `from . import Flask`:
-                // uppercase names are symbols from `__init__.py`; lowercase names may be sibling submodules.
-                if base_spec.bytes().all(|b| b == b'.') {
-                    let mut init_bindings = Vec::new();
-                    for b in bindings {
-                        if b.imported
-                            .as_bytes()
-                            .first()
-                            .is_some_and(u8::is_ascii_uppercase)
-                        {
-                            init_bindings.push(b);
+                // `from . import typing as ft` vs `from . import Flask`, and `from pkg import submod`
+                // vs `from pkg import ClassOrConst`: uppercase-first names are symbols from `base_spec`;
+                // lowercase non-ALL_CAPS names may be sibling submodules (or symbols in `__init__.py`).
+                let is_all_dots = base_spec.bytes().all(|b| b == b'.');
+                let mut init_bindings = Vec::new();
+                for b in bindings {
+                    if b.imported
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_uppercase)
+                    {
+                        init_bindings.push(b);
+                    } else {
+                        let spec = if is_all_dots {
+                            format!("{base_spec}{}", b.imported)
                         } else {
-                            out.push(Import {
-                                specifier: SmolStr::new(format!("{base_spec}{}", b.imported)),
-                                shape: ImportShape::Namespace { local: b.local },
-                                timing: next_timing,
-                                span: b.span,
-                            });
-                        }
-                    }
-                    if !init_bindings.is_empty() {
+                            format!("{base_spec}.{}", b.imported)
+                        };
                         out.push(Import {
-                            specifier: SmolStr::new(base_spec),
-                            shape: ImportShape::Bindings(init_bindings),
+                            specifier: SmolStr::new(spec),
+                            shape: ImportShape::Namespace { local: b.local },
                             timing: next_timing,
-                            span,
+                            span: b.span,
                         });
                     }
-                } else {
+                }
+                if !init_bindings.is_empty() {
                     out.push(Import {
                         specifier: SmolStr::new(base_spec),
-                        shape: ImportShape::Bindings(bindings),
+                        shape: ImportShape::Bindings(init_bindings),
                         timing: next_timing,
                         span,
                     });
@@ -1163,6 +1373,20 @@ fn probe_python_module(
     None
 }
 
+fn probe_python_init_only(
+    root: &str,
+    rel: &str,
+    ctx: &ResolveContext<'_>,
+) -> Option<kndo_model::FileId> {
+    for suffix in ["/__init__.py", "/__init__.pyi"] {
+        let cand = join_dir(root, &format!("{rel}{suffix}"));
+        if let Some(fid) = ctx.file_id(&cand) {
+            return Some(fid);
+        }
+    }
+    None
+}
+
 fn infer_python_src_root(from_file: &ProjectPath) -> Option<String> {
     let s = from_file.as_str();
     if let Some(pos) = s.find("/src/") {
@@ -1172,4 +1396,553 @@ fn infer_python_src_root(from_file: &ProjectPath) -> Option<String> {
         return Some("src".to_string());
     }
     None
+}
+
+fn collect_from_import_ns_spans(root: Node<'_>, source: &[u8]) -> HashMap<(u32, u32), String> {
+    fn visit(node: Node<'_>, source: &[u8], out: &mut HashMap<(u32, u32), String>) {
+        if node.kind() == "import_from_statement" {
+            if let Some(mod_node) = node.child_by_field_name("module_name") {
+                let base_spec = node_text(mod_node, source).trim().to_string();
+                let mut c = node.walk();
+                for ch in node.children_by_field_name("name", &mut c) {
+                    let is_lower = match ch.kind() {
+                        "dotted_name" | "identifier" => !node_text(ch, source)
+                            .trim()
+                            .as_bytes()
+                            .first()
+                            .is_some_and(u8::is_ascii_uppercase),
+                        "aliased_import" => ch.child_by_field_name("name").is_some_and(|orig| {
+                            !node_text(orig, source)
+                                .trim()
+                                .as_bytes()
+                                .first()
+                                .is_some_and(u8::is_ascii_uppercase)
+                        }),
+                        _ => false,
+                    };
+                    if is_lower {
+                        let sp = node_span(ch);
+                        out.insert((sp.start, sp.end), base_spec.clone());
+                    }
+                }
+            }
+            return;
+        }
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            visit(ch, source, out);
+        }
+    }
+    let mut out = HashMap::new();
+    visit(root, source, &mut out);
+    out
+}
+
+fn try_catches_import_error(try_node: Node<'_>, source: &[u8]) -> bool {
+    let mut c = try_node.walk();
+    for ch in try_node.named_children(&mut c) {
+        if ch.kind() != "except_clause" {
+            continue;
+        }
+        let mut vc = ch.walk();
+        let values: Vec<Node<'_>> = ch.children_by_field_name("value", &mut vc).collect();
+        if values.is_empty() {
+            // Bare `except:` catches ImportError as well.
+            return true;
+        }
+        for v in values {
+            if node_mentions_import_error(v, source) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn node_mentions_import_error(node: Node<'_>, source: &[u8]) -> bool {
+    if node.kind() == "identifier" {
+        return matches!(
+            node_text(node, source),
+            "ImportError" | "ModuleNotFoundError"
+        );
+    }
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        if node_mentions_import_error(ch, source) {
+            return true;
+        }
+    }
+    false
+}
+
+fn apply_isinstance_narrowing(source: &[u8], root: Node<'_>, ir: &mut FileIR) {
+    let mut narrowed_spans: HashMap<Span, TypeExpr> = HashMap::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "if_statement" => {
+                if let Some(cond) = node.child_by_field_name("condition")
+                    && let Some(body) = node.child_by_field_name("consequence")
+                {
+                    let mut pos_guards = Vec::new();
+                    collect_positive_isinstance_guards(cond, source, &mut pos_guards);
+                    for (ident, cls_ty) in pos_guards {
+                        record_narrowed_refs_in_range(
+                            body,
+                            body.start_byte(),
+                            body.end_byte(),
+                            &ident,
+                            &cls_ty,
+                            source,
+                            &mut narrowed_spans,
+                        );
+                    }
+                    if let Some((ident, cls_ty)) = extract_negated_isinstance(cond, source)
+                        && block_always_exits(body)
+                        && let Some(parent_block) = node.parent()
+                    {
+                        record_narrowed_refs_in_range(
+                            parent_block,
+                            node.end_byte(),
+                            parent_block.end_byte(),
+                            &ident,
+                            &cls_ty,
+                            source,
+                            &mut narrowed_spans,
+                        );
+                    }
+                }
+            }
+            "elif_clause" => {
+                if let Some(cond) = node.child_by_field_name("condition")
+                    && let Some(body) = node.child_by_field_name("consequence")
+                {
+                    let mut pos_guards = Vec::new();
+                    collect_positive_isinstance_guards(cond, source, &mut pos_guards);
+                    for (ident, cls_ty) in pos_guards {
+                        record_narrowed_refs_in_range(
+                            body,
+                            body.start_byte(),
+                            body.end_byte(),
+                            &ident,
+                            &cls_ty,
+                            source,
+                            &mut narrowed_spans,
+                        );
+                    }
+                }
+            }
+            "assert_statement" => {
+                if let Some(expr) = node.named_child(0) {
+                    let mut pos_guards = Vec::new();
+                    collect_positive_isinstance_guards(expr, source, &mut pos_guards);
+                    if !pos_guards.is_empty()
+                        && let Some(parent_block) = node.parent()
+                    {
+                        for (ident, cls_ty) in pos_guards {
+                            record_narrowed_refs_in_range(
+                                parent_block,
+                                node.end_byte(),
+                                parent_block.end_byte(),
+                                &ident,
+                                &cls_ty,
+                                source,
+                                &mut narrowed_spans,
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+
+    if narrowed_spans.is_empty() {
+        return;
+    }
+    for r in &mut ir.references {
+        if matches!(
+            r.receiver,
+            Receiver::UntypedLocal(_) | Receiver::Unknown | Receiver::Type(_)
+        ) && let Some(cls_ty) = narrowed_spans.get(&r.span)
+        {
+            r.receiver = Receiver::Type(cls_ty.clone());
+        }
+    }
+}
+
+fn collect_positive_isinstance_guards(
+    mut node: Node<'_>,
+    source: &[u8],
+    out: &mut Vec<(String, TypeExpr)>,
+) {
+    while node.kind() == "parenthesized_expression" {
+        let Some(inner) = node.named_child(0) else {
+            return;
+        };
+        node = inner;
+    }
+    if node.kind() == "boolean_operator"
+        && node
+            .child_by_field_name("operator")
+            .is_some_and(|op| node_text(op, source) == "and")
+    {
+        if let Some(left) = node.child_by_field_name("left") {
+            collect_positive_isinstance_guards(left, source, out);
+        }
+        if let Some(right) = node.child_by_field_name("right") {
+            collect_positive_isinstance_guards(right, source, out);
+        }
+        return;
+    }
+    if let Some(pair) = parse_isinstance_call(node, source) {
+        out.push(pair);
+    }
+}
+
+fn extract_negated_isinstance(mut node: Node<'_>, source: &[u8]) -> Option<(String, TypeExpr)> {
+    while node.kind() == "parenthesized_expression" {
+        node = node.named_child(0)?;
+    }
+    if node.kind() != "not_operator" {
+        return None;
+    }
+    let mut inner = node.child_by_field_name("argument")?;
+    while inner.kind() == "parenthesized_expression" {
+        inner = inner.named_child(0)?;
+    }
+    parse_isinstance_call(inner, source)
+}
+
+fn parse_isinstance_call(node: Node<'_>, source: &[u8]) -> Option<(String, TypeExpr)> {
+    if node.kind() != "call" {
+        return None;
+    }
+    let func = node.child_by_field_name("function")?;
+    if node_text(func, source) != "isinstance" {
+        return None;
+    }
+    let args = node.child_by_field_name("arguments")?;
+    let arg0 = args.named_child(0)?;
+    let arg1 = args.named_child(1)?;
+    if arg0.kind() != "identifier" {
+        return None;
+    }
+    let ident = node_text(arg0, source).trim();
+    if ident.is_empty() {
+        return None;
+    }
+    let cls_ty = parse_isinstance_class_arg(arg1, source)?;
+    if cls_ty.is_unknown() || cls_ty.name == "object" {
+        return None;
+    }
+    Some((ident.to_string(), cls_ty))
+}
+
+fn parse_isinstance_class_arg(mut node: Node<'_>, source: &[u8]) -> Option<TypeExpr> {
+    while node.kind() == "parenthesized_expression" {
+        node = node.named_child(0)?;
+    }
+    if node.kind() == "tuple" {
+        let mut candidates = Vec::new();
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            if let Some(ty) = parse_python_type(ch, source)
+                && !matches!(ty.name.as_str(), "None" | "NoneType")
+            {
+                candidates.push(ty);
+            }
+        }
+        return (candidates.len() == 1).then(|| candidates.remove(0));
+    }
+    parse_python_type(node, source)
+}
+
+fn block_always_exits(block: Node<'_>) -> bool {
+    let mut c = block.walk();
+    let last = block.named_children(&mut c).last();
+    last.is_some_and(|stmt| {
+        matches!(
+            stmt.kind(),
+            "return_statement" | "raise_statement" | "continue_statement" | "break_statement"
+        )
+    })
+}
+
+fn record_narrowed_refs_in_range(
+    scope_node: Node<'_>,
+    range_start: usize,
+    range_end: usize,
+    ident: &str,
+    cls_ty: &TypeExpr,
+    source: &[u8],
+    out: &mut HashMap<Span, TypeExpr>,
+) {
+    let effective_end = find_reassignment_byte(scope_node, range_start, range_end, ident, source)
+        .unwrap_or(range_end);
+    if range_start >= effective_end {
+        return;
+    }
+    let mut stack = vec![scope_node];
+    while let Some(n) = stack.pop() {
+        if n.end_byte() <= range_start || n.start_byte() >= effective_end {
+            continue;
+        }
+        if n.id() != scope_node.id()
+            && matches!(n.kind(), "function_definition" | "class_definition")
+        {
+            continue;
+        }
+        if n.kind() == "attribute"
+            && n.start_byte() >= range_start
+            && n.end_byte() <= effective_end
+            && let Some(mut obj) = n.child_by_field_name("object")
+            && let Some(attr) = n.child_by_field_name("attribute")
+        {
+            while obj.kind() == "parenthesized_expression" {
+                if let Some(inner) = obj.named_child(0) {
+                    obj = inner;
+                } else {
+                    break;
+                }
+            }
+            if obj.kind() == "identifier" && node_text(obj, source) == ident {
+                out.insert(node_span(attr), cls_ty.clone());
+            }
+        }
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+}
+
+fn find_reassignment_byte(
+    scope_node: Node<'_>,
+    range_start: usize,
+    range_end: usize,
+    ident: &str,
+    source: &[u8],
+) -> Option<usize> {
+    let mut earliest: Option<usize> = None;
+    let mut stack = vec![scope_node];
+    while let Some(n) = stack.pop() {
+        if n.end_byte() <= range_start || n.start_byte() >= range_end {
+            continue;
+        }
+        if n.id() != scope_node.id()
+            && matches!(
+                n.kind(),
+                "function_definition" | "class_definition" | "lambda"
+            )
+        {
+            continue;
+        }
+        let lhs_opt = match n.kind() {
+            "assignment" | "augmented_assignment" => n.child_by_field_name("left"),
+            "for_statement" => n.child_by_field_name("left"),
+            _ => None,
+        };
+        if let Some(lhs) = lhs_opt
+            && n.start_byte() >= range_start
+            && n.start_byte() < range_end
+            && lhs_binds_ident(lhs, ident, source)
+        {
+            earliest = Some(earliest.map_or(n.start_byte(), |e| e.min(n.start_byte())));
+        }
+        let mut c = n.walk();
+        for ch in n.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    earliest
+}
+
+fn lhs_binds_ident(lhs: Node<'_>, ident: &str, source: &[u8]) -> bool {
+    if lhs.kind() == "identifier" {
+        return node_text(lhs, source) == ident;
+    }
+    if matches!(
+        lhs.kind(),
+        "pattern_list" | "tuple_pattern" | "list_pattern"
+    ) {
+        let mut c = lhs.walk();
+        for ch in lhs.named_children(&mut c) {
+            if lhs_binds_ident(ch, ident, source) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kndo_syntax::extract_file;
+
+    #[test]
+    fn python_visibility_capping_and_nested_closure() {
+        let lang = PythonLanguage::new();
+        let src = br#"
+__all__ = ["PublicCls", "outer"]
+
+def outer():
+    def inner():
+        return 1
+    return inner()
+
+class _PrivateCls:
+    def __init__(self):
+        pass
+    def helper(self):
+        return 2
+
+class HiddenByAll:
+    def method(self):
+        return 3
+
+class PublicCls:
+    def method(self):
+        return 4
+"#;
+        let ir = extract_file(&lang, &ProjectPath::new("pkg/mod.py"), src).unwrap();
+        let vis_of = |name: &str| -> Visibility {
+            ir.symbols
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing symbol {name}"))
+                .visibility
+        };
+        assert_eq!(vis_of("outer"), Visibility::Exported);
+        assert_eq!(vis_of("inner"), Visibility::File);
+        assert_eq!(vis_of("_PrivateCls"), Visibility::Unit);
+        assert_eq!(vis_of("__init__"), Visibility::Unit);
+        assert_eq!(vis_of("helper"), Visibility::Unit);
+        assert_eq!(vis_of("HiddenByAll"), Visibility::Unit);
+        let hidden_method = ir
+            .symbols
+            .iter()
+            .find(|s| {
+                s.name == "method"
+                    && s.owner
+                        .is_some_and(|o| ir.symbols[o.index()].name == "HiddenByAll")
+            })
+            .unwrap();
+        assert_eq!(hidden_method.visibility, Visibility::Unit);
+        let pub_method = ir
+            .symbols
+            .iter()
+            .find(|s| {
+                s.name == "method"
+                    && s.owner
+                        .is_some_and(|o| ir.symbols[o.index()].name == "PublicCls")
+            })
+            .unwrap();
+        assert_eq!(pub_method.visibility, Visibility::Exported);
+    }
+
+    #[test]
+    fn python_try_import_error_unpack_isinstance_and_protocols() {
+        let lang = PythonLanguage::new();
+        let src = br#"
+from dataclasses import dataclass
+from typing import TypedDict, Unpack
+import importlib.abc
+
+try:
+    import optional_pkg
+except ImportError:
+    optional_pkg = None
+
+class _Opts(TypedDict):
+    timeout: int
+
+def req(**kwargs: Unpack[_Opts]) -> None:
+    _ = kwargs
+
+class MyCls:
+    def method(self) -> int:
+        return 1
+
+def check(x) -> int:
+    if isinstance(x, MyCls):
+        return x.method()
+    return 0
+
+@dataclass
+class Cfg:
+    host: str
+
+class MyLoader(importlib.abc.Loader):
+    def exec_module(self, module) -> None:
+        pass
+"#;
+        let ir = extract_file(&lang, &ProjectPath::new("pkg/app.py"), src).unwrap();
+        let opt_imp = ir
+            .imports
+            .iter()
+            .find(|i| i.specifier == "optional_pkg")
+            .unwrap();
+        assert_eq!(opt_imp.timing, ImportTiming::Optional);
+
+        let req_sym = ir.symbols.iter().find(|s| s.name == "req").unwrap();
+        assert_eq!(
+            req_sym
+                .params
+                .first()
+                .and_then(|p| p.ty.as_ref())
+                .map(|t| t.name.as_str()),
+            Some("_Opts")
+        );
+
+        let method_ref = ir.references.iter().find(|r| r.name == "method").unwrap();
+        assert_eq!(
+            method_ref.receiver,
+            Receiver::Type(TypeExpr::named("MyCls"))
+        );
+
+        let cfg_sym = ir.symbols.iter().find(|s| s.name == "Cfg").unwrap();
+        assert!(cfg_sym.markers.iter().any(|m| m.name == "py:dataclass"));
+
+        let exec_sym = ir.symbols.iter().find(|s| s.name == "exec_module").unwrap();
+        assert!(
+            exec_sym
+                .markers
+                .iter()
+                .any(|m| m.name == "py:importlib-abc")
+        );
+    }
+
+    #[test]
+    fn python_relative_dot_import_synthesizes_reexport_in_init() {
+        let lang = PythonLanguage::new();
+        let src = br#"from . import submod2
+from . import _internal
+"#;
+        let ir = extract_file(&lang, &ProjectPath::new("pkg/__init__.py"), src).unwrap();
+        assert!(
+            ir.imports.iter().any(|i| {
+                i.specifier == ".submod2"
+                    && matches!(
+                        &i.shape,
+                        ImportShape::Reexport(bs)
+                            if bs.len() == 1 && bs[0].imported == "*" && bs[0].local == "submod2"
+                    )
+            }),
+            "expected .submod2 Reexport(*) in __init__.py, got {:?}",
+            ir.imports
+        );
+        assert!(
+            !ir.imports.iter().any(|i| {
+                i.specifier == "._internal" && matches!(&i.shape, ImportShape::Reexport(_))
+            }),
+            "private _internal must not be synthesized as Reexport: {:?}",
+            ir.imports
+        );
+    }
 }

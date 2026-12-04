@@ -1,0 +1,79 @@
+[pack]
+id = "grpc"
+name = "gRPC (Go)"
+description = "gRPC generated protobuf files and service registration"
+ecosystem = "go"
+
+[pack.detect]
+any_dependencies = ["google.golang.org/grpc"]
+
+[[files]]
+id = "grpc:pb-go"
+pattern = "*.pb.go"
+role = "generated"
+
+[[files]]
+id = "grpc:grpc-pb-go"
+pattern = "*_grpc.pb.go"
+role = "generated"
+
+[[liveness]]
+id = "grpc:register-server"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "Register*Server"
+
+# grpc.ClientStream / grpc.ServerStream interface methods
+[[liveness]]
+id = "grpc:stream-header"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "Header"
+
+[[liveness]]
+id = "grpc:stream-trailer"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "Trailer"
+
+[[liveness]]
+id = "grpc:stream-close-send"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "CloseSend"
+
+[[liveness]]
+id = "grpc:stream-context"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "Context"
+
+[[liveness]]
+id = "grpc:stream-send-msg"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "SendMsg"
+
+[[liveness]]
+id = "grpc:stream-recv-msg"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "RecvMsg"
+
+[[liveness]]
+id = "grpc:stream-set-header"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "SetHeader"
+
+[[liveness]]
+id = "grpc:stream-send-header"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "SendHeader"
+
+[[liveness]]
+id = "grpc:stream-set-trailer"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "SetTrailer"

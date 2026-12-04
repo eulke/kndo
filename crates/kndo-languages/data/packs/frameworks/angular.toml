@@ -1,0 +1,94 @@
+[pack]
+id = "angular"
+name = "Angular"
+description = "Angular decorators, NgModule/Component/Injectable roots, and lifecycle hooks"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["@angular/core"]
+
+[[files]]
+id = "angular:json"
+pattern = "*angular.json"
+role = "tooling"
+effect = "tooling-root"
+
+[[liveness]]
+id = "angular:component"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Component"
+
+[[liveness]]
+id = "angular:directive"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Directive"
+
+[[liveness]]
+id = "angular:pipe"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Pipe"
+
+[[liveness]]
+id = "angular:injectable"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Injectable"
+
+[[liveness]]
+id = "angular:ngmodule"
+effect = "production-root"
+[liveness.trigger]
+marker = "*NgModule"
+
+[[liveness]]
+id = "angular:input"
+effect = "witness"
+[liveness.trigger]
+marker = "*Input"
+
+[[liveness]]
+id = "angular:output"
+effect = "witness"
+[liveness.trigger]
+marker = "*Output"
+
+[[liveness]]
+id = "angular:host-listener"
+effect = "witness"
+[liveness.trigger]
+marker = "*HostListener"
+
+[[liveness]]
+id = "angular:ng-on-init"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "ngOnInit"
+
+[[liveness]]
+id = "angular:ng-on-destroy"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "ngOnDestroy"
+
+[[liveness]]
+id = "angular:ng-on-changes"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "ngOnChanges"
+
+[[liveness]]
+id = "angular:ng-after-view-init"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "ngAfterViewInit"
+
+[[configs]]
+id = "angular:cli-script"
+files = ["package.json", "**/package.json"]
+extractor = "source-imports-and-strings"
+paths = ["ng", "ng *", "* ng *"]
+emit = "tool-invocation"
+emit_value = "@angular/cli"

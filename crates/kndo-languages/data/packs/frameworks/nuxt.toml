@@ -1,0 +1,68 @@
+[pack]
+id = "nuxt"
+name = "Nuxt"
+description = "Nuxt pages, layouts, middleware, plugins, server routes, and Nitro handlers"
+ecosystem = "js"
+extends = ["vue"]
+
+[pack.detect]
+any_dependencies = ["nuxt", "nuxt3"]
+
+[workspace]
+ignore_dirs = [".nuxt", ".output"]
+
+[[files]]
+id = "nuxt:config"
+pattern = "*nuxt.config.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[liveness]]
+id = "nuxt:pages"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*pages/*"
+
+[[liveness]]
+id = "nuxt:layouts"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*layouts/*"
+
+[[liveness]]
+id = "nuxt:middleware"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*middleware/*"
+
+[[liveness]]
+id = "nuxt:plugins"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*plugins/*"
+
+[[liveness]]
+id = "nuxt:server-api"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*server/api/*"
+
+[[liveness]]
+id = "nuxt:server-routes"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*server/routes/*"
+
+[[liveness]]
+id = "nuxt:define-event-handler"
+effect = "production-root"
+[liveness.trigger.name]
+pattern = "defineEventHandler"
+
+[[configs]]
+id = "nuxt:nuxi-script"
+files = ["package.json", "**/package.json"]
+extractor = "source-imports-and-strings"
+paths = ["nuxi", "nuxi *", "* nuxi *"]
+emit = "tool-invocation"
+emit_value = "nuxt"

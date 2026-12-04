@@ -1,0 +1,44 @@
+[pack]
+id = "jvm-stdlib"
+name = "JVM & Kotlin Multiplatform Stdlib"
+description = "Common java.lang, Kotlin stdlib arrays/collections, and Kotlin/Native platform prefixes"
+ecosystem = "jvm"
+
+[pack.detect]
+any_ecosystems = ["jvm"]
+
+[runtime]
+builtin_types = [
+  "ArrayList",
+  "AssertionError",
+  "BooleanArray",
+  "ByteArray",
+  "CharArray",
+  "Class",
+  "DoubleArray",
+  "FloatArray",
+  "HashMap",
+  "HashSet",
+  "IntArray",
+  "LinkedHashMap",
+  "LinkedHashSet",
+  "LongArray",
+  "ShortArray",
+  "System",
+  "Thread",
+]
+builtin_values = [
+  "booleanArrayOf",
+  "byteArrayOf",
+  "charArrayOf",
+  "doubleArrayOf",
+  "emptyArray",
+  "floatArrayOf",
+  "intArrayOf",
+  "longArrayOf",
+  "shortArrayOf",
+]
+stdlib_prefixes = [
+  "kotlinx.cinterop.",
+  "platform.",
+]

@@ -1,0 +1,51 @@
+[pack]
+id = "appkit"
+name = "AppKit"
+description = "AppKit @NSApplicationMain, @IBAction, @IBOutlet, and view controller/app delegate lifecycles"
+ecosystem = "swift"
+
+[pack.detect]
+any_imports = ["AppKit"]
+
+[[liveness]]
+id = "appkit:app-main"
+effect = "production-root"
+[liveness.trigger]
+marker = "NSApplicationMain"
+
+[[liveness]]
+id = "appkit:ibaction"
+effect = "production-root"
+[liveness.trigger]
+marker = "IBAction"
+
+[[liveness]]
+id = "appkit:iboutlet"
+effect = "witness"
+[liveness.trigger]
+marker = "IBOutlet"
+
+[[liveness]]
+id = "appkit:ibdesignable"
+effect = "witness"
+[liveness.trigger]
+marker = "IBDesignable"
+
+[[liveness]]
+id = "appkit:ibinspectable"
+effect = "witness"
+[liveness.trigger]
+marker = "IBInspectable"
+
+[[liveness]]
+id = "appkit:vc-view-did-load"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "NSViewController"
+member = "viewDidLoad"
+
+[[liveness]]
+id = "appkit:app-delegate"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "NSApplicationDelegate"

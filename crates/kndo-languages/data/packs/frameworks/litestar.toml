@@ -1,0 +1,56 @@
+[pack]
+id = "litestar"
+name = "Litestar"
+description = "Litestar route decorators and Controller subclasses"
+ecosystem = "python"
+
+[pack.detect]
+any_dependencies = ["litestar"]
+
+[[liveness]]
+id = "litestar:controller"
+effect = "production-root"
+[liveness.trigger.inherits-from]
+base = "Controller"
+
+[[liveness]]
+id = "litestar:get"
+effect = "production-root"
+[liveness.trigger]
+marker = "*get"
+
+[[liveness]]
+id = "litestar:post"
+effect = "production-root"
+[liveness.trigger]
+marker = "*post"
+
+[[liveness]]
+id = "litestar:put"
+effect = "production-root"
+[liveness.trigger]
+marker = "*put"
+
+[[liveness]]
+id = "litestar:patch"
+effect = "production-root"
+[liveness.trigger]
+marker = "*patch"
+
+[[liveness]]
+id = "litestar:delete"
+effect = "production-root"
+[liveness.trigger]
+marker = "*delete"
+
+[[liveness]]
+id = "litestar:route"
+effect = "production-root"
+[liveness.trigger]
+marker = "*route"
+
+[[liveness]]
+id = "litestar:websocket"
+effect = "production-root"
+[liveness.trigger]
+marker = "*websocket"

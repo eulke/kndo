@@ -1,0 +1,17 @@
+[pack]
+id = "tox"
+name = "tox"
+description = "tox .tox environment exclusion and tox.ini tooling"
+ecosystem = "python"
+
+[pack.detect]
+any_files = ["tox.ini"]
+
+[workspace]
+ignore_dirs = [".tox"]
+
+[[files]]
+id = "tox:ini"
+pattern = "*tox.ini"
+role = "tooling"
+effect = "tooling-root"

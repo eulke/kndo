@@ -36,6 +36,11 @@
   (type)? @symbol.type) @symbol.node
  (#set! kind "field"))
 
+; Enum entries
+((enum_entry
+  (identifier) @symbol.name) @symbol.node
+ (#set! kind "enum-variant"))
+
 ; Inheritance & interface delegation
 ((delegation_specifier
   (type) @relation.target) @relation.node
@@ -43,7 +48,7 @@
 
 ((delegation_specifier
   (constructor_invocation
-    (user_type) @relation.target)) @relation.node
+    (type) @relation.target)) @relation.node
  (#set! relation "extends"))
 
 ; Function parameters

@@ -1,0 +1,44 @@
+[pack]
+id = "caddy"
+name = "Caddy"
+description = "Caddy module interface methods (CaddyModule, Provision, Validate, Cleanup, UnmarshalCaddyfile, ServeHTTP)"
+ecosystem = "go"
+
+[pack.detect]
+any_dependencies = ["github.com/caddyserver/caddy*"]
+
+[[liveness]]
+id = "caddy:module"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "CaddyModule"
+
+[[liveness]]
+id = "caddy:provision"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "Provision"
+
+[[liveness]]
+id = "caddy:validate"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "Validate"
+
+[[liveness]]
+id = "caddy:cleanup"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "Cleanup"
+
+[[liveness]]
+id = "caddy:unmarshal-caddyfile"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "UnmarshalCaddyfile"
+
+[[liveness]]
+id = "caddy:serve-http"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "ServeHTTP"

@@ -1,8 +1,8 @@
 use kndo_model::{
-    DeclIdx, FileIR, Import, ImportBinding, ImportIdx, ImportResolution, ImportShape, ImportTiming,
-    LanguageSemantics, Marker, Param, ProjectPath, Receiver, RefKind, Reference, Relation,
-    RelationKind, Rule, RuleEffect, RuleTrigger, Span, SymbolKind, TypeExpr, TypeExprKind,
-    Visibility, VisibilityModel,
+    DeclIdx, FileIR, FileRole, Import, ImportBinding, ImportIdx, ImportResolution, ImportShape,
+    ImportTiming, LanguageSemantics, Marker, Param, ProjectPath, Receiver, RefIdx, RefKind,
+    Reference, Relation, RelationKind, Rule, RuleEffect, RuleTrigger, Span, SymbolKind, TypeExpr,
+    TypeExprKind, Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{
@@ -61,11 +61,12 @@ impl Language for RustLanguage {
 
     fn semantics(&self) -> LanguageSemantics {
         LanguageSemantics {
-            ecosystem: Some("cargo"),
+            ecosystem: Some("rust"),
             visibility_model: VisibilityModel::ExplicitExport,
             visibility_ladder: &[Visibility::File, Visibility::Unit, Visibility::Exported],
             implicit_dependency_roots: true,
             cross_import_extensions: true,
+            strict_signature_visibility: true,
             ..LanguageSemantics::default()
         }
     }
@@ -99,12 +100,19 @@ impl Language for RustLanguage {
                 "match_arm",
             ],
             branch_operators: &["&&", "||"],
+            path_member_kinds: &[
+                "scoped_identifier",
+                "scoped_type_identifier",
+                "struct_expression",
+                "struct_pattern",
+            ],
+            unwrap_container_expr_kinds: &["try_expression"],
         }
     }
 
-    fn is_test_file(&self, path: &ProjectPath) -> bool {
+    fn file_role(&self, path: &ProjectPath, _source: &[u8]) -> FileRole {
         let s = path.as_str();
-        s.starts_with("tests/")
+        if s.starts_with("tests/")
             || s.contains("/tests/")
             || s == "tests.rs"
             || s.ends_with("/tests.rs")
@@ -112,23 +120,38 @@ impl Language for RustLanguage {
             || s.ends_with("_tests.rs")
             || s.starts_with("benches/")
             || s.contains("/benches/")
-    }
-
-    fn path_member_kinds(&self) -> &'static [&'static str] {
-        &[
-            "scoped_identifier",
-            "scoped_type_identifier",
-            "struct_expression",
-            "struct_pattern",
-        ]
-    }
-
-    fn unwrap_container_expr_kinds(&self) -> &'static [&'static str] {
-        &["try_expression"]
+        {
+            FileRole::Test
+        } else {
+            FileRole::Production
+        }
     }
 
     fn extractor_version(&self) -> u32 {
-        10
+        15
+    }
+
+    fn allows_self_rhs_capture(&self) -> bool {
+        false
+    }
+
+    fn is_non_symbol_node(&self, decl_node: Node<'_>, _source: &[u8]) -> bool {
+        decl_node.kind() == "type_item"
+            && decl_node.parent().is_some_and(|p| {
+                p.kind() == "declaration_list"
+                    && p.parent().is_some_and(|gp| gp.kind() == "impl_item")
+            })
+    }
+
+    fn is_non_ref_node(&self, node: Node<'_>, _source: &[u8]) -> bool {
+        node.parent().is_some_and(|ti| {
+            ti.kind() == "type_item"
+                && ti.child_by_field_name("name") == Some(node)
+                && ti.parent().is_some_and(|p| {
+                    p.kind() == "declaration_list"
+                        && p.parent().is_some_and(|gp| gp.kind() == "impl_item")
+                })
+        })
     }
 
     fn propose_symbol_fix(
@@ -429,7 +452,15 @@ impl Language for RustLanguage {
             return ImportResolution::Unresolved;
         }
 
-        // 4. `self::...` / `super::...` -> relative to current file's module dir
+        // 4. `self` / `self::...` / `super::...` -> relative to current file's module dir
+        if head == "self" && segments.len() == 1 {
+            if let Some(fid) = ctx.file_id(from_file) {
+                let mut v = SmallVec::new();
+                v.push(fid);
+                return ImportResolution::Files(v);
+            }
+            return ImportResolution::Unresolved;
+        }
         if head == "self" || head == "super" {
             let mut dir = current_mod_dir_with_ctx(from_file, ctx);
             let mut idx = 0;
@@ -444,6 +475,14 @@ impl Language for RustLanguage {
                 }
             }
             if let Some(fid) = resolve_mod_path(&dir, &segments[idx..], ctx) {
+                let mut v = SmallVec::new();
+                v.push(fid);
+                return ImportResolution::Files(v);
+            }
+            if head == "self"
+                && segments.len() == 2
+                && let Some(fid) = ctx.file_id(from_file)
+            {
                 let mut v = SmallVec::new();
                 v.push(fid);
                 return ImportResolution::Files(v);
@@ -510,7 +549,7 @@ impl Language for RustLanguage {
 
         // 5. Workspace Cargo crate (e.g. `kndo_model::ir` or renamed `[lib] name = "surco"`)
         for unit in ctx.units {
-            if unit.ecosystem != "cargo" {
+            if unit.ecosystem != "rust" {
                 continue;
             }
             let crate_ident = unit.module_path.as_deref().unwrap_or(unit.name.as_str());
@@ -577,11 +616,6 @@ impl Language for RustLanguage {
                 effect: RuleEffect::Exempt,
             },
             Rule {
-                id: SmolStr::new_static("rust:serde-callback"),
-                trigger: RuleTrigger::Marker(SmolStr::new_static("rust:serde-callback")),
-                effect: RuleEffect::Exempt,
-            },
-            Rule {
                 id: SmolStr::new_static("rust:example-main"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("rust:example-main")),
                 effect: RuleEffect::ToolingRoot,
@@ -601,9 +635,11 @@ impl Language for RustLanguage {
 
     fn post_extract(&self, path: &ProjectPath, source: &[u8], root: Node<'_>, ir: &mut FileIR) {
         // 1. Attach preceding `#[...]` attribute_item markers to symbols (e.g. `#[test]`,
-        //    `#[allow(dead_code)]`, `#[cfg(test)]`).
+        //    `#[allow(dead_code)]`, `#[cfg(test)]`) and propagate `impl_item` attributes
+        //    (`#[pymethods]`, `#[cfg(test)]`, `#[allow(dead_code)]`) to enclosed items.
         let mut attrs_by_item_start: HashMap<u32, Vec<Marker>> = HashMap::new();
-        collect_preceding_attributes(root, source, &mut attrs_by_item_start);
+        let mut impl_attrs: Vec<(Span, Vec<Marker>)> = Vec::new();
+        collect_preceding_attributes(root, source, &mut attrs_by_item_start, &mut impl_attrs);
 
         let mut test_mod_spans = Vec::new();
         let is_example =
@@ -618,6 +654,19 @@ impl Language for RustLanguage {
                     sym.visibility = Visibility::Exported;
                 }
                 sym.markers.extend(mks);
+            }
+            if matches!(sym.kind, SymbolKind::Method | SymbolKind::Constant) {
+                for (impl_body_span, mks) in &impl_attrs {
+                    if impl_body_span.encloses(sym.span) {
+                        for mk in mks {
+                            if !sym.markers.iter().any(|existing| {
+                                existing.name == mk.name && existing.span == mk.span
+                            }) {
+                                sym.markers.push(mk.clone());
+                            }
+                        }
+                    }
+                }
             }
             // Mark `fn main()` inside `main.rs`, `build.rs`, `src/bin/*.rs`, or `examples/*.rs`.
             if sym.name == "main" && sym.kind == SymbolKind::Function && sym.owner.is_none() {
@@ -681,13 +730,14 @@ impl Language for RustLanguage {
         //    methods are recognized as witnesses automatically, and cap trait / trait-impl method
         //    visibility by enclosing trait visibility, owner type visibility, and any private
         //    type arguments in the impl header (e.g. `impl From<PrivateWire> for PublicType`).
-        let mut type_by_name: HashMap<SmolStr, DeclIdx> = HashMap::new();
+        let mut types_by_name: HashMap<SmolStr, Vec<(DeclIdx, Span)>> = HashMap::new();
         let mut type_vis: HashMap<SmolStr, Visibility> = HashMap::new();
         for (i, sym) in ir.symbols.iter().enumerate() {
             if sym.kind.is_type_like() {
-                type_by_name
+                types_by_name
                     .entry(sym.name.clone())
-                    .or_insert(DeclIdx(i as u32));
+                    .or_default()
+                    .push((DeclIdx(i as u32), sym.span));
                 type_vis.entry(sym.name.clone()).or_insert(sym.visibility);
             }
         }
@@ -709,7 +759,7 @@ impl Language for RustLanguage {
             }
         }
         cap_trait_impl_header_visibility(root, source, &type_vis, ir);
-        collect_trait_impl_relations(root, source, &type_by_name, ir);
+        collect_trait_impl_relations(root, source, &types_by_name, ir);
 
         // 3. Rewrite multi-segment module-qualified paths (`crate::code::compared`,
         //    `other_crate::mod::item`, `use crate::action; action::of_command`) and qualified
@@ -721,6 +771,10 @@ impl Language for RustLanguage {
         //    paths inside `macro_rules!` templates as real references.
         collect_format_string_captures(root, source, ir);
         collect_macro_dollar_crate_refs(root, source, ir);
+
+        // 5. Prune macro metavariables and unresolved single-token placeholders inside
+        //    `macro_invocation` token trees (e.g. `axum` macro placeholders).
+        prune_macro_placeholder_refs(root, source, ir);
     }
 }
 
@@ -849,13 +903,20 @@ fn collect_rust_imports(root: Node<'_>, source: &[u8], out: &mut Vec<Import>) {
     let mut inline_mods: Vec<String> = Vec::new();
     let mut imported_paths: HashMap<String, String> = HashMap::new();
     let mut has_macro_call = false;
+    let zero_arg_macros = collect_zero_arg_macro_defs(root, source);
+    let empty_set = HashSet::new();
     collect_rust_imports_in_node(
         root,
         source,
         &mut inline_mods,
         false,
         &mut imported_paths,
+        &zero_arg_macros,
+        0,
         &mut has_macro_call,
+        &empty_set,
+        &empty_set,
+        &empty_set,
         out,
     );
     if has_macro_call {
@@ -868,28 +929,89 @@ fn collect_rust_imports(root: Node<'_>, source: &[u8], out: &mut Vec<Import>) {
     }
 }
 
+fn collect_zero_arg_macro_defs(root: Node<'_>, source: &[u8]) -> HashMap<String, Vec<Span>> {
+    let mut out: HashMap<String, Vec<Span>> = HashMap::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "macro_definition" {
+            if let Some(name_node) = node.child_by_field_name("name") {
+                let name = node_text(name_node, source).to_string();
+                let mut bodies = Vec::new();
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if ch.kind() == "macro_rule"
+                        && let (Some(left), Some(right)) = (
+                            ch.child_by_field_name("left"),
+                            ch.child_by_field_name("right"),
+                        )
+                    {
+                        let left_txt = node_text(left, source).trim();
+                        if matches!(left_txt, "()" | "{}" | "[]") {
+                            let s = right.start_byte();
+                            let e = right.end_byte();
+                            if e > s + 2 {
+                                bodies.push(Span::new((s + 1) as u32, (e - 1) as u32));
+                            }
+                        }
+                    }
+                }
+                if !bodies.is_empty() {
+                    out.entry(name).or_default().extend(bodies);
+                }
+            }
+            continue;
+        }
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            if matches!(
+                ch.kind(),
+                "macro_definition" | "mod_item" | "declaration_list"
+            ) {
+                stack.push(ch);
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_rust_imports_in_node(
     container: Node<'_>,
     source: &[u8],
     inline_mods: &mut Vec<String>,
     in_cfg_test: bool,
     imported_paths: &mut HashMap<String, String>,
+    zero_arg_macros: &HashMap<String, Vec<Span>>,
+    macro_depth: u8,
     has_macro_call: &mut bool,
+    inherited_inline_siblings: &HashSet<String>,
+    inherited_external_siblings: &HashSet<String>,
+    inherited_local_macros: &HashSet<String>,
     out: &mut Vec<Import>,
 ) {
     let mut c = container.walk();
     let children: Vec<Node<'_>> = container.named_children(&mut c).collect();
 
-    // Pre-scan sibling `mod` and `macro_rules!` declarations in this scope so:
+    // Pre-scan sibling `mod` and `macro_rules!` declarations in this scope (inheriting enclosing
+    // module-level siblings for inner functions/blocks) so:
     // - `use sibling::item;` inside `mod tests { mod sibling; ... }` resolves locally;
+    // - `use inline_mod::*;` (at module or inner block/fn level) rewrites to `self_file:inline_mod`;
     // - `pub(crate) use my_macro;` resolves to the same-file macro rather than an external crate.
-    let mut sibling_mods: HashSet<String> = HashSet::new();
-    let mut local_macros: HashSet<String> = HashSet::new();
+    let mut inline_sibling_mods: HashSet<String> = inherited_inline_siblings.clone();
+    let mut external_sibling_mods: HashSet<String> = inherited_external_siblings.clone();
+    let mut local_macros: HashSet<String> = inherited_local_macros.clone();
     for ch in &children {
         if ch.kind() == "mod_item"
             && let Some(name) = ch.child_by_field_name("name")
         {
-            sibling_mods.insert(node_text(name, source).to_string());
+            let mod_name = node_text(name, source).to_string();
+            if ch.child_by_field_name("body").is_some() {
+                external_sibling_mods.remove(&mod_name);
+                inline_sibling_mods.insert(mod_name);
+            } else {
+                inline_sibling_mods.remove(&mod_name);
+                external_sibling_mods.insert(mod_name);
+            }
         } else if ch.kind() == "macro_definition"
             && let Some(name) = ch.child_by_field_name("name")
         {
@@ -927,6 +1049,82 @@ fn collect_rust_imports_in_node(
                 if let Some(inc) = extract_include_macro(ch, source) {
                     out.push(inc);
                 }
+                if macro_depth < 4 {
+                    let mut mc = ch.walk();
+                    if let Some(tt) = ch
+                        .named_children(&mut mc)
+                        .find(|n| n.kind() == "token_tree")
+                    {
+                        let tt_start = tt.start_byte();
+                        let tt_end = tt.end_byte();
+                        let tt_bytes = source.get(tt_start..tt_end).unwrap_or(&[]);
+                        if tt_bytes.starts_with(b"{") && tt_end > tt_start + 2 {
+                            let inner_start = tt_start + 1;
+                            let inner = &source[inner_start..tt_end - 1];
+                            if inner.windows(3).any(|w| w == b"mod" || w == b"use")
+                                && let Some(sub_tree) = parse_rust_snippet(inner)
+                            {
+                                let before = out.len();
+                                collect_rust_imports_in_node(
+                                    sub_tree.root_node(),
+                                    inner,
+                                    inline_mods,
+                                    item_cfg_test,
+                                    imported_paths,
+                                    zero_arg_macros,
+                                    macro_depth + 1,
+                                    has_macro_call,
+                                    &inline_sibling_mods,
+                                    &external_sibling_mods,
+                                    &local_macros,
+                                    out,
+                                );
+                                let offset = inner_start as u32;
+                                for imp in &mut out[before..] {
+                                    imp.span.start += offset;
+                                    imp.span.end += offset;
+                                }
+                            }
+                        } else if tt_bytes.len() >= 2
+                            && tt_bytes[1..tt_bytes.len() - 1]
+                                .iter()
+                                .all(|b| b.is_ascii_whitespace())
+                            && let Some(mac_node) = ch.child_by_field_name("macro")
+                        {
+                            let mac_name = node_text(mac_node, source).trim();
+                            let base_name = mac_name.rsplit("::").next().unwrap_or(mac_name);
+                            if let Some(bodies) = zero_arg_macros.get(base_name) {
+                                let tt_span = node_span(tt);
+                                for &body_span in bodies {
+                                    if let Some(body_bytes) =
+                                        source.get(body_span.start as usize..body_span.end as usize)
+                                        && body_bytes.windows(3).any(|w| w == b"mod" || w == b"use")
+                                        && let Some(sub_tree) = parse_rust_snippet(body_bytes)
+                                    {
+                                        let before = out.len();
+                                        collect_rust_imports_in_node(
+                                            sub_tree.root_node(),
+                                            body_bytes,
+                                            inline_mods,
+                                            item_cfg_test,
+                                            imported_paths,
+                                            zero_arg_macros,
+                                            macro_depth + 1,
+                                            has_macro_call,
+                                            &inline_sibling_mods,
+                                            &external_sibling_mods,
+                                            &local_macros,
+                                            out,
+                                        );
+                                        for imp in &mut out[before..] {
+                                            imp.span = tt_span;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             "mod_item" => {
@@ -935,16 +1133,23 @@ fn collect_rust_imports_in_node(
                 };
                 let mod_name = node_text(name_node, source);
                 if let Some(body) = ch.child_by_field_name("body") {
-                    // Inline `mod foo { ... }`: push onto inline module stack and recurse.
+                    // Inline `mod foo { ... }`: push onto inline module stack and recurse
+                    // with a fresh module-level sibling namespace (retaining outer macros).
                     inline_mods.push(mod_name.to_string());
                     let mut nested_imports = imported_paths.clone();
+                    let empty_mods = HashSet::new();
                     collect_rust_imports_in_node(
                         body,
                         source,
                         inline_mods,
                         item_cfg_test,
                         &mut nested_imports,
+                        zero_arg_macros,
+                        macro_depth,
                         has_macro_call,
+                        &empty_mods,
+                        &empty_mods,
+                        &local_macros,
                         out,
                     );
                     inline_mods.pop();
@@ -1007,7 +1212,8 @@ fn collect_rust_imports_in_node(
                         let full_path = rewrite_use_path_for_context(
                             &raw_full_path,
                             inline_mods,
-                            &sibling_mods,
+                            &inline_sibling_mods,
+                            &external_sibling_mods,
                             &local_macros,
                             imported_paths,
                         );
@@ -1085,14 +1291,21 @@ fn collect_rust_imports_in_node(
             }
             _ => {
                 // Recurse into functions, blocks, impls, etc. for local `use` statements and
-                // `include_str!` / `include_bytes!` macro invocations.
+                // `include_str!` / `include_bytes!` macro invocations, preserving enclosing
+                // sibling mods/macros while isolating local `imported_paths` bindings.
+                let mut nested_imports = imported_paths.clone();
                 collect_rust_imports_in_node(
                     ch,
                     source,
                     inline_mods,
                     item_cfg_test,
-                    imported_paths,
+                    &mut nested_imports,
+                    zero_arg_macros,
+                    macro_depth,
                     has_macro_call,
+                    &inline_sibling_mods,
+                    &external_sibling_mods,
+                    &local_macros,
                     out,
                 );
             }
@@ -1100,10 +1313,19 @@ fn collect_rust_imports_in_node(
     }
 }
 
+fn parse_rust_snippet(snippet: &[u8]) -> Option<tree_sitter::Tree> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .ok()?;
+    parser.parse(snippet, None)
+}
+
 fn rewrite_use_path_for_context(
     raw: &str,
     inline_mods: &[String],
-    sibling_mods: &HashSet<String>,
+    inline_sibling_mods: &HashSet<String>,
+    external_sibling_mods: &HashSet<String>,
     local_macros: &HashSet<String>,
     imported_paths: &HashMap<String, String>,
 ) -> String {
@@ -1150,8 +1372,30 @@ fn rewrite_use_path_for_context(
         return format!("{expanded_head}::{}", segs[1..].join("::"));
     }
 
-    // 3. Sibling submodule declared inside an inline `mod` (e.g. `mod tests { mod findings; use findings::X; }`).
-    if !inline_mods.is_empty() && sibling_mods.contains(head) {
+    // 3. Inline `mod foo { ... }` declared in this scope (`use foo::*;`, `use self::foo::*;`).
+    if inline_sibling_mods.contains(head) {
+        if inline_mods.is_empty() {
+            return format!("self_file:{}", segs.join("::"));
+        }
+        return format!("self_file:{}::{}", inline_mods.join("::"), segs.join("::"));
+    }
+    if head == "self"
+        && let Some(&next) = segs.get(1)
+        && inline_sibling_mods.contains(next)
+    {
+        if inline_mods.is_empty() {
+            return format!("self_file:{}", segs[1..].join("::"));
+        }
+        return format!(
+            "self_file:{}::{}",
+            inline_mods.join("::"),
+            segs[1..].join("::")
+        );
+    }
+
+    // 4. External sibling submodule declared inside an inline `mod`
+    //    (e.g. `mod tests { mod findings; use findings::X; }`).
+    if !inline_mods.is_empty() && external_sibling_mods.contains(head) {
         return format!("self::{}::{}", inline_mods.join("::"), segs.join("::"));
     }
 
@@ -1164,7 +1408,50 @@ fn extract_path_attr(raw_attr: &str) -> Option<String> {
         .trim_start_matches("#[")
         .trim_end_matches(']')
         .trim();
-    let rest = inner.strip_prefix("path")?.trim_start();
+    if let Some(val) = parse_path_kv(inner) {
+        return Some(val);
+    }
+    if let Some(after_cfg) = inner.strip_prefix("cfg_attr") {
+        let trimmed = after_cfg.trim_start();
+        if let Some(args) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            let bytes = args.as_bytes();
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_str {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_str = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'"' => in_str = true,
+                    b'(' => depth += 1,
+                    b')' => depth = depth.saturating_sub(1),
+                    b',' if depth == 0 => {
+                        let rest = args[i + 1..].trim_start();
+                        if let Some(val) = parse_path_kv(rest) {
+                            return Some(val);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn parse_path_kv(s: &str) -> Option<String> {
+    let rest = s.strip_prefix("path")?.trim_start();
     let rest = rest.strip_prefix('=')?.trim_start();
     let rest = rest.strip_prefix('"')?;
     let end = rest.find('"')?;
@@ -1295,7 +1582,7 @@ fn is_crate_root_file(from_file: &ProjectPath, ctx: &ResolveContext<'_>) -> bool
     }
     let dir = from_file.dir();
     for u in ctx.units {
-        if u.ecosystem != "cargo" {
+        if u.ecosystem != "rust" {
             continue;
         }
         if u.entries.iter().any(|e| e == from_file) {
@@ -1351,7 +1638,7 @@ fn find_crate_src_root(from_file: &ProjectPath, ctx: &ResolveContext<'_>) -> Pro
     let p = from_file.as_str();
     let mut best_unit: Option<&kndo_model::UnitSpec> = None;
     for u in ctx.units {
-        if u.ecosystem != "cargo" {
+        if u.ecosystem != "rust" {
             continue;
         }
         let r = u.root_dir.as_str();
@@ -1970,6 +2257,7 @@ fn collect_preceding_attributes(
     root: Node<'_>,
     source: &[u8],
     out: &mut HashMap<u32, Vec<Marker>>,
+    impl_attrs: &mut Vec<(Span, Vec<Marker>)>,
 ) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -1989,10 +2277,25 @@ fn collect_preceding_attributes(
                     args: None,
                     span: node_span(*ch),
                 });
+                let head = cleaned.split(['(', '=']).next().unwrap_or(cleaned).trim();
+                if cleaned != "deprecated"
+                    && (head == "deprecated" || head.ends_with("::deprecated"))
+                {
+                    pending_attrs.push(Marker {
+                        name: SmolStr::new_static("deprecated"),
+                        args: None,
+                        span: node_span(*ch),
+                    });
+                }
             } else if ch.kind() == "line_comment" || ch.kind() == "block_comment" {
                 continue;
             } else {
                 if !pending_attrs.is_empty() {
+                    if ch.kind() == "impl_item"
+                        && let Some(body) = ch.child_by_field_name("body")
+                    {
+                        impl_attrs.push((node_span(body), pending_attrs.clone()));
+                    }
                     out.entry(ch.start_byte() as u32)
                         .or_default()
                         .append(&mut pending_attrs);
@@ -2011,11 +2314,11 @@ fn collect_preceding_attributes(
 fn collect_trait_impl_relations(
     root: Node<'_>,
     source: &[u8],
-    type_by_name: &HashMap<SmolStr, DeclIdx>,
+    types_by_name: &HashMap<SmolStr, Vec<(DeclIdx, Span)>>,
     ir: &mut FileIR,
 ) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    let mut stack: Vec<(Node<'_>, Vec<Span>)> = vec![(root, vec![node_span(root)])];
+    while let Some((node, scope_spans)) = stack.pop() {
         if node.kind() == "impl_item"
             && let (Some(trait_node), Some(ty_node)) = (
                 node.child_by_field_name("trait"),
@@ -2026,7 +2329,16 @@ fn collect_trait_impl_relations(
                 parse_rust_type(ty_node, source),
             )
         {
-            if let Some(&from_decl) = type_by_name.get(&for_ty.name) {
+            let matched_decl = types_by_name.get(&for_ty.name).and_then(|cands| {
+                // Prefer a candidate inside the innermost enclosing scope shared with `impl_item`.
+                for sc in scope_spans.iter().rev() {
+                    if let Some(&(decl, _)) = cands.iter().find(|&&(_, sp)| sc.encloses(sp)) {
+                        return Some(decl);
+                    }
+                }
+                cands.first().map(|&(d, _)| d)
+            });
+            if let Some(from_decl) = matched_decl {
                 ir.relations.push(Relation {
                     from: from_decl,
                     kind: RelationKind::Implements,
@@ -2053,8 +2365,20 @@ fn collect_trait_impl_relations(
         }
         let mut c = node.walk();
         for ch in node.named_children(&mut c) {
-            if matches!(ch.kind(), "impl_item" | "mod_item" | "declaration_list") {
-                stack.push(ch);
+            if matches!(
+                ch.kind(),
+                "impl_item"
+                    | "mod_item"
+                    | "declaration_list"
+                    | "function_item"
+                    | "block"
+                    | "trait_item"
+            ) {
+                let mut next_scopes = scope_spans.clone();
+                if matches!(ch.kind(), "block" | "mod_item" | "declaration_list") {
+                    next_scopes.push(node_span(ch));
+                }
+                stack.push((ch, next_scopes));
             }
         }
     }
@@ -2104,7 +2428,15 @@ fn cap_trait_impl_header_visibility(
         }
         let mut c = node.walk();
         for ch in node.named_children(&mut c) {
-            if matches!(ch.kind(), "impl_item" | "mod_item" | "declaration_list") {
+            if matches!(
+                ch.kind(),
+                "impl_item"
+                    | "mod_item"
+                    | "declaration_list"
+                    | "function_item"
+                    | "block"
+                    | "trait_item"
+            ) {
                 stack.push(ch);
             }
         }
@@ -2135,14 +2467,26 @@ fn rewrite_qualified_module_paths(root: Node<'_>, source: &[u8], ir: &mut FileIR
 
     // Map local names imported via `Bindings` (`use crate::action;` -> `"action" => "crate::action"`).
     let mut binding_full_path: HashMap<SmolStr, String> = HashMap::new();
+    let mut binding_import_idx: HashMap<SmolStr, ImportIdx> = HashMap::new();
     let mut namespace_locals: HashSet<SmolStr> = HashSet::new();
-    for imp in &ir.imports {
+    for (imp_i, imp) in ir.imports.iter().enumerate() {
+        let is_file_scope_imp = !ir.symbols.iter().any(|s| {
+            matches!(
+                s.kind,
+                SymbolKind::Module | SymbolKind::Function | SymbolKind::Method
+            ) && s.span.encloses(imp.span)
+        });
         match &imp.shape {
             ImportShape::Namespace { local } => {
                 namespace_locals.insert(local.clone());
             }
             ImportShape::Bindings(bs) | ImportShape::Reexport(bs) => {
                 for b in bs {
+                    if is_file_scope_imp {
+                        binding_import_idx
+                            .entry(b.local.clone())
+                            .or_insert(ImportIdx(imp_i as u32));
+                    }
                     if !imp.specifier.starts_with("self_file:") {
                         let full = if imp.specifier.is_empty() {
                             b.imported.to_string()
@@ -2182,6 +2526,7 @@ fn rewrite_qualified_module_paths(root: Node<'_>, source: &[u8], ir: &mut FileIR
         &mut inline_mods,
         &ref_by_span,
         &binding_full_path,
+        &binding_import_idx,
         &namespace_locals,
         &mut get_or_insert_ns,
         ir,
@@ -2201,8 +2546,28 @@ fn rewrite_qualified_module_paths(root: Node<'_>, source: &[u8], ir: &mut FileIR
         if sp.start < 3 || sp.start as usize > source.len() {
             continue;
         }
+        let Some(path_raw) = preceding_rust_module_path(source, sp.start as usize) else {
+            continue;
+        };
+        let enc_mods: Vec<String> = mod_spans
+            .iter()
+            .filter(|(ms, _)| ms.encloses(sp) && *ms != sp)
+            .map(|(_, nm)| nm.to_string())
+            .collect();
+        if path_raw == "self" && matches!(ir.references[ri].receiver, Receiver::SelfType(_)) {
+            rewrite_self_module_ref(
+                ri,
+                sp,
+                enc_mods.is_empty(),
+                &binding_import_idx,
+                &mut get_or_insert_ns,
+                ir,
+            );
+            continue;
+        }
         let rewritable = match &ir.references[ri].receiver {
             Receiver::ValueOf(_) | Receiver::Unknown | Receiver::Unbound(_) => true,
+            Receiver::Type(ty) if ty.qualifier.is_none() => true,
             Receiver::Namespace(old_idx) => !matches!(
                 ir.imports[old_idx.index()].shape,
                 ImportShape::Namespace { .. }
@@ -2212,14 +2577,6 @@ fn rewrite_qualified_module_paths(root: Node<'_>, source: &[u8], ir: &mut FileIR
         if !rewritable {
             continue;
         }
-        let Some(path_raw) = preceding_rust_module_path(source, sp.start as usize) else {
-            continue;
-        };
-        let enc_mods: Vec<String> = mod_spans
-            .iter()
-            .filter(|(ms, _)| ms.encloses(sp) && *ms != sp)
-            .map(|(_, nm)| nm.to_string())
-            .collect();
         if let Some(spec) =
             classify_module_path_spec(path_raw, &enc_mods, &binding_full_path, &namespace_locals)
         {
@@ -2315,6 +2672,66 @@ fn preceding_rust_module_path(source: &[u8], name_start: usize) -> Option<&str> 
     std::str::from_utf8(&source[start..path_end]).ok()
 }
 
+fn rewrite_self_module_ref(
+    ri: usize,
+    name_span: Span,
+    at_file_root: bool,
+    binding_import_idx: &HashMap<SmolStr, ImportIdx>,
+    get_or_insert_ns: &mut dyn FnMut(String, &mut FileIR) -> ImportIdx,
+    ir: &mut FileIR,
+) {
+    let r_name = ir.references[ri].name.clone();
+    let r_kind = ir.references[ri].kind;
+    let pick_matching = |candidates: Vec<(DeclIdx, SymbolKind)>| -> Option<DeclIdx> {
+        let preferred = match r_kind {
+            RefKind::Call => candidates.iter().find(|(_, k)| k.is_callable()),
+            RefKind::Type => candidates.iter().find(|(_, k)| k.is_type_like()),
+            _ => None,
+        };
+        preferred.or_else(|| candidates.first()).map(|&(d, _)| d)
+    };
+    if at_file_root {
+        let top_hits: Vec<(DeclIdx, SymbolKind)> = ir
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.owner.is_none() && s.owner_type.is_none() && s.name == r_name)
+            .map(|(i, s)| (DeclIdx(i as u32), s.kind))
+            .collect();
+        if let Some(decl_idx) = pick_matching(top_hits) {
+            ir.references[ri].receiver = Receiver::None;
+            ir.references[ri].local_target = Some(decl_idx);
+        } else if let Some(&imp_idx) = binding_import_idx.get(&r_name) {
+            ir.references[ri].receiver = Receiver::None;
+            ir.references[ri].via_import = Some(imp_idx);
+        } else {
+            let imp_idx = get_or_insert_ns("self".to_string(), ir);
+            ir.references[ri].receiver = Receiver::Namespace(imp_idx);
+        }
+    } else if let Some(mod_decl) = ir
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.kind == SymbolKind::Module && s.span.encloses(name_span))
+        .min_by_key(|(_, s)| s.span.end - s.span.start)
+        .map(|(i, _)| DeclIdx(i as u32))
+    {
+        let mod_hits: Vec<(DeclIdx, SymbolKind)> = ir
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.owner == Some(mod_decl) && s.name == r_name)
+            .map(|(i, s)| (DeclIdx(i as u32), s.kind))
+            .collect();
+        if let Some(member_decl) = pick_matching(mod_hits) {
+            ir.references[ri].receiver = Receiver::None;
+            ir.references[ri].local_target = Some(member_decl);
+        } else {
+            ir.references[ri].receiver = Receiver::SelfType(Some(mod_decl));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rewrite_paths_walk(
     node: Node<'_>,
@@ -2322,6 +2739,7 @@ fn rewrite_paths_walk(
     inline_mods: &mut Vec<String>,
     ref_by_span: &HashMap<Span, Vec<usize>>,
     binding_full_path: &HashMap<SmolStr, String>,
+    binding_import_idx: &HashMap<SmolStr, ImportIdx>,
     namespace_locals: &HashSet<SmolStr>,
     get_or_insert_ns: &mut dyn FnMut(String, &mut FileIR) -> ImportIdx,
     ir: &mut FileIR,
@@ -2344,6 +2762,7 @@ fn rewrite_paths_walk(
                     inline_mods,
                     ref_by_span,
                     binding_full_path,
+                    binding_import_idx,
                     namespace_locals,
                     get_or_insert_ns,
                     ir,
@@ -2359,30 +2778,44 @@ fn rewrite_paths_walk(
             ) {
                 let path_raw = node_text(path_node, source).trim();
                 let name_span = node_span(name_node);
-                if let Some(ref_indices) = ref_by_span.get(&name_span)
-                    && let Some(spec) = classify_module_path_spec(
+                if let Some(ref_indices) = ref_by_span.get(&name_span) {
+                    if path_raw == "self" {
+                        for &ri in ref_indices {
+                            if matches!(ir.references[ri].receiver, Receiver::SelfType(_)) {
+                                rewrite_self_module_ref(
+                                    ri,
+                                    name_span,
+                                    inline_mods.is_empty(),
+                                    binding_import_idx,
+                                    get_or_insert_ns,
+                                    ir,
+                                );
+                            }
+                        }
+                    } else if let Some(spec) = classify_module_path_spec(
                         path_raw,
                         inline_mods,
                         binding_full_path,
                         namespace_locals,
-                    )
-                {
-                    let is_rewritable = |recv: &Receiver, imports: &[Import]| match recv {
-                        Receiver::ValueOf(_) | Receiver::Unknown | Receiver::Unbound(_) => true,
-                        Receiver::Namespace(old_idx) => !matches!(
-                            imports[old_idx.index()].shape,
-                            ImportShape::Namespace { .. }
-                        ),
-                        _ => false,
-                    };
-                    let needs_rewrite = ref_indices
-                        .iter()
-                        .any(|&ri| is_rewritable(&ir.references[ri].receiver, &ir.imports));
-                    if needs_rewrite {
-                        let imp_idx = get_or_insert_ns(spec, ir);
-                        for &ri in ref_indices {
-                            if is_rewritable(&ir.references[ri].receiver, &ir.imports) {
-                                ir.references[ri].receiver = Receiver::Namespace(imp_idx);
+                    ) {
+                        let is_rewritable = |recv: &Receiver, imports: &[Import]| match recv {
+                            Receiver::ValueOf(_) | Receiver::Unknown | Receiver::Unbound(_) => true,
+                            Receiver::Type(ty) if ty.qualifier.is_none() => true,
+                            Receiver::Namespace(old_idx) => !matches!(
+                                imports[old_idx.index()].shape,
+                                ImportShape::Namespace { .. }
+                            ),
+                            _ => false,
+                        };
+                        let needs_rewrite = ref_indices
+                            .iter()
+                            .any(|&ri| is_rewritable(&ir.references[ri].receiver, &ir.imports));
+                        if needs_rewrite {
+                            let imp_idx = get_or_insert_ns(spec, ir);
+                            for &ri in ref_indices {
+                                if is_rewritable(&ir.references[ri].receiver, &ir.imports) {
+                                    ir.references[ri].receiver = Receiver::Namespace(imp_idx);
+                                }
                             }
                         }
                     }
@@ -2400,6 +2833,7 @@ fn rewrite_paths_walk(
             inline_mods,
             ref_by_span,
             binding_full_path,
+            binding_import_idx,
             namespace_locals,
             get_or_insert_ns,
             ir,
@@ -2755,4 +3189,611 @@ fn find_enclosing_sym(symbols: &[kndo_model::Symbol], span: Span) -> Option<Decl
         }
     }
     best.map(|(i, _)| DeclIdx(i as u32))
+}
+
+fn prune_macro_placeholder_refs(root: Node<'_>, source: &[u8], ir: &mut FileIR) {
+    let mut macro_tt_spans: Vec<Span> = Vec::new();
+    let mut same_file_macros: HashSet<SmolStr> = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "macro_definition" => {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    same_file_macros.insert(SmolStr::new(node_text(name_node, source)));
+                }
+                continue;
+            }
+            "macro_rule" => continue,
+            "macro_invocation" => {
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if ch.kind() == "token_tree" {
+                        macro_tt_spans.push(node_span(ch));
+                        break;
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    if macro_tt_spans.is_empty() {
+        return;
+    }
+
+    let has_external_glob = ir.imports.iter().any(|imp| {
+        matches!(imp.shape, ImportShape::Glob)
+            && imp.specifier != "crate::__macro_use__"
+            && !imp.specifier.starts_with("self_file:")
+    });
+
+    // Protect any RefIdx referenced by `Symbol::init_ref`, `Receiver::ValueOf`, or
+    // `Receiver::ElementOf`, and remap surviving RefIdx indices after compaction so
+    // `ir.symbols[*].init_ref` and `ir.references[*].receiver` never go out of bounds.
+    let n = ir.references.len();
+    let mut protected = vec![false; n];
+    for sym in &ir.symbols {
+        if let Some(idx) = sym.init_ref
+            && let Some(slot) = protected.get_mut(idx.index())
+        {
+            *slot = true;
+        }
+    }
+    for r in &ir.references {
+        if let Receiver::ValueOf(idx) | Receiver::ElementOf(idx) = r.receiver
+            && let Some(slot) = protected.get_mut(idx.index())
+        {
+            *slot = true;
+        }
+    }
+
+    let mut keep = vec![true; n];
+    let mut any_pruned = false;
+    for (i, r) in ir.references.iter().enumerate() {
+        if protected[i]
+            || r.kind != RefKind::Bare
+            || !matches!(r.receiver, Receiver::None)
+            || r.local_target.is_some()
+            || r.via_import.is_some()
+            || !macro_tt_spans.iter().any(|tt| tt.encloses(r.span))
+        {
+            continue;
+        }
+        let is_dollar_metavar =
+            r.span.start > 0 && source.get(r.span.start as usize - 1) == Some(&b'$');
+        let is_single_upper_placeholder =
+            r.name.len() == 1 && r.name.as_bytes()[0].is_ascii_uppercase();
+        let is_local_macro = same_file_macros.contains(&r.name);
+        if is_dollar_metavar || is_single_upper_placeholder || is_local_macro || !has_external_glob
+        {
+            keep[i] = false;
+            any_pruned = true;
+        }
+    }
+    if !any_pruned {
+        return;
+    }
+
+    let mut remap: Vec<Option<RefIdx>> = vec![None; n];
+    let mut next_idx = 0u32;
+    for (i, &k) in keep.iter().enumerate() {
+        if k {
+            remap[i] = Some(RefIdx(next_idx));
+            next_idx += 1;
+        }
+    }
+
+    let mut idx = 0usize;
+    ir.references.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
+
+    for sym in &mut ir.symbols {
+        if let Some(old) = sym.init_ref {
+            sym.init_ref = remap.get(old.index()).copied().flatten();
+        }
+    }
+    for r in &mut ir.references {
+        if let Receiver::ValueOf(old) | Receiver::ElementOf(old) = &mut r.receiver
+            && let Some(new_idx) = remap.get(old.index()).copied().flatten()
+        {
+            *old = new_idx;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kndo_syntax::extract_file;
+
+    fn extract_rs(path: &str, src: &str) -> FileIR {
+        let lang = RustLanguage::new();
+        extract_file(&lang, &ProjectPath::new(path), src.as_bytes()).expect("extract rust")
+    }
+
+    #[test]
+    fn allows_self_rhs_capture_prevents_let_shadowing_bug() {
+        let ir = extract_rs(
+            "src/lib.rs",
+            r#"
+fn f(x: i32) -> i32 { x + 1 }
+
+pub fn run(x: i32) -> i32 {
+    let f = if x > 0 { f(x) } else { 0 };
+    f
+}
+"#,
+        );
+        let f_sym_idx = ir
+            .symbols
+            .iter()
+            .position(|s| s.name == "f" && s.kind == SymbolKind::Function)
+            .expect("fn f");
+        let f_call_ref = ir
+            .references
+            .iter()
+            .find(|r| r.name == "f" && r.kind == RefKind::Call)
+            .expect("call to outer fn f inside let f RHS");
+        assert_eq!(f_call_ref.local_target, Some(DeclIdx(f_sym_idx as u32)));
+    }
+
+    #[test]
+    fn impl_item_attributes_propagate_to_methods_and_serde_rule_removed() {
+        let lang = RustLanguage::new();
+        assert!(
+            lang.built_in_rules()
+                .iter()
+                .all(|r| r.id != "rust:serde-callback")
+        );
+
+        let ir = extract_rs(
+            "src/lib.rs",
+            r#"
+pub struct PyFoo;
+
+#[pymethods]
+impl PyFoo {
+    const VERSION: u32 = 1;
+    fn hello(&self) {}
+}
+"#,
+        );
+        let hello = ir.symbols.iter().find(|s| s.name == "hello").unwrap();
+        let ver = ir.symbols.iter().find(|s| s.name == "VERSION").unwrap();
+        assert!(hello.markers.iter().any(|m| m.name == "pymethods"));
+        assert!(ver.markers.iter().any(|m| m.name == "pymethods"));
+    }
+
+    #[test]
+    fn macro_token_tree_and_cfg_attr_path_and_inline_mod_wildcard() {
+        let ir = extract_rs(
+            "src/lib.rs",
+            r#"
+macro_rules! crate_root {
+    () => {
+        pub mod macro_sub;
+    };
+}
+crate_root!();
+
+cfg_fs! {
+    pub mod fs;
+}
+
+#[cfg_attr(feature = "alt", path = "alt_impl.rs")]
+pub mod imp;
+
+mod inline_mod {
+    pub fn helper() {}
+}
+use inline_mod::*;
+"#,
+        );
+        assert!(ir.imports.iter().any(|i| i.specifier == "mod:macro_sub"));
+        assert!(ir.imports.iter().any(|i| i.specifier == "mod:fs"));
+        assert!(
+            ir.imports
+                .iter()
+                .any(|i| i.specifier == "modpath:alt_impl.rs")
+        );
+        assert!(
+            ir.imports
+                .iter()
+                .any(|i| i.specifier == "self_file:inline_mod" && i.shape == ImportShape::Glob),
+            "expected self_file:inline_mod glob, got {:?}",
+            ir.imports
+        );
+        assert!(
+            !ir.imports.iter().any(|i| i.specifier == "inline_mod"),
+            "inline_mod must not remain bare external specifier"
+        );
+    }
+
+    #[test]
+    fn prunes_macro_metavars_and_resolves_local_impl_trait() {
+        let ir = extract_rs(
+            "src/lib.rs",
+            r#"
+macro_rules! my_mac {
+    ($x:ident) => {};
+}
+
+trait SomeTrait {
+    fn hit(&self);
+}
+
+pub fn wrapper() {
+    struct Local;
+    impl SomeTrait for Local {
+        fn hit(&self) {}
+    }
+    impl_stuff!(T, $x, my_mac);
+}
+"#,
+        );
+        assert!(
+            ir.references
+                .iter()
+                .all(|r| !matches!(r.name.as_str(), "T" | "x" | "my_mac")
+                    || r.local_target.is_some()),
+            "macro placeholders should be pruned, got {:?}",
+            ir.references
+        );
+        assert!(
+            ir.relations.iter().any(|r| {
+                r.kind == RelationKind::Implements
+                    && ir.symbols[r.from.index()].name == "Local"
+                    && r.target.name == "SomeTrait"
+            }),
+            "expected Implements relation for function-local struct Local, got {:?}",
+            ir.relations
+        );
+    }
+
+    #[test]
+    fn prune_macro_placeholders_remaps_ref_indices_and_inner_block_sees_inline_mods() {
+        let lang = RustLanguage::new();
+        assert_eq!(lang.extractor_version(), 15);
+
+        let ir = extract_rs(
+            "src/lib.rs",
+            r#"
+macro_rules! my_mac {
+    ($x:ident) => {};
+}
+
+mod inline_mod {
+    pub fn helper() {}
+}
+
+mod outer {
+    mod inner {
+        pub fn inner_helper() {}
+    }
+    pub fn use_inner() {
+        use inner::*;
+        inner_helper();
+    }
+}
+
+pub fn run(items: Vec<Foo>) {
+    impl_stuff!(T, $x, my_mac);
+    println!("before {}", T);
+    use inline_mod::*;
+    helper();
+    let v = make_val();
+    v.step().finish();
+    for item in make_items() {
+        item.ping();
+    }
+}
+"#,
+        );
+
+        // 1. Every RefIdx in symbols[*].init_ref and references[*].receiver must stay in bounds
+        //    and point to the exact expected Reference name after pruning `T`, `$x`, `my_mac`.
+        for sym in &ir.symbols {
+            if let Some(idx) = sym.init_ref {
+                assert!(
+                    idx.index() < ir.references.len(),
+                    "init_ref {:?} out of bounds (len={})",
+                    idx,
+                    ir.references.len()
+                );
+            }
+        }
+        for r in &ir.references {
+            if let Receiver::ValueOf(idx) | Receiver::ElementOf(idx) = &r.receiver {
+                assert!(
+                    idx.index() < ir.references.len(),
+                    "receiver RefIdx {:?} on `{}` out of bounds (len={})",
+                    idx,
+                    r.name,
+                    ir.references.len()
+                );
+            }
+        }
+        let step_ref = ir
+            .references
+            .iter()
+            .find(|r| r.name == "step")
+            .expect("step ref");
+        match &step_ref.receiver {
+            Receiver::ValueOf(idx) => {
+                assert_eq!(ir.references[idx.index()].name, "make_val");
+            }
+            other => panic!("expected ValueOf(make_val), got {other:?}"),
+        }
+        let finish_ref = ir
+            .references
+            .iter()
+            .find(|r| r.name == "finish")
+            .expect("finish ref");
+        match &finish_ref.receiver {
+            Receiver::ValueOf(idx) => {
+                assert_eq!(ir.references[idx.index()].name, "step");
+            }
+            other => panic!("expected ValueOf(step), got {other:?}"),
+        }
+        let ping_ref = ir
+            .references
+            .iter()
+            .find(|r| r.name == "ping")
+            .expect("ping ref");
+        match &ping_ref.receiver {
+            Receiver::ValueOf(idx) | Receiver::ElementOf(idx) => {
+                let target_name = ir.references[idx.index()].name.as_str();
+                assert!(
+                    matches!(target_name, "make_items" | "item"),
+                    "expected make_items/item, got {target_name}"
+                );
+            }
+            other => panic!("expected ValueOf/ElementOf, got {other:?}"),
+        }
+
+        // 2. Inner-block `use inline_mod::*;` and `use inner::*;` must rewrite to `self_file:...`.
+        assert!(
+            ir.imports
+                .iter()
+                .any(|i| i.specifier == "self_file:inline_mod" && i.shape == ImportShape::Glob),
+            "expected self_file:inline_mod from fn block, got {:?}",
+            ir.imports
+        );
+        assert!(
+            ir.imports
+                .iter()
+                .any(|i| i.specifier == "self_file:outer::inner" && i.shape == ImportShape::Glob),
+            "expected self_file:outer::inner from fn inside mod outer, got {:?}",
+            ir.imports
+        );
+        assert!(
+            !ir.imports
+                .iter()
+                .any(|i| i.specifier == "inline_mod" || i.specifier == "inner"),
+            "inner-block inline mods must not remain bare external specifiers: {:?}",
+            ir.imports
+        );
+    }
+
+    #[test]
+    fn self_module_calls_associated_types_and_macro_binding_paths() {
+        // 1. `self::helper`, `self::imported_fn`, and inline `mod` `self::mod_helper`:
+        let ir = extract_rs(
+            "src/main.rs",
+            r#"
+mod sub {
+    pub fn imported_fn() {}
+}
+use sub::imported_fn;
+
+fn helper(x: usize) -> usize { x + 1 }
+
+mod inner {
+    fn mod_helper() -> usize { 1 }
+    pub fn mod_entry() -> usize { self::mod_helper() }
+}
+
+pub fn run(x: usize) -> usize {
+    imported_fn();
+    let _ = self::imported_fn();
+    let _ = self::unknown_glob();
+    self::helper(x)
+}
+"#,
+        );
+        let helper_idx = ir
+            .symbols
+            .iter()
+            .position(|s| s.name == "helper" && s.owner.is_none())
+            .expect("top-level helper");
+        let helper_ref = ir
+            .references
+            .iter()
+            .find(|r| r.name == "helper" && r.kind == RefKind::Call)
+            .expect("self::helper call ref");
+        assert!(
+            matches!(helper_ref.receiver, Receiver::None)
+                && helper_ref.local_target == Some(DeclIdx(helper_idx as u32)),
+            "expected self::helper to resolve directly to local_target, got {helper_ref:?}"
+        );
+
+        let imp_self_ref = ir
+            .references
+            .iter()
+            .filter(|r| r.name == "imported_fn" && r.kind == RefKind::Call)
+            .nth(1)
+            .expect("second imported_fn call via self::");
+        assert!(
+            matches!(imp_self_ref.receiver, Receiver::None) && imp_self_ref.via_import.is_some(),
+            "expected self::imported_fn to resolve via_import, got {imp_self_ref:?}"
+        );
+
+        let unk_ref = ir
+            .references
+            .iter()
+            .find(|r| r.name == "unknown_glob")
+            .expect("self::unknown_glob ref");
+        match &unk_ref.receiver {
+            Receiver::Namespace(idx) => {
+                assert_eq!(ir.imports[idx.index()].specifier, "self");
+            }
+            other => panic!("expected Receiver::Namespace(\"self\"), got {other:?}"),
+        }
+
+        let mod_helper_idx = ir
+            .symbols
+            .iter()
+            .position(|s| s.name == "mod_helper")
+            .expect("mod_helper symbol");
+        let mod_helper_ref = ir
+            .references
+            .iter()
+            .find(|r| r.name == "mod_helper" && r.kind == RefKind::Call)
+            .expect("self::mod_helper ref");
+        assert!(
+            matches!(mod_helper_ref.receiver, Receiver::None)
+                && mod_helper_ref.local_target == Some(DeclIdx(mod_helper_idx as u32)),
+            "expected inline mod self::mod_helper to resolve to local_target, got {mod_helper_ref:?}"
+        );
+
+        // 2. `resolve_import("self")` from `src/main.rs` with sibling `src/lib.rs` must return `src/main.rs`:
+        let lang = RustLanguage::new();
+        let main_path = ProjectPath::new("src/main.rs");
+        let lib_path = ProjectPath::new("src/lib.rs");
+        let main_id = kndo_model::FileId(1);
+        let lib_id = kndo_model::FileId(0);
+        let lookup = |p: &ProjectPath| {
+            if p == &lib_path {
+                Some(lib_id)
+            } else if p == &main_path {
+                Some(main_id)
+            } else {
+                None
+            }
+        };
+        let exists = |p: &ProjectPath| p == &lib_path || p == &main_path;
+        let dir_files = |_: &str| vec![lib_id, main_id];
+        let dir_exists = |d: &str| d == "src";
+        let ctx = ResolveContext::new(
+            &lookup,
+            &exists,
+            &dir_files,
+            &dir_files,
+            &dir_exists,
+            &[],
+            &[],
+        );
+        assert_eq!(
+            lang.resolve_import("self", &main_path, &ctx),
+            ImportResolution::Files(smallvec::smallvec![main_id])
+        );
+        assert_eq!(
+            lang.resolve_import("self::local_fn", &main_path, &ctx),
+            ImportResolution::Files(smallvec::smallvec![main_id])
+        );
+
+        // 3. `impl Trait for Type { type Iter = IntoIter<T>; }` does not emit `Iter` as symbol/ref,
+        //    while preserving `IntoIter` as a type ref and `trait Foo { type Assoc; }` as a symbol:
+        let assoc_ir = extract_rs(
+            "src/lib.rs",
+            r#"
+pub trait Foo {
+    type Assoc;
+}
+pub struct IntoIter<T>(T);
+pub struct Iter<T>(T);
+impl<T> IntoIterator for Vec<T> {
+    type Iter = IntoIter<T>;
+}
+"#,
+        );
+        assert!(
+            assoc_ir
+                .symbols
+                .iter()
+                .any(|s| s.name == "Assoc" && s.kind == SymbolKind::Type),
+            "trait associated_type must remain a symbol"
+        );
+        let iter_syms: Vec<_> = assoc_ir
+            .symbols
+            .iter()
+            .filter(|s| s.name == "Iter")
+            .collect();
+        assert_eq!(
+            iter_syms.len(),
+            1,
+            "impl_item type Iter must not emit a duplicate symbol: {iter_syms:?}"
+        );
+        assert!(
+            !assoc_ir
+                .references
+                .iter()
+                .any(|r| r.name == "Iter" && r.kind == RefKind::Type),
+            "impl_item LHS `type Iter` must not emit a type ref"
+        );
+        assert!(
+            assoc_ir
+                .references
+                .iter()
+                .any(|r| r.name == "IntoIter" && r.kind == RefKind::Type),
+            "impl_item RHS `= IntoIter<T>` must preserve type ref"
+        );
+
+        // 4. DSL macro `use super::samples; event_kinds! { samples::fn_name }` rewrites `Receiver::Type`
+        //    to `Receiver::Namespace("super::samples")`:
+        let dsl_ir = extract_rs(
+            "src/events/registry.rs",
+            r#"
+use super::samples;
+event_kinds! {
+    sample samples::run_created;
+}
+"#,
+        );
+        let sample_ref = dsl_ir
+            .references
+            .iter()
+            .find(|r| r.name == "run_created")
+            .expect("samples::run_created ref inside DSL macro");
+        match &sample_ref.receiver {
+            Receiver::Namespace(idx) => {
+                assert_eq!(dsl_ir.imports[idx.index()].specifier, "super::samples");
+            }
+            other => panic!("expected Receiver::Namespace(\"super::samples\"), got {other:?}"),
+        }
+
+        // 5. Zero-arg `macro_rules!` expansion importing modules preserves a reference to the
+        //    macro symbol itself (span covers only `token_tree`, not the macro name).
+        let mac_ir = extract_rs(
+            "src/lib.rs",
+            r#"
+macro_rules! crate_root {
+    () => {
+        mod inner;
+    };
+}
+crate_root!();
+"#,
+        );
+        let mac_sym = mac_ir
+            .symbols
+            .iter()
+            .position(|s| s.name == "crate_root")
+            .expect("macro_rules! crate_root symbol");
+        assert!(
+            mac_ir
+                .references
+                .iter()
+                .any(|r| r.name == "crate_root" && r.local_target == Some(DeclIdx(mac_sym as u32))),
+            "zero-arg macro_invocation `crate_root!()` must retain ref to `macro_rules! crate_root`: {:?}",
+            mac_ir.references
+        );
+    }
 }

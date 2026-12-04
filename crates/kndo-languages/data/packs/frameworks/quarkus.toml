@@ -1,0 +1,130 @@
+[pack]
+id = "quarkus"
+name = "Quarkus"
+description = "Quarkus CDI/JAX-RS annotations and BOM/starter transitive implied deps"
+ecosystem = "jvm"
+
+[pack.detect]
+any_dependencies = ["io.quarkus:*"]
+
+[[liveness]]
+id = "quarkus:main"
+effect = "production-root"
+[liveness.trigger]
+marker = "*QuarkusMain"
+
+[[liveness]]
+id = "quarkus:test"
+effect = "test-root"
+[liveness.trigger]
+marker = "*QuarkusTest"
+
+[[liveness]]
+id = "quarkus:application-scoped"
+effect = "production-root"
+[liveness.trigger]
+marker = "*ApplicationScoped"
+
+[[liveness]]
+id = "quarkus:request-scoped"
+effect = "production-root"
+[liveness.trigger]
+marker = "*RequestScoped"
+
+[[liveness]]
+id = "quarkus:singleton"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Singleton"
+
+[[liveness]]
+id = "quarkus:inject"
+effect = "witness"
+[liveness.trigger]
+marker = "*Inject"
+
+[[liveness]]
+id = "quarkus:path"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Path"
+
+[[liveness]]
+id = "quarkus:get"
+effect = "production-root"
+[liveness.trigger]
+marker = "*GET"
+
+[[liveness]]
+id = "quarkus:post"
+effect = "production-root"
+[liveness.trigger]
+marker = "*POST"
+
+[[liveness]]
+id = "quarkus:put"
+effect = "production-root"
+[liveness.trigger]
+marker = "*PUT"
+
+[[liveness]]
+id = "quarkus:delete"
+effect = "production-root"
+[liveness.trigger]
+marker = "*DELETE"
+
+[[liveness]]
+id = "quarkus:patch"
+effect = "production-root"
+[liveness.trigger]
+marker = "*PATCH"
+
+[[liveness]]
+id = "quarkus:startup"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Startup"
+
+[[liveness]]
+id = "quarkus:shutdown"
+effect = "production-root"
+[liveness.trigger]
+marker = "*Shutdown"
+
+[[implied_deps]]
+id = "quarkus:core-cdi"
+when_dep = "io.quarkus:quarkus-*"
+implies = [
+  "io.quarkus",
+  "io.smallrye.*",
+  "io.vertx.*",
+  "jakarta.annotation*",
+  "jakarta.enterprise*",
+  "jakarta.inject*",
+  "jakarta.transaction*",
+  "org.eclipse.microprofile.*",
+  "org.jboss.*",
+]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "quarkus:rest"
+when_dep = "io.quarkus:quarkus-rest*"
+implies = ["jakarta.ws.rs*", "org.jboss.resteasy*"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "quarkus:junit"
+when_dep = "io.quarkus:quarkus-junit*"
+implies = ["org.junit*", "org.hamcrest*"]
+satisfies_unused = false
+satisfies_undeclared = true
+
+[[implied_deps]]
+id = "quarkus:hibernate-orm"
+when_dep = "io.quarkus:quarkus-hibernate-orm*"
+implies = ["jakarta.persistence*", "org.hibernate*"]
+satisfies_unused = false
+satisfies_undeclared = true

@@ -163,6 +163,170 @@
           value: (_)? @symbol.init) @symbol.node))))
  (#set! kind "variable"))
 
+((module
+  body: (statement_block
+    (export_statement
+      declaration: (lexical_declaration
+        (variable_declarator
+          name: (identifier) @symbol.name
+          type: (type_annotation (_) @symbol.type)?
+          value: (_)? @symbol.init) @symbol.node))))
+ (#set! kind "constant"))
+
+((module
+  body: (statement_block
+    (lexical_declaration
+      (variable_declarator
+        name: (identifier) @symbol.name
+        type: (type_annotation (_) @symbol.type)?
+        value: (_)? @symbol.init) @symbol.node)))
+ (#set! kind "constant"))
+
+((module
+  body: (statement_block
+    (export_statement
+      declaration: (variable_declaration
+        (variable_declarator
+          name: (identifier) @symbol.name
+          type: (type_annotation (_) @symbol.type)?
+          value: (_)? @symbol.init) @symbol.node))))
+ (#set! kind "variable"))
+
+((module
+  body: (statement_block
+    (variable_declaration
+      (variable_declarator
+        name: (identifier) @symbol.name
+        type: (type_annotation (_) @symbol.type)?
+        value: (_)? @symbol.init) @symbol.node)))
+ (#set! kind "variable"))
+
+; Top-level & exported destructured const/let/var (`const { a } = obj`, `export const { handlers: { GET, POST } } = ...`)
+((program
+  (lexical_declaration
+    (variable_declarator
+      name: (object_pattern
+        [
+          (shorthand_property_identifier_pattern) @symbol.name
+          (object_assignment_pattern left: (shorthand_property_identifier_pattern) @symbol.name)
+          (pair_pattern value: (identifier) @symbol.name)
+          (pair_pattern value: (assignment_pattern left: (identifier) @symbol.name))
+          (rest_pattern (identifier) @symbol.name)
+          (pair_pattern value: (object_pattern
+            [
+              (shorthand_property_identifier_pattern) @symbol.name
+              (object_assignment_pattern left: (shorthand_property_identifier_pattern) @symbol.name)
+              (pair_pattern value: (identifier) @symbol.name)
+              (pair_pattern value: (assignment_pattern left: (identifier) @symbol.name))
+              (rest_pattern (identifier) @symbol.name)
+              (pair_pattern value: (object_pattern
+                [
+                  (shorthand_property_identifier_pattern) @symbol.name
+                  (object_assignment_pattern left: (shorthand_property_identifier_pattern) @symbol.name)
+                  (pair_pattern value: (identifier) @symbol.name)
+                  (pair_pattern value: (assignment_pattern left: (identifier) @symbol.name))
+                  (rest_pattern (identifier) @symbol.name)
+                ]))
+            ]))
+        ])) @symbol.node))
+ (#set! kind "constant"))
+
+((program
+  (export_statement
+    declaration: (lexical_declaration
+      (variable_declarator
+        name: (object_pattern
+          [
+            (shorthand_property_identifier_pattern) @symbol.name
+            (object_assignment_pattern left: (shorthand_property_identifier_pattern) @symbol.name)
+            (pair_pattern value: (identifier) @symbol.name)
+            (pair_pattern value: (assignment_pattern left: (identifier) @symbol.name))
+            (rest_pattern (identifier) @symbol.name)
+            (pair_pattern value: (object_pattern
+              [
+                (shorthand_property_identifier_pattern) @symbol.name
+                (object_assignment_pattern left: (shorthand_property_identifier_pattern) @symbol.name)
+                (pair_pattern value: (identifier) @symbol.name)
+                (pair_pattern value: (assignment_pattern left: (identifier) @symbol.name))
+                (rest_pattern (identifier) @symbol.name)
+                (pair_pattern value: (object_pattern
+                  [
+                    (shorthand_property_identifier_pattern) @symbol.name
+                    (object_assignment_pattern left: (shorthand_property_identifier_pattern) @symbol.name)
+                    (pair_pattern value: (identifier) @symbol.name)
+                    (pair_pattern value: (assignment_pattern left: (identifier) @symbol.name))
+                    (rest_pattern (identifier) @symbol.name)
+                  ]))
+              ]))
+          ])) @symbol.node)))
+ (#set! kind "constant"))
+
+((program
+  (variable_declaration
+    (variable_declarator
+      name: (object_pattern
+        [
+          (shorthand_property_identifier_pattern) @symbol.name
+          (object_assignment_pattern left: (shorthand_property_identifier_pattern) @symbol.name)
+          (pair_pattern value: (identifier) @symbol.name)
+          (pair_pattern value: (assignment_pattern left: (identifier) @symbol.name))
+          (rest_pattern (identifier) @symbol.name)
+          (pair_pattern value: (object_pattern
+            [
+              (shorthand_property_identifier_pattern) @symbol.name
+              (object_assignment_pattern left: (shorthand_property_identifier_pattern) @symbol.name)
+              (pair_pattern value: (identifier) @symbol.name)
+              (pair_pattern value: (assignment_pattern left: (identifier) @symbol.name))
+              (rest_pattern (identifier) @symbol.name)
+            ]))
+        ])) @symbol.node))
+ (#set! kind "variable"))
+
+((program
+  (export_statement
+    declaration: (variable_declaration
+      (variable_declarator
+        name: (object_pattern
+          [
+            (shorthand_property_identifier_pattern) @symbol.name
+            (object_assignment_pattern left: (shorthand_property_identifier_pattern) @symbol.name)
+            (pair_pattern value: (identifier) @symbol.name)
+            (pair_pattern value: (assignment_pattern left: (identifier) @symbol.name))
+            (rest_pattern (identifier) @symbol.name)
+            (pair_pattern value: (object_pattern
+              [
+                (shorthand_property_identifier_pattern) @symbol.name
+                (object_assignment_pattern left: (shorthand_property_identifier_pattern) @symbol.name)
+                (pair_pattern value: (identifier) @symbol.name)
+                (pair_pattern value: (assignment_pattern left: (identifier) @symbol.name))
+                (rest_pattern (identifier) @symbol.name)
+              ]))
+          ])) @symbol.node)))
+ (#set! kind "variable"))
+
+((program
+  (lexical_declaration
+    (variable_declarator
+      name: (array_pattern
+        [
+          (identifier) @symbol.name
+          (assignment_pattern left: (identifier) @symbol.name)
+          (rest_pattern (identifier) @symbol.name)
+        ])) @symbol.node))
+ (#set! kind "constant"))
+
+((program
+  (export_statement
+    declaration: (lexical_declaration
+      (variable_declarator
+        name: (array_pattern
+          [
+            (identifier) @symbol.name
+            (assignment_pattern left: (identifier) @symbol.name)
+            (rest_pattern (identifier) @symbol.name)
+          ])) @symbol.node)))
+ (#set! kind "constant"))
+
 ; CommonJS `exports.foo = ...`, `module.exports.foo = ...`, and top-level JS object/prototype assignments
 ((program
   (expression_statement

@@ -85,6 +85,14 @@
 
 (function_definition
   parameters: (parameters
+    (typed_parameter (dictionary_splat_pattern (identifier) @symbol.param.name) type: (_) @symbol.param.type))) @symbol.node
+
+(function_definition
+  parameters: (parameters
+    (typed_parameter (list_splat_pattern (identifier) @symbol.param.name) type: (_) @symbol.param.type))) @symbol.node
+
+(function_definition
+  parameters: (parameters
     (default_parameter name: (identifier) @symbol.param.name))) @symbol.node
 
 (function_definition

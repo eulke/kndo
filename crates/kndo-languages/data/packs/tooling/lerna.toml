@@ -1,0 +1,31 @@
+[pack]
+id = "lerna"
+name = "Lerna"
+description = "Lerna monorepo workspace configuration and test fixtures"
+ecosystem = "js"
+
+[pack.detect]
+any_files = ["lerna.json"]
+
+[workspace]
+config_files = ["lerna.json"]
+member_paths = ["packages.*"]
+dep_policy = "inherit-root-dev-deps"
+
+[[files]]
+id = "lerna:config"
+pattern = "*lerna.json"
+role = "tooling"
+effect = "tooling-root"
+
+[[files]]
+id = "lerna:fixtures"
+pattern = "**/__fixtures__/**"
+role = "fixture"
+effect = "test-root"
+
+[[files]]
+id = "lerna:testfixtures"
+pattern = "**/__testfixtures__/**"
+role = "fixture"
+effect = "test-root"

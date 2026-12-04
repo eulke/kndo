@@ -1,0 +1,40 @@
+[pack]
+id = "swift-composable-architecture"
+name = "Swift Composable Architecture"
+description = "TCA @Reducer, @ObservableState, @Dependency, and Reducer body/reduce conformance"
+ecosystem = "swift"
+
+[pack.detect]
+any_imports = ["ComposableArchitecture"]
+
+[[liveness]]
+id = "tca:reducer-attr"
+effect = "production-root"
+[liveness.trigger]
+marker = "Reducer"
+
+[[liveness]]
+id = "tca:observable-state"
+effect = "witness"
+[liveness.trigger]
+marker = "ObservableState"
+
+[[liveness]]
+id = "tca:dependency"
+effect = "witness"
+[liveness.trigger]
+marker = "Dependency"
+
+[[liveness]]
+id = "tca:reducer-body"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "Reducer"
+member = "body"
+
+[[liveness]]
+id = "tca:reducer-reduce"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "Reducer"
+member = "reduce"

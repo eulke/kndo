@@ -1,8 +1,9 @@
 use crate::checks;
 use crate::coverage::{self, CoverageMap, DEFAULT_CRAP_THRESHOLD};
 use crate::liveness::{Liveness, compute_liveness};
+use crate::rules_v2::{self, OverrideSet};
 use kndo_graph::CodeGraph;
-use kndo_model::{Check, Finding, Health, Report, RulePack, sort_findings};
+use kndo_model::{Check, Finding, Health, Report, RulePackV2, sort_findings};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Trait allowing downstream clients to plug custom analyses directly into `run_checks`.
@@ -14,7 +15,7 @@ pub trait CustomCheck: Send + Sync {
 /// Options controlling which checks & rule packs execute.
 pub struct CheckOptions {
     pub checks: BTreeSet<Check>,
-    pub rule_packs: Vec<RulePack>,
+    pub rule_packs_v2: Vec<RulePackV2>,
     pub custom_checks: Vec<Box<dyn CustomCheck>>,
     pub coverage: Option<CoverageMap>,
     pub crap_threshold: f64,
@@ -24,7 +25,7 @@ impl Default for CheckOptions {
     fn default() -> Self {
         Self {
             checks: Check::ALL.iter().copied().collect(),
-            rule_packs: Vec::new(),
+            rule_packs_v2: Vec::new(),
             custom_checks: Vec::new(),
             coverage: None,
             crap_threshold: DEFAULT_CRAP_THRESHOLD,
@@ -37,15 +38,20 @@ impl CheckOptions {
     pub fn only(checks: impl IntoIterator<Item = Check>) -> Self {
         Self {
             checks: checks.into_iter().collect(),
-            rule_packs: Vec::new(),
+            rule_packs_v2: Vec::new(),
             custom_checks: Vec::new(),
             coverage: None,
             crap_threshold: DEFAULT_CRAP_THRESHOLD,
         }
     }
 
-    pub fn with_rule_pack(mut self, pack: RulePack) -> Self {
-        self.rule_packs.push(pack);
+    pub fn with_rule_pack_v2(mut self, pack: RulePackV2) -> Self {
+        self.rule_packs_v2.push(pack);
+        self
+    }
+
+    pub fn with_rule_packs_v2(mut self, packs: impl IntoIterator<Item = RulePackV2>) -> Self {
+        self.rule_packs_v2.extend(packs);
         self
     }
 
@@ -65,24 +71,45 @@ impl CheckOptions {
     }
 }
 
-/// Run the requested checks over a resolved `CodeGraph`, applying inline suppressions
-/// and returning a deterministic `Report`.
+/// Run the requested checks over a resolved `CodeGraph`, applying Block C overrides and
+/// inline `kndo-ignore` suppressions, and returning a deterministic `Report`.
 pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
-    let liveness = compute_liveness(graph, &opts.rule_packs);
+    let overrides = OverrideSet::from_packs(&opts.rule_packs_v2);
+    let liveness = compute_liveness(graph, &opts.rule_packs_v2);
     let mut raw: Vec<Finding> = Vec::new();
 
     for &check in &opts.checks {
+        if overrides.is_check_disabled(check) {
+            continue;
+        }
         match check {
-            Check::Unused => raw.extend(checks::unused(graph, &liveness)),
+            Check::Unused => raw.extend(checks::unused_with_packs(
+                graph,
+                &liveness,
+                &opts.rule_packs_v2,
+            )),
             Check::InternalOnly => raw.extend(checks::internal_only(graph, &liveness)),
-            Check::TestOnly => raw.extend(checks::test_only(graph, &liveness)),
+            Check::TestOnly => raw.extend(checks::test_only_with_packs(
+                graph,
+                &liveness,
+                &opts.rule_packs_v2,
+            )),
             Check::Cyclic => raw.extend(checks::cyclic(graph)),
-            Check::UnusedDependency => raw.extend(checks::unused_dependencies(graph)),
-            Check::UndeclaredDependency => raw.extend(checks::undeclared_dependencies(graph)),
-            Check::UnresolvedImport => raw.extend(checks::unresolved_imports(graph)),
+            Check::UnusedDependency => raw.extend(checks::unused_dependencies_with_packs(
+                graph,
+                &opts.rule_packs_v2,
+            )),
+            Check::UndeclaredDependency => raw.extend(checks::undeclared_dependencies_with_packs(
+                graph,
+                &opts.rule_packs_v2,
+            )),
+            Check::UnresolvedImport => raw.extend(checks::unresolved_imports_with_packs(
+                graph,
+                &opts.rule_packs_v2,
+            )),
             Check::VersionSkew => raw.extend(checks::version_skew(graph)),
             Check::PrivateTypeLeak => raw.extend(checks::private_type_leak(graph, &liveness)),
-            Check::Duplicate => raw.extend(checks::duplicate(graph)),
+            Check::Duplicate => raw.extend(checks::duplicate_with_liveness(graph, &liveness)),
             Check::Untested => {
                 if let Some(ref cov) = opts.coverage {
                     raw.extend(coverage::untested(graph, &liveness, cov));
@@ -93,16 +120,48 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
                     raw.extend(coverage::crap(graph, &liveness, cov, opts.crap_threshold));
                 }
             }
+            Check::Boundary => {
+                raw.extend(rules_v2::evaluate_boundaries(
+                    graph,
+                    &opts.rule_packs_v2,
+                    &overrides,
+                ));
+            }
+            Check::Metric => {
+                raw.extend(rules_v2::evaluate_metrics(
+                    graph,
+                    &opts.rule_packs_v2,
+                    &overrides,
+                ));
+            }
+            Check::Pattern => {
+                raw.extend(rules_v2::evaluate_patterns(
+                    graph,
+                    &opts.rule_packs_v2,
+                    &overrides,
+                ));
+            }
         }
     }
     for custom in &opts.custom_checks {
-        raw.extend(custom.run(graph, &liveness));
+        for f in custom.run(graph, &liveness) {
+            if !overrides.is_check_disabled(f.check)
+                && !overrides.is_rule_disabled(f.rule_id.as_deref())
+            {
+                raw.push(f);
+            }
+        }
     }
 
-    // Apply inline `kndo-ignore` comment suppressions.
+    // Apply Block C overrides (`severity`, `exempt_paths`, `exempt_symbols`) and
+    // inline `kndo-ignore` comment suppressions.
     let mut findings = Vec::with_capacity(raw.len());
     let mut suppressed = 0u64;
-    for f in raw {
+    for mut f in raw {
+        overrides.apply_severity(&mut f);
+        if overrides.is_exempt(graph, &f) {
+            continue;
+        }
         if is_suppressed(graph, &f) {
             suppressed += 1;
         } else {
@@ -156,13 +215,18 @@ fn is_suppressed(graph: &CodeGraph, finding: &Finding) -> bool {
     let Some(file) = graph.file_by_path(path) else {
         return false;
     };
-    let Some(lines) = finding.lines else {
-        return false;
-    };
     let check_name = finding.check.as_str();
     file.ir.suppressions.iter().any(|s| {
-        let cat_ok = s.category == "*" || s.category == check_name;
-        let line_ok = s.line == lines.start || s.line + 1 == lines.start;
+        let cat_ok = s.category == "*"
+            || s.category == check_name
+            || finding
+                .rule_id
+                .as_deref()
+                .is_some_and(|rid| s.category == rid);
+        let line_ok = match finding.lines {
+            Some(lines) => s.line == lines.start || s.line + 1 == lines.start,
+            None => s.line == 1,
+        };
         cat_ok && line_ok
     })
 }

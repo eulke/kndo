@@ -1,0 +1,23 @@
+[pack]
+id = "chai"
+name = "Chai"
+description = "Chai assertion library globals and universal should property"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["chai", "@types/chai", "chai-*"]
+
+[runtime]
+builtin_values = [
+  "assert",
+  "expect",
+  "should",
+]
+universal_members = ["should"]
+
+[[implied_deps]]
+id = "chai:plugins"
+when_dep = "chai"
+implies = ["@types/chai", "chai-*"]
+satisfies_unused = true
+satisfies_undeclared = false

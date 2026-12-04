@@ -1,0 +1,12 @@
+[pack]
+id = "yarn"
+name = "Yarn"
+description = "Yarn Berry/Classic workspaces and cache directories"
+ecosystem = "js"
+
+[pack.detect]
+any_files = ["yarn.lock", ".yarnrc.yml", ".yarnrc"]
+
+[workspace]
+dep_policy = "inherit-root-dev-deps"
+ignore_dirs = [".yarn", ".pnp.*"]

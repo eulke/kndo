@@ -3,8 +3,8 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use kndo::analyze::{CheckOptions, CoverageMap};
 use kndo::{
-    CacheConfig, Check, Confidence, DiskSource, FixOptions, GitSource, Kndo, Severity, Workspace,
-    format, rule_packs,
+    CacheConfig, Check, Confidence, DiskSource, FixOptions, GitSource, Kndo, RulePackV2, Severity,
+    Workspace, format, rule_packs,
 };
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
@@ -29,6 +29,13 @@ struct Cli {
 enum OutputFormat {
     Text,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CheckOutputFormat {
+    Text,
+    Json,
+    Sarif,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -85,9 +92,9 @@ enum Command {
         /// Compare against saved `.kndo/baseline.json`
         #[arg(long)]
         baseline: bool,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
-        /// Optional comma-separated subset of checks (e.g. unused,cyclic,duplicate,crap)
+        #[arg(long, value_enum, default_value_t = CheckOutputFormat::Text)]
+        format: CheckOutputFormat,
+        /// Optional comma-separated subset of checks (`unused`, `internal-only`, `test-only`, `cyclic`, `unused-dependency`, `undeclared-dependency`, `unresolved-import`, `version-skew`, `private-type-leak`, `duplicate`, `untested`, `crap`, `boundary`, `metric`, `pattern`)
         #[arg(long)]
         only: Option<String>,
         /// Minimum finding confidence to report (`certain`, `probable`, `possible`)
@@ -99,12 +106,9 @@ enum Command {
         /// Coverage report file(s) (LCOV, GoCover, Cobertura XML, or JaCoCo XML; auto-detected)
         #[arg(long = "coverage")]
         coverage: Vec<PathBuf>,
-        /// Built-in framework rule pack preset(s) (e.g. react, nextjs, spring, fastapi, swiftui)
-        #[arg(long = "preset")]
-        presets: Vec<String>,
-        /// External `.toml` or `.json` RulePack file(s)
-        #[arg(long = "pack")]
-        packs: Vec<PathBuf>,
+        /// Built-in RulePack v2 ID (e.g. `react`, `nextjs`) or `.toml`/`.json` file path (repeatable)
+        #[arg(long = "pack", value_name = "ID_OR_FILE")]
+        packs: Vec<String>,
         /// CRAP score threshold for `--coverage` runs (default: 30.0)
         #[arg(long)]
         crap_threshold: Option<f64>,
@@ -131,22 +135,19 @@ enum Command {
         /// Restrict fixes to files modified since `<GIT_REF>` (+ dirty working tree)
         #[arg(long)]
         since: Option<String>,
-        /// Optional comma-separated subset of checks (e.g. unused,internal-only,cyclic)
+        /// Optional comma-separated subset of checks (`unused`, `internal-only`, `test-only`, `cyclic`, `unused-dependency`, `undeclared-dependency`, `unresolved-import`, `version-skew`, `private-type-leak`, `duplicate`, `untested`, `crap`, `boundary`, `metric`, `pattern`)
         #[arg(long)]
         only: Option<String>,
         /// Minimum finding confidence to fix (`certain`, `probable`, `possible`)
         #[arg(long, value_enum, default_value_t = ConfidenceArg::Possible)]
         min_confidence: ConfidenceArg,
-        /// Built-in framework rule pack preset(s)
-        #[arg(long = "preset")]
-        presets: Vec<String>,
-        /// External `.toml` or `.json` RulePack file(s)
-        #[arg(long = "pack")]
-        packs: Vec<PathBuf>,
+        /// Built-in RulePack v2 ID (e.g. `react`, `nextjs`) or `.toml`/`.json` file path (repeatable)
+        #[arg(long = "pack", value_name = "ID_OR_FILE")]
+        packs: Vec<String>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
-    /// Generate a tailored `kndo.toml` with auto-detected framework presets
+    /// Generate a tailored RulePack v2 `kndo.toml`
     Init {
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -157,10 +158,13 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// List the built-in RulePack store and highlight packs auto-detected for this project
+    /// List the built-in RulePack v2 store and local `.kndo/packs/*.toml` packs, or inspect one pack
+    #[command(args_conflicts_with_subcommands = true)]
     Packs {
-        #[arg(default_value = ".")]
-        path: PathBuf,
+        #[command(subcommand)]
+        subcommand: Option<PacksSubcommand>,
+        /// Project path to check for auto-detected and local packs (defaults to `.`)
+        path: Option<PathBuf>,
         /// Show only packs auto-detected for this project
         #[arg(long)]
         detected: bool,
@@ -235,6 +239,19 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum PacksSubcommand {
+    /// Inspect one built-in or local RulePack v2 (DAG inheritance chain and Block A/B/C summary)
+    Inspect {
+        /// Built-in pack ID (e.g. `nextjs`), local pack ID, or relative pack file path
+        id: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let no_cache = cli.no_cache;
@@ -244,12 +261,11 @@ fn main() -> ExitCode {
         since: None,
         staged: false,
         baseline: false,
-        format: OutputFormat::Text,
+        format: CheckOutputFormat::Text,
         only: None,
         min_confidence: ConfidenceArg::Possible,
         fail_on: FailOnArg::Info,
         coverage: Vec::new(),
-        presets: Vec::new(),
         packs: Vec::new(),
         crap_threshold: None,
     });
@@ -294,6 +310,14 @@ fn write_stdout_line(s: &str) -> Result<(), String> {
 }
 
 fn open_workspace(path: &Path, no_cache: bool) -> Result<Workspace, String> {
+    open_workspace_with_packs(path, no_cache, Vec::new())
+}
+
+fn open_workspace_with_packs(
+    path: &Path,
+    no_cache: bool,
+    packs: Vec<RulePackV2>,
+) -> Result<Workspace, String> {
     let src = DiskSource::new(path).map_err(|e| e.to_string())?;
     let cache = if no_cache {
         CacheConfig::Disabled
@@ -303,11 +327,16 @@ fn open_workspace(path: &Path, no_cache: bool) -> Result<Workspace, String> {
     Kndo::builder()
         .source(src)
         .cache(cache)
+        .with_rule_packs_v2(packs)
         .build()
         .map_err(|e| e.to_string())
 }
 
-fn open_staged(path: &Path, no_cache: bool) -> Result<Workspace, String> {
+fn open_staged_with_packs(
+    path: &Path,
+    no_cache: bool,
+    packs: Vec<RulePackV2>,
+) -> Result<Workspace, String> {
     let src = GitSource::staged(path);
     let cache = if no_cache {
         CacheConfig::Disabled
@@ -317,8 +346,34 @@ fn open_staged(path: &Path, no_cache: bool) -> Result<Workspace, String> {
     Kndo::builder()
         .source(src)
         .cache(cache)
+        .with_rule_packs_v2(packs)
         .build()
         .map_err(|e| e.to_string())
+}
+
+fn load_cli_packs(specs: &[String]) -> Result<Vec<RulePackV2>, String> {
+    let mut out = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let trimmed = spec.trim();
+        if Path::new(trimmed).is_file() {
+            out.push(kndo::load_rule_pack(trimmed).map_err(|e| e.to_string())?);
+        } else if let Some(pack) = rule_packs::by_id(trimmed) {
+            out.push(pack);
+        } else if trimmed.ends_with(".toml")
+            || trimmed.ends_with(".json")
+            || trimmed.starts_with("./")
+            || trimmed.starts_with("../")
+            || trimmed.contains('/')
+        {
+            out.push(kndo::load_rule_pack(trimmed).map_err(|e| e.to_string())?);
+        } else {
+            return Err(format!(
+                "unknown rule pack `{trimmed}` (run `kndo packs` to list all {} built-in packs, or pass a `.toml`/`.json` file path)",
+                rule_packs::all_builtin_packs().len()
+            ));
+        }
+    }
+    Ok(out)
 }
 
 fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
@@ -334,7 +389,6 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             min_confidence,
             fail_on,
             coverage,
-            presets,
             packs,
             crap_threshold,
         } => {
@@ -342,19 +396,7 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             if let Some(th) = crap_threshold {
                 opts = opts.with_crap_threshold(th);
             }
-            for name in &presets {
-                let pack = rule_packs::by_name(name).ok_or_else(|| {
-                    format!(
-                        "unknown preset `{name}` (run `kndo packs` to list all {} built-in packs)",
-                        rule_packs::AVAILABLE.len()
-                    )
-                })?;
-                opts = opts.with_rule_pack(pack);
-            }
-            for pack_path in &packs {
-                let pack = kndo::load_rule_pack(pack_path).map_err(|e| e.to_string())?;
-                opts = opts.with_rule_pack(pack);
-            }
+            let cli_packs = load_cli_packs(&packs)?;
             if !coverage.is_empty() {
                 let mut cov = CoverageMap::new();
                 for cov_path in &coverage {
@@ -366,9 +408,9 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 opts = opts.with_coverage(cov);
             }
             let ws = if staged {
-                open_staged(&path, no_cache)?
+                open_staged_with_packs(&path, no_cache, cli_packs)?
             } else {
-                open_workspace(&path, no_cache)?
+                open_workspace_with_packs(&path, no_cache, cli_packs)?
             };
             let min_conf = min_confidence.into_confidence();
             let min_conf_rank = kndo::confidence_rank(min_conf);
@@ -379,10 +421,13 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 d.added
                     .retain(|f| kndo::confidence_rank(f.confidence) >= min_conf_rank);
                 match fmt {
-                    OutputFormat::Json => {
+                    CheckOutputFormat::Json => {
                         write_stdout_line(&serde_json::to_string_pretty(&d).unwrap())?;
                     }
-                    OutputFormat::Text => write_stdout(&format::render_diff_compact(&d))?,
+                    CheckOutputFormat::Sarif => {
+                        write_stdout_line(&format::render_diff_sarif(&d))?;
+                    }
+                    CheckOutputFormat::Text => write_stdout(&format::render_diff_compact(&d))?,
                 }
                 return Ok(kndo::should_fail_findings(&d.added, fail_sev));
             }
@@ -391,10 +436,13 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 d.added
                     .retain(|f| kndo::confidence_rank(f.confidence) >= min_conf_rank);
                 match fmt {
-                    OutputFormat::Json => {
+                    CheckOutputFormat::Json => {
                         write_stdout_line(&serde_json::to_string_pretty(&d).unwrap())?;
                     }
-                    OutputFormat::Text => write_stdout(&format::render_diff_compact(&d))?,
+                    CheckOutputFormat::Sarif => {
+                        write_stdout_line(&format::render_diff_sarif(&d))?;
+                    }
+                    CheckOutputFormat::Text => write_stdout(&format::render_diff_compact(&d))?,
                 }
                 return Ok(kndo::should_fail_findings(&d.added, fail_sev));
             }
@@ -409,10 +457,13 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 kndo::filter_report_by_paths(&mut report, &changed);
             }
             match fmt {
-                OutputFormat::Json => {
+                CheckOutputFormat::Json => {
                     write_stdout_line(&serde_json::to_string_pretty(&report).unwrap())?;
                 }
-                OutputFormat::Text => write_stdout(&format::render_report_compact(&report))?,
+                CheckOutputFormat::Sarif => {
+                    write_stdout_line(&format::render_report_sarif(&report))?;
+                }
+                CheckOutputFormat::Text => write_stdout(&format::render_report_compact(&report))?,
             }
             Ok(kndo::should_fail_findings(&report.findings, fail_sev))
         }
@@ -426,26 +477,12 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             since,
             only,
             min_confidence,
-            presets,
             packs,
             format: fmt,
         } => {
-            let mut check_opts = parse_check_options(only.as_deref())?;
-            for name in &presets {
-                let pack = rule_packs::by_name(name).ok_or_else(|| {
-                    format!(
-                        "unknown preset `{name}` (run `kndo packs` to list all {} built-in packs)",
-                        rule_packs::AVAILABLE.len()
-                    )
-                })?;
-                check_opts = check_opts.with_rule_pack(pack);
-            }
-            for pack_path in &packs {
-                let pack = kndo::load_rule_pack(pack_path).map_err(|e| e.to_string())?;
-                check_opts = check_opts.with_rule_pack(pack);
-            }
-
-            let ws = open_workspace(&path, no_cache)?;
+            let check_opts = parse_check_options(only.as_deref())?;
+            let cli_packs = load_cli_packs(&packs)?;
+            let ws = open_workspace_with_packs(&path, no_cache, cli_packs)?;
             let only_paths = if let Some(ref since_ref) = since {
                 let root = ws
                     .root_dir()
@@ -528,7 +565,8 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             dry_run,
         } => {
             let ws = open_workspace(&path, no_cache)?;
-            let detected = ws.detect_presets();
+            let detected_ids = ws.detected_pack_ids();
+            let detected: Vec<&str> = detected_ids.iter().map(|s| s.as_str()).collect();
             let toml_text = render_init_toml(&detected);
             let target = path.join("kndo.toml");
             if dry_run {
@@ -543,7 +581,7 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             }
             std::fs::write(&target, toml_text).map_err(|e| e.to_string())?;
             write_stdout_line(&format!(
-                "wrote {} (detected presets: {})",
+                "wrote {} (detected packs: {})",
                 target.display(),
                 if detected.is_empty() {
                     "none".to_string()
@@ -554,56 +592,66 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             Ok(false)
         }
         Command::Packs {
+            subcommand,
             path,
             detected: only_detected,
             format: fmt,
         } => {
-            let detected_set: HashSet<&str> = match open_workspace(&path, no_cache) {
-                Ok(ws) => ws.detect_presets().into_iter().collect(),
-                Err(_) => HashSet::new(),
-            };
-            let catalog: Vec<_> = rule_packs::catalog()
+            if let Some(PacksSubcommand::Inspect {
+                id,
+                path: inspect_path,
+                format: inspect_fmt,
+            }) = subcommand
+            {
+                let ws = open_workspace(&inspect_path, no_cache)?;
+                let inspect = ws.inspect_pack(&id)?;
+                match inspect_fmt {
+                    OutputFormat::Json => {
+                        let payload = format::render_pack_inspect_json(&inspect);
+                        write_stdout_line(&serde_json::to_string_pretty(&payload).unwrap())?;
+                    }
+                    OutputFormat::Text => {
+                        write_stdout(&format::render_pack_inspect_text(&inspect))?;
+                    }
+                }
+                return Ok(false);
+            }
+
+            let path = path.unwrap_or_else(|| PathBuf::from("."));
+            let ws = open_workspace(&path, no_cache)?;
+            let detected_set: HashSet<String> = ws
+                .detected_pack_ids()
                 .into_iter()
-                .filter(|p| !only_detected || detected_set.contains(p.name.as_str()))
+                .map(|s| s.to_string())
                 .collect();
+            let active_set: HashSet<String> = ws
+                .active_packs()
+                .iter()
+                .filter(|p| !p.pack.id.is_empty())
+                .map(|p| p.pack.id.to_ascii_lowercase())
+                .collect();
+            let local_packs = ws.local_packs().to_vec();
+            let catalog = rule_packs::catalog();
             match fmt {
                 OutputFormat::Json => {
-                    let payload: Vec<_> = catalog
-                        .iter()
-                        .map(|p| {
-                            serde_json::json!({
-                                "name": p.name,
-                                "ecosystem": p.ecosystem,
-                                "extends": p.extends,
-                                "rules": p.rule_count,
-                                "detected": detected_set.contains(p.name.as_str()),
-                                "description": p.description,
-                            })
-                        })
-                        .collect();
+                    let payload = format::render_pack_catalog_json(
+                        &catalog,
+                        &local_packs,
+                        &detected_set,
+                        &active_set,
+                        only_detected,
+                    );
                     write_stdout_line(&serde_json::to_string_pretty(&payload).unwrap())?;
                 }
                 OutputFormat::Text => {
-                    if catalog.is_empty() {
-                        write_stdout_line("no matching packs")?;
-                    } else {
-                        for p in &catalog {
-                            let tag = if detected_set.contains(p.name.as_str()) {
-                                " [detected]"
-                            } else {
-                                ""
-                            };
-                            let ext = if p.extends.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" (extends: {})", p.extends.join(", "))
-                            };
-                            write_stdout_line(&format!(
-                                "{:<12} {:<8} {:>2} rules{}{} — {}",
-                                p.name, p.ecosystem, p.rule_count, tag, ext, p.description
-                            ))?;
-                        }
-                    }
+                    let text = format::render_pack_catalog_text(
+                        &catalog,
+                        &local_packs,
+                        &detected_set,
+                        &active_set,
+                        only_detected,
+                    );
+                    write_stdout(&text)?;
                 }
             }
             Ok(false)
@@ -733,21 +781,30 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
     }
 }
 
-fn render_init_toml(presets: &[&str]) -> String {
+fn render_init_toml(detected: &[&str]) -> String {
     let mut out = String::new();
-    out.push_str("# kndo project configuration — generated by `kndo init`\n");
-    out.push_str("# Run `kndo packs` to explore all built-in framework rule packs.\n\n");
-    if presets.is_empty() {
-        out.push_str("presets = []\n");
+    out.push_str("# kndo project configuration (RulePack v2) — generated by `kndo init`\n");
+    out.push_str("# Run `kndo packs` to explore built-in packs, or drop custom rules in `.kndo/packs/*.toml`.\n\n");
+    out.push_str(
+        "# Built-in packs matching this project are auto-detected and enabled by default.\n",
+    );
+    out.push_str("# auto_packs = false\n");
+    out.push_str("# disable_packs = []\n");
+    out.push_str("# crap_threshold = 30.0\n\n");
+    out.push_str("[pack]\n");
+    if detected.is_empty() {
+        out.push_str("# extends = [\"react\", \"vitest\"]\n\n");
     } else {
-        let quoted: Vec<String> = presets.iter().map(|p| format!("\"{p}\"")).collect();
-        out.push_str(&format!("presets = [{}]\n", quoted.join(", ")));
+        let quoted: Vec<String> = detected.iter().map(|p| format!("\"{p}\"")).collect();
+        out.push_str(&format!(
+            "# Detected packs (auto-enabled): {}\n",
+            detected.join(", ")
+        ));
+        out.push_str(&format!("# extends = [{}]\n\n", quoted.join(", ")));
     }
-    out.push_str("# auto_presets = false\n");
-    out.push_str("# pack_files = [\"./.kndo/custom-pack.toml\"]\n\n");
-    out.push_str("[checks]\n");
-    out.push_str("# disabled = [\"version-skew\"]\n");
-    out.push_str("# crap_threshold = 30.0\n");
+    out.push_str("[overrides]\n");
+    out.push_str("# disable_checks = [\"version-skew\"]\n");
+    out.push_str("# disable_rules = []\n");
     out
 }
 
