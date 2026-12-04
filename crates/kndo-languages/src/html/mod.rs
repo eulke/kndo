@@ -8,8 +8,8 @@
 
 use kndo_model::{
     FileIR, FileRole, Import, ImportResolution, ImportShape, ImportTiming, LanguageSemantics,
-    Marker, ProjectPath, Receiver, RefKind, Reference, Rule, RuleEffect, RuleTrigger, Span, Symbol,
-    SymbolKind, TypeExpr, Visibility, VisibilityModel,
+    LivenessRule, Marker, ProjectPath, Receiver, RefKind, Reference, RuleEffect, RuleTrigger, Span,
+    Symbol, SymbolKind, TypeExpr, Visibility, VisibilityModel,
 };
 use kndo_syntax::unread::collect_suppressions;
 use kndo_syntax::{Language, ResolveContext, SyntaxError, SyntaxProfile};
@@ -293,11 +293,12 @@ impl Language for HtmlLanguage {
         ImportResolution::Unresolved
     }
 
-    fn built_in_rules(&self) -> Vec<Rule> {
-        vec![Rule {
+    fn built_in_rules(&self) -> Vec<LivenessRule> {
+        vec![LivenessRule {
             id: SmolStr::new_static("html:entry"),
             trigger: RuleTrigger::Marker(SmolStr::new_static("html:entry")),
             effect: RuleEffect::ProductionRoot,
+            roles: Vec::new(),
         }]
     }
 }

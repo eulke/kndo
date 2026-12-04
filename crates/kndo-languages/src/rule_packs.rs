@@ -1,4 +1,4 @@
-//! Built-in declarative `RulePack v2` registry, atomic `[detect]` evaluation,
+//! Built-in declarative `RulePack` registry, atomic `[detect]` evaluation,
 //! and DAG `extends` composition engine.
 //!
 //! All built-in packs live under `crates/kndo-languages/data/packs/**/*.toml`,
@@ -7,7 +7,7 @@
 
 use globset::{Glob, GlobMatcher};
 use kndo_model::{
-    DetectKeyword, DetectPredicates, DetectSpec, PackExtend, ProjectPath, RulePackV2, UnitSpec,
+    DetectKeyword, DetectPredicates, DetectSpec, PackExtend, ProjectPath, RulePack, UnitSpec,
 };
 use smol_str::SmolStr;
 use std::collections::{HashMap, HashSet};
@@ -16,14 +16,14 @@ use std::sync::OnceLock;
 
 include!(concat!(env!("OUT_DIR"), "/builtin_packs.rs"));
 
-/// One embedded built-in `RulePackV2` entry loaded from `data/packs/<category>/<id>.toml`.
+/// One embedded built-in `RulePack` entry loaded from `data/packs/<category>/<id>.toml`.
 #[derive(Debug, Clone)]
 pub struct BuiltinPackEntry {
     pub category: SmolStr,
     pub id: SmolStr,
     pub rel_path: SmolStr,
     pub toml_source: &'static str,
-    pub pack: RulePackV2,
+    pub pack: RulePack,
 }
 
 /// Summary metadata for a built-in or local pack (used by `kndo packs` and `kndo-mcp`).
@@ -48,11 +48,11 @@ pub struct DetectContext<'a> {
     pub markers: &'a [SmolStr],
 }
 
-/// A local or user-supplied `RulePackV2` (e.g. `.kndo/packs/*.toml`, `kndo.toml`, or `--pack`).
+/// A local or user-supplied `RulePack` (e.g. `.kndo/packs/*.toml`, `kndo.toml`, or `--pack`).
 #[derive(Debug, Clone)]
 pub struct LoadedLocalPack {
     pub path: Option<ProjectPath>,
-    pub pack: RulePackV2,
+    pub pack: RulePack,
     /// Whether `detect = None` activates this pack by default (`true` for local/kndo.toml packs).
     pub default_active: bool,
 }
@@ -60,7 +60,7 @@ pub struct LoadedLocalPack {
 /// Output of workspace pack resolution (`resolve_workspace_packs`).
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedPacks {
-    pub active_packs: Vec<RulePackV2>,
+    pub active_packs: Vec<RulePack>,
     pub detected_ids: Vec<SmolStr>,
     pub local_ids: Vec<SmolStr>,
 }
@@ -72,19 +72,19 @@ pub struct PackInspect {
     pub category: Option<SmolStr>,
     pub rel_path: Option<SmolStr>,
     pub source_kind: &'static str,
-    pub pack: RulePackV2,
+    pub pack: RulePack,
     pub extends_chain: Vec<SmolStr>,
-    pub resolved_packs: Vec<RulePackV2>,
+    pub resolved_packs: Vec<RulePack>,
 }
 
 static REGISTRY: OnceLock<Vec<BuiltinPackEntry>> = OnceLock::new();
 
-/// All embedded built-in `RulePackV2` entries in deterministic sorted order.
+/// All embedded built-in `RulePack` entries in deterministic sorted order.
 pub fn all_builtin_packs() -> &'static [BuiltinPackEntry] {
     REGISTRY.get_or_init(|| {
         let mut entries = Vec::with_capacity(BUILTIN_PACK_SOURCES.len());
         for &(rel_path, toml_source) in BUILTIN_PACK_SOURCES {
-            let mut pack: RulePackV2 = toml::from_str(toml_source)
+            let mut pack: RulePack = toml::from_str(toml_source)
                 .unwrap_or_else(|e| panic!("invalid built-in pack `{rel_path}.toml`: {e}"));
             let (category, stem) = match rel_path.split_once('/') {
                 Some((cat, rest)) => {
@@ -109,8 +109,8 @@ pub fn all_builtin_packs() -> &'static [BuiltinPackEntry] {
     })
 }
 
-/// Count declarative rules declared in a `RulePackV2`.
-pub fn count_pack_rules(pack: &RulePackV2) -> usize {
+/// Count declarative rules declared in a `RulePack`.
+pub fn count_pack_rules(pack: &RulePack) -> usize {
     pack.files.len()
         + pack.configs.len()
         + pack.implied_deps.len()
@@ -120,7 +120,7 @@ pub fn count_pack_rules(pack: &RulePackV2) -> usize {
         + pack.patterns.len()
 }
 
-/// Return the full built-in `RulePackV2` catalog in deterministic order.
+/// Return the full built-in `RulePack` catalog in deterministic order.
 pub fn catalog() -> Vec<PackSummary> {
     all_builtin_packs()
         .iter()
@@ -155,8 +155,8 @@ pub fn entry_by_id(id: &str) -> Option<&'static BuiltinPackEntry> {
     })
 }
 
-/// Look up a built-in `RulePackV2` by ID or `category/id` relative path (case-insensitive).
-pub fn by_id(id: &str) -> Option<RulePackV2> {
+/// Look up a built-in `RulePack` by ID or `category/id` relative path (case-insensitive).
+pub fn by_id(id: &str) -> Option<RulePack> {
     entry_by_id(id).map(|e| e.pack.clone())
 }
 
@@ -203,24 +203,24 @@ impl PackExtendExt for PackExtend {
 /// - `detect = { ... }` evaluates logical AND across all non-empty predicate lists
 ///   (and `false` if all lists are empty).
 pub fn eval_detect(
-    pack: &RulePackV2,
+    pack: &RulePack,
     default_when_none: bool,
     ctx: &DetectContext<'_>,
-    resolve_target: &dyn Fn(&str) -> Option<(RulePackV2, bool)>,
+    resolve_target: &dyn Fn(&str) -> Option<(RulePack, bool)>,
 ) -> bool {
     let mut active = HashSet::new();
     eval_detect_inner(pack, default_when_none, ctx, resolve_target, &mut active)
 }
 
 struct DetectTarget {
-    pack: RulePackV2,
+    pack: RulePack,
     default_when_none: bool,
     dir: String,
     canon_key: String,
 }
 
 fn eval_detect_with_dir(
-    pack: &RulePackV2,
+    pack: &RulePack,
     default_when_none: bool,
     pack_dir: &str,
     canon_key: &str,
@@ -270,10 +270,10 @@ fn eval_detect_with_dir(
 }
 
 fn eval_detect_inner(
-    pack: &RulePackV2,
+    pack: &RulePack,
     default_when_none: bool,
     ctx: &DetectContext<'_>,
-    resolve_target: &dyn Fn(&str) -> Option<(RulePackV2, bool)>,
+    resolve_target: &dyn Fn(&str) -> Option<(RulePack, bool)>,
     active: &mut HashSet<String>,
 ) -> bool {
     match &pack.pack.detect {
@@ -444,9 +444,9 @@ fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
 // Arbitrary DAG `extends` Composition & Resolution
 // ============================================================================
 
-/// Expand a list of `RulePackV2` packs (resolving `extends` against each other and
+/// Expand a list of `RulePack` packs (resolving `extends` against each other and
 /// the built-in store) without external file-path references.
-pub fn expand_v2_packs(packs: Vec<RulePackV2>) -> Result<Vec<RulePackV2>, String> {
+pub fn expand_packs(packs: Vec<RulePack>) -> Result<Vec<RulePack>, String> {
     let locals: Vec<LoadedLocalPack> = packs
         .into_iter()
         .map(|pack| LoadedLocalPack {
@@ -460,7 +460,7 @@ pub fn expand_v2_packs(packs: Vec<RulePackV2>) -> Result<Vec<RulePackV2>, String
     Ok(resolved)
 }
 
-/// Resolve all active `RulePackV2` packs for a workspace:
+/// Resolve all active `RulePack` packs for a workspace:
 /// - Evaluates `[detect]` on `local_packs` (`default_active` for `.kndo/packs/*.toml` / `kndo.toml`)
 /// - When `auto_packs` is true, evaluates `[detect]` on all built-in packs
 /// - Excludes any pack IDs listed in `disable_packs`
@@ -521,7 +521,10 @@ pub fn resolve_workspace_packs(
             });
         }
         if looks_like_path_ref(t_trimmed) {
-            let norm = normalize_rel_path(referrer_dir, t_trimmed);
+            let norm = ProjectPath::new(referrer_dir)
+                .join(t_trimmed)
+                .as_str()
+                .to_string();
             let norm_low = norm.to_ascii_lowercase();
             if let Some((canon_key, lp)) = local_by_path.get(&norm_low) {
                 let dir = lp
@@ -675,7 +678,7 @@ pub fn inspect_pack(
             "builtin",
         )
     } else if looks_like_path_ref(needle) {
-        let norm = normalize_rel_path("", needle);
+        let norm = kndo_model::normalize_rel_path(needle).as_str().to_string();
         let proj_path = ProjectPath::new(&norm);
         let bytes =
             read_rel_file(&proj_path).ok_or_else(|| format!("pack `{id_or_path}` not found"))?;
@@ -744,7 +747,7 @@ fn resolve_roots(
     all_locals: &[LoadedLocalPack],
     disabled_set: &HashSet<String>,
     read_rel_file: &dyn Fn(&ProjectPath) -> Option<Vec<u8>>,
-) -> Result<Vec<RulePackV2>, String> {
+) -> Result<Vec<RulePack>, String> {
     let mut local_by_id: HashMap<String, (String, &LoadedLocalPack)> = HashMap::new();
     for (idx, lp) in all_locals.iter().enumerate() {
         if !lp.pack.pack.id.is_empty() {
@@ -788,11 +791,11 @@ fn canonical_local_key(lp: &LoadedLocalPack, idx: usize) -> String {
 }
 
 fn visit_node(
-    mut pack: RulePackV2,
+    mut pack: RulePack,
     key: String,
     pack_dir: String,
     env: &mut DagEnv<'_>,
-    out: &mut Vec<RulePackV2>,
+    out: &mut Vec<RulePack>,
 ) -> Result<(), String> {
     if env.visited_unfiltered.contains(&key) || env.active.contains(&key) {
         return Ok(());
@@ -813,7 +816,7 @@ fn visit_node(
     });
     let ext_env: &mut DagEnv<'_> = sub_env_storage.as_mut().unwrap_or(env);
 
-    let mut inherited: Vec<RulePackV2> = Vec::new();
+    let mut inherited: Vec<RulePack> = Vec::new();
     let extends = pack.pack.extends.clone();
     for ext in &extends {
         let target = ext.target();
@@ -895,7 +898,7 @@ fn resolve_target(
     referrer_dir: &str,
     child_id: &str,
     env: &DagEnv<'_>,
-) -> Result<Option<(RulePackV2, String, String)>, String> {
+) -> Result<Option<(RulePack, String, String)>, String> {
     let t_trimmed = target.trim();
     let t_low = t_trimmed.to_ascii_lowercase();
 
@@ -909,7 +912,10 @@ fn resolve_target(
     }
 
     if looks_like_path_ref(t_trimmed) {
-        let norm = normalize_rel_path(referrer_dir, t_trimmed);
+        let norm = ProjectPath::new(referrer_dir)
+            .join(t_trimmed)
+            .as_str()
+            .to_string();
         let proj_path = ProjectPath::new(&norm);
         if let Some(bytes) = (env.read_rel_file)(&proj_path) {
             let text = std::str::from_utf8(&bytes)
@@ -952,14 +958,13 @@ fn looks_like_path_ref(s: &str) -> bool {
         || s.ends_with(".json")
 }
 
-fn parse_pack_bytes(text: &str, path_hint: &str) -> Result<RulePackV2, String> {
+fn parse_pack_bytes(text: &str, path_hint: &str) -> Result<RulePack, String> {
     let trimmed = text.trim_start();
-    let mut pack: RulePackV2 = if path_hint.ends_with(".json") || trimmed.starts_with('{') {
+    let mut pack: RulePack = if path_hint.ends_with(".json") || trimmed.starts_with('{') {
         serde_json::from_str(trimmed)
-            .map_err(|e| format!("invalid JSON RulePackV2 `{path_hint}`: {e}"))?
+            .map_err(|e| format!("invalid JSON RulePack `{path_hint}`: {e}"))?
     } else {
-        toml::from_str(trimmed)
-            .map_err(|e| format!("invalid TOML RulePackV2 `{path_hint}`: {e}"))?
+        toml::from_str(trimmed).map_err(|e| format!("invalid TOML RulePack `{path_hint}`: {e}"))?
     };
     if pack.pack.id.is_empty()
         && let Some(stem) = Path::new(path_hint).file_stem().and_then(|s| s.to_str())
@@ -967,27 +972,6 @@ fn parse_pack_bytes(text: &str, path_hint: &str) -> Result<RulePackV2, String> {
         pack.pack.id = SmolStr::new(stem);
     }
     Ok(pack)
-}
-
-fn normalize_rel_path(base_dir: &str, rel: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    if !base_dir.is_empty() {
-        for seg in base_dir.split('/') {
-            if !seg.is_empty() && seg != "." {
-                parts.push(seg);
-            }
-        }
-    }
-    for seg in rel.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            s => parts.push(s),
-        }
-    }
-    parts.join("/")
 }
 
 // ============================================================================
@@ -1014,7 +998,7 @@ fn is_section_name(s: &str) -> bool {
     )
 }
 
-fn apply_only_and_disable(pack: &mut RulePackV2, only: &[SmolStr], disable: &[SmolStr]) {
+fn apply_only_and_disable(pack: &mut RulePack, only: &[SmolStr], disable: &[SmolStr]) {
     if !only.is_empty() {
         let tokens: HashSet<String> = only.iter().map(|s| normalize_section_token(s)).collect();
         let raw_ids: HashSet<&str> = only.iter().map(|s| s.as_str()).collect();
@@ -1110,7 +1094,7 @@ fn apply_only_and_disable(pack: &mut RulePackV2, only: &[SmolStr], disable: &[Sm
 
 /// Across an expanded post-order pack sequence (`parents` before `children`),
 /// keep only the **last (child-most)** rule for any duplicate non-empty rule ID.
-pub fn dedup_named_rules(packs: &mut [RulePackV2]) {
+pub fn dedup_named_rules(packs: &mut [RulePack]) {
     dedup_list(packs, |p| &mut p.files, |r| r.id.as_deref());
     dedup_list(packs, |p| &mut p.configs, |r| r.id.as_deref());
     dedup_list(packs, |p| &mut p.implied_deps, |r| r.id.as_deref());
@@ -1126,8 +1110,8 @@ pub fn dedup_named_rules(packs: &mut [RulePackV2]) {
 }
 
 fn dedup_list<T>(
-    packs: &mut [RulePackV2],
-    get_vec: fn(&mut RulePackV2) -> &mut Vec<T>,
+    packs: &mut [RulePack],
+    get_vec: fn(&mut RulePack) -> &mut Vec<T>,
     get_id: fn(&T) -> Option<&str>,
 ) {
     let mut last_pos: HashMap<String, (usize, usize)> = HashMap::new();

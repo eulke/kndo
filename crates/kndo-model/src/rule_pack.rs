@@ -1,5 +1,5 @@
-//! Declarative `RulePack v2` data model (Block A Knowledge, Block B Level 1 Graph
-//! Assertions, and Block C Overrides). Pure data only — zero IO, zero scripting.
+//! Declarative `RulePack` data model (project knowledge, graph assertions, and
+//! overrides). Pure data only — zero IO, zero scripting.
 
 use crate::finding::{Check, RuleEffect, RuleTrigger, Severity};
 use crate::ir::{FileRole, SymbolKind, Visibility};
@@ -8,13 +8,13 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use std::collections::BTreeMap;
 
-/// Declarative RulePack v2 (Block A Knowledge + Block B Level 1 Graph Assertions + Block C Overrides).
+/// Declarative rule pack (project knowledge, graph assertions, and overrides).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct RulePackV2 {
+pub struct RulePack {
     #[serde(default)]
     pub pack: PackMeta,
-    // Block A — Ecosystem / Framework / Project Knowledge
+    // Project knowledge
     #[serde(default)]
     pub workspace: WorkspaceRules,
     #[serde(default)]
@@ -27,14 +27,14 @@ pub struct RulePackV2 {
     pub implied_deps: Vec<ImpliedDepRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub liveness: Vec<LivenessRule>,
-    // Block B — Declarative Level 1 Graph Assertions
+    // Graph assertions
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub boundaries: Vec<BoundaryRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metrics: Vec<MetricRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<PatternRule>,
-    // Block C — Overrides
+    // Overrides
     #[serde(default)]
     pub overrides: OverrideRules,
     /// Optional filesystem path where this pack was loaded from (runtime metadata only).
@@ -42,7 +42,17 @@ pub struct RulePackV2 {
     pub source_path: Option<std::path::PathBuf>,
 }
 
-impl PartialEq for RulePackV2 {
+impl RulePack {
+    /// Attach the filesystem path this pack was loaded from so relative `extends`
+    /// entries resolve from its parent directory.
+    pub fn with_source_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        let p = path.into();
+        self.source_path = Some(std::fs::canonicalize(&p).unwrap_or(p));
+        self
+    }
+}
+
+impl PartialEq for RulePack {
     fn eq(&self, other: &Self) -> bool {
         self.pack == other.pack
             && self.workspace == other.workspace
@@ -58,7 +68,7 @@ impl PartialEq for RulePackV2 {
     }
 }
 
-impl Eq for RulePackV2 {}
+impl Eq for RulePack {}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -133,7 +143,7 @@ pub struct DetectPredicates {
     pub any_ecosystems: Vec<SmolStr>,
 }
 
-// --- Block A ---
+// --- Project Knowledge ---
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -270,7 +280,18 @@ pub struct LivenessRule {
     pub roles: Vec<FileRole>,
 }
 
-// --- Block B (Level 1 Declarative Graph Assertions Only) ---
+impl LivenessRule {
+    pub fn new(id: impl Into<SmolStr>, trigger: RuleTrigger, effect: RuleEffect) -> Self {
+        Self {
+            id: id.into(),
+            trigger,
+            effect,
+            roles: Vec::new(),
+        }
+    }
+}
+
+// --- Graph Assertions ---
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -396,7 +417,7 @@ pub struct SymbolRequirement {
     pub return_type: Option<SmolStr>,
 }
 
-// --- Block C ---
+// --- Overrides ---
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

@@ -1,8 +1,8 @@
 use kndo_model::{
     DeclIdx, FileIR, FileRole, Import, ImportBinding, ImportIdx, ImportResolution, ImportShape,
-    ImportTiming, LanguageSemantics, Marker, Param, ProjectPath, Receiver, RefIdx, RefKind,
-    Reference, Relation, RelationKind, Rule, RuleEffect, RuleTrigger, Span, SymbolKind, TypeExpr,
-    TypeExprKind, Visibility, VisibilityModel,
+    ImportTiming, LanguageSemantics, LivenessRule, Marker, Param, ProjectPath, Receiver, RefIdx,
+    RefKind, Reference, Relation, RelationKind, RuleEffect, RuleTrigger, Span, SymbolKind,
+    TypeExpr, TypeExprKind, Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{
@@ -593,42 +593,49 @@ impl Language for RustLanguage {
         ImportResolution::ExternalPackage(SmolStr::new(head))
     }
 
-    fn built_in_rules(&self) -> Vec<Rule> {
+    fn built_in_rules(&self) -> Vec<LivenessRule> {
         vec![
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("rust:main"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("rust:main")),
                 effect: RuleEffect::ProductionRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("rust:test-attr"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("*test*")),
                 effect: RuleEffect::TestRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("rust:bench-attr"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("*bench*")),
                 effect: RuleEffect::TestRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("rust:allow-dead-code"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("allow(dead_code)")),
                 effect: RuleEffect::Exempt,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("rust:example-main"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("rust:example-main")),
                 effect: RuleEffect::ToolingRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("rust:global-allocator"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("global_allocator")),
                 effect: RuleEffect::ProductionRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("rust:from-variant"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("rust:from-variant")),
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
         ]
     }

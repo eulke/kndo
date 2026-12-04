@@ -993,7 +993,8 @@ export function differentLogic(items: number[]): number {
     ])
     .unwrap();
 
-    let dups = analyze::duplicate(ws.graph());
+    let liveness = analyze::compute_liveness(ws.graph(), ws.active_packs());
+    let dups = analyze::duplicate(ws.graph(), &liveness);
     assert_eq!(
         dups.len(),
         1,
@@ -1219,7 +1220,7 @@ def _orphan() -> None:
         !unused.iter().any(|s| s.contains("sync_billing")
             || s.contains("_run_sync")
             || s.contains("handle_event")),
-        "external TOML RulePackV2 must keep decorated and name-matched roots alive; got {unused:?}"
+        "external TOML RulePack must keep decorated and name-matched roots alive; got {unused:?}"
     );
     assert!(
         unused.iter().any(|s| s == "src/jobs/worker.py#_orphan"),

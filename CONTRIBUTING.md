@@ -7,11 +7,11 @@ Thanks for contributing to `kndo`! This repository is a clean 8-crate Rust works
 ## Workspace Architecture
 
 ```text
-crates/kndo-model      Pure serializable IR, manifest, finding, RulePackV2, and Fix types
+crates/kndo-model      Pure serializable IR, manifest, finding, RulePack, and Fix types
 crates/kndo-syntax     Generic Tree-sitter .scm extractor, SyntaxProfile, Language & ManifestReader traits
-crates/kndo-languages  Feature-gated .scm queries, semantic/fix hooks, ManifestReaders, RulePack v2 TOML catalog
+crates/kndo-languages  Feature-gated .scm queries, semantic/fix hooks, ManifestReaders, RulePack TOML catalog
 crates/kndo-graph      FileSource (Disk/Git/Memory), IrCache (Disk/Memory), parallel extraction & resolution, CodeGraph
-crates/kndo-analyze    Single-pass ReachColors liveness, 15 checks (12 core + 3 Block B assertions), coverage, Baseline & DiffReport
+crates/kndo-analyze    Single-pass ReachColors liveness, 15 checks (12 core + 3 declarative graph assertions), coverage, Baseline & DiffReport
 crates/kndo            Embeddable public facade (Kndo, Workspace, kndo.toml, autofix engine, compact & SARIF formatters)
 crates/kndo-cli        Thin CLI frontend (`kndo`)
 crates/kndo-mcp        Thin stdio MCP server (`kndo-mcp`) with live incremental disk reload

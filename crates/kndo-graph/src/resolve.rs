@@ -1,8 +1,8 @@
 use crate::graph::{CodeGraph, GraphFile, ResolvedEdge};
 use kndo_model::{
     AmbiguityReason, DeclIdx, FileIR, FileId, ImportResolution, ImportShape, ImportTiming,
-    ManifestIncomplete, ProjectPath, Receiver, RefIdx, Resolution, ResolutionStats, Rule,
-    RulePackV2, SymbolId, TypeExpr, TypeExprKind, UnitId, UnitSpec, Visibility,
+    LivenessRule, ManifestIncomplete, ProjectPath, Receiver, RefIdx, Resolution, ResolutionStats,
+    RulePack, SymbolId, TypeExpr, TypeExprKind, UnitId, UnitSpec, Visibility,
 };
 use kndo_syntax::{Language, ResolveContext};
 use rayon::prelude::*;
@@ -51,7 +51,7 @@ impl EcosystemRuntime {
     }
 }
 
-/// Overlay of declarative `[runtime]` entries from active `RulePackV2` packs, keyed by ecosystem.
+/// Overlay of declarative `[runtime]` entries from active `RulePack` packs, keyed by ecosystem.
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeOverlay {
     global: EcosystemRuntime,
@@ -59,7 +59,7 @@ pub struct RuntimeOverlay {
 }
 
 impl RuntimeOverlay {
-    pub fn from_packs(packs: &[RulePackV2]) -> Self {
+    pub fn from_packs(packs: &[RulePack]) -> Self {
         let mut out = Self::default();
         for p in packs {
             let rt = &p.runtime;
@@ -161,7 +161,7 @@ pub fn assemble_and_resolve(
     path_aliases: &[kndo_model::PathAlias],
     manifest_incomplete: Vec<ManifestIncomplete>,
     launched_paths: &[ProjectPath],
-    rule_packs_v2: &[RulePackV2],
+    packs: &[RulePack],
 ) -> CodeGraph {
     let n = extracted.len();
     let mut path_to_file: BTreeMap<ProjectPath, FileId> = BTreeMap::new();
@@ -224,7 +224,7 @@ pub fn assemble_and_resolve(
     )
     .with_files_with_ext(&ext_tree_files);
 
-    let runtime_overlay = RuntimeOverlay::from_packs(rule_packs_v2);
+    let runtime_overlay = RuntimeOverlay::from_packs(packs);
 
     let mut import_resolutions: Vec<Vec<ImportResolution>> = extracted
         .par_iter()
@@ -599,7 +599,8 @@ pub fn assemble_and_resolve(
         .filter_map(|p| path_to_file.get(p).copied())
         .collect();
 
-    let language_rules: Vec<Rule> = languages.iter().flat_map(|l| l.built_in_rules()).collect();
+    let language_rules: Vec<LivenessRule> =
+        languages.iter().flat_map(|l| l.built_in_rules()).collect();
 
     let files: Vec<GraphFile> = extracted
         .into_iter()

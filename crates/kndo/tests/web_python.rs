@@ -1,7 +1,7 @@
 use kndo::analyze::CheckOptions;
 use kndo::{
     CallMatcher, Check, DiskSource, FileRole, FixOptions, Kndo, MemorySource, PackMeta,
-    PatternRule, RulePackV2, Severity, Workspace,
+    PatternRule, RulePack, Severity, Workspace,
 };
 use smol_str::SmolStr;
 
@@ -168,13 +168,13 @@ fn m4_ts_callbacks_cjs_destructured_deprecated_umd_and_dist_fallback() {
     }
     umd_bundle.push_str("  return {};\n})));\n");
 
-    let mut deprecated_pack = RulePackV2 {
+    let mut deprecated_pack = RulePack {
         pack: PackMeta {
             id: SmolStr::new("m4-deprecated-check"),
             ecosystem: Some(SmolStr::new("js")),
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
     deprecated_pack.patterns.push(PatternRule {
         id: SmolStr::new("no-deprecated-calls"),
@@ -367,7 +367,7 @@ export function main() {
                 .as_slice(),
             ),
         ]))
-        .with_rule_pack_v2(deprecated_pack)
+        .with_pack(deprecated_pack)
         .build()
         .unwrap();
 
@@ -438,7 +438,7 @@ export function main() {
                 && f.rule_id.as_deref() == Some("no-deprecated-calls")
                 && f.subject.render().contains("src/index.ts")
         }),
-        "calling JSDoc @deprecated symbol must trigger Block B Pattern finding: {:?}",
+        "calling JSDoc @deprecated symbol must trigger Pattern finding: {:?}",
         rep.findings
     );
 }

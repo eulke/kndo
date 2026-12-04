@@ -784,7 +784,7 @@ fn atomic_write(target: &Path, content: &[u8]) -> Result<(), KndoError> {
 fn clone_check_options(opts: &CheckOptions) -> CheckOptions {
     CheckOptions {
         checks: opts.checks.clone(),
-        rule_packs_v2: opts.rule_packs_v2.clone(),
+        packs: opts.packs.clone(),
         custom_checks: Vec::new(),
         coverage: opts.coverage.clone(),
         crap_threshold: opts.crap_threshold,
@@ -799,7 +799,7 @@ fn rebuild_disk_workspace(root: &Path, prev: &Workspace) -> Result<Workspace, Kn
             CacheConfig::Disabled => CacheConfig::Disabled,
             other => other.clone(),
         })
-        .with_rule_packs_v2(prev.explicit_rule_packs_v2.clone());
+        .with_packs(prev.explicit_packs.clone());
     builder.build()
 }
 

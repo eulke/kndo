@@ -1,4 +1,4 @@
-//! End-to-end integration tests for `RulePackV2` Block A, Block B (Level 1), Block C,
+//! End-to-end integration tests for `RulePack` project knowledge, graph assertions, overrides,
 //! `kndo-ignore` comma-separated & `rule_id` matching, `Baseline`/`DiffReport`,
 //! `format.rs` `rule_id` rendering, `filter_report_by_paths` (`Subject::Dir`), and
 //! warm `.kndo/cache/ir-v1.bin` byte-identity.
@@ -8,25 +8,25 @@ use kndo::format::{render_diff_compact, render_report_compact};
 use kndo::{
     BoundaryRule, CallMatcher, Check, DiskSource, FileRole, ImpliedDepRule, Kndo, LivenessRule,
     MetricMeasure, MetricRule, MetricTarget, OverrideRules, PackMeta, PatternRule, ProjectPath,
-    RuleEffect, RulePackV2, RuleTrigger, RuntimeRules, Severity, Subject, SymbolKind,
-    SymbolMatcher, SymbolRequirement, Visibility, filter_report_by_paths,
+    RuleEffect, RulePack, RuleTrigger, RuntimeRules, Severity, Subject, SymbolKind, SymbolMatcher,
+    SymbolRequirement, Visibility, filter_report_by_paths,
 };
 use smol_str::SmolStr;
 use std::collections::{BTreeMap, HashSet};
 
-fn make_ts_pack(id: &str) -> RulePackV2 {
-    RulePackV2 {
+fn make_ts_pack(id: &str) -> RulePack {
+    RulePack {
         pack: PackMeta {
             id: SmolStr::new(id),
             ecosystem: Some(SmolStr::new("js")),
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     }
 }
 
 #[test]
-fn rule_pack_v2_end_to_end_blocks_suppression_baseline_format_and_cache_identity() {
+fn rule_pack_end_to_end_suppression_baseline_format_and_cache_identity() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir_all(root.join("src/ui")).unwrap();
@@ -237,7 +237,7 @@ export function legacyApi(): CustomGlobal {
     let ws_nocache = Kndo::builder()
         .source(DiskSource::new(root).unwrap())
         .no_cache()
-        .with_rule_pack_v2(pack.clone())
+        .with_pack(pack.clone())
         .build()
         .unwrap();
     let rep_nocache = ws_nocache.check(CheckOptions::default());
@@ -245,14 +245,14 @@ export function legacyApi(): CustomGlobal {
     // 2. Cold + Warm cache runs must produce byte-identical JSON output!
     let ws_cold = Kndo::builder()
         .source(DiskSource::new(root).unwrap())
-        .with_rule_pack_v2(pack.clone())
+        .with_pack(pack.clone())
         .build()
         .unwrap();
     let rep_cold = ws_cold.check(CheckOptions::default());
 
     let ws_warm = Kndo::builder()
         .source(DiskSource::new(root).unwrap())
-        .with_rule_pack_v2(pack.clone())
+        .with_pack(pack.clone())
         .build()
         .unwrap();
     assert_eq!(
@@ -285,7 +285,7 @@ export function legacyApi(): CustomGlobal {
         rep_warm.findings
     );
 
-    // Verify active Block B findings
+    // Verify active graph assertion findings
     let has_rule = |rid: &str, pred: &dyn Fn(&Subject) -> bool| -> bool {
         rep_warm
             .findings
@@ -340,7 +340,7 @@ export function legacyApi(): CustomGlobal {
         filtered.findings
     );
 
-    // 6. Baseline + DiffReport roundtrip & Block C override severity/disable_rules
+    // 6. Baseline + DiffReport roundtrip & override severity/disable_rules
     let baseline = Baseline::from_report(&rep_warm);
     let diff_same = diff_baseline(&baseline, &rep_warm);
     assert!(diff_same.added.is_empty() && diff_same.fixed.is_empty());
@@ -353,7 +353,7 @@ export function legacyApi(): CustomGlobal {
         exempt_paths: vec![SmolStr::new("src/shared/**")],
         ..OverrideRules::default()
     };
-    let rep_overridden = ws_warm.check(CheckOptions::default().with_rule_pack_v2(overridden_pack));
+    let rep_overridden = ws_warm.check(CheckOptions::default().with_pack(overridden_pack));
     // Note: ws_warm already holds `pack`, and merged opts runs both; disabling `no-txt` in
     // overrides disables `no-txt` across all packs, `max-params` becomes `Error`, and `src/shared/**` is exempted!
     assert!(
@@ -382,7 +382,7 @@ export function legacyApi(): CustomGlobal {
 }
 
 #[test]
-fn rule_pack_v2_implied_deps_liveness_roles_and_transitive_inheritance_e2e() {
+fn rule_pack_implied_deps_liveness_roles_and_transitive_inheritance_e2e() {
     let ws = Kndo::from_memory([
         (
             "package.json",
@@ -492,7 +492,7 @@ export class LeafWidget extends MidWidget {
             ),
         ]))
         .no_cache()
-        .with_rule_pack_v2(pack)
+        .with_pack(pack)
         .build()
         .unwrap();
     let _ = ws;
@@ -563,13 +563,13 @@ pub fn bare_api() {}
     ])
     .unwrap();
 
-    let mut pack = RulePackV2 {
+    let mut pack = RulePack {
         pack: PackMeta {
             id: SmolStr::new("rust-arch"),
             ecosystem: Some(SmolStr::new("rust")),
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
     pack.patterns.push(PatternRule {
         id: SmolStr::new("no-deprecated-calls"),
@@ -586,7 +586,7 @@ pub fn bare_api() {}
         max_name_len: None,
     });
 
-    let report = ws.check(CheckOptions::default().with_rule_pack_v2(pack));
+    let report = ws.check(CheckOptions::default().with_pack(pack));
     assert_eq!(
         report.suppressed, 1,
         "fifth call in main() must be suppressed"
@@ -676,7 +676,7 @@ export const ok = 1;
             ),
         ]))
         .no_cache()
-        .with_rule_pack_v2(rt_pack)
+        .with_pack(rt_pack)
         .build()
         .unwrap();
     let rep_rt = ws_rt.check(CheckOptions::only([Check::UndeclaredDependency]));
@@ -718,7 +718,7 @@ export const ok = 1;
             ),
         ]))
         .no_cache()
-        .with_rule_pack_v2(role_pack)
+        .with_pack(role_pack)
         .build()
         .unwrap();
     assert_eq!(
@@ -743,7 +743,7 @@ export const ok = 1;
 }
 
 #[test]
-fn rule_pack_v2_dag_detect_local_packs_and_config_extract_fixes() {
+fn rule_pack_dag_detect_local_packs_and_config_extract_fixes() {
     use kndo::rule_packs::{DetectContext, LoadedLocalPack, eval_detect, resolve_workspace_packs};
     use kndo::{
         DependencySpec, DetectKeyword, DetectPredicates, DetectSpec, FileSource, GitSource,
@@ -794,7 +794,7 @@ fn rule_pack_v2_dag_detect_local_packs_and_config_extract_fixes() {
         markers: &markers,
     };
 
-    let parent_match = RulePackV2 {
+    let parent_match = RulePack {
         pack: PackMeta {
             id: SmolStr::new("parent-match"),
             detect: Some(DetectSpec::Predicates(DetectPredicates {
@@ -807,9 +807,9 @@ fn rule_pack_v2_dag_detect_local_packs_and_config_extract_fixes() {
             })),
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let parent_miss = RulePackV2 {
+    let parent_miss = RulePack {
         pack: PackMeta {
             id: SmolStr::new("parent-miss"),
             detect: Some(DetectSpec::Predicates(DetectPredicates {
@@ -819,34 +819,34 @@ fn rule_pack_v2_dag_detect_local_packs_and_config_extract_fixes() {
             })),
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let from_ext_hit = RulePackV2 {
+    let from_ext_hit = RulePack {
         pack: PackMeta {
             id: SmolStr::new("from-ext-hit"),
             extends: vec![PackExtend::Id(SmolStr::new("parent-match"))],
             detect: Some(DetectSpec::Keyword(DetectKeyword::FromExtends)),
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let always_pack = RulePackV2 {
+    let always_pack = RulePack {
         pack: PackMeta {
             id: SmolStr::new("always-on"),
             detect: Some(DetectSpec::Keyword(DetectKeyword::Always)),
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let empty_pred_pack = RulePackV2 {
+    let empty_pred_pack = RulePack {
         pack: PackMeta {
             id: SmolStr::new("empty-pred"),
             detect: Some(DetectSpec::Predicates(DetectPredicates::default())),
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let resolver_fn = |id: &str| -> Option<(RulePackV2, bool)> {
+    let resolver_fn = |id: &str| -> Option<(RulePack, bool)> {
         match id {
             "parent-match" => Some((parent_match.clone(), false)),
             "parent-miss" => Some((parent_miss.clone(), false)),
@@ -859,17 +859,12 @@ fn rule_pack_v2_dag_detect_local_packs_and_config_extract_fixes() {
     assert!(eval_detect(&always_pack, false, &ctx, &resolver_fn));
     assert!(!eval_detect(&empty_pred_pack, true, &ctx, &resolver_fn));
     assert!(!eval_detect(
-        &RulePackV2::default(),
+        &RulePack::default(),
         false,
         &ctx,
         &resolver_fn
     ));
-    assert!(eval_detect(
-        &RulePackV2::default(),
-        true,
-        &ctx,
-        &resolver_fn
-    ));
+    assert!(eval_detect(&RulePack::default(), true, &ctx, &resolver_fn));
 
     // 2. Arbitrary DAG `extends` (A -> B -> C), cycle protection (X <-> Y), diamond dedup,
     //    `only`/`disable`, local relative path ref, and child-overrides-parent precedence.
@@ -888,7 +883,7 @@ id = "shared-boundary"
 from = ["src/**"]
 forbid_imports_to = ["src/forbidden/**"]
 "#;
-    let pack_c = RulePackV2 {
+    let pack_c = RulePack {
         pack: PackMeta {
             id: SmolStr::new("pack-c"),
             extends: vec![PackExtend::Id(SmolStr::new("./shared/base.toml"))],
@@ -904,9 +899,9 @@ forbid_imports_to = ["src/forbidden/**"]
             scope: Vec::new(),
             roles: Vec::new(),
         }],
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let pack_b = RulePackV2 {
+    let pack_b = RulePack {
         pack: PackMeta {
             id: SmolStr::new("pack-b"),
             extends: vec![PackExtend::Filtered {
@@ -916,9 +911,9 @@ forbid_imports_to = ["src/forbidden/**"]
             }],
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let pack_a = RulePackV2 {
+    let pack_a = RulePack {
         pack: PackMeta {
             id: SmolStr::new("pack-a"),
             extends: vec![
@@ -937,23 +932,23 @@ forbid_imports_to = ["src/forbidden/**"]
             scope: Vec::new(),
             roles: Vec::new(),
         }],
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let cyc_x = RulePackV2 {
+    let cyc_x = RulePack {
         pack: PackMeta {
             id: SmolStr::new("cyc-x"),
             extends: vec![PackExtend::Id(SmolStr::new("cyc-y"))],
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let cyc_y = RulePackV2 {
+    let cyc_y = RulePack {
         pack: PackMeta {
             id: SmolStr::new("cyc-y"),
             extends: vec![PackExtend::Id(SmolStr::new("cyc-x"))],
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
     let locals = vec![
         LoadedLocalPack {
@@ -1486,7 +1481,7 @@ fn filtered_diamond_dag_preserves_child_override_in_both_edge_orders() {
     use kndo::rule_packs::{DetectContext, LoadedLocalPack, resolve_workspace_packs};
 
     let make_metric_pack =
-        |id: &str, extends: Vec<PackExtend>, metric: Option<(u64, Severity)>| RulePackV2 {
+        |id: &str, extends: Vec<PackExtend>, metric: Option<(u64, Severity)>| RulePack {
             pack: PackMeta {
                 id: SmolStr::new(id),
                 extends,
@@ -1505,7 +1500,7 @@ fn filtered_diamond_dag_preserves_child_override_in_both_edge_orders() {
                     roles: Vec::new(),
                 })
                 .collect(),
-            ..RulePackV2::default()
+            ..RulePack::default()
         };
 
     let d = make_metric_pack("d", vec![], Some((100, Severity::Warning)));
@@ -1713,7 +1708,7 @@ extends = ["./child.toml"]
     let in_ws = Kndo::builder()
         .source(DiskSource::new(ws_root).unwrap())
         .no_cache()
-        .with_rule_pack_v2(in_pack)
+        .with_pack(in_pack)
         .build()
         .unwrap();
     let in_rep = in_ws.check(CheckOptions::only([Check::Boundary]));
@@ -1731,7 +1726,7 @@ extends = ["./child.toml"]
     let out_ws = Kndo::builder()
         .source(DiskSource::new(ws_root).unwrap())
         .no_cache()
-        .with_rule_pack_v2(out_pack)
+        .with_pack(out_pack)
         .build()
         .unwrap();
     let out_rep = out_ws.check(CheckOptions::only([Check::Boundary]));
@@ -1933,13 +1928,13 @@ def run():
     ])
     .unwrap();
 
-    let mut py_pack = RulePackV2 {
+    let mut py_pack = RulePack {
         pack: PackMeta {
             id: SmolStr::new("py-depr"),
             ecosystem: Some(SmolStr::new("python")),
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
     py_pack.patterns.push(PatternRule {
         id: SmolStr::new("no-py-deprecated"),
@@ -1955,7 +1950,7 @@ def run():
         forbid_extensions: Vec::new(),
         max_name_len: None,
     });
-    let py_rep = py_ws.check(CheckOptions::only([Check::Pattern]).with_rule_pack_v2(py_pack));
+    let py_rep = py_ws.check(CheckOptions::only([Check::Pattern]).with_pack(py_pack));
     assert_eq!(
         py_rep.suppressed, 1,
         "expected kndo-ignore on old_c() to suppress 1 finding"
@@ -2003,7 +1998,7 @@ def run():
         forbid_extensions: Vec::new(),
         max_name_len: None,
     });
-    let ts_rep = ts_ws.check(CheckOptions::only([Check::Pattern]).with_rule_pack_v2(ts_pack));
+    let ts_rep = ts_ws.check(CheckOptions::only([Check::Pattern]).with_pack(ts_pack));
     assert_eq!(
         ts_rep
             .findings
@@ -2017,7 +2012,7 @@ def run():
 }
 
 #[test]
-fn block_b_only_disable_boundaries_metrics_patterns_and_kndo_ignore_e2e() {
+fn pack_only_disable_boundaries_metrics_patterns_and_kndo_ignore_e2e() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir_all(root.join(".kndo/packs")).unwrap();
@@ -2120,7 +2115,7 @@ forbid_calls = ["widgetHelper"]
     )
     .unwrap();
 
-    // Child pack uses top-level `[pack].disable` and `[pack].only` + full Block B coverage.
+    // Child pack uses top-level `[pack].disable` and `[pack].only` + full graph assertion coverage.
     std::fs::write(
         root.join(".kndo/packs/child.toml"),
         r#"
@@ -2212,7 +2207,7 @@ forbid_calls = ["publicApi"]
         Check::Pattern,
     ]));
 
-    // 1. `kndo-ignore` by Block B category:
+    // 1. `kndo-ignore` by assertion category:
     //    - `page.ts` line 1 `// kndo-ignore: metric` suppresses `max-file-fan-out`
     //    - `// kndo-ignore: boundary` suppresses `../db/repo` boundary violation
     //    - `// kndo-ignore: pattern` suppresses `ignoredBad` (`pure-marker-flag` + `req-number-ret` on `ignoredBad` if matched)
@@ -2323,7 +2318,7 @@ fn pack_only_filters_inherited_without_starving_diamond_sibling() {
     use kndo::rule_packs::LoadedLocalPack;
     use kndo_model::PackExtend;
 
-    let base_c = RulePackV2 {
+    let base_c = RulePack {
         pack: PackMeta {
             id: SmolStr::new("base-c"),
             ..PackMeta::default()
@@ -2354,9 +2349,9 @@ fn pack_only_filters_inherited_without_starving_diamond_sibling() {
                 max_name_len: Some(30),
             },
         ],
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let mid_b = RulePackV2 {
+    let mid_b = RulePack {
         pack: PackMeta {
             id: SmolStr::new("mid-b"),
             extends: vec![PackExtend::Id(SmolStr::new("base-c"))],
@@ -2375,17 +2370,17 @@ fn pack_only_filters_inherited_without_starving_diamond_sibling() {
             forbid_extensions: Vec::new(),
             max_name_len: Some(40),
         }],
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let leaf_filtered = RulePackV2 {
+    let leaf_filtered = RulePack {
         pack: PackMeta {
             id: SmolStr::new("leaf-filtered"),
             extends: vec![PackExtend::Id(SmolStr::new("mid-b"))],
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let diamond_unfiltered = RulePackV2 {
+    let diamond_unfiltered = RulePack {
         pack: PackMeta {
             id: SmolStr::new("diamond-unfiltered"),
             extends: vec![
@@ -2394,7 +2389,7 @@ fn pack_only_filters_inherited_without_starving_diamond_sibling() {
             ],
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
     let only_locals = vec![
         LoadedLocalPack {

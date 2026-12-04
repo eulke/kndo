@@ -1,7 +1,7 @@
 use kndo_model::{
     FileIR, FileRole, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming,
-    LanguageSemantics, Marker, ProjectPath, Receiver, RelationKind, Rule, RuleEffect, RuleTrigger,
-    Span, SymbolKind, TypeExpr, TypeExprKind, Visibility, VisibilityModel,
+    LanguageSemantics, LivenessRule, Marker, ProjectPath, Receiver, RelationKind, RuleEffect,
+    RuleTrigger, Span, SymbolKind, TypeExpr, TypeExprKind, Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
@@ -442,39 +442,45 @@ impl Language for PythonLanguage {
         ImportResolution::ExternalPackage(SmolStr::new(top))
     }
 
-    fn built_in_rules(&self) -> Vec<Rule> {
+    fn built_in_rules(&self) -> Vec<LivenessRule> {
         vec![
             // Python data-model dunder methods (`__init__`, `__repr__`, `__enter__`, etc.).
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("py:dunder"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("py:dunder")),
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
             // Module-level Python dunder metadata (`__all__`, `__version__`, etc.).
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("py:dunder_meta"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("py:dunder_meta")),
                 effect: RuleEffect::Exempt,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("py:main"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("py:main")),
                 effect: RuleEffect::ProductionRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("py:overload"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("*overload")),
                 effect: RuleEffect::Exempt,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("py:dataclass"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("py:dataclass")),
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("py:importlib-abc"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("py:importlib-abc")),
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
         ]
     }

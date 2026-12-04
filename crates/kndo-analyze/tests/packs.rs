@@ -13,7 +13,7 @@ use kndo_model::{
     FileIR, FileId, FileRole, ImpliedDepRule, Import, ImportResolution, ImportShape, ImportTiming,
     LanguageSemantics, LivenessRule, ManifestRole, Marker, MetricMeasure, MetricRule, MetricTarget,
     OverrideRules, PackMeta, Param, PatternRule, ProjectPath, Receiver, RefIdx, RefKind, Reference,
-    Relation, RelationKind, Resolution, ResolutionStats, Rule, RuleEffect, RulePackV2, RuleTrigger,
+    Relation, RelationKind, Resolution, ResolutionStats, RuleEffect, RulePack, RuleTrigger,
     RuntimeRules, Severity, Span, Suppression, Symbol, SymbolId, SymbolKind, SymbolMatcher,
     SymbolRequirement, TypeExpr, TypeExprKind, UnitId, UnitKind, UnitSpec, Visibility,
     VisibilityModel, WorkspaceDepPolicy,
@@ -326,11 +326,11 @@ fn unused_dependencies_resolves_cross_unit_files_without_affecting_undeclared() 
     add_file(&mut g, hoisted_f);
     add_file(&mut g, app_f);
 
-    let unused_deps = unused_dependencies(&g);
+    let unused_deps = unused_dependencies(&g, &[]);
     let names: Vec<String> = unused_deps.iter().map(|f| f.subject.render()).collect();
     assert_eq!(names, vec!["app -> unused-dep"]);
 
-    let undeclared = undeclared_dependencies(&g);
+    let undeclared = undeclared_dependencies(&g, &[]);
     assert!(
         undeclared.is_empty(),
         "cross-unit Files imports must never trigger undeclared_dependencies; got {undeclared:?}"
@@ -883,21 +883,21 @@ fn file_role_seeding_checks_and_propagation_work_agnostically() {
     );
 
     g.language_rules = vec![
-        Rule {
-            id: SmolStr::new("entry"),
-            trigger: RuleTrigger::Marker(SmolStr::new("entry")),
-            effect: RuleEffect::ProductionRoot,
-        },
-        Rule {
-            id: SmolStr::new("cli-cmd"),
-            trigger: RuleTrigger::Marker(SmolStr::new("cli-cmd")),
-            effect: RuleEffect::ProductionRoot,
-        },
-        Rule {
-            id: SmolStr::new("cli-opt"),
-            trigger: RuleTrigger::Marker(SmolStr::new("cli-opt")),
-            effect: RuleEffect::Witness,
-        },
+        LivenessRule::new(
+            "entry",
+            RuleTrigger::Marker(SmolStr::new("entry")),
+            RuleEffect::ProductionRoot,
+        ),
+        LivenessRule::new(
+            "cli-cmd",
+            RuleTrigger::Marker(SmolStr::new("cli-cmd")),
+            RuleEffect::ProductionRoot,
+        ),
+        LivenessRule::new(
+            "cli-opt",
+            RuleTrigger::Marker(SmolStr::new("cli-opt")),
+            RuleEffect::Witness,
+        ),
     ];
 
     let liveness = compute_liveness(&g, &[]);
@@ -950,7 +950,7 @@ fn file_role_seeding_checks_and_propagation_work_agnostically() {
         "Non-trait-impl dead Module must stay unused"
     );
 
-    let unused_res = unused(&g, &liveness);
+    let unused_res = unused(&g, &liveness, &[]);
     let unused_syms: Vec<String> = unused_res.iter().map(|f| f.subject.render()).collect();
     assert!(unused_syms.contains(&"cli/main.src#DeadExecType".to_string()));
     assert!(unused_syms.contains(&"cli/main.src#CliCmd.dead_f".to_string()));
@@ -964,13 +964,13 @@ fn file_role_seeding_checks_and_propagation_work_agnostically() {
         "Fixture unresolved import must NOT degrade Production confidence"
     );
 
-    let test_only_res = test_only(&g, &liveness);
+    let test_only_res = test_only(&g, &liveness, &[]);
     assert!(
         test_only_res.is_empty(),
         "Non-prod roles must not emit test_only: {test_only_res:?}"
     );
 
-    let unres = unresolved_imports(&g);
+    let unres = unresolved_imports(&g, &[]);
     assert_eq!(
         unres.len(),
         1,
@@ -984,7 +984,7 @@ fn file_role_seeding_checks_and_propagation_work_agnostically() {
 }
 
 #[test]
-fn rule_pack_v2_blocks_a_b_c_evaluate_agnostically() {
+fn rule_pack_knowledge_assertions_and_overrides_evaluate_agnostically() {
     let mut g = empty_graph();
     g.units.push(UnitSpec {
         name: SmolStr::new("web"),
@@ -1202,7 +1202,7 @@ fn rule_pack_v2_blocks_a_b_c_evaluate_agnostically() {
     // Fix suppression line to match line_of(160) == 4
     g.files[0].ir.suppressions[0].line = 4;
 
-    let pack = RulePackV2 {
+    let pack = RulePack {
         pack: PackMeta {
             id: SmolStr::new("arch-pack"),
             ecosystem: Some(SmolStr::new("eco_a")),
@@ -1323,10 +1323,10 @@ fn rule_pack_v2_blocks_a_b_c_evaluate_agnostically() {
             severity: BTreeMap::from([(SmolStr::new("max-cc"), Severity::Error)]),
             ..OverrideRules::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
 
-    let report = run_checks(&g, &CheckOptions::default().with_rule_pack_v2(pack));
+    let report = run_checks(&g, &CheckOptions::default().with_pack(pack));
     assert_eq!(
         report.suppressed, 1,
         "line-4 kndo-ignore: no-deprecated-calls must suppress 1 finding"
@@ -1498,7 +1498,7 @@ fn all_metric_targets_and_runtime_ambiguous_suppression_work() {
         Span::new(5, 10),
     );
 
-    let pack = RulePackV2 {
+    let pack = RulePack {
         pack: PackMeta {
             id: SmolStr::new("metrics-pack"),
             ecosystem: Some(SmolStr::new("eco_a")),
@@ -1561,10 +1561,10 @@ fn all_metric_targets_and_runtime_ambiguous_suppression_work() {
                 roles: Vec::new(),
             },
         ],
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
 
-    let rep = run_checks(&g, &CheckOptions::default().with_rule_pack_v2(pack));
+    let rep = run_checks(&g, &CheckOptions::default().with_pack(pack));
     assert!(
         !rep.findings
             .iter()
@@ -1607,7 +1607,7 @@ fn all_metric_targets_and_runtime_ambiguous_suppression_work() {
 
     let liv = compute_liveness(
         &g,
-        &[RulePackV2 {
+        &[RulePack {
             pack: PackMeta {
                 id: SmolStr::new("rt-only"),
                 ecosystem: Some(SmolStr::new("eco_a")),
@@ -1617,7 +1617,7 @@ fn all_metric_targets_and_runtime_ambiguous_suppression_work() {
                 builtin_types: vec![SmolStr::new("CustomBuiltin")],
                 ..RuntimeRules::default()
             },
-            ..RulePackV2::default()
+            ..RulePack::default()
         }],
     );
     assert!(!liv.is_ambiguous_name("CustomBuiltin"));
@@ -1625,7 +1625,7 @@ fn all_metric_targets_and_runtime_ambiguous_suppression_work() {
 
 #[test]
 fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_finding_id() {
-    use kndo_analyze::rules_v2::RuntimeOverlay;
+    use kndo_analyze::packs::RuntimeOverlay;
     use kndo_model::FindingId;
 
     // 1. Cyclic private type aliases in `private_type_leak` + safe non-cyclic alias
@@ -1797,7 +1797,7 @@ fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_fi
     add_file(&mut g_ov, f_keep_b);
     add_file(&mut g_ov, f_leg);
 
-    let mut ov_pack = RulePackV2 {
+    let mut ov_pack = RulePack {
         pack: PackMeta {
             id: SmolStr::new("ov-pack"),
             ecosystem: Some(SmolStr::new("eco_a")),
@@ -1822,12 +1822,9 @@ fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_fi
             ],
             ..OverrideRules::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let rep_ov = run_checks(
-        &g_ov,
-        &CheckOptions::default().with_rule_pack_v2(ov_pack.clone()),
-    );
+    let rep_ov = run_checks(&g_ov, &CheckOptions::default().with_pack(ov_pack.clone()));
     assert!(
         !rep_ov.findings.iter().any(
             |f| matches!(&f.subject, kndo_model::Subject::Dir { path } if path.as_str() == "src/ui")
@@ -1860,7 +1857,7 @@ fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_fi
 
     // Exact path without `/**` also exempts `Dir`
     ov_pack.overrides.exempt_paths = vec![SmolStr::new("src/keep")];
-    let rep_ov_exact = run_checks(&g_ov, &CheckOptions::default().with_rule_pack_v2(ov_pack));
+    let rep_ov_exact = run_checks(&g_ov, &CheckOptions::default().with_pack(ov_pack));
     assert!(
         !rep_ov_exact
             .findings
@@ -1906,7 +1903,7 @@ fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_fi
     });
     add_file(&mut g_nest, f_nest);
     wire_hierarchy(&mut g_nest);
-    let nest_pack = RulePackV2 {
+    let nest_pack = RulePack {
         pack: PackMeta {
             id: SmolStr::new("nest-pack"),
             ecosystem: Some(SmolStr::new("eco_a")),
@@ -1935,12 +1932,9 @@ fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_fi
             disable_checks: vec![Check::Unused],
             ..OverrideRules::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let rep_nest = run_checks(
-        &g_nest,
-        &CheckOptions::default().with_rule_pack_v2(nest_pack),
-    );
+    let rep_nest = run_checks(&g_nest, &CheckOptions::default().with_pack(nest_pack));
     assert!(
         rep_nest.findings.iter().any(|f| {
             f.rule_id.as_deref() == Some("ctrl-must-export")
@@ -1951,7 +1945,7 @@ fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_fi
     );
 
     // 4. `RuntimeRules.stdlib_prefixes` boundary safety
-    let rt_overlay = RuntimeOverlay::from_packs(&[RulePackV2 {
+    let rt_overlay = RuntimeOverlay::from_packs(&[RulePack {
         pack: PackMeta {
             id: SmolStr::new("rt-prefix"),
             ecosystem: Some(SmolStr::new("eco_a")),
@@ -1961,7 +1955,7 @@ fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_fi
             stdlib_prefixes: vec![SmolStr::new("fs"), SmolStr::new("node:")],
             ..RuntimeRules::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     }]);
     assert!(rt_overlay.is_stdlib(Some("eco_a"), "fs"));
     assert!(rt_overlay.is_stdlib(Some("eco_a"), "fs/promises"));
@@ -2080,7 +2074,7 @@ fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_fi
     add_file(&mut g_ext, f_test);
     add_file(&mut g_ext, f_ext_only);
     let liv_ext = compute_liveness(&g_ext, &[]);
-    let to_res = test_only(&g_ext, &liv_ext);
+    let to_res = test_only(&g_ext, &liv_ext, &[]);
     assert!(
         to_res.is_empty(),
         "Production ext_only sharing unit with Test file must not get TestOnly: {to_res:?}"
@@ -2126,7 +2120,7 @@ fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_fi
         f_calls.ref_resolutions.push(Resolution::External);
     }
     add_file(&mut g_calls, f_calls);
-    let call_pack = RulePackV2 {
+    let call_pack = RulePack {
         pack: PackMeta {
             id: SmolStr::new("call-pack"),
             ecosystem: Some(SmolStr::new("eco_a")),
@@ -2148,12 +2142,9 @@ fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_fi
             disable_checks: vec![Check::Unused],
             ..OverrideRules::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let rep_calls = run_checks(
-        &g_calls,
-        &CheckOptions::default().with_rule_pack_v2(call_pack),
-    );
+    let rep_calls = run_checks(&g_calls, &CheckOptions::default().with_pack(call_pack));
     let matched_calls: Vec<_> = rep_calls
         .findings
         .iter()
@@ -2171,7 +2162,7 @@ fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_fi
 
 #[test]
 fn fn1_scoped_ambiguous_names_respects_units_visibility_ecosystems_and_modes() {
-    use kndo_analyze::{duplicate_with_liveness, internal_only};
+    use kndo_analyze::{duplicate, internal_only};
 
     let mut g = empty_graph();
     let sem_a = eco_a_semantics(false, VisibilityModel::ExplicitExport);
@@ -2634,7 +2625,7 @@ fn fn1_scoped_ambiguous_names_respects_units_visibility_ecosystems_and_modes() {
     wire_hierarchy(&mut g);
 
     let liv = compute_liveness(&g, &[]);
-    let unused_res = unused(&g, &liv);
+    let unused_res = unused(&g, &liv, &[]);
     let unused_names: Vec<String> = unused_res.iter().map(|f| f.subject.render()).collect();
 
     assert!(
@@ -2662,7 +2653,7 @@ fn fn1_scoped_ambiguous_names_respects_units_visibility_ecosystems_and_modes() {
         "dependent unit `unit_c` member ambiguity MUST suppress `Bag.depExportedMember`: {unused_names:?}"
     );
 
-    let test_only_res = test_only(&g, &liv);
+    let test_only_res = test_only(&g, &liv, &[]);
     assert!(
         test_only_res
             .iter()
@@ -2678,13 +2669,13 @@ fn fn1_scoped_ambiguous_names_respects_units_visibility_ecosystems_and_modes() {
         "same-file ambiguity must NOT suppress `InternalOnly` (`cross_file_only = true`): {internal_res:?}"
     );
 
-    // Quick sanity check that `duplicate_with_liveness` is exported from `kndo_analyze`
-    let _ = duplicate_with_liveness(&g, &liv);
+    // Quick sanity check that `duplicate` is exported from `kndo_analyze`
+    let _ = duplicate(&g, &liv);
 }
 
 #[test]
 fn fp18_duplicate_exempts_witnesses_test_roots_and_short_linear_wrappers() {
-    use kndo_analyze::duplicate_with_liveness;
+    use kndo_analyze::duplicate;
 
     let mut g = empty_graph();
     let sem = eco_a_semantics(false, VisibilityModel::ExplicitExport);
@@ -2805,7 +2796,7 @@ fn fp18_duplicate_exempts_witnesses_test_roots_and_short_linear_wrappers() {
     add_file(&mut g, f_b);
     wire_hierarchy(&mut g);
 
-    let pack = RulePackV2 {
+    let pack = RulePack {
         pack: PackMeta {
             id: SmolStr::new("fp18-test"),
             ..PackMeta::default()
@@ -2816,11 +2807,11 @@ fn fp18_duplicate_exempts_witnesses_test_roots_and_short_linear_wrappers() {
             effect: RuleEffect::TestRoot,
             roles: Vec::new(),
         }],
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
 
     let liv = compute_liveness(&g, &[pack]);
-    let dups = duplicate_with_liveness(&g, &liv);
+    let dups = duplicate(&g, &liv);
     let subjects: Vec<String> = dups.iter().map(|f| f.subject.render()).collect();
 
     assert_eq!(

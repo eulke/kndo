@@ -89,7 +89,7 @@ forbid_calls = ["legacyCall"]
         "import { queryDb, legacyCall } from '../db/repo';\nexport function renderView() { queryDb(); legacyCall(); }\n// kndo-ignore: unused\nexport function suppressedDead() {}\n",
     );
 
-    // 1. `kndo check --format sarif` with `kndo-ignore` + Block B ruleId
+    // 1. `kndo check --format sarif` with `kndo-ignore` + graph-assertion ruleId
     let sarif_out = Command::new(kndo_bin())
         .args([
             "check",
@@ -146,7 +146,7 @@ forbid_calls = ["legacyCall"]
     assert_eq!(boundary_res["properties"]["ruleId"], "no-ui-to-db");
     assert_eq!(boundary_res["properties"]["pack"], "arch");
 
-    // 2. `--only boundary,metric,pattern` filters exclusively to Block B checks
+    // 2. `--only boundary,metric,pattern` filters exclusively to graph-assertion checks
     let only_out = Command::new(kndo_bin())
         .args([
             "check",
@@ -270,7 +270,7 @@ forbid_calls = ["legacyCall"]
 }
 
 #[test]
-fn cli_packs_list_inspect_pack_flag_and_init_v2() {
+fn cli_packs_list_inspect_pack_flag_and_init() {
     let proj = TempProject::new("packs");
     proj.write(
         "package.json",
@@ -349,9 +349,9 @@ forbid_calls = ["eval"]
         team_json["extends_chain"],
         serde_json::json!(["react", "nextjs", "team"])
     );
-    assert_eq!(team_json["summary"]["block_b"]["patterns"], 1);
+    assert_eq!(team_json["summary"]["assertions"]["patterns"], 1);
 
-    // 3. `--pack <FILE>` applies Block A (`[workspace].ignore_dirs`) + Block B (`[[boundaries]]`)
+    // 3. `--pack <FILE>` applies knowledge (`[workspace].ignore_dirs`) + assertion (`[[boundaries]]`)
     proj.write(
         "external-pack.toml",
         r#"
@@ -403,13 +403,13 @@ forbid_imports_to = ["src/secret/**"]
         !ext_findings
             .iter()
             .any(|f| f["subject"]["path"] == "ignored_gen/dead_ignored.ts"),
-        "Block A ignore_dirs via --pack must ignore ignored_gen/: {ext_findings:?}"
+        "pack ignore_dirs via --pack must ignore ignored_gen/: {ext_findings:?}"
     );
     assert!(
         ext_findings
             .iter()
             .any(|f| f["check"] == "boundary" && f["rule_id"] == "no-index-to-secret"),
-        "Block B boundary via --pack must fire: {ext_findings:?}"
+        "pack boundary via --pack must fire: {ext_findings:?}"
     );
 
     // `--pack <builtin_id>` also works, while removed v1 `--preset` is rejected
@@ -434,7 +434,7 @@ forbid_imports_to = ["src/secret/**"]
         .expect("run removed --preset");
     assert!(!preset_out.status.success());
 
-    // 4. `kndo init --dry-run` and `kndo init` emit valid RulePack v2 `kndo.toml`
+    // 4. `kndo init --dry-run` and `kndo init` emit valid RulePack `kndo.toml`
     let init_out = Command::new(kndo_bin())
         .args(["init", "--dry-run"])
         .arg(proj.path())
@@ -452,7 +452,7 @@ forbid_imports_to = ["src/secret/**"]
     assert!(!init_toml.contains("[checks]"));
     assert!(
         kndo::parse_project_config(&init_toml).is_ok(),
-        "kndo init output must validate as RulePack v2 kndo.toml:\n{init_toml}"
+        "kndo init output must validate as RulePack kndo.toml:\n{init_toml}"
     );
 }
 
@@ -512,32 +512,32 @@ fn cli_packs_propagates_kndo_toml_errors() {
         .args(["packs", "--detected"])
         .arg(valid_proj.path())
         .output()
-        .expect("run kndo packs --detected with valid v2 kndo.toml");
+        .expect("run kndo packs --detected with valid kndo.toml");
     assert!(
         valid_cfg.status.success(),
-        "expected success with valid v2 kndo.toml; stderr={}",
+        "expected success with valid kndo.toml; stderr={}",
         String::from_utf8_lossy(&valid_cfg.stderr)
     );
 
-    let legacy_proj = TempProject::new("packs-legacy-v1");
-    legacy_proj.write("src/index.ts", "export function main() {}\n");
-    legacy_proj.write("kndo.toml", "presets = [\"react\"]\n");
-    let legacy_out = Command::new(kndo_bin())
+    let unknown_key_proj = TempProject::new("packs-unknown-key");
+    unknown_key_proj.write("src/index.ts", "export function main() {}\n");
+    unknown_key_proj.write("kndo.toml", "presets = [\"react\"]\n");
+    let unknown_key_out = Command::new(kndo_bin())
         .args(["packs", "--detected"])
-        .arg(legacy_proj.path())
+        .arg(unknown_key_proj.path())
         .output()
-        .expect("run kndo packs --detected with legacy v1 kndo.toml");
+        .expect("run kndo packs --detected with unknown key in kndo.toml");
     assert_eq!(
-        legacy_out.status.code(),
+        unknown_key_out.status.code(),
         Some(2),
-        "expected exit code 2 for legacy v1 kndo.toml; stdout={}, stderr={}",
-        String::from_utf8_lossy(&legacy_out.stdout),
-        String::from_utf8_lossy(&legacy_out.stderr)
+        "expected exit code 2 for unknown key in kndo.toml; stdout={}, stderr={}",
+        String::from_utf8_lossy(&unknown_key_out.stdout),
+        String::from_utf8_lossy(&unknown_key_out.stderr)
     );
-    let legacy_stderr = String::from_utf8_lossy(&legacy_out.stderr);
+    let unknown_key_stderr = String::from_utf8_lossy(&unknown_key_out.stderr);
     assert!(
-        legacy_stderr.contains("kndo.toml") && legacy_stderr.contains("presets"),
-        "expected actionable kndo.toml error in stderr, got: {legacy_stderr}"
+        unknown_key_stderr.contains("kndo.toml") && unknown_key_stderr.contains("presets"),
+        "expected actionable kndo.toml error in stderr, got: {unknown_key_stderr}"
     );
 
     let invalid_proj = TempProject::new("packs-invalid-toml");
@@ -563,7 +563,7 @@ fn cli_packs_propagates_kndo_toml_errors() {
 }
 
 #[test]
-fn cli_v2_zero_ceremony_pack_text_since_fail_on_and_ignore() {
+fn cli_zero_ceremony_pack_text_since_fail_on_and_ignore() {
     let proj = TempProject::new("zero-ceremony");
     proj.write(
         "package.json",
@@ -657,7 +657,7 @@ export function activeView(x: number, y: number) {
         "expected ext-inspect in inspect output:\n{inspect_stdout}"
     );
 
-    // 3. `kndo check --format text` includes Block B findings + suppression counts, and `--fail-on error` exits 1?
+    // 3. `kndo check --format text` includes graph-assertion findings + suppression counts, and `--fail-on error` exits 1?
     // First test `--fail-on warning` with unsuppressed `max-params` / `no-deprecated-calls`, and `--fail-on error` with unsuppressed boundary!
     let text_out = Command::new(kndo_bin())
         .args([
@@ -677,7 +677,7 @@ export function activeView(x: number, y: number) {
     let text_str = String::from_utf8_lossy(&text_out.stdout);
     assert!(
         text_str.contains("metric/max-params") && text_str.contains("pattern/no-deprecated-calls"),
-        "expected Block B rule_ids in `--format text` output:\n{text_str}"
+        "expected graph-assertion rule_ids in `--format text` output:\n{text_str}"
     );
     assert!(
         text_str.contains("3 suppressed"),

@@ -1,16 +1,15 @@
-//! Integration tests for M1 `RulePackV2` TOML deserialization, `FindingId::derive`,
-//! `FileRole`, `ApiSurface`, and `Check` Block B variants.
+//! Integration tests for M1 `RulePack` TOML deserialization, `FindingId::derive`,
+//! `FileRole`, `ApiSurface`, and `Check` graph assertion variants.
 
 use kndo_model::{
     ApiSurface, CallMatcher, Check, ConfigEmitKind, ConfigExtractorKind, DetectKeyword, DetectSpec,
     FileRole, Finding, FindingId, MetricMeasure, MetricTarget, PackExtend, ProjectPath, RuleEffect,
-    RulePackV2, RuleTrigger, Severity, Subject, SymbolKind, UnitKind, Visibility,
-    WorkspaceDepPolicy,
+    RulePack, RuleTrigger, Severity, Subject, SymbolKind, UnitKind, Visibility, WorkspaceDepPolicy,
 };
 use smol_str::SmolStr;
 
 #[test]
-fn rule_pack_v2_deserializes_all_blocks_and_detect_forms() {
+fn rule_pack_deserializes_all_sections_and_detect_forms() {
     let toml_src = r#"
 [pack]
 id = "acme-nextjs"
@@ -148,7 +147,7 @@ exempt_symbols = ["*Compat"]
 no-deprecated-calls = "error"
 "#;
 
-    let pack: RulePackV2 = toml::from_str(toml_src).expect("RulePackV2 must parse");
+    let pack: RulePack = toml::from_str(toml_src).expect("RulePack must parse");
     assert_eq!(pack.pack.id, "acme-nextjs");
     assert_eq!(pack.pack.ecosystem.as_deref(), Some("js"));
     assert_eq!(pack.pack.only, vec!["boundaries", "metrics"]);
@@ -234,8 +233,8 @@ no-deprecated-calls = "error"
 }
 
 #[test]
-fn rule_pack_v2_supports_detect_keywords_and_zero_ceremony_defaults() {
-    let from_ext: RulePackV2 = toml::from_str(
+fn rule_pack_supports_detect_keywords_and_zero_ceremony_defaults() {
+    let from_ext: RulePack = toml::from_str(
         r#"
 [pack]
 id = "child"
@@ -249,7 +248,7 @@ detect = "from-extends"
         Some(DetectSpec::Keyword(DetectKeyword::FromExtends))
     );
 
-    let always: RulePackV2 = toml::from_str(
+    let always: RulePack = toml::from_str(
         r#"
 [pack]
 detect = "always"
@@ -261,7 +260,7 @@ detect = "always"
         Some(DetectSpec::Keyword(DetectKeyword::Always))
     );
 
-    let minimal: RulePackV2 = toml::from_str(
+    let minimal: RulePack = toml::from_str(
         r#"
 [[metrics]]
 id = "repo-files"
@@ -338,7 +337,7 @@ fn finding_id_derive_disambiguates_rule_ids_and_preserves_builtin_ids() {
 }
 
 #[test]
-fn builtin_packs_and_kndo_toml_v2_schema_validate_cleanly() {
+fn builtin_packs_and_kndo_toml_schema_validate_cleanly() {
     // 1. All embedded built-in packs parse, have unique IDs, and resolve extends cleanly.
     let builtins = kndo::rule_packs::all_builtin_packs();
     assert!(
@@ -369,7 +368,7 @@ fn builtin_packs_and_kndo_toml_v2_schema_validate_cleanly() {
     }
 
     // 2. `emit_value` and `line-list` / `line_list` deserialize cleanly.
-    let cfg_pack: RulePackV2 = toml::from_str(
+    let cfg_pack: RulePack = toml::from_str(
         r#"
 [[configs]]
 id = "eslint-pkg-json"
@@ -405,8 +404,8 @@ emit = "launched-file"
     assert_eq!(cfg_pack.configs[2].extractor, ConfigExtractorKind::LineList);
     assert!(!cfg_pack.configs[2].normalize_import_separators);
 
-    // 3. `kndo.toml` v2 parser accepts all v2 keys and rejects all legacy v1 & unknown keys.
-    let v2_cfg = kndo::parse_project_config(
+    // 3. `kndo.toml` parser accepts all valid keys and rejects unknown keys.
+    let cfg = kndo::parse_project_config(
         r#"
 auto_packs = false
 disable_packs = ["vite"]
@@ -420,12 +419,12 @@ disable_checks = ["duplicate"]
 "#,
     )
     .unwrap();
-    assert!(!v2_cfg.auto_packs);
-    assert_eq!(v2_cfg.disable_packs, vec!["vite"]);
-    assert_eq!(v2_cfg.crap_threshold, Some(25.0));
-    assert_eq!(v2_cfg.root.pack.extends.len(), 1);
+    assert!(!cfg.auto_packs);
+    assert_eq!(cfg.disable_packs, vec!["vite"]);
+    assert_eq!(cfg.crap_threshold, Some(25.0));
+    assert_eq!(cfg.root.pack.extends.len(), 1);
 
-    for legacy in [
+    for invalid in [
         "presets = [\"react\"]\n",
         "auto_presets = false\n",
         "pack_files = [\"./p.toml\"]\n",
@@ -433,10 +432,10 @@ disable_checks = ["duplicate"]
         "[checks]\ndisabled = [\"unused\"]\n",
         "unknown_top_level_key = true\n",
     ] {
-        let err = kndo::parse_project_config(legacy).unwrap_err();
+        let err = kndo::parse_project_config(invalid).unwrap_err();
         assert!(
-            err.contains("legacy") || err.contains("unknown"),
-            "expected legacy/unknown rejection for `{legacy}`, got: {err}"
+            err.contains("unknown"),
+            "expected unknown-key rejection for `{invalid}`, got: {err}"
         );
     }
 
@@ -446,7 +445,7 @@ disable_checks = ["duplicate"]
 id = "bad-detect"
 detect = { files = ["package.json"] }
 "#;
-    let err = toml::from_str::<RulePackV2>(bad_detect).unwrap_err();
+    let err = toml::from_str::<RulePack>(bad_detect).unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.contains("files") || msg.contains("untagged") || msg.contains("unknown"),

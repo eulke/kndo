@@ -1,4 +1,4 @@
-//! Language-agnostic Block A `RulePackV2` execution in `kndo-graph`.
+//! Language-agnostic `RulePack` execution in `kndo-graph`.
 //!
 //! Executes `[[configs]]` (JSON/JSONC, YAML, TOML, CSS `@rule`, and source imports/strings),
 //! `[[files]]` role overrides (applied post-cache so disk cache stays pure), and `[workspace]`
@@ -10,7 +10,7 @@ use crate::source::FileSource;
 use globset::{Glob, GlobMatcher};
 use kndo_model::{
     ConfigEmitKind, ConfigExtractorKind, DepScope, DependencySpec, FileRole, PathAlias,
-    ProjectPath, RulePackV2, UnitSpec,
+    ProjectPath, RulePack, UnitSpec,
 };
 use smol_str::SmolStr;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -19,9 +19,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// and `[[files]]` (`role = ...`).
 pub type FileRoleOverrides = HashMap<ProjectPath, FileRole>;
 
-/// Collect all directory names excluded by active `RulePackV2` packs (`workspace.ignore_dirs`
+/// Collect all directory names excluded by active `RulePack` packs (`workspace.ignore_dirs`
 /// and `runtime.ignore_dirs`).
-pub fn collect_pack_ignore_dirs(packs: &[RulePackV2]) -> Vec<String> {
+pub fn collect_pack_ignore_dirs(packs: &[RulePack]) -> Vec<String> {
     let mut dirs = Vec::new();
     for p in packs {
         for d in &p.workspace.ignore_dirs {
@@ -36,13 +36,13 @@ pub fn collect_pack_ignore_dirs(packs: &[RulePackV2]) -> Vec<String> {
     dirs
 }
 
-/// Apply `[workspace]` rules from active `RulePackV2` packs to discovered units and paths.
+/// Apply `[workspace]` rules from active `RulePack` packs to discovered units and paths.
 pub fn apply_workspace_hooks(
     all_paths: &[ProjectPath],
     source: &dyn FileSource,
     units: &mut [UnitSpec],
     launched_paths: &mut Vec<ProjectPath>,
-    packs: &[RulePackV2],
+    packs: &[RulePack],
 ) {
     for pack in packs {
         let ws = &pack.workspace;
@@ -78,7 +78,8 @@ pub fn apply_workspace_hooks(
                     if let Some(val) = parse_by_extension(path, &text) {
                         for sel in &ws.member_paths {
                             for (_, member_glob) in eval_selector_str(&val, sel.as_str()) {
-                                let norm = normalize_rel_path(path.dir(), &member_glob);
+                                let norm = ProjectPath::new(path.dir()).join(&member_glob);
+                                let norm = norm.as_str().to_string();
                                 if let Some(m) = compile_glob(&norm) {
                                     member_matchers.push(m);
                                 }
@@ -131,7 +132,7 @@ pub fn apply_pre_extract_configs(
     path_aliases: &mut Vec<PathAlias>,
     launched_paths: &mut Vec<ProjectPath>,
     role_overrides: &mut FileRoleOverrides,
-    packs: &[RulePackV2],
+    packs: &[RulePack],
 ) {
     let existing_paths: HashSet<&ProjectPath> = all_paths.iter().collect();
     let disabled_rules: HashSet<&str> = packs
@@ -195,7 +196,7 @@ pub fn apply_post_cache_rules(
     path_aliases: &mut Vec<PathAlias>,
     launched_paths: &mut Vec<ProjectPath>,
     role_overrides: &mut FileRoleOverrides,
-    packs: &[RulePackV2],
+    packs: &[RulePack],
 ) {
     let existing_paths: HashSet<&ProjectPath> = all_paths.iter().collect();
     let disabled_rules: HashSet<&str> = packs
@@ -344,7 +345,10 @@ fn emit_config_items(
                     .or_else(|| rule.add_prefix.as_ref().map(|p| p.to_string()))
                     .unwrap_or_default();
                 let cleaned = val.trim_end_matches('*').trim_end_matches('/');
-                let norm = normalize_rel_path(config_dir, cleaned);
+                let norm = ProjectPath::new(config_dir)
+                    .join(cleaned)
+                    .as_str()
+                    .to_string();
                 let target_path = ProjectPath::new(norm);
                 alias_targets.entry(prefix).or_default().push(target_path);
             }
@@ -424,9 +428,12 @@ fn resolve_config_paths(
         return Vec::new();
     }
     let norm = if let Some(abs) = trimmed.strip_prefix('/') {
-        normalize_rel_path("", abs)
+        kndo_model::normalize_rel_path(abs).as_str().to_string()
     } else {
-        normalize_rel_path(base_dir, trimmed)
+        ProjectPath::new(base_dir)
+            .join(trimmed)
+            .as_str()
+            .to_string()
     };
     if norm.contains('*') || norm.contains('?') {
         if let Some(matcher) = compile_glob(&norm) {
@@ -1649,25 +1656,4 @@ pub(crate) fn extract_line_list(bytes: &[u8], filters: &[SmolStr]) -> Vec<String
 
 fn compile_glob(pattern: &str) -> Option<GlobMatcher> {
     Glob::new(pattern).ok().map(|g| g.compile_matcher())
-}
-
-fn normalize_rel_path(base_dir: &str, rel: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    if !base_dir.is_empty() {
-        for seg in base_dir.split('/') {
-            if !seg.is_empty() && seg != "." {
-                parts.push(seg);
-            }
-        }
-    }
-    for seg in rel.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            s => parts.push(s),
-        }
-    }
-    parts.join("/")
 }

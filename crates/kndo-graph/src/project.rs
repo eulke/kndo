@@ -7,8 +7,8 @@ use crate::graph::{CodeGraph, compute_line_starts};
 use crate::resolve::{ExtractedFile, assemble_and_resolve};
 use crate::source::{FileSource, MAX_SOURCE_FILE_BYTES, discover_gitignored_manifests};
 use kndo_model::{
-    DepScope, FileId, FileRole, ManifestIncomplete, ManifestRole, PathAlias, ProjectPath,
-    RulePackV2, UnitId, UnitKind, UnitSpec,
+    DepScope, FileId, FileRole, ManifestIncomplete, ManifestRole, PathAlias, ProjectPath, RulePack,
+    UnitId, UnitKind, UnitSpec,
 };
 use kndo_syntax::{Language, ManifestReader, SyntaxError, extract_file};
 use rayon::prelude::*;
@@ -41,10 +41,10 @@ pub struct PackResolveInput<'a> {
     pub markers: &'a [SmolStr],
 }
 
-/// Language-agnostic callback resolving active `RulePackV2` packs (including `[detect]`
+/// Language-agnostic callback resolving active `RulePack` packs (including `[detect]`
 /// and `extends` DAG expansion) from workspace state.
 pub trait PackResolver: Send + Sync {
-    fn resolve_packs(&self, input: &PackResolveInput<'_>) -> Result<Vec<RulePackV2>, String>;
+    fn resolve_packs(&self, input: &PackResolveInput<'_>) -> Result<Vec<RulePack>, String>;
 }
 
 /// Result parts returned by `GraphBuilder::build_with_parts`.
@@ -52,7 +52,7 @@ pub type BuiltGraphParts = (
     CodeGraph,
     Vec<Box<dyn Language>>,
     Vec<Box<dyn ManifestReader>>,
-    Vec<RulePackV2>,
+    Vec<RulePack>,
 );
 
 /// Builds a resolved `CodeGraph` from any `FileSource`, registered languages, and manifest readers.
@@ -61,7 +61,7 @@ pub struct GraphBuilder<'a> {
     languages: Vec<Box<dyn Language>>,
     manifest_readers: Vec<Box<dyn ManifestReader>>,
     cache: CacheConfig,
-    rule_packs_v2: Vec<RulePackV2>,
+    packs: Vec<RulePack>,
     pack_resolver: Option<&'a dyn PackResolver>,
 }
 
@@ -76,7 +76,7 @@ impl<'a> GraphBuilder<'a> {
             languages,
             manifest_readers,
             cache: CacheConfig::Default,
-            rule_packs_v2: Vec::new(),
+            packs: Vec::new(),
             pack_resolver: None,
         }
     }
@@ -86,8 +86,8 @@ impl<'a> GraphBuilder<'a> {
         self
     }
 
-    pub fn with_rule_packs_v2(mut self, rule_packs_v2: Vec<RulePackV2>) -> Self {
-        self.rule_packs_v2 = rule_packs_v2;
+    pub fn with_packs(mut self, packs: Vec<RulePack>) -> Self {
+        self.packs = packs;
         self
     }
 
@@ -223,7 +223,7 @@ impl<'a> GraphBuilder<'a> {
                 })
                 .map_err(GraphError::Config)?
         } else {
-            self.rule_packs_v2.clone()
+            self.packs.clone()
         };
         let mut pack_ignores = collect_pack_ignore_dirs(&stage0_packs);
 

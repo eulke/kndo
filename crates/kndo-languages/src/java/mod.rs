@@ -1,8 +1,8 @@
 use crate::manifests::jvm::resolve_jvm_import;
 use kndo_model::{
     FileIR, FileRole, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming,
-    LanguageSemantics, Marker, ProjectPath, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr,
-    TypeExprKind, Visibility, VisibilityModel,
+    LanguageSemantics, LivenessRule, Marker, ProjectPath, RuleEffect, RuleTrigger, SymbolKind,
+    TypeExpr, TypeExprKind, Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
@@ -324,30 +324,34 @@ impl Language for JavaLanguage {
         resolve_jvm_import(specifier, from_file, ctx, |s| self.is_stdlib(s))
     }
 
-    fn built_in_rules(&self) -> Vec<Rule> {
+    fn built_in_rules(&self) -> Vec<LivenessRule> {
         vec![
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("java:main"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("java:main")),
                 effect: RuleEffect::ProductionRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("java:override"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("Override")),
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("java:suppress-unused"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("SuppressWarnings")),
                 effect: RuleEffect::Exempt,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("java:serial-version-uid"),
                 trigger: RuleTrigger::Name {
                     pattern: SmolStr::new_static("serialVersionUID"),
                     roles: Vec::new(),
                 },
                 effect: RuleEffect::Exempt,
+                roles: Vec::new(),
             },
         ]
     }

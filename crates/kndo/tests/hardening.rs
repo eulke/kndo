@@ -3,7 +3,7 @@
 use kndo::analyze::CheckOptions;
 use kndo::{
     CacheConfig, Check, Confidence, DiskSource, FileRule, Kndo, LivenessRule, PackExtend, PackMeta,
-    ProjectPath, RuleEffect, RulePackV2, RuleTrigger, Severity, rule_packs,
+    ProjectPath, RuleEffect, RulePack, RuleTrigger, Severity, rule_packs,
 };
 use smol_str::SmolStr;
 use std::collections::HashSet;
@@ -197,7 +197,7 @@ fn concurrent_disk_cache_writes_are_safe_and_deterministic() {
 #[test]
 fn rule_pack_extends_handles_diamonds_cycles_and_file_paths() {
     // Diamond + cycle: A extends [B, C, nextjs], B extends [D], C extends [D, A]
-    let pack_a = RulePackV2 {
+    let pack_a = RulePack {
         pack: PackMeta {
             id: SmolStr::new_static("a"),
             extends: vec![
@@ -213,17 +213,17 @@ fn rule_pack_extends_handles_diamonds_cycles_and_file_paths() {
             effect: RuleEffect::ProductionRoot,
             roles: Vec::new(),
         }],
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let pack_b = RulePackV2 {
+    let pack_b = RulePack {
         pack: PackMeta {
             id: SmolStr::new_static("b"),
             extends: vec![PackExtend::Id(SmolStr::new_static("d"))],
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let pack_c = RulePackV2 {
+    let pack_c = RulePack {
         pack: PackMeta {
             id: SmolStr::new_static("c"),
             extends: vec![
@@ -232,9 +232,9 @@ fn rule_pack_extends_handles_diamonds_cycles_and_file_paths() {
             ],
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
-    let pack_d = RulePackV2 {
+    let pack_d = RulePack {
         pack: PackMeta {
             id: SmolStr::new_static("d"),
             ..PackMeta::default()
@@ -245,10 +245,10 @@ fn rule_pack_extends_handles_diamonds_cycles_and_file_paths() {
             role: None,
             effect: Some(RuleEffect::ToolingRoot),
         }],
-        ..RulePackV2::default()
+        ..RulePack::default()
     };
 
-    let expanded = rule_packs::expand_v2_packs(vec![pack_a, pack_b, pack_c, pack_d]).unwrap();
+    let expanded = rule_packs::expand_packs(vec![pack_a, pack_b, pack_c, pack_d]).unwrap();
     let names: Vec<&str> = expanded.iter().map(|p| p.pack.id.as_str()).collect();
     // `d` and `react` (pulled transitively via `nextjs`) each appear exactly once, and cycle terminates.
     assert_eq!(

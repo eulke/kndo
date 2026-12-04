@@ -1,7 +1,7 @@
 use kndo_model::{
     DeclIdx, FileIR, FileRole, Import, ImportResolution, ImportShape, ImportTiming,
-    LanguageSemantics, Marker, ProjectPath, Relation, RelationKind, Rule, RuleEffect, RuleTrigger,
-    Span, SymbolKind, TypeExpr, TypeExprKind, Visibility, VisibilityModel,
+    LanguageSemantics, LivenessRule, Marker, ProjectPath, Relation, RelationKind, RuleEffect,
+    RuleTrigger, Span, SymbolKind, TypeExpr, TypeExprKind, Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
@@ -359,130 +359,146 @@ impl Language for GoLanguage {
         }
     }
 
-    fn built_in_rules(&self) -> Vec<Rule> {
+    fn built_in_rules(&self) -> Vec<LivenessRule> {
         vec![
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("go:main"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("go:main")),
                 effect: RuleEffect::ProductionRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("go:init"),
                 trigger: RuleTrigger::Name {
                     pattern: SmolStr::new_static("init"),
                     roles: Vec::new(),
                 },
                 effect: RuleEffect::ProductionRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("go:test-funcs"),
                 trigger: RuleTrigger::Name {
                     pattern: SmolStr::new_static("Test*"),
                     roles: vec![FileRole::Test],
                 },
                 effect: RuleEffect::TestRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("go:bench-funcs"),
                 trigger: RuleTrigger::Name {
                     pattern: SmolStr::new_static("Benchmark*"),
                     roles: vec![FileRole::Test],
                 },
                 effect: RuleEffect::TestRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("go:fuzz-funcs"),
                 trigger: RuleTrigger::Name {
                     pattern: SmolStr::new_static("Fuzz*"),
                     roles: vec![FileRole::Test],
                 },
                 effect: RuleEffect::TestRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("go:example-funcs"),
                 trigger: RuleTrigger::Name {
                     pattern: SmolStr::new_static("Example*"),
                     roles: vec![FileRole::Test],
                 },
                 effect: RuleEffect::TestRoot,
+                roles: Vec::new(),
             },
             // Standard Go stdlib interfaces dispatched structurally (encoding/json, fmt, io, http, sql, sort).
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("go:stdlib-marshal-json"),
                 trigger: RuleTrigger::Name {
                     pattern: SmolStr::new_static("MarshalJSON"),
                     roles: Vec::new(),
                 },
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("go:stdlib-unmarshal-json"),
                 trigger: RuleTrigger::Name {
                     pattern: SmolStr::new_static("UnmarshalJSON"),
                     roles: Vec::new(),
                 },
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("go:stdlib-marshal-text"),
                 trigger: RuleTrigger::Name {
                     pattern: SmolStr::new_static("MarshalText"),
                     roles: Vec::new(),
                 },
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("go:stdlib-unmarshal-text"),
                 trigger: RuleTrigger::Name {
                     pattern: SmolStr::new_static("UnmarshalText"),
                     roles: Vec::new(),
                 },
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("go:stdlib-marshal-binary"),
                 trigger: RuleTrigger::Name {
                     pattern: SmolStr::new_static("MarshalBinary"),
                     roles: Vec::new(),
                 },
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("go:stdlib-unmarshal-binary"),
                 trigger: RuleTrigger::Name {
                     pattern: SmolStr::new_static("UnmarshalBinary"),
                     roles: Vec::new(),
                 },
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("go:stdlib-serve-http"),
                 trigger: RuleTrigger::Name {
                     pattern: SmolStr::new_static("ServeHTTP"),
                     roles: Vec::new(),
                 },
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("go:stdlib-stringer"),
                 trigger: RuleTrigger::Name {
                     pattern: SmolStr::new_static("String"),
                     roles: Vec::new(),
                 },
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("go:stdlib-error"),
                 trigger: RuleTrigger::Name {
                     pattern: SmolStr::new_static("Error"),
                     roles: Vec::new(),
                 },
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("go:stdlib-witness"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("go:stdlib-witness")),
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
         ]
     }

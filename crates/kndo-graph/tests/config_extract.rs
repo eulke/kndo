@@ -9,19 +9,19 @@ use kndo_graph::{CacheConfig, DiskIrCache, GraphBuilder, MemorySource};
 use kndo_languages::{default_languages, default_manifest_readers};
 use kndo_model::{
     ConfigEmitKind, ConfigExtractorKind, ConfigRule, FileRole, LivenessRule, PackMeta, ProjectPath,
-    RuleEffect, RulePackV2, RuleTrigger, SubpackageKindRule, UnitKind, WorkspaceDepPolicy,
+    RuleEffect, RulePack, RuleTrigger, SubpackageKindRule, UnitKind, WorkspaceDepPolicy,
     WorkspaceRules,
 };
 use smol_str::SmolStr;
 
-fn make_pack(ecosystem: Option<&str>) -> RulePackV2 {
-    RulePackV2 {
+fn make_pack(ecosystem: Option<&str>) -> RulePack {
+    RulePack {
         pack: PackMeta {
             id: SmolStr::new("test-pack"),
             ecosystem: ecosystem.map(SmolStr::new),
             ..PackMeta::default()
         },
-        ..RulePackV2::default()
+        ..RulePack::default()
     }
 }
 
@@ -41,7 +41,7 @@ fn project_files_retains_non_source_files_and_respects_pack_ignore_dirs() {
 
     let graph = GraphBuilder::new(&source, default_languages(), default_manifest_readers())
         .with_cache(CacheConfig::Disabled)
-        .with_rule_packs_v2(vec![pack])
+        .with_packs(vec![pack])
         .build()
         .unwrap();
 
@@ -281,7 +281,7 @@ export default defineConfig({ entry: './src/custom_entry.ts' });
 
     let graph = GraphBuilder::new(&source, default_languages(), default_manifest_readers())
         .with_cache(CacheConfig::Disabled)
-        .with_rule_packs_v2(vec![pack])
+        .with_packs(vec![pack])
         .build()
         .unwrap();
 
@@ -382,7 +382,7 @@ fn file_role_rules_do_not_corrupt_warm_disk_cache() {
 
     let g_with_pack = GraphBuilder::new(&source, default_languages(), default_manifest_readers())
         .with_cache(CacheConfig::Disk(cache_dir.clone()))
-        .with_rule_packs_v2(vec![pack.clone()])
+        .with_packs(vec![pack.clone()])
         .build()
         .unwrap();
     assert_eq!(g_with_pack.cache_stats.hits, 2);
@@ -466,7 +466,7 @@ fn workspace_hooks_apply_dep_policy_subpackage_kinds_and_entry_globs() {
 
     let graph = GraphBuilder::new(&source, default_languages(), default_manifest_readers())
         .with_cache(CacheConfig::Disabled)
-        .with_rule_packs_v2(vec![pack])
+        .with_packs(vec![pack])
         .build()
         .unwrap();
 
@@ -569,7 +569,7 @@ services:
 
     let graph = GraphBuilder::new(&source, default_languages(), default_manifest_readers())
         .with_cache(CacheConfig::Disabled)
-        .with_rule_packs_v2(vec![pack])
+        .with_packs(vec![pack])
         .build()
         .unwrap();
 
@@ -625,7 +625,7 @@ fn css_at_rule_handles_utf8_and_parens_inside_quoted_urls() {
 
     let graph = GraphBuilder::new(&source, default_languages(), default_manifest_readers())
         .with_cache(CacheConfig::Disabled)
-        .with_rule_packs_v2(vec![pack])
+        .with_packs(vec![pack])
         .build()
         .unwrap();
 
@@ -689,7 +689,7 @@ notes: |
 
     let graph = GraphBuilder::new(&source, default_languages(), default_manifest_readers())
         .with_cache(CacheConfig::Disabled)
-        .with_rule_packs_v2(vec![pack])
+        .with_packs(vec![pack])
         .build()
         .unwrap();
 
@@ -765,7 +765,7 @@ fn jsonc_strips_utf8_bom_and_source_scanner_handles_regex_and_lifetimes() {
 
     let graph = GraphBuilder::new(&source, default_languages(), default_manifest_readers())
         .with_cache(CacheConfig::Disabled)
-        .with_rule_packs_v2(vec![pack])
+        .with_packs(vec![pack])
         .build()
         .unwrap();
 
@@ -809,7 +809,7 @@ fn workspace_hooks_do_not_apply_dep_policy_when_config_files_do_not_match() {
     let graph_no_match =
         GraphBuilder::new(&source, default_languages(), default_manifest_readers())
             .with_cache(CacheConfig::Disabled)
-            .with_rule_packs_v2(vec![pack_no_match])
+            .with_packs(vec![pack_no_match])
             .build()
             .unwrap();
 
@@ -835,7 +835,7 @@ fn workspace_hooks_do_not_apply_dep_policy_when_config_files_do_not_match() {
 
     let graph_broad = GraphBuilder::new(&source, default_languages(), default_manifest_readers())
         .with_cache(CacheConfig::Disabled)
-        .with_rule_packs_v2(vec![pack_broad])
+        .with_packs(vec![pack_broad])
         .build()
         .unwrap();
 
@@ -965,7 +965,7 @@ fn yaml_supports_direct_sequence_and_explicit_indent_block_scalars() {
 
     let graph = GraphBuilder::new(&source, default_languages(), default_manifest_readers())
         .with_cache(CacheConfig::Disabled)
-        .with_rule_packs_v2(vec![pack])
+        .with_packs(vec![pack])
         .build()
         .unwrap();
 

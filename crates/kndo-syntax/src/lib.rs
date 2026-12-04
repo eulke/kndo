@@ -13,7 +13,7 @@ pub use tree_sitter;
 
 use kndo_model::{
     CallbackParamHint, FileIR, FileId, FileRole, Finding, Fix, Import, ImportResolution,
-    LanguageSemantics, ManifestData, PathAlias, ProjectPath, Rule, Span, Symbol, TextEdit,
+    LanguageSemantics, LivenessRule, ManifestData, PathAlias, ProjectPath, Span, Symbol, TextEdit,
     TypeExpr, UnitSpec, Visibility,
 };
 use smol_str::SmolStr;
@@ -442,8 +442,8 @@ pub trait Language: Send + Sync {
         ctx: &ResolveContext<'_>,
     ) -> ImportResolution;
 
-    /// Built-in language rules (e.g. `main()`, `init()`, `Test*`).
-    fn built_in_rules(&self) -> Vec<Rule> {
+    /// Built-in language liveness rules (e.g. `main()`, `init()`, `Test*`).
+    fn built_in_rules(&self) -> Vec<LivenessRule> {
         Vec::new()
     }
 

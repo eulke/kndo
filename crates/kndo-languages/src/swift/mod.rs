@@ -1,6 +1,6 @@
 use kndo_model::{
     CallbackHintSource, CallbackParamHint, DeclIdx, FileIR, FileRole, Import, ImportResolution,
-    ImportShape, ImportTiming, LanguageSemantics, Marker, ProjectPath, Rule, RuleEffect,
+    ImportShape, ImportTiming, LanguageSemantics, LivenessRule, Marker, ProjectPath, RuleEffect,
     RuleTrigger, Span, SymbolKind, TypeExpr, TypeExprKind, Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
@@ -423,47 +423,55 @@ impl Language for SwiftLanguage {
         ImportResolution::ExternalPackage(SmolStr::new(mod_name))
     }
 
-    fn built_in_rules(&self) -> Vec<Rule> {
+    fn built_in_rules(&self) -> Vec<LivenessRule> {
         vec![
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("swift:main"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("main")),
                 effect: RuleEffect::ProductionRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("swift:main_entry"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("swift:main_entry")),
                 effect: RuleEffect::ProductionRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("swift:objc"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("objc")),
                 effect: RuleEffect::ProductionRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("swift:override"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("swift:override")),
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("swift:init"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("swift:init")),
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("swift:manifest"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("swift:manifest")),
                 effect: RuleEffect::Exempt,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("swift:result-builder-member"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("swift:result-builder-member")),
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("swift:property-wrapper-member"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("swift:property-wrapper-member")),
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
         ]
     }

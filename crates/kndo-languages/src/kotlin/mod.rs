@@ -1,8 +1,8 @@
 use crate::manifests::jvm::resolve_jvm_import;
 use kndo_model::{
     FileIR, FileRole, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming,
-    LanguageSemantics, Marker, ProjectPath, Rule, RuleEffect, RuleTrigger, SymbolKind, TypeExpr,
-    TypeExprKind, Visibility, VisibilityModel,
+    LanguageSemantics, LivenessRule, Marker, ProjectPath, RuleEffect, RuleTrigger, SymbolKind,
+    TypeExpr, TypeExprKind, Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
@@ -395,37 +395,43 @@ impl Language for KotlinLanguage {
         resolve_jvm_import(specifier, from_file, ctx, |s| self.is_stdlib(s))
     }
 
-    fn built_in_rules(&self) -> Vec<Rule> {
+    fn built_in_rules(&self) -> Vec<LivenessRule> {
         vec![
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("kotlin:main"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("kotlin:main")),
                 effect: RuleEffect::ProductionRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("kotlin:override"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("kotlin:override")),
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("kotlin:actual"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("kotlin:actual")),
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("kotlin:actual-root"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("kotlin:actual-root")),
                 effect: RuleEffect::ProductionRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("kotlin:actual-test"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("kotlin:actual-test")),
                 effect: RuleEffect::TestRoot,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("kotlin:suppress"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("*Suppress*")),
                 effect: RuleEffect::Exempt,
+                roles: Vec::new(),
             },
         ]
     }

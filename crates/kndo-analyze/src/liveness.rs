@@ -1,13 +1,12 @@
-use crate::rules_v2::{
+use crate::packs::{
     OverrideSet, RuntimeOverlay, ecosystem_matches_liveness, path_matches_pattern,
     symbol_inherits_from, wildcard_match,
 };
 use kndo_graph::CodeGraph;
 use kndo_model::{
     ApiSurface, DeclIdx, DepScope, FileId, FileRole, ImportResolution, ImportShape, ProjectPath,
-    ReachColors, Receiver, RefKind, RelationKind, Resolution, Rule, RuleEffect, RulePackV2,
-    RuleTrigger, SymbolId, SymbolKind, TypeExpr, TypeExprKind, UnitId, UnitKind, Visibility,
-    VisibilityModel,
+    ReachColors, Receiver, RefKind, RelationKind, Resolution, RuleEffect, RulePack, RuleTrigger,
+    SymbolId, SymbolKind, TypeExpr, TypeExprKind, UnitId, UnitKind, Visibility, VisibilityModel,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -265,14 +264,14 @@ impl Liveness {
     }
 }
 
-struct V2RuleEntry<'a> {
+struct ActiveLivenessRule<'a> {
     ecosystem: Option<&'a str>,
     trigger: RuleTrigger,
     effect: RuleEffect,
     roles: &'a [FileRole],
 }
 
-pub fn compute_liveness(graph: &CodeGraph, rule_packs_v2: &[RulePackV2]) -> Liveness {
+pub fn compute_liveness(graph: &CodeGraph, packs: &[RulePack]) -> Liveness {
     let n_files = graph.files.len();
     let mut file_colors = vec![ReachColors::empty(); n_files];
     let mut symbol_colors: Vec<Vec<ReachColors>> = graph
@@ -285,19 +284,28 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs_v2: &[RulePackV2]) -> Live
     let mut test_roots: HashSet<SymbolId> = HashSet::new();
     let mut ambiguous_sites: HashMap<SmolStr, Vec<AmbigSite>> = HashMap::new();
 
-    let overrides = OverrideSet::from_packs(rule_packs_v2);
-    let runtime_overlay = RuntimeOverlay::from_packs(rule_packs_v2);
+    let overrides = OverrideSet::from_packs(packs);
+    let runtime_overlay = RuntimeOverlay::from_packs(packs);
 
-    let all_rules: Vec<&Rule> = graph.language_rules.iter().collect();
-
-    let mut v2_rules: Vec<V2RuleEntry<'_>> = Vec::new();
-    for p in rule_packs_v2 {
+    let mut rules: Vec<ActiveLivenessRule<'_>> = Vec::new();
+    for lr in &graph.language_rules {
+        if overrides.is_rule_disabled(Some(lr.id.as_str())) {
+            continue;
+        }
+        rules.push(ActiveLivenessRule {
+            ecosystem: None,
+            trigger: lr.trigger.clone(),
+            effect: lr.effect,
+            roles: &lr.roles,
+        });
+    }
+    for p in packs {
         let eco = p.pack.ecosystem.as_deref();
         for lr in &p.liveness {
             if overrides.is_rule_disabled(Some(lr.id.as_str())) {
                 continue;
             }
-            v2_rules.push(V2RuleEntry {
+            rules.push(ActiveLivenessRule {
                 ecosystem: eco,
                 trigger: lr.trigger.clone(),
                 effect: lr.effect,
@@ -309,7 +317,7 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs_v2: &[RulePackV2]) -> Live
                 continue;
             }
             if let Some(eff) = fr.effect {
-                v2_rules.push(V2RuleEntry {
+                rules.push(ActiveLivenessRule {
                     ecosystem: eco,
                     trigger: RuleTrigger::FilePath(fr.pattern.clone()),
                     effect: eff,
@@ -362,7 +370,7 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs_v2: &[RulePackV2]) -> Live
 
     // Identify root unpublished library units in pure library repositories (no executables,
     // no published units, and no explicit production-root entry symbols like `main` in that unit).
-    let root_library_units = compute_root_library_units(graph, &all_rules, &v2_rules);
+    let root_library_units = compute_root_library_units(graph, &rules);
 
     for f in &graph.files {
         match f.ir.role {
@@ -388,25 +396,13 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs_v2: &[RulePackV2]) -> Live
             }
         }
         // File-path declarative rules seed the matching file directly even if it has no symbols.
-        for rule in &all_rules {
+        for rule in &rules {
             if let RuleTrigger::FilePath(pat) = &rule.trigger
-                && wildcard_match(pat.as_str(), f.path.as_str())
-            {
-                match rule.effect {
-                    RuleEffect::ProductionRoot => seed_file(f.id, ReachColors::PRODUCTION),
-                    RuleEffect::TestRoot => seed_file(f.id, ReachColors::TEST),
-                    RuleEffect::ToolingRoot => seed_file(f.id, ReachColors::TOOLING),
-                    RuleEffect::Witness | RuleEffect::Exempt => {}
-                }
-            }
-        }
-        for entry in &v2_rules {
-            if let RuleTrigger::FilePath(pat) = &entry.trigger
-                && ecosystem_matches_liveness(entry.ecosystem, f.semantics.ecosystem)
-                && (entry.roles.is_empty() || entry.roles.contains(&f.ir.role))
+                && ecosystem_matches_liveness(rule.ecosystem, f.semantics.ecosystem)
+                && (rule.roles.is_empty() || rule.roles.contains(&f.ir.role))
                 && path_matches_pattern(pat.as_str(), f.path.as_str())
             {
-                match entry.effect {
+                match rule.effect {
                     RuleEffect::ProductionRoot => seed_file(f.id, ReachColors::PRODUCTION),
                     RuleEffect::TestRoot => seed_file(f.id, ReachColors::TEST),
                     RuleEffect::ToolingRoot => seed_file(f.id, ReachColors::TOOLING),
@@ -498,35 +494,10 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs_v2: &[RulePackV2]) -> Live
                 }
             }
 
-            // Evaluate declarative rules (`language_rules`, user `rule_packs`, and `rule_packs_v2`).
-            for rule in &all_rules {
+            // Evaluate declarative liveness rules (built-in language rules + active rule packs).
+            for rule in &rules {
                 if rule_matches(graph, sid, rule) {
                     match rule.effect {
-                        RuleEffect::ProductionRoot => {
-                            seed_sym(sid, ReachColors::PRODUCTION);
-                            seed_file(f.id, ReachColors::PRODUCTION);
-                        }
-                        RuleEffect::TestRoot => {
-                            test_roots.insert(sid);
-                            seed_sym(sid, ReachColors::TEST);
-                            seed_file(f.id, ReachColors::TEST);
-                        }
-                        RuleEffect::ToolingRoot => {
-                            seed_sym(sid, ReachColors::TOOLING);
-                            seed_file(f.id, ReachColors::TOOLING);
-                        }
-                        RuleEffect::Witness => {
-                            witnesses.insert(sid);
-                        }
-                        RuleEffect::Exempt => {
-                            exempt.insert(sid);
-                        }
-                    }
-                }
-            }
-            for entry in &v2_rules {
-                if v2_rule_matches(graph, sid, entry) {
-                    match entry.effect {
                         RuleEffect::ProductionRoot => {
                             seed_sym(sid, ReachColors::PRODUCTION);
                             seed_file(f.id, ReachColors::PRODUCTION);
@@ -1748,8 +1719,7 @@ fn compute_test_mounted_files(graph: &CodeGraph, entry_files: &HashSet<FileId>) 
 
 fn compute_root_library_units(
     graph: &CodeGraph,
-    all_rules: &[&Rule],
-    v2_rules: &[V2RuleEntry<'_>],
+    rules: &[ActiveLivenessRule<'_>],
 ) -> HashSet<usize> {
     let mut out = HashSet::new();
     if graph.units.is_empty() {
@@ -1773,12 +1743,9 @@ fn compute_root_library_units(
         }
         for i in 0..f.ir.symbols.len() {
             let sid = SymbolId::new(f.id, DeclIdx(i as u32));
-            if all_rules
+            if rules
                 .iter()
                 .any(|r| r.effect == RuleEffect::ProductionRoot && rule_matches(graph, sid, r))
-                || v2_rules.iter().any(|r| {
-                    r.effect == RuleEffect::ProductionRoot && v2_rule_matches(graph, sid, r)
-                })
             {
                 unit_has_prod_root.insert(uid.index());
                 break;
@@ -2060,31 +2027,16 @@ fn compute_trait_impl_only_modules(graph: &CodeGraph, f: &kndo_graph::GraphFile)
     out
 }
 
-fn v2_rule_matches(graph: &CodeGraph, sid: SymbolId, entry: &V2RuleEntry<'_>) -> bool {
+fn rule_matches(graph: &CodeGraph, sid: SymbolId, rule: &ActiveLivenessRule<'_>) -> bool {
     let f = graph.file(sid.file);
-    if !ecosystem_matches_liveness(entry.ecosystem, f.semantics.ecosystem) {
+    if !ecosystem_matches_liveness(rule.ecosystem, f.semantics.ecosystem) {
         return false;
     }
-    if !entry.roles.is_empty() && !entry.roles.contains(&f.ir.role) {
+    if !rule.roles.is_empty() && !rule.roles.contains(&f.ir.role) {
         return false;
     }
-    trigger_matches(graph, sid, &entry.trigger, entry.effect, true)
-}
-
-fn rule_matches(graph: &CodeGraph, sid: SymbolId, rule: &Rule) -> bool {
-    trigger_matches(graph, sid, &rule.trigger, rule.effect, false)
-}
-
-fn trigger_matches(
-    graph: &CodeGraph,
-    sid: SymbolId,
-    trigger: &RuleTrigger,
-    effect: RuleEffect,
-    use_glob_filepath: bool,
-) -> bool {
-    let f = graph.file(sid.file);
     let sym = graph.symbol(sid);
-    match trigger {
+    match &rule.trigger {
         RuleTrigger::Marker(pat) => sym
             .markers
             .iter()
@@ -2094,7 +2046,7 @@ fn trigger_matches(
                 return false;
             }
             let top_level_only = matches!(
-                effect,
+                rule.effect,
                 RuleEffect::ProductionRoot | RuleEffect::TestRoot | RuleEffect::ToolingRoot
             );
             if top_level_only && (sym.owner.is_some() || sym.owner_type.is_some()) {
@@ -2111,17 +2063,12 @@ fn trigger_matches(
             symbol_inherits_from(graph, sid, base.as_str())
         }
         RuleTrigger::FilePath(pat) => {
-            let path_ok = if use_glob_filepath {
-                path_matches_pattern(pat.as_str(), f.path.as_str())
-            } else {
-                wildcard_match(pat.as_str(), f.path.as_str())
-            };
-            if !path_ok {
+            if !path_matches_pattern(pat.as_str(), f.path.as_str()) {
                 return false;
             }
             // FilePath rules seed top-level exported symbols (or exempt/witness any symbol).
             let is_root = matches!(
-                effect,
+                rule.effect,
                 RuleEffect::ProductionRoot | RuleEffect::TestRoot | RuleEffect::ToolingRoot
             );
             if is_root {

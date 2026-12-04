@@ -8,7 +8,7 @@ Every `kndo` command runs over the exact same resolved `CodeGraph` and increment
 
 ### `kndo init [PATH]`
 
-Inspects manifests, files, imports, and markers in `PATH`, notes auto-detected built-in packs, and writes a clean `RulePack v2` `kndo.toml` (`[pack]`, `[overrides]`, `# auto_packs = false`).
+Inspects manifests, files, imports, and markers in `PATH`, notes auto-detected built-in packs, and writes a clean `kndo.toml` (`[pack]`, `[overrides]`, `# auto_packs = false`).
 
 ```sh
 kndo init .            # create kndo.toml (refuses to overwrite existing file)
@@ -18,13 +18,13 @@ kndo init . --force    # overwrite existing kndo.toml
 
 ### `kndo packs [PATH]` & `kndo packs inspect <ID>`
 
-Lists the built-in `RulePack v2` catalog alongside any local `.kndo/packs/*.toml` packs, highlighting `[detected]` and `[active]` packs, or inspects one pack's resolved DAG inheritance chain and Block A/B/C rules.
+Lists the built-in rule pack catalog alongside any local `.kndo/packs/*.toml` packs, highlighting `[detected]` and `[active]` packs, or inspects one pack's resolved DAG inheritance chain and effective rules.
 
 ```sh
 kndo packs .                           # list built-in + local .kndo/packs/*.toml packs
 kndo packs . --detected                # show only auto-detected built-in packs
 kndo packs . --format json             # machine-readable catalog
-kndo packs inspect nextjs              # inspect DAG extends chain & Block A/B/C summary
+kndo packs inspect nextjs              # inspect DAG extends chain & rules summary
 kndo packs inspect arch --path .       # inspect a local .kndo/packs/arch.toml pack
 kndo packs inspect nextjs --format json
 ```

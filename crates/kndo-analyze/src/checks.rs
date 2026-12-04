@@ -1,10 +1,10 @@
 use crate::liveness::Liveness;
-use crate::rules_v2::{ImpliedDepsIndex, OverrideSet, RuntimeOverlay};
+use crate::packs::{ImpliedDepsIndex, OverrideSet, RuntimeOverlay};
 use kndo_graph::CodeGraph;
 use kndo_model::{
     ApiSurface, Check, Confidence, DeclIdx, DepScope, DependencySpec, FileId, FileRole, Finding,
     ImportResolution, ImportShape, ImportTiming, ManifestRole, ProjectPath, ReachColors, Receiver,
-    RefKind, RelationKind, Resolution, RulePackV2, Severity, Subject, Symbol, SymbolId, SymbolKind,
+    RefKind, RelationKind, Resolution, RulePack, Severity, Subject, Symbol, SymbolId, SymbolKind,
     TypeExpr, TypeExprKind, UnitKind, UnitSpec, Visibility, VisibilityModel, WorkspaceDepPolicy,
 };
 use smol_str::SmolStr;
@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 /// Precompute which files and units contain unresolved source imports or syntax unread spans,
 /// so dead-code / test-only checks honestly degrade confidence from `Certain` to `Probable`
 /// whenever graph coverage in that scope is incomplete.
-fn incomplete_scopes(graph: &CodeGraph, packs: &[RulePackV2]) -> (Vec<bool>, Vec<bool>) {
+fn incomplete_scopes(graph: &CodeGraph, packs: &[RulePack]) -> (Vec<bool>, Vec<bool>) {
     let overlay = RuntimeOverlay::from_packs(packs);
     let mut file_incomplete = vec![false; graph.files.len()];
     let mut unit_incomplete = vec![false; graph.units.len()];
@@ -44,17 +44,8 @@ fn incomplete_scopes(graph: &CodeGraph, packs: &[RulePackV2]) -> (Vec<bool>, Vec
     (file_incomplete, unit_incomplete)
 }
 
-/// Unused files and unused symbols.
-pub fn unused(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
-    unused_with_packs(graph, liveness, &[])
-}
-
-/// Unused files and unused symbols, honoring `[runtime]` entries from `RulePackV2`.
-pub fn unused_with_packs(
-    graph: &CodeGraph,
-    liveness: &Liveness,
-    packs: &[RulePackV2],
-) -> Vec<Finding> {
+/// Unused files and unused symbols, honoring `[runtime]` entries from active rule packs.
+pub fn unused(graph: &CodeGraph, liveness: &Liveness, packs: &[RulePack]) -> Vec<Finding> {
     let mut out = Vec::new();
     let (file_incomplete, unit_incomplete) = incomplete_scopes(graph, packs);
     let has_any_live_file = graph.files.iter().any(|f| liveness.is_file_alive(f.id));
@@ -157,17 +148,8 @@ pub fn unused_with_packs(
     out
 }
 
-/// Production symbols & files reachable ONLY from tests (never from production roots).
-pub fn test_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
-    test_only_with_packs(graph, liveness, &[])
-}
-
-/// Production symbols & files reachable ONLY from tests, honoring `[runtime]` entries from `RulePackV2`.
-pub fn test_only_with_packs(
-    graph: &CodeGraph,
-    liveness: &Liveness,
-    packs: &[RulePackV2],
-) -> Vec<Finding> {
+/// Production symbols & files reachable ONLY from tests, honoring `[runtime]` entries from active rule packs.
+pub fn test_only(graph: &CodeGraph, liveness: &Liveness, packs: &[RulePack]) -> Vec<Finding> {
     let mut out = Vec::new();
     let has_prod = graph
         .files
@@ -760,14 +742,9 @@ fn has_colocated_primary_unit(graph: &CodeGraph, u_idx: usize, unit: &UnitSpec) 
         })
 }
 
-/// Dependencies declared in a unit's manifest that no file in that unit imports.
-pub fn unused_dependencies(graph: &CodeGraph) -> Vec<Finding> {
-    unused_dependencies_with_packs(graph, &[])
-}
-
 /// Dependencies declared in a unit's manifest that no file in that unit imports,
-/// honoring cross-unit `ImportResolution::Files` targets and `RulePackV2` `[[implied_deps]]`.
-pub fn unused_dependencies_with_packs(graph: &CodeGraph, packs: &[RulePackV2]) -> Vec<Finding> {
+/// honoring cross-unit `ImportResolution::Files` targets and `[[implied_deps]]` from active rule packs.
+pub fn unused_dependencies(graph: &CodeGraph, packs: &[RulePack]) -> Vec<Finding> {
     let mut out = Vec::new();
     let unit_imported = collect_unit_external_imports(graph);
     let cross_unit_files = collect_cross_unit_file_imports(graph);
@@ -915,14 +892,9 @@ fn is_ancestor_dir(ancestor: &str, child: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// External packages imported by a unit's files that are not declared in its manifest.
-pub fn undeclared_dependencies(graph: &CodeGraph) -> Vec<Finding> {
-    undeclared_dependencies_with_packs(graph, &[])
-}
-
 /// External packages imported by a unit's files that are not declared in its manifest,
-/// honoring `[runtime]` and `[[implied_deps]]` from `RulePackV2`.
-pub fn undeclared_dependencies_with_packs(graph: &CodeGraph, packs: &[RulePackV2]) -> Vec<Finding> {
+/// honoring `[runtime]` and `[[implied_deps]]` from active rule packs.
+pub fn undeclared_dependencies(graph: &CodeGraph, packs: &[RulePack]) -> Vec<Finding> {
     let mut out = Vec::new();
     let overlay = RuntimeOverlay::from_packs(packs);
     let overrides = OverrideSet::from_packs(packs);
@@ -1009,14 +981,9 @@ pub fn undeclared_dependencies_with_packs(graph: &CodeGraph, packs: &[RulePackV2
     out
 }
 
-/// Imports that could not be resolved to any project file, stdlib, or external package.
-pub fn unresolved_imports(graph: &CodeGraph) -> Vec<Finding> {
-    unresolved_imports_with_packs(graph, &[])
-}
-
 /// Imports that could not be resolved to any project file, stdlib, or external package,
-/// honoring `[runtime]` stdlib entries from `RulePackV2`.
-pub fn unresolved_imports_with_packs(graph: &CodeGraph, packs: &[RulePackV2]) -> Vec<Finding> {
+/// honoring `[runtime]` stdlib entries from active rule packs.
+pub fn unresolved_imports(graph: &CodeGraph, packs: &[RulePack]) -> Vec<Finding> {
     let mut out = Vec::new();
     let overlay = RuntimeOverlay::from_packs(packs);
     let mut seen: HashSet<(FileId, &str, kndo_model::Span)> = HashSet::new();
@@ -1266,18 +1233,9 @@ fn collect_leaked_types<'a>(
     }
 }
 
-/// Structurally identical callable bodies (alpha-normalized Type-1 + Type-2 clones).
-pub fn duplicate(graph: &CodeGraph) -> Vec<Finding> {
-    duplicate_impl(graph, None)
-}
-
-/// Structurally identical callable bodies with liveness-aware filtering for test roots,
-/// test-mounted files, and trait/interface witnesses.
-pub fn duplicate_with_liveness(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
-    duplicate_impl(graph, Some(liveness))
-}
-
-fn duplicate_impl(graph: &CodeGraph, liveness: Option<&Liveness>) -> Vec<Finding> {
+/// Structurally identical callable bodies (alpha-normalized Type-1 + Type-2 clones),
+/// with liveness-aware filtering for test roots, test-mounted files, and trait/interface witnesses.
+pub fn duplicate(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
     const MIN_NON_BRANCHING_DUPLICATE_LINES: u32 = 15;
     let mut groups: BTreeMap<(&str, u64), Vec<SymbolId>> = BTreeMap::new();
     for f in &graph.files {
@@ -1295,7 +1253,7 @@ fn duplicate_impl(graph: &CodeGraph, liveness: Option<&Liveness>) -> Vec<Finding
         }) {
             continue;
         }
-        if liveness.is_some_and(|l| l.is_test_mounted_file(f.id)) {
+        if liveness.is_test_mounted_file(f.id) {
             continue;
         }
         for (i, sym) in f.ir.symbols.iter().enumerate() {
@@ -1309,12 +1267,10 @@ fn duplicate_impl(graph: &CodeGraph, liveness: Option<&Liveness>) -> Vec<Finding
                 continue;
             }
             let sid = SymbolId::new(f.id, DeclIdx(i as u32));
-            if liveness.is_some_and(|l| is_in_test_root_chain(graph, l, sid)) {
+            if is_in_test_root_chain(graph, liveness, sid) {
                 continue;
             }
-            if liveness.is_some_and(|l| l.is_witness(sid))
-                || is_structural_witness(graph, f, sid, sym)
-            {
+            if liveness.is_witness(sid) || is_structural_witness(graph, f, sid, sym) {
                 continue;
             }
             groups
@@ -1706,15 +1662,15 @@ mod tests {
         );
 
         assert!(
-            unused_dependencies(&graph).is_empty(),
+            unused_dependencies(&graph, &[]).is_empty(),
             "optional import should still credit declared dependency"
         );
         assert!(
-            undeclared_dependencies_with_packs(&graph, &[]).is_empty(),
+            undeclared_dependencies(&graph, &[]).is_empty(),
             "optional import should not trigger undeclared-dependency"
         );
         assert!(
-            unresolved_imports_with_packs(&graph, &[]).is_empty(),
+            unresolved_imports(&graph, &[]).is_empty(),
             "optional import should not trigger unresolved-import"
         );
         let (file_inc, unit_inc) = incomplete_scopes(&graph, &[]);
@@ -1743,7 +1699,7 @@ mod tests {
         );
 
         assert!(
-            undeclared_dependencies_with_packs(&graph, &[]).is_empty(),
+            undeclared_dependencies(&graph, &[]).is_empty(),
             "FileRole::Tooling should not emit undeclared-dependency"
         );
     }

@@ -1,6 +1,6 @@
-//! Language-agnostic evaluation of `RulePackV2` Block A (`[runtime]`, `[[implied_deps]]`,
-//! `[[liveness]]`, `[[files]].effect`), Block B Level 1 declarative graph assertions
-//! (`[[boundaries]]`, `[[metrics]]`, `[[patterns]]`), and Block C (`[overrides]`).
+//! Language-agnostic evaluation of `RulePack` project knowledge (`[runtime]`, `[[implied_deps]]`,
+//! `[[liveness]]`, `[[files]].effect`), declarative graph assertions
+//! (`[[boundaries]]`, `[[metrics]]`, `[[patterns]]`), and Overrides (`[overrides]`).
 //!
 //! Zero scripting/Rhai execution and zero language/ecosystem/grammar literals.
 //!
@@ -14,7 +14,7 @@ use kndo_graph::{CodeGraph, GraphFile};
 use kndo_model::{
     CallMatcher, Check, Confidence, DeclIdx, DependencySpec, FileId, FileRole, Finding,
     ImportResolution, MetricMeasure, MetricTarget, ProjectPath, Receiver, RefKind, Resolution,
-    RulePackV2, Severity, Subject, Symbol, SymbolId, SymbolMatcher, SymbolRequirement, TypeExpr,
+    RulePack, Severity, Subject, Symbol, SymbolId, SymbolMatcher, SymbolRequirement, TypeExpr,
     UnitId,
 };
 use smol_str::SmolStr;
@@ -118,7 +118,7 @@ pub fn ecosystem_matches_liveness(pack_eco: Option<&str>, item_eco: Option<&str>
     pack_eco.is_none() || item_eco.is_none_or(|e| Some(e) == pack_eco)
 }
 
-/// Aggregated Block C `[overrides]` rules across all active `RulePackV2` packs.
+/// Aggregated `[overrides]` rules across all active `RulePack` packs.
 #[derive(Debug, Clone, Default)]
 pub struct OverrideSet {
     disabled_checks: HashSet<Check>,
@@ -129,7 +129,7 @@ pub struct OverrideSet {
 }
 
 impl OverrideSet {
-    pub fn from_packs(packs: &[RulePackV2]) -> Self {
+    pub fn from_packs(packs: &[RulePack]) -> Self {
         let mut out = Self::default();
         for p in packs {
             let ov = &p.overrides;
@@ -228,7 +228,7 @@ impl OverrideSet {
     }
 }
 
-/// Precomputed per-unit implied dependencies from Block A `[[implied_deps]]`.
+/// Precomputed per-unit implied dependencies from Project knowledge `[[implied_deps]]`.
 #[derive(Debug, Clone, Default)]
 pub struct ImpliedDepsIndex {
     unused_patterns: Vec<Vec<SmolStr>>,
@@ -237,7 +237,7 @@ pub struct ImpliedDepsIndex {
 }
 
 impl ImpliedDepsIndex {
-    pub fn from_packs(graph: &CodeGraph, packs: &[RulePackV2], overrides: &OverrideSet) -> Self {
+    pub fn from_packs(graph: &CodeGraph, packs: &[RulePack], overrides: &OverrideSet) -> Self {
         let n = graph.units.len();
         let mut unused_patterns = vec![Vec::new(); n];
         let mut undeclared_patterns = vec![Vec::new(); n];
@@ -415,17 +415,17 @@ fn file_matches_scope_and_roles(
     true
 }
 
-fn pack_name_opt(pack: &RulePackV2) -> Option<SmolStr> {
+fn pack_name_opt(pack: &RulePack) -> Option<SmolStr> {
     (!pack.pack.id.is_empty()).then(|| pack.pack.id.clone())
 }
 
 // ============================================================================
-// Block B — `[[boundaries]]`
+// Graph assertions — `[[boundaries]]`
 // ============================================================================
 
 pub fn evaluate_boundaries(
     graph: &CodeGraph,
-    packs: &[RulePackV2],
+    packs: &[RulePack],
     overrides: &OverrideSet,
 ) -> Vec<Finding> {
     let mut out = Vec::new();
@@ -546,12 +546,12 @@ pub fn evaluate_boundaries(
 }
 
 // ============================================================================
-// Block B — `[[metrics]]`
+// Graph assertions — `[[metrics]]`
 // ============================================================================
 
 pub fn evaluate_metrics(
     graph: &CodeGraph,
-    packs: &[RulePackV2],
+    packs: &[RulePack],
     overrides: &OverrideSet,
 ) -> Vec<Finding> {
     let mut out = Vec::new();
@@ -1037,12 +1037,12 @@ fn format_metric_msg(
 }
 
 // ============================================================================
-// Block B — `[[patterns]]`
+// Graph assertions — `[[patterns]]`
 // ============================================================================
 
 pub fn evaluate_patterns(
     graph: &CodeGraph,
-    packs: &[RulePackV2],
+    packs: &[RulePack],
     overrides: &OverrideSet,
 ) -> Vec<Finding> {
     let mut out = Vec::new();

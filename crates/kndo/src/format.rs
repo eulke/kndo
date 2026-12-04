@@ -1,7 +1,7 @@
 use crate::rule_packs::{LoadedLocalPack, PackInspect, PackSummary, count_pack_rules};
 use crate::{
     Check, DetectKeyword, DetectSpec, DiffReport, EdgeView, Finding, Health, ImpactResult,
-    NodeDescription, Report, RulePackV2, SearchHit, Severity, Subject,
+    NodeDescription, Report, RulePack, SearchHit, Severity, Subject,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -565,7 +565,7 @@ fn format_detect_spec(detect: Option<&DetectSpec>) -> String {
     }
 }
 
-struct BlockSummaryCounts {
+struct PackSummaryCounts {
     workspace_entries: usize,
     runtime_entries: usize,
     files: usize,
@@ -578,8 +578,8 @@ struct BlockSummaryCounts {
     overrides: usize,
 }
 
-fn summarize_resolved_packs(packs: &[RulePackV2]) -> BlockSummaryCounts {
-    let mut c = BlockSummaryCounts {
+fn summarize_resolved_packs(packs: &[RulePack]) -> PackSummaryCounts {
+    let mut c = PackSummaryCounts {
         workspace_entries: 0,
         runtime_entries: 0,
         files: 0,
@@ -620,7 +620,7 @@ fn summarize_resolved_packs(packs: &[RulePackV2]) -> BlockSummaryCounts {
     c
 }
 
-/// Render a `PackInspect` payload (DAG inheritance chain, origin, and Block A/B/C summary) as text.
+/// Render a `PackInspect` payload (DAG inheritance chain, origin, and rules summary) as text.
 pub fn render_pack_inspect_text(inspect: &PackInspect) -> String {
     let mut out = String::new();
     let eco = inspect.pack.pack.ecosystem.as_deref().unwrap_or("generic");
@@ -665,15 +665,15 @@ pub fn render_pack_inspect_text(inspect: &PackInspect) -> String {
     let s = summarize_resolved_packs(&inspect.resolved_packs);
     let _ = writeln!(
         out,
-        "block_a: workspace={}, runtime={}, files={}, configs={}, implied_deps={}, liveness={}",
+        "knowledge: workspace={}, runtime={}, files={}, configs={}, implied_deps={}, liveness={}",
         s.workspace_entries, s.runtime_entries, s.files, s.configs, s.implied_deps, s.liveness
     );
     let _ = writeln!(
         out,
-        "block_b: boundaries={}, metrics={}, patterns={}",
+        "assertions: boundaries={}, metrics={}, patterns={}",
         s.boundaries, s.metrics, s.patterns
     );
-    let _ = writeln!(out, "block_c: overrides={}", s.overrides);
+    let _ = writeln!(out, "overrides: {}", s.overrides);
 
     for rp in &inspect.resolved_packs {
         let pid = if rp.pack.id.is_empty() {
@@ -739,7 +739,7 @@ pub fn render_pack_inspect_json(inspect: &PackInspect) -> Value {
         "source_kind": inspect.source_kind,
         "extends_chain": inspect.extends_chain,
         "summary": {
-            "block_a": {
+            "knowledge": {
                 "workspace": s.workspace_entries,
                 "runtime": s.runtime_entries,
                 "files": s.files,
@@ -747,14 +747,12 @@ pub fn render_pack_inspect_json(inspect: &PackInspect) -> Value {
                 "implied_deps": s.implied_deps,
                 "liveness": s.liveness,
             },
-            "block_b": {
+            "assertions": {
                 "boundaries": s.boundaries,
                 "metrics": s.metrics,
                 "patterns": s.patterns,
             },
-            "block_c": {
-                "overrides": s.overrides,
-            },
+            "overrides": s.overrides,
         },
         "pack": inspect.pack,
         "resolved_packs": inspect.resolved_packs,

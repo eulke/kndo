@@ -86,7 +86,7 @@ fn shared_crates_contain_zero_language_or_grammar_coupling() {
 }
 
 #[test]
-fn workspace_cargo_tomls_do_not_depend_on_level2_scripting() {
+fn workspace_cargo_tomls_do_not_depend_on_scripting_runtimes() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crates_dir = manifest_dir.parent().expect("crates dir");
     let workspace_root = crates_dir.parent().expect("workspace root");
@@ -106,7 +106,7 @@ fn workspace_cargo_tomls_do_not_depend_on_level2_scripting() {
             let trimmed = line.split('#').next().unwrap_or("").trim();
             assert!(
                 !trimmed.to_ascii_lowercase().contains("rhai"),
-                "{}:{}: Level 2 scripting dependency (`rhai`) is forbidden in Pass 2: {trimmed}",
+                "{}:{}: Scripting runtime dependency (`rhai`) is forbidden in declarative rule packs: {trimmed}",
                 path.display(),
                 idx + 1
             );

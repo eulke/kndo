@@ -428,7 +428,10 @@ fn materialize_pom(
         let Some((pg, pa, _pv, rel)) = &poms[cur_idx].parent else {
             break;
         };
-        let norm_rel = normalize_pom_rel_path(poms[cur_idx].path.dir(), rel);
+        let norm_rel = ProjectPath::new(poms[cur_idx].path.dir())
+            .join(rel)
+            .as_str()
+            .to_string();
         let parent_idx = pom_by_path
             .get(&norm_rel)
             .copied()
@@ -669,27 +672,6 @@ fn interpolate_maven_props(raw: &str, props: &BTreeMap<String, String>) -> Strin
         }
     }
     cur
-}
-
-fn normalize_pom_rel_path(base_dir: &str, rel: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    if !base_dir.is_empty() {
-        for seg in base_dir.split('/') {
-            if !seg.is_empty() && seg != "." {
-                parts.push(seg);
-            }
-        }
-    }
-    for seg in rel.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            s => parts.push(s),
-        }
-    }
-    parts.join("/")
 }
 
 fn is_ambient_jvm_coord(coord: &str) -> bool {

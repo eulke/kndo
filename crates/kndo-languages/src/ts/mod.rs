@@ -1,8 +1,8 @@
 use kndo_model::{
     CallbackHintSource, CallbackParamHint, DeclIdx, FileIR, FileRole, Import, ImportBinding,
-    ImportResolution, ImportShape, ImportTiming, LanguageSemantics, Marker, Param, ProjectPath,
-    Receiver, Relation, RelationKind, Rule, RuleEffect, RuleTrigger, Span, SymbolKind, TypeExpr,
-    TypeExprKind, Visibility, VisibilityModel,
+    ImportResolution, ImportShape, ImportTiming, LanguageSemantics, LivenessRule, Marker, Param,
+    ProjectPath, Receiver, Relation, RelationKind, RuleEffect, RuleTrigger, Span, SymbolKind,
+    TypeExpr, TypeExprKind, Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{
@@ -233,17 +233,19 @@ impl Language for TypeScriptLanguage {
         None
     }
 
-    fn built_in_rules(&self) -> Vec<Rule> {
+    fn built_in_rules(&self) -> Vec<LivenessRule> {
         vec![
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("ts:ambient-augmentation"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("ts:ambient-augmentation")),
                 effect: RuleEffect::Witness,
+                roles: Vec::new(),
             },
-            Rule {
+            LivenessRule {
                 id: SmolStr::new_static("ts:ambient-root"),
                 trigger: RuleTrigger::Marker(SmolStr::new_static("ts:ambient-root")),
                 effect: RuleEffect::ProductionRoot,
+                roles: Vec::new(),
             },
         ]
     }

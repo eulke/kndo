@@ -1,12 +1,12 @@
-# RulePack v2 Guide: Project Knowledge, Graph Assertions & Composition
+# Rule Packs Guide: Project Knowledge, Graph Assertions & Composition
 
-`kndo`'s **RulePack v2** system is a purely declarative TOML/JSON configuration model (`kndo_model::RulePackV2`) that teaches `kndo` about runtimes, package managers, tooling, frameworks, architectural boundaries, metrics, and code patterns — with **zero scripting runtime** and **zero coupling to `kndo` internals**.
+`kndo`'s **RulePack** system is a purely declarative TOML/JSON configuration model (`kndo_model::RulePack`) that teaches `kndo` about runtimes, package managers, tooling, frameworks, architectural boundaries, metrics, and code patterns — with **zero scripting runtime** and **zero coupling to `kndo` internals**.
 
-Every rule pack can contain three declarative blocks:
+Every rule pack can contain three declarative sections:
 
-1. **Block A — Ecosystem, Framework & Project Knowledge**: `[workspace]`, `[runtime]`, `[[files]]`, `[[configs]]`, `[[implied_deps]]`, `[[liveness]]`.
-2. **Block B — Declarative Level 1 Graph Assertions**: `[[boundaries]]`, `[[metrics]]`, `[[patterns]]` (emitting first-class `boundary`, `metric`, and `pattern` findings with `rule_id`).
-3. **Block C — Overrides**: `[overrides]` (`disable_checks`, `disable_rules`, `severity`, `exempt_paths`, `exempt_symbols`).
+1. **Project Knowledge**: `[workspace]`, `[runtime]`, `[[files]]`, `[[configs]]`, `[[implied_deps]]`, `[[liveness]]`.
+2. **Graph Assertions**: `[[boundaries]]`, `[[metrics]]`, `[[patterns]]` (emitting first-class `boundary`, `metric`, and `pattern` findings with `rule_id`).
+3. **Overrides**: `[overrides]` (`disable_checks`, `disable_rules`, `severity`, `exempt_paths`, `exempt_symbols`).
 
 ---
 
@@ -39,7 +39,7 @@ forbid_calls = ["eval"]
 
 ## 2. Project Configuration (`kndo.toml`)
 
-`kndo.toml` uses the exact same `RulePack v2` schema at the root, plus three project-level settings:
+`kndo.toml` uses the exact same `RulePack` schema at the root, plus three project-level settings:
 
 ```toml
 # Automatically activate built-in packs whose [pack.detect] matches this repo (default: true)
@@ -64,7 +64,7 @@ exempt_symbols = ["*LegacyAdapter*"]
 no-ui-to-db = "error"
 ```
 
-Run `kndo init .` to generate a clean starter `kndo.toml`. Unknown top-level keys or legacy v1 keys are rejected with an actionable error.
+Run `kndo init .` to generate a clean starter `kndo.toml`. Unknown top-level keys are rejected with an actionable error.
 
 ---
 
@@ -118,7 +118,7 @@ kndo packs inspect architecture --path . --format json
 
 ---
 
-## 4. Block A — Ecosystem, Framework & Project Knowledge
+## 4. Ecosystem, Framework & Project Knowledge
 
 ### `[workspace]`
 
@@ -210,9 +210,9 @@ Seeds reachability roots, witnesses, and exemptions from symbols or files:
 
 ---
 
-## 5. Block B — Declarative Level 1 Graph Assertions
+## 5. Declarative Graph Assertions
 
-Block B rules evaluate directly over the resolved `CodeGraph` and emit first-class `Finding`s for `boundary`, `metric`, and `pattern`:
+Graph assertion rules evaluate directly over the resolved `CodeGraph` and emit first-class `Finding`s for `boundary`, `metric`, and `pattern`:
 
 ### `[[boundaries]]` (`Check::Boundary`)
 
@@ -270,7 +270,7 @@ return_type = "Response*"
 
 ---
 
-## 6. Block C — `[overrides]` & Inline `kndo-ignore`
+## 6. `[overrides]` & Inline `kndo-ignore`
 
 Use `[overrides]` in `kndo.toml` or any pack to tune severity or exempt specific checks, rules, paths, or symbols:
 
@@ -297,7 +297,7 @@ import { queryDb } from '../db/repo';
 
 ---
 
-## 7. Built-in RulePack v2 Store
+## 7. Built-in Rule Pack Catalog
 
 Built-in packs live under `crates/kndo-languages/data/packs/` and are organized into five categories:
 
@@ -326,7 +326,7 @@ kndo check . --pack react --pack ./packs/team.toml
 let pack = kndo::load_rule_pack("packs/team.toml")?;
 let ws = kndo::Kndo::builder()
     .source(kndo::DiskSource::new(".")?)
-    .with_rule_pack_v2(pack)
+    .with_pack(pack)
     .build()?;
 let report = ws.check(kndo::analyze::CheckOptions::default());
 ```

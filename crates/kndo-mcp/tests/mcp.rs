@@ -199,7 +199,7 @@ forbid_imports_to = ["src/db/**"]
     let mut server = McpServer::default();
     let root = dir.path().to_str().unwrap();
 
-    // 1. `check` with `only: "boundary,metric,pattern"` returns Block B `rule_id` and skips `unused`.
+    // 1. `check` with `only: "boundary,metric,pattern"` returns graph-assertion `rule_id` and skips `unused`.
     let check_only = server
         .handle_line(
             &json!({
@@ -314,7 +314,7 @@ forbid_calls = ["eval"]
 }
 
 #[test]
-fn mcp_block_b_metrics_deprecated_zero_ceremony_and_kndo_ignore() {
+fn mcp_graph_assertions_deprecated_zero_ceremony_and_kndo_ignore() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("package.json"),
