@@ -1320,10 +1320,11 @@ dependencies = [
 [[package]]
 name = "surco-cli"
 version = "0.1.0"
-source = "git+https://github.com/eulke/surco?tag=v0.1.0#3522833ef39290a4ff95fc03f168be55e132c6f1"
+source = "git+https://github.com/eulke/surco?tag=v0.1.0#d66b2e8a7a90231307abd91409986bbb94fb7b2e"
 dependencies = [
  "clap",
  "crossterm",
+ "nix",
  "surco-core",
  "surco-tokens",
 ]
@@ -1331,7 +1332,7 @@ dependencies = [
 [[package]]
 name = "surco-core"
 version = "0.1.0"
-source = "git+https://github.com/eulke/surco?tag=v0.1.0#3522833ef39290a4ff95fc03f168be55e132c6f1"
+source = "git+https://github.com/eulke/surco?tag=v0.1.0#d66b2e8a7a90231307abd91409986bbb94fb7b2e"
 dependencies = [
  "clap",
  "serde",
@@ -1343,7 +1344,7 @@ dependencies = [
 [[package]]
 name = "surco-desktop"
 version = "0.1.0"
-source = "git+https://github.com/eulke/surco?tag=v0.1.0#3522833ef39290a4ff95fc03f168be55e132c6f1"
+source = "git+https://github.com/eulke/surco?tag=v0.1.0#d66b2e8a7a90231307abd91409986bbb94fb7b2e"
 dependencies = [
  "surco-core",
  "surco-tokens",
@@ -1352,7 +1353,7 @@ dependencies = [
 [[package]]
 name = "surco-markdown"
 version = "0.1.0"
-source = "git+https://github.com/eulke/surco?tag=v0.1.0#3522833ef39290a4ff95fc03f168be55e132c6f1"
+source = "git+https://github.com/eulke/surco?tag=v0.1.0#d66b2e8a7a90231307abd91409986bbb94fb7b2e"
 dependencies = [
  "surco-core",
  "surco-tokens",
@@ -1361,7 +1362,7 @@ dependencies = [
 [[package]]
 name = "surco-test"
 version = "0.1.0"
-source = "git+https://github.com/eulke/surco?tag=v0.1.0#3522833ef39290a4ff95fc03f168be55e132c6f1"
+source = "git+https://github.com/eulke/surco?tag=v0.1.0#d66b2e8a7a90231307abd91409986bbb94fb7b2e"
 dependencies = [
  "crossterm",
  "surco-cli",
@@ -1378,7 +1379,7 @@ dependencies = [
 [[package]]
 name = "surco-tokens"
 version = "0.1.0"
-source = "git+https://github.com/eulke/surco?tag=v0.1.0#3522833ef39290a4ff95fc03f168be55e132c6f1"
+source = "git+https://github.com/eulke/surco?tag=v0.1.0#d66b2e8a7a90231307abd91409986bbb94fb7b2e"
 dependencies = [
  "serde",
 ]
@@ -1386,7 +1387,7 @@ dependencies = [
 [[package]]
 name = "surco-tui"
 version = "0.1.0"
-source = "git+https://github.com/eulke/surco?tag=v0.1.0#3522833ef39290a4ff95fc03f168be55e132c6f1"
+source = "git+https://github.com/eulke/surco?tag=v0.1.0#d66b2e8a7a90231307abd91409986bbb94fb7b2e"
 dependencies = [
  "crossterm",
  "nix",
@@ -1399,7 +1400,7 @@ dependencies = [
 [[package]]
 name = "surco-web"
 version = "0.1.0"
-source = "git+https://github.com/eulke/surco?tag=v0.1.0#3522833ef39290a4ff95fc03f168be55e132c6f1"
+source = "git+https://github.com/eulke/surco?tag=v0.1.0#d66b2e8a7a90231307abd91409986bbb94fb7b2e"
 dependencies = [
  "surco-core",
  "surco-tokens",

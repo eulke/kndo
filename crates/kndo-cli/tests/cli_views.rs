@@ -1635,3 +1635,90 @@ fn init_force_rejects_symlink_target_without_overwriting_outside_file() {
     let written = fs::read_to_string(&target_link).expect("read overwritten kndo.toml");
     assert!(written.contains("kndo project configuration"), "{written}");
 }
+
+#[test]
+fn adversarial_raw_ansi_escapes_stripped_in_markdown_and_html() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    fs::write(
+        root.join("package.json"),
+        r#"{"name": "ansi-esc-demo", "version": "1.0.0", "private": true, "main": "index.ts"}"#,
+    )
+    .expect("write package.json");
+    fs::write(
+        root.join("index.ts"),
+        "import { usedOk } from \"./ansi_leak\";\nexport function main(): string { return usedOk(); }\n",
+    )
+    .expect("write index.ts");
+    fs::write(
+        root.join("ansi_leak.ts"),
+        concat!(
+            "export function usedOk(): string { return \"ok\"; }\n",
+            "export function unusedAnsiPayload(s: string = \"\x1b]8;;javascript:alert(1)\x07click\x1b]8;;\x07\x1b[31mred\x1b[0m\"): string {\n",
+            "  return s;\n",
+            "}\n",
+        ),
+    )
+    .expect("write ansi_leak.ts");
+
+    let md = run_kndo(
+        root,
+        &[
+            "--no-cache",
+            "check",
+            ".",
+            "--full",
+            "--format",
+            "markdown",
+            "--color",
+            "never",
+        ],
+        &[],
+    );
+    assert_eq!(
+        md.status.code(),
+        Some(1),
+        "expected exit 1 for unusedAnsiPayload finding; stderr={}",
+        String::from_utf8_lossy(&md.stderr)
+    );
+    assert!(
+        !md.stdout.contains(&0x1bu8),
+        "raw ESC (0x1b) leaked into markdown output: {:?}",
+        String::from_utf8_lossy(&md.stdout)
+    );
+    assert!(
+        !md.stdout.contains(&0x07u8),
+        "raw BEL (0x07) leaked into markdown output: {:?}",
+        String::from_utf8_lossy(&md.stdout)
+    );
+    let md_out = String::from_utf8_lossy(&md.stdout);
+    assert!(
+        md_out.contains("unusedAnsiPayload"),
+        "missing finding symbol in markdown: {md_out}"
+    );
+
+    let html = run_kndo(
+        root,
+        &[
+            "--no-cache",
+            "check",
+            ".",
+            "--full",
+            "--format",
+            "html",
+            "--color",
+            "never",
+        ],
+        &[],
+    );
+    assert_eq!(html.status.code(), Some(1));
+    assert!(
+        !html.stdout.contains(&0x1bu8),
+        "raw ESC (0x1b) leaked into html output"
+    );
+    assert!(
+        !html.stdout.contains(&0x07u8),
+        "raw BEL (0x07) leaked into html output"
+    );
+}

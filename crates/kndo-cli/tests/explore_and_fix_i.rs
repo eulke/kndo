@@ -872,3 +872,153 @@ for i in range(cycles):
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn pty_fix_interactive_rdonly_stdin_closed_with_live_stderr_exits_2_promptly() {
+    let dir = create_fixable_repo();
+    let root = dir.path();
+    let before_calc = fs::read_to_string(root.join("src/calc.ts")).expect("read calc.ts");
+
+    let py = r#"
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+exe, cwd = sys.argv[1], sys.argv[2]
+
+m_in, s_in = pty.openpty()
+m_err, s_err = pty.openpty()
+fcntl.ioctl(s_in, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
+fcntl.ioctl(s_err, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
+stdin_ro = os.open(os.ttyname(s_in), os.O_RDONLY)
+
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+env["LC_ALL"] = "en_US.UTF-8"
+
+proc = subprocess.Popen(
+    [exe, "fix", ".", "-i"],
+    cwd=cwd,
+    stdin=stdin_ro,
+    stdout=s_err,
+    stderr=s_err,
+    env=env,
+    start_new_session=True,
+    close_fds=True,
+)
+os.close(stdin_ro)
+os.close(s_in)
+os.close(s_err)
+os.set_blocking(m_err, False)
+
+buf = bytearray()
+deadline = time.monotonic() + 10.0
+rendered = False
+while time.monotonic() < deadline:
+    r, _, _ = select.select([m_err], [], [], 0.05)
+    if r:
+        while True:
+            try:
+                chunk = os.read(m_err, 4096)
+            except (BlockingIOError, OSError):
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if b"\x1b[?2026l" in buf:
+            rendered = True
+            break
+    if proc.poll() is not None:
+        break
+
+if not rendered:
+    os.close(m_in)
+    os.close(m_err)
+    proc.kill()
+    proc.wait()
+    sys.stderr.write(f"never saw sync end marker \\x1b[?2026l; bytes={len(buf)}\n")
+    sys.exit(10)
+
+time.sleep(0.05)
+t0 = time.monotonic()
+os.close(m_in)
+rc = None
+close_deadline = t0 + 3.0
+while time.monotonic() < close_deadline:
+    r, _, _ = select.select([m_err], [], [], 0.02)
+    if r:
+        while True:
+            try:
+                chunk = os.read(m_err, 4096)
+            except (BlockingIOError, OSError):
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+    rc = proc.poll()
+    if rc is not None:
+        break
+
+if rc is None:
+    os.close(m_err)
+    proc.kill()
+    proc.wait()
+    sys.stderr.write("kndo fix -i hung/spun >3s when O_RDONLY stdin PTY closed with live stderr PTY\n")
+    sys.exit(11)
+
+elapsed = time.monotonic() - t0
+os.close(m_err)
+if rc != 2:
+    sys.stderr.write(f"expected rc=2 when O_RDONLY stdin PTY closed, got rc={rc} in {elapsed:.3f}s\n")
+    sys.exit(12)
+print(f"rdonly_stdin_closed_rc={rc} elapsed={elapsed:.3f}s")
+"#;
+
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .arg(bin())
+        .arg(root)
+        .output()
+        .expect("spawn rdonly stdin pty helper");
+    assert!(
+        out.status.success(),
+        "O_RDONLY closed-stdin PTY `fix -i` failed: status={:?}, stdout={}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("src/calc.ts")).expect("read calc.ts after"),
+        before_calc
+    );
+    assert!(root.join("src/orphan.ts").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_kndo_explore_osc_st_followed_by_q_and_bel_exits_0_promptly() {
+    let dir = create_fixable_repo();
+    let root = dir.path();
+
+    let t0 = std::time::Instant::now();
+    let (code, raw) = run_in_pty(
+        root,
+        &["explore", "."],
+        120,
+        36,
+        &[("explore", b"\x1b]11;rgb:1515/1313/1a1a\x1b\\q\x07")],
+    );
+    let elapsed = t0.elapsed();
+    let out = String::from_utf8_lossy(&raw);
+    assert_eq!(
+        code, 0,
+        "pty explore OSC ST+BEL `q` failed (elapsed={elapsed:?}); output={out}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "pty explore OSC ST+BEL `q` took too long ({elapsed:?})"
+    );
+    assert!(out.contains("\x1b[?1049h"), "missing alt-screen enter");
+    assert!(out.contains("\x1b[?1049l"), "missing alt-screen leave");
+    assert!(out.contains("\x1b[?25h"), "missing show-cursor restore");
+}
