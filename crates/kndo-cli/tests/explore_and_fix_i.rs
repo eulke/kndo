@@ -723,3 +723,152 @@ fn pty_mid_poll_closed_master_exits_promptly_on_fix_i_and_explore() {
     assert_mid_session_closed_pty_exits_promptly(root, &["fix", ".", "-i"], "kndo fix -i");
     assert_mid_session_closed_pty_exits_promptly(root, &["explore", "."], "kndo explore");
 }
+
+#[cfg(unix)]
+#[test]
+fn pty_kndo_explore_repeated_resizes_never_drop_q_or_spin() {
+    let dir = create_fixable_repo();
+    let root = dir.path();
+
+    let py = r#"
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+exe, cwd = sys.argv[1], sys.argv[2]
+cycles = 20
+
+for i in range(cycles):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 14, 40, 0, 0))
+    env = os.environ.copy()
+    env["TERM"] = "xterm-256color"
+    env["LC_ALL"] = "en_US.UTF-8"
+
+    def child_setup():
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+    proc = subprocess.Popen(
+        [exe, "explore", "."],
+        cwd=cwd,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=env,
+        preexec_fn=child_setup,
+        close_fds=True,
+    )
+    os.close(slave)
+    os.set_blocking(master, False)
+
+    buf = bytearray()
+    deadline = time.monotonic() + 10.0
+    rendered = False
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            while True:
+                try:
+                    chunk = os.read(master, 4096)
+                except (BlockingIOError, OSError):
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            if b"\x1b[?2026l" in buf:
+                rendered = True
+                break
+        if proc.poll() is not None:
+            break
+
+    if not rendered:
+        os.close(master)
+        proc.kill()
+        proc.wait()
+        sys.stderr.write(f"cycle {i}: never saw initial sync end marker; bytes={len(buf)}\n")
+        sys.exit(2)
+
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+    if i % 2 == 1:
+        # Let resize event settle and trigger a second frame before sending 'q'.
+        post_from = len(buf)
+        settle_deadline = time.monotonic() + 2.0
+        while time.monotonic() < settle_deadline:
+            r, _, _ = select.select([master], [], [], 0.02)
+            if r:
+                while True:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except (BlockingIOError, OSError):
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                if b"\x1b[?2026l" in buf[post_from:]:
+                    break
+            if proc.poll() is not None:
+                break
+
+    os.write(master, b"q")
+    rc = None
+    wait_deadline = time.monotonic() + 3.0
+    while time.monotonic() < wait_deadline:
+        r, _, _ = select.select([master], [], [], 0.02)
+        if r:
+            while True:
+                try:
+                    chunk = os.read(master, 65536)
+                except (BlockingIOError, OSError):
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+        rc = proc.poll()
+        if rc is not None:
+            break
+
+    if rc is None:
+        os.close(master)
+        proc.kill()
+        proc.wait()
+        sys.stderr.write(f"cycle {i}: hung/dropped 'q' after resize (mode={'post-frame' if i % 2 else 'simultaneous'})\n")
+        sys.exit(3)
+
+    # Drain remaining output after exit
+    while True:
+        try:
+            chunk = os.read(master, 65536)
+        except (BlockingIOError, OSError):
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+    attrs = termios.tcgetattr(master)
+    lflag = attrs[3]
+    os.close(master)
+
+    if rc != 0:
+        sys.stderr.write(f"cycle {i}: expected rc=0, got rc={rc}\n")
+        sys.exit(4)
+    if b"\x1b[?1049l" not in buf or b"\x1b[?25h" not in buf:
+        sys.stderr.write(f"cycle {i}: missing alt-screen leave or show-cursor restore\n")
+        sys.exit(5)
+    if not ((lflag & termios.ICANON) and (lflag & termios.ECHO)):
+        sys.stderr.write(f"cycle {i}: termios not restored\n")
+        sys.exit(6)
+"#;
+
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .arg(bin())
+        .arg(root)
+        .output()
+        .expect("spawn resize pty helper");
+    assert!(
+        out.status.success(),
+        "explore 20x PTY resize test failed: status={:?}, stdout={}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
