@@ -175,97 +175,262 @@ pub fn expand_packs(packs: Vec<RulePack>) -> Vec<RulePack> {
     out
 }
 
+/// Detection signal and human-readable rationale for one built-in framework preset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetSignal {
+    pub name: &'static str,
+    pub ecosystem: &'static str,
+    pub detected: bool,
+    pub reason: String,
+}
+
+/// Evaluate all built-in framework presets against workspace manifests, tool invocations,
+/// and external imports, returning both matched and unmatched presets with rationales.
+pub fn detect_preset_signals(
+    units: &[UnitSpec],
+    external_imports: &HashSet<SmolStr>,
+) -> Vec<PresetSignal> {
+    let mut dep_tokens: HashSet<String> = HashSet::new();
+    let mut tool_tokens: HashSet<String> = HashSet::new();
+    let mut import_tokens: HashSet<String> = HashSet::new();
+
+    for u in units {
+        for dep in &u.dependencies {
+            dep_tokens.insert(dep.name.to_ascii_lowercase());
+            for alias in &dep.import_names {
+                dep_tokens.insert(alias.to_ascii_lowercase());
+            }
+        }
+        for tool in &u.tool_invocations {
+            tool_tokens.insert(tool.to_ascii_lowercase());
+        }
+    }
+    for imp in external_imports {
+        import_tokens.insert(imp.to_ascii_lowercase());
+    }
+
+    let mut tokens: HashSet<String> = HashSet::new();
+    tokens.extend(dep_tokens.iter().cloned());
+    tokens.extend(tool_tokens.iter().cloned());
+    tokens.extend(import_tokens.iter().cloned());
+
+    let has_exact = |name: &str| tokens.contains(name);
+    let has_prefix = |prefix: &str| tokens.iter().any(|t| t.starts_with(prefix));
+
+    let explain_exact = |candidates: &[&str]| -> String {
+        for &c in candidates {
+            if dep_tokens.contains(c) {
+                return format!("manifest dependency `{c}` present");
+            }
+            if tool_tokens.contains(c) {
+                return format!("tool invocation `{c}` present");
+            }
+            if import_tokens.contains(c) {
+                return format!("external import `{c}` present");
+            }
+        }
+        "detected from project signals".to_string()
+    };
+
+    let explain_prefix = |prefixes: &[&str]| -> String {
+        for &p in prefixes {
+            if let Some(tok) = dep_tokens.iter().find(|t| t.starts_with(p)) {
+                return format!("manifest dependency `{tok}` present");
+            }
+            if let Some(tok) = tool_tokens.iter().find(|t| t.starts_with(p)) {
+                return format!("tool invocation `{tok}` present");
+            }
+            if let Some(tok) = import_tokens.iter().find(|t| t.starts_with(p)) {
+                return format!("external import `{tok}` present");
+            }
+        }
+        "detected from project signals".to_string()
+    };
+
+    let mk_exact =
+        |name: &'static str, ecosystem: &'static str, matched: bool, candidates: &[&str]| {
+            let reason = if matched {
+                explain_exact(candidates)
+            } else {
+                "not detected (enable later in kndo.toml)".to_string()
+            };
+            PresetSignal {
+                name,
+                ecosystem,
+                detected: matched,
+                reason,
+            }
+        };
+    let mk_prefix =
+        |name: &'static str, ecosystem: &'static str, matched: bool, prefixes: &[&str]| {
+            let reason = if matched {
+                explain_prefix(prefixes)
+            } else {
+                "not detected (enable later in kndo.toml)".to_string()
+            };
+            PresetSignal {
+                name,
+                ecosystem,
+                detected: matched,
+                reason,
+            }
+        };
+
+    let sb_matched = has_exact("storybook") || has_prefix("@storybook/");
+    let sb_signal = PresetSignal {
+        name: "storybook",
+        ecosystem: "npm",
+        detected: sb_matched,
+        reason: if !sb_matched {
+            "not detected (enable later in kndo.toml)".to_string()
+        } else if has_exact("storybook") {
+            explain_exact(&["storybook"])
+        } else {
+            explain_prefix(&["@storybook/"])
+        },
+    };
+
+    vec![
+        // JS / TS
+        mk_exact("nextjs", "npm", has_exact("next"), &["next"]),
+        mk_exact(
+            "react",
+            "npm",
+            !has_exact("next") && (has_exact("react") || has_exact("react-dom")),
+            &["react", "react-dom"],
+        ),
+        mk_exact("vite", "npm", has_exact("vite"), &["vite"]),
+        mk_exact("vitest", "npm", has_exact("vitest"), &["vitest"]),
+        mk_exact(
+            "jest",
+            "npm",
+            has_exact("jest") || has_exact("ts-jest"),
+            &["jest", "ts-jest"],
+        ),
+        mk_exact(
+            "playwright",
+            "npm",
+            has_exact("@playwright/test") || has_exact("playwright"),
+            &["@playwright/test", "playwright"],
+        ),
+        sb_signal,
+        mk_exact("nuxt", "npm", has_exact("nuxt"), &["nuxt"]),
+        mk_exact(
+            "vue",
+            "npm",
+            !has_exact("nuxt") && has_exact("vue"),
+            &["vue"],
+        ),
+        mk_exact(
+            "svelte",
+            "npm",
+            has_exact("svelte") || has_exact("@sveltejs/kit"),
+            &["svelte", "@sveltejs/kit"],
+        ),
+        mk_exact(
+            "angular",
+            "npm",
+            has_exact("@angular/core"),
+            &["@angular/core"],
+        ),
+        mk_exact(
+            "nestjs",
+            "npm",
+            has_exact("@nestjs/core") || has_exact("@nestjs/common"),
+            &["@nestjs/core", "@nestjs/common"],
+        ),
+        mk_exact("express", "npm", has_exact("express"), &["express"]),
+        mk_exact(
+            "prisma",
+            "npm",
+            has_exact("prisma") || has_exact("@prisma/client"),
+            &["prisma", "@prisma/client"],
+        ),
+        mk_exact("astro", "npm", has_exact("astro"), &["astro"]),
+        // Python
+        mk_exact("fastapi", "python", has_exact("fastapi"), &["fastapi"]),
+        mk_exact("flask", "python", has_exact("flask"), &["flask"]),
+        mk_exact(
+            "django",
+            "python",
+            has_exact("django") || has_exact("djangorestframework"),
+            &["django", "djangorestframework"],
+        ),
+        mk_exact("pytest", "python", has_exact("pytest"), &["pytest"]),
+        mk_exact("celery", "python", has_exact("celery"), &["celery"]),
+        mk_exact("pydantic", "python", has_exact("pydantic"), &["pydantic"]),
+        // JVM
+        mk_prefix(
+            "spring",
+            "jvm",
+            has_prefix("org.springframework"),
+            &["org.springframework"],
+        ),
+        mk_prefix("ktor", "jvm", has_prefix("io.ktor"), &["io.ktor"]),
+        mk_prefix("quarkus", "jvm", has_prefix("io.quarkus"), &["io.quarkus"]),
+        mk_prefix(
+            "junit",
+            "jvm",
+            has_prefix("org.junit") || has_prefix("junit:"),
+            &["org.junit", "junit:"],
+        ),
+        mk_prefix(
+            "android",
+            "jvm",
+            has_prefix("androidx.") || has_prefix("com.android."),
+            &["androidx.", "com.android."],
+        ),
+        // Rust
+        mk_exact("axum", "cargo", has_exact("axum"), &["axum"]),
+        mk_exact(
+            "actix",
+            "cargo",
+            has_exact("actix-web") || has_exact("actix_web"),
+            &["actix-web", "actix_web"],
+        ),
+        mk_exact(
+            "tokio",
+            "cargo",
+            !has_exact("axum") && has_exact("tokio"),
+            &["tokio"],
+        ),
+        mk_exact("clap", "cargo", has_exact("clap"), &["clap"]),
+        mk_exact("serde", "cargo", has_exact("serde"), &["serde"]),
+        // Go
+        mk_exact(
+            "gin",
+            "go",
+            has_exact("github.com/gin-gonic/gin"),
+            &["github.com/gin-gonic/gin"],
+        ),
+        mk_exact(
+            "cobra",
+            "go",
+            has_exact("github.com/spf13/cobra"),
+            &["github.com/spf13/cobra"],
+        ),
+        mk_exact(
+            "grpc",
+            "go",
+            has_exact("google.golang.org/grpc"),
+            &["google.golang.org/grpc"],
+        ),
+        // Swift
+        mk_exact("swiftui", "swift", has_exact("swiftui"), &["swiftui"]),
+        mk_exact("uikit", "swift", has_exact("uikit"), &["uikit"]),
+    ]
+}
+
 /// Auto-detect recommended built-in presets from manifest dependencies, tool invocations,
 /// and external imports present in a workspace.
 pub fn detect_recommended_presets(
     units: &[UnitSpec],
     external_imports: &HashSet<SmolStr>,
 ) -> Vec<&'static str> {
-    let mut tokens: HashSet<String> = HashSet::new();
-    for u in units {
-        for dep in &u.dependencies {
-            tokens.insert(dep.name.to_ascii_lowercase());
-            for alias in &dep.import_names {
-                tokens.insert(alias.to_ascii_lowercase());
-            }
-        }
-        for tool in &u.tool_invocations {
-            tokens.insert(tool.to_ascii_lowercase());
-        }
-    }
-    for imp in external_imports {
-        tokens.insert(imp.to_ascii_lowercase());
-    }
-
-    let has_exact = |name: &str| tokens.contains(name);
-    let has_prefix = |prefix: &str| tokens.iter().any(|t| t.starts_with(prefix));
-
-    let checks: &[(&'static str, bool)] = &[
-        // JS / TS
-        ("nextjs", has_exact("next")),
-        (
-            "react",
-            !has_exact("next") && (has_exact("react") || has_exact("react-dom")),
-        ),
-        ("vite", has_exact("vite")),
-        ("vitest", has_exact("vitest")),
-        ("jest", has_exact("jest") || has_exact("ts-jest")),
-        (
-            "playwright",
-            has_exact("@playwright/test") || has_exact("playwright"),
-        ),
-        (
-            "storybook",
-            has_exact("storybook") || has_prefix("@storybook/"),
-        ),
-        ("nuxt", has_exact("nuxt")),
-        ("vue", !has_exact("nuxt") && has_exact("vue")),
-        ("svelte", has_exact("svelte") || has_exact("@sveltejs/kit")),
-        ("angular", has_exact("@angular/core")),
-        (
-            "nestjs",
-            has_exact("@nestjs/core") || has_exact("@nestjs/common"),
-        ),
-        ("express", has_exact("express")),
-        ("prisma", has_exact("prisma") || has_exact("@prisma/client")),
-        ("astro", has_exact("astro")),
-        // Python
-        ("fastapi", has_exact("fastapi")),
-        ("flask", has_exact("flask")),
-        (
-            "django",
-            has_exact("django") || has_exact("djangorestframework"),
-        ),
-        ("pytest", has_exact("pytest")),
-        ("celery", has_exact("celery")),
-        ("pydantic", has_exact("pydantic")),
-        // JVM
-        ("spring", has_prefix("org.springframework")),
-        ("ktor", has_prefix("io.ktor")),
-        ("quarkus", has_prefix("io.quarkus")),
-        ("junit", has_prefix("org.junit") || has_prefix("junit:")),
-        (
-            "android",
-            has_prefix("androidx.") || has_prefix("com.android."),
-        ),
-        // Rust
-        ("axum", has_exact("axum")),
-        ("actix", has_exact("actix-web") || has_exact("actix_web")),
-        ("tokio", !has_exact("axum") && has_exact("tokio")),
-        ("clap", has_exact("clap")),
-        ("serde", has_exact("serde")),
-        // Go
-        ("gin", has_exact("github.com/gin-gonic/gin")),
-        ("cobra", has_exact("github.com/spf13/cobra")),
-        ("grpc", has_exact("google.golang.org/grpc")),
-        // Swift
-        ("swiftui", has_exact("swiftui")),
-        ("uikit", has_exact("uikit")),
-    ];
-
-    checks
-        .iter()
-        .filter_map(|&(name, matched)| matched.then_some(name))
+    detect_preset_signals(units, external_imports)
+        .into_iter()
+        .filter(|s| s.detected)
+        .map(|s| s.name)
         .collect()
 }
 

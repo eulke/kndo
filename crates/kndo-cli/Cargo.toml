@@ -14,3 +14,13 @@ doc = false
 clap.workspace = true
 kndo.workspace = true
 serde_json.workspace = true
+surco-cli = { git = "https://github.com/eulke/surco", tag = "v0.1.0", features = ["clap"] }
+surco-core = { git = "https://github.com/eulke/surco", tag = "v0.1.0", features = ["clap"] }
+surco-markdown = { git = "https://github.com/eulke/surco", tag = "v0.1.0" }
+surco-tokens = { git = "https://github.com/eulke/surco", tag = "v0.1.0" }
+surco-tui = { git = "https://github.com/eulke/surco", tag = "v0.1.0" }
+surco-web = { git = "https://github.com/eulke/surco", tag = "v0.1.0" }
+
+[dev-dependencies]
+surco-test = { git = "https://github.com/eulke/surco", tag = "v0.1.0" }
+tempfile.workspace = true

@@ -11,7 +11,7 @@ pub mod format;
 
 pub use config::{ProjectConfig, parse_rule_pack};
 #[cfg(feature = "analyze")]
-pub use fix::FixOptions;
+pub use fix::{FixOptions, FixPreview, FixVerification};
 #[cfg(feature = "analyze")]
 pub use kndo_analyze as analyze;
 pub use kndo_graph::{
@@ -251,6 +251,25 @@ impl Workspace {
         self.root_dir.as_deref()
     }
 
+    /// Read raw source bytes for a project-relative path through this workspace's `FileSource`.
+    pub fn read_source(&self, path: &ProjectPath) -> Result<Vec<u8>, KndoError> {
+        self.source.read_file(path).map_err(KndoError::from)
+    }
+
+    /// Evaluate all built-in framework presets against this workspace's manifests,
+    /// tool invocations, and external imports, returning signals with detection rationales.
+    pub fn detect_preset_signals(&self) -> Vec<rule_packs::PresetSignal> {
+        let mut external_imports = std::collections::HashSet::new();
+        for f in &self.graph.files {
+            for res in &f.import_resolutions {
+                if let ImportResolution::ExternalPackage(pkg) = res {
+                    external_imports.insert(pkg.clone());
+                }
+            }
+        }
+        rule_packs::detect_preset_signals(&self.graph.units, &external_imports)
+    }
+
     /// Auto-detect recommended built-in framework presets from this workspace's
     /// manifests, tool invocations, and external imports.
     pub fn detect_presets(&self) -> Vec<&'static str> {
@@ -263,6 +282,35 @@ impl Workspace {
             }
         }
         rule_packs::detect_recommended_presets(&self.graph.units, &external_imports)
+    }
+
+    /// Return deduplicated effective framework preset/pack names active for this workspace.
+    pub fn effective_preset_names(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        if self.config.auto_presets {
+            for preset in self.detect_presets() {
+                if seen.insert(preset.to_ascii_lowercase()) {
+                    out.push(preset.to_string());
+                }
+            }
+        }
+        for preset in &self.config.presets {
+            if seen.insert(preset.to_ascii_lowercase()) {
+                out.push(preset.clone());
+            }
+        }
+        for pack in &self.rule_packs {
+            if seen.insert(pack.name.to_ascii_lowercase()) {
+                out.push(pack.name.to_string());
+            }
+        }
+        for pack in &self.config.rules {
+            if seen.insert(pack.name.to_ascii_lowercase()) {
+                out.push(pack.name.to_string());
+            }
+        }
+        out
     }
 
     #[cfg(feature = "analyze")]
@@ -388,6 +436,16 @@ impl Workspace {
         fix::plan_fixes(self, opts)
     }
 
+    /// Plan deterministic autofixes eligible under `opts` for an already-computed `report`.
+    #[cfg(feature = "analyze")]
+    pub fn plan_fixes_for_report(
+        &self,
+        report: &Report,
+        opts: &FixOptions,
+    ) -> Result<Vec<Fix>, KndoError> {
+        fix::plan_fixes_for_report(self, report, opts)
+    }
+
     /// Apply deterministic autofixes (`dry_run = true` previews unified diff without disk writes).
     /// Supports fixed-point `--cascade` cleanup and Tree-sitter post-edit syntax verification.
     #[cfg(feature = "analyze")]
@@ -409,6 +467,30 @@ impl Workspace {
     #[cfg(feature = "analyze")]
     pub fn preview_single_fix(&self, f: &Fix) -> Result<String, KndoError> {
         fix::preview_single_fix(self, f)
+    }
+
+    /// Inspect one planned `Fix`, returning its primary before/after hunk,
+    /// genuine syntax/manifest verification metadata, and unified diff.
+    #[cfg(feature = "analyze")]
+    pub fn inspect_fix(&self, f: &Fix) -> Result<FixPreview, KndoError> {
+        fix::inspect_single_fix(self, f)
+    }
+
+    /// Validate raw bytes for a claimed manifest path using registered `ManifestReader`s.
+    #[cfg(feature = "analyze")]
+    pub fn validate_manifest_bytes(
+        &self,
+        path: &ProjectPath,
+        content: &[u8],
+    ) -> Option<Result<&'static str, String>> {
+        fix::manifest_reader_for_path(self, path)?.validate_manifest(path, content)
+    }
+
+    /// Re-open this disk-backed workspace preserving cache config and rule packs.
+    #[cfg(feature = "analyze")]
+    pub fn reopen_after_edits(&self) -> Result<Workspace, KndoError> {
+        let root = self.root_dir().ok_or(KndoError::NoDiskRoot)?;
+        fix::rebuild_disk_workspace(root, self)
     }
 }
 

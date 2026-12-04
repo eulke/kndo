@@ -1,0 +1,1559 @@
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use tempfile::TempDir;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_kndo")
+}
+
+fn create_sample_repo() -> TempDir {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    fs::write(
+        root.join("package.json"),
+        r#"{
+  "name": "acme-web",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "next": "14.0.0",
+    "unused-pkg": "1.0.0"
+  },
+  "devDependencies": {
+    "vitest": "2.0.0"
+  }
+}
+"#,
+    )
+    .expect("write package.json");
+
+    fs::create_dir_all(root.join("src/billing")).expect("mkdir billing");
+    fs::create_dir_all(root.join("src/auth")).expect("mkdir auth");
+    fs::create_dir_all(root.join("app")).expect("mkdir app");
+
+    // Next.js App Router entry point
+    fs::write(
+        root.join("app/page.ts"),
+        r#"import { computeInvoice } from "../src/billing/invoice";
+import { requireAuth } from "../src/auth/middleware";
+
+export default function Page(): number {
+    requireAuth();
+    return computeInvoice();
+}
+"#,
+    )
+    .expect("write app/page.ts");
+
+    // 3-file import cycle with one type-only edge (pricing.ts -> invoice.ts)
+    fs::write(
+        root.join("src/billing/invoice.ts"),
+        r#"import { computeTax } from "./tax";
+
+export interface InvoiceLine {
+    amount: number;
+}
+
+export function computeInvoice(): number {
+    return computeTax(100);
+}
+"#,
+    )
+    .expect("write invoice.ts");
+
+    fs::write(
+        root.join("src/billing/tax.ts"),
+        r#"import { basePrice } from "./pricing";
+
+export function computeTax(v: number): number {
+    return basePrice(v) + 1;
+}
+"#,
+    )
+    .expect("write tax.ts");
+
+    fs::write(
+        root.join("src/billing/pricing.ts"),
+        r#"import { InvoiceLine } from "./invoice";
+
+export function basePrice(v: number): number {
+    const line: InvoiceLine = { amount: v };
+    return line.amount;
+}
+"#,
+    )
+    .expect("write pricing.ts");
+
+    // Auth chain + unused symbol for impact/trace/full/fix tests
+    fs::write(
+        root.join("src/auth/token.ts"),
+        r#"export function verifyToken(): boolean {
+    return true;
+}
+
+export function unusedLegacyHelper(): number {
+    return 42;
+}
+"#,
+    )
+    .expect("write token.ts");
+
+    fs::write(
+        root.join("src/auth/middleware.ts"),
+        r#"import { verifyToken } from "./token";
+
+export function requireAuth(): boolean {
+    return verifyToken();
+}
+"#,
+    )
+    .expect("write middleware.ts");
+
+    // Secondary language file for multi-language `kndo health` bars
+    fs::write(
+        root.join("scripts_helper.py"),
+        "def helper_unused():\n    return 1\n",
+    )
+    .expect("write scripts_helper.py");
+
+    dir
+}
+
+fn run_kndo(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = Command::new(bin());
+    cmd.current_dir(cwd).args(args);
+    cmd.env_remove("NO_COLOR");
+    cmd.env_remove("CLICOLOR_FORCE");
+    cmd.env_remove("SURCO_LOOK");
+    cmd.env_remove("SURCO_GLYPHS");
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("LC_ALL", "en_US.UTF-8");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("execute kndo")
+}
+
+#[test]
+fn help_and_version_render_expected_surfaces() {
+    let dir = create_sample_repo();
+
+    // Top-level Unicode help
+    let unicode = run_kndo(dir.path(), &["--help"], &[("LC_ALL", "en_US.UTF-8")]);
+    assert!(unicode.status.success());
+    let out = String::from_utf8_lossy(&unicode.stdout);
+    assert!(out.contains("█▄▀ █▄ █ █▀▄ █▀█"), "missing wordmark: {out}");
+    assert!(out.contains("diagnose"), "missing diagnose group: {out}");
+    assert!(out.contains("clean"), "missing clean group: {out}");
+    assert!(out.contains("explore"), "missing explore group: {out}");
+    assert!(out.contains("--full"), "missing --full option: {out}");
+    assert!(out.contains("--dig"), "missing --dig option: {out}");
+
+    // Top-level --color never + ASCII env fallback
+    let ascii = run_kndo(
+        dir.path(),
+        &["--color", "never", "--help"],
+        &[("SURCO_GLYPHS", "ascii")],
+    );
+    assert!(ascii.status.success());
+    let ascii_out = String::from_utf8_lossy(&ascii.stdout);
+    assert!(
+        ascii_out.contains("kndo") && ascii_out.contains(env!("CARGO_PKG_VERSION")),
+        "missing ascii wordmark: {ascii_out}"
+    );
+    assert!(
+        !ascii_out.contains('\x1b'),
+        "unexpected ANSI escape: {ascii_out}"
+    );
+    assert!(
+        ascii_out.is_ascii(),
+        "expected pure ASCII output under SURCO_GLYPHS=ascii: {ascii_out}"
+    );
+
+    // Subcommand help stays Clap's subcommand help
+    let sub_help = run_kndo(dir.path(), &["check", "--help"], &[]);
+    assert!(sub_help.status.success());
+    let sub_out = String::from_utf8_lossy(&sub_help.stdout);
+    assert!(
+        sub_out.contains("--fail-on") && sub_out.contains("--min-confidence"),
+        "expected Clap subcommand options in `kndo check --help`: {sub_out}"
+    );
+
+    // --version
+    let ver = run_kndo(dir.path(), &["--version"], &[]);
+    assert!(ver.status.success());
+    let ver_out = String::from_utf8_lossy(&ver.stdout);
+    assert!(ver_out.contains("kndo") && ver_out.contains(env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn check_depths_cycle_diagram_and_formats() {
+    let dir = create_sample_repo();
+    let root = dir.path();
+
+    // Glance (default)
+    let glance = run_kndo(
+        root,
+        &["check", ".", "--fail-on", "none"],
+        &[("LC_ALL", "en_US.UTF-8")],
+    );
+    assert_eq!(glance.status.code(), Some(0));
+    let glance_out = String::from_utf8_lossy(&glance.stdout);
+    assert!(glance_out.contains("resolved"), "{glance_out}");
+    assert!(glance_out.contains("unusedLegacyHelper"), "{glance_out}");
+    assert!(glance_out.contains("safe fix"), "{glance_out}");
+    assert!(glance_out.contains("next"), "{glance_out}");
+
+    // --full (Problem + source snippet + ^^^ underline)
+    let full = run_kndo(
+        root,
+        &["check", ".", "--full", "--fail-on", "none"],
+        &[("LC_ALL", "en_US.UTF-8")],
+    );
+    assert_eq!(full.status.code(), Some(0));
+    let full_out = String::from_utf8_lossy(&full.stdout);
+    assert!(
+        full_out.contains("-->"),
+        "missing location pointer: {full_out}"
+    );
+    assert!(
+        full_out.contains("^^^"),
+        "missing fault underline: {full_out}"
+    );
+    assert!(
+        full_out.contains("unusedLegacyHelper"),
+        "missing symbol in snippet: {full_out}"
+    );
+
+    // --dig (graph & resolution + 16-char finding IDs)
+    let dig = run_kndo(
+        root,
+        &["check", ".", "--dig", "--fail-on", "none"],
+        &[("LC_ALL", "en_US.UTF-8")],
+    );
+    assert_eq!(dig.status.code(), Some(0));
+    let dig_out = String::from_utf8_lossy(&dig.stdout);
+    assert!(
+        dig_out.contains("graph & resolution"),
+        "missing graph & resolution: {dig_out}"
+    );
+    assert!(
+        dig_out.contains("presets"),
+        "missing presets row: {dig_out}"
+    );
+    assert!(
+        dig_out.contains("nextjs"),
+        "missing nextjs preset: {dig_out}"
+    );
+    assert!(
+        dig_out.contains("kndo baseline"),
+        "missing baseline next step: {dig_out}"
+    );
+
+    // --only cycle and --only cyclic produce cycle Diagram view
+    for flag in ["cycle", "cyclic"] {
+        let cyc = run_kndo(
+            root,
+            &["check", ".", "--only", flag, "--fail-on", "none"],
+            &[("LC_ALL", "en_US.UTF-8")],
+        );
+        assert_eq!(cyc.status.code(), Some(0));
+        let cyc_out = String::from_utf8_lossy(&cyc.stdout);
+        assert!(cyc_out.contains("import cycle"), "{cyc_out}");
+        assert!(cyc_out.contains("edges"), "{cyc_out}");
+        assert!(cyc_out.contains("type-only edge"), "{cyc_out}");
+        assert!(cyc_out.contains("InvoiceLine"), "{cyc_out}");
+    }
+
+    // --format json preserves Report schema
+    let json = run_kndo(
+        root,
+        &["check", ".", "--format", "json", "--fail-on", "none"],
+        &[],
+    );
+    assert_eq!(json.status.code(), Some(0));
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json.stdout).expect("valid Report JSON");
+    assert!(parsed.get("findings").and_then(|v| v.as_array()).is_some());
+    assert!(parsed.get("suppressed").is_some());
+    assert!(parsed.get("counts").is_some());
+    assert!(parsed.get("health").is_some());
+
+    // --format markdown
+    let md = run_kndo(
+        root,
+        &["check", ".", "--format", "markdown", "--fail-on", "none"],
+        &[],
+    );
+    assert_eq!(md.status.code(), Some(0));
+    let md_out = String::from_utf8_lossy(&md.stdout);
+    assert!(md_out.contains("# "), "expected markdown heading: {md_out}");
+
+    // --format html
+    let html = run_kndo(
+        root,
+        &["check", ".", "--format", "html", "--fail-on", "none"],
+        &[],
+    );
+    assert_eq!(html.status.code(), Some(0));
+    let html_out = String::from_utf8_lossy(&html.stdout);
+    assert!(
+        html_out.contains("<html") && html_out.contains("--s-ground"),
+        "expected Surco HTML page: {html_out}"
+    );
+}
+
+#[test]
+fn color_flags_and_no_color_env_are_honored() {
+    let dir = create_sample_repo();
+    let root = dir.path();
+
+    // Piped stdout with --color auto -> no ANSI escapes
+    let auto = run_kndo(
+        root,
+        &["check", ".", "--color", "auto", "--fail-on", "none"],
+        &[],
+    );
+    assert!(!String::from_utf8_lossy(&auto.stdout).contains('\x1b'));
+
+    // Piped stdout with --color always -> contains ANSI SGR escapes
+    let always = run_kndo(
+        root,
+        &["check", ".", "--color", "always", "--fail-on", "none"],
+        &[],
+    );
+    assert!(
+        String::from_utf8_lossy(&always.stdout).contains("\x1b["),
+        "expected ANSI escapes under --color always"
+    );
+
+    // --color never -> no ANSI escapes even if CLICOLOR_FORCE=1
+    let never = run_kndo(
+        root,
+        &["check", ".", "--color", "never", "--fail-on", "none"],
+        &[("CLICOLOR_FORCE", "1")],
+    );
+    let never_out = String::from_utf8_lossy(&never.stdout);
+    let always_out = String::from_utf8_lossy(&always.stdout);
+    assert!(!never_out.contains('\x1b'));
+    assert_eq!(
+        surco_test::normalized_words(&always_out),
+        surco_test::normalized_words(&surco_cli::strip_sgr(&always_out)),
+        "color escapes must never alter extracted facts"
+    );
+    assert!(
+        never_out.contains("safe fixes"),
+        "expected proper plural `safe fixes` in: {never_out}"
+    );
+
+    // NO_COLOR=1 -> no ANSI escapes under --color auto
+    let no_color = run_kndo(
+        root,
+        &["check", ".", "--fail-on", "none"],
+        &[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")],
+    );
+    assert!(!String::from_utf8_lossy(&no_color.stdout).contains('\x1b'));
+
+    // NO_COLOR="" with CLICOLOR_FORCE=1 -> empty NO_COLOR is ignored, color stays enabled
+    let empty_no_color = run_kndo(
+        root,
+        &["check", ".", "--fail-on", "none"],
+        &[("NO_COLOR", ""), ("CLICOLOR_FORCE", "1")],
+    );
+    assert!(
+        String::from_utf8_lossy(&empty_no_color.stdout).contains("\x1b["),
+        "expected ANSI escapes when NO_COLOR=\"\" and CLICOLOR_FORCE=1"
+    );
+
+    // NO_COLOR="0" with CLICOLOR_FORCE=1 -> any non-empty NO_COLOR suppresses ANSI escapes
+    let zero_no_color = run_kndo(
+        root,
+        &["check", ".", "--fail-on", "none"],
+        &[("NO_COLOR", "0"), ("CLICOLOR_FORCE", "1")],
+    );
+    assert!(
+        !String::from_utf8_lossy(&zero_no_color.stdout).contains('\x1b'),
+        "expected no ANSI escapes when NO_COLOR=\"0\""
+    );
+}
+
+#[test]
+fn health_init_packs_baseline_and_navigation_commands() {
+    let dir = create_sample_repo();
+    let root = dir.path();
+
+    // kndo health (text + json + markdown + html)
+    let health_txt = run_kndo(root, &["health", "."], &[("LC_ALL", "en_US.UTF-8")]);
+    assert!(health_txt.status.success());
+    let h_out = String::from_utf8_lossy(&health_txt.stdout);
+    assert!(h_out.contains("resolution by language"), "{h_out}");
+    assert!(h_out.contains("TypeScript"), "{h_out}");
+    assert!(h_out.contains("Python"), "{h_out}");
+    assert!(h_out.contains("waste & structure"), "{h_out}");
+
+    let health_json = run_kndo(root, &["health", ".", "--format", "json"], &[]);
+    assert!(health_json.status.success());
+    let h_val: serde_json::Value =
+        serde_json::from_slice(&health_json.stdout).expect("valid Health JSON");
+    assert!(h_val.get("files").is_some());
+    assert!(h_val.get("resolution").is_some());
+
+    // kndo packs (must preserve unclipped `nextjs` for CI smoke check)
+    let packs_txt = run_kndo(root, &["packs", "."], &[]);
+    assert!(packs_txt.status.success());
+    assert!(
+        String::from_utf8_lossy(&packs_txt.stdout).contains("nextjs"),
+        "expected unclipped `nextjs` in `kndo packs`"
+    );
+
+    let packs_det = run_kndo(root, &["packs", ".", "--detected"], &[]);
+    assert!(packs_det.status.success());
+    let det_out = String::from_utf8_lossy(&packs_det.stdout);
+    assert!(
+        det_out.contains("nextjs") && det_out.contains("vitest"),
+        "{det_out}"
+    );
+
+    // kndo init --dry-run (raw TOML in text mode) and normal kndo init (Surco checklist)
+    let init_dry = run_kndo(root, &["init", ".", "--dry-run"], &[]);
+    assert!(init_dry.status.success());
+    let dry_out = String::from_utf8_lossy(&init_dry.stdout);
+    assert!(dry_out.contains("presets = ["), "{dry_out}");
+
+    let init_write = run_kndo(root, &["init", "."], &[("LC_ALL", "en_US.UTF-8")]);
+    assert!(init_write.status.success());
+    let init_out = String::from_utf8_lossy(&init_write.stdout);
+    assert!(init_out.contains("detected rule packs"), "{init_out}");
+    assert!(init_out.contains("nextjs"), "{init_out}");
+    assert!(root.join("kndo.toml").exists());
+
+    // kndo baseline + kndo check --baseline
+    let base = run_kndo(root, &["baseline", "."], &[]);
+    assert!(base.status.success());
+    assert!(root.join(".kndo/baseline.json").exists());
+
+    let base_check = run_kndo(root, &["check", ".", "--baseline"], &[]);
+    assert_eq!(base_check.status.code(), Some(0));
+
+    // find / describe / uses / used-by / trace / impact
+    let find_out = run_kndo(root, &["find", "verifyToken", "--root", "."], &[]);
+    assert!(find_out.status.success());
+    assert!(String::from_utf8_lossy(&find_out.stdout).contains("verifyToken"));
+
+    let desc_out = run_kndo(
+        root,
+        &["describe", "src/auth/token.ts#verifyToken", "--root", "."],
+        &[],
+    );
+    assert!(desc_out.status.success());
+
+    let uses_out = run_kndo(
+        root,
+        &["uses", "src/auth/middleware.ts#requireAuth", "--root", "."],
+        &[],
+    );
+    assert!(uses_out.status.success());
+    assert!(String::from_utf8_lossy(&uses_out.stdout).contains("verifyToken"));
+
+    let used_by_out = run_kndo(
+        root,
+        &["used-by", "src/auth/token.ts#verifyToken", "--root", "."],
+        &[],
+    );
+    assert!(used_by_out.status.success());
+    assert!(String::from_utf8_lossy(&used_by_out.stdout).contains("requireAuth"));
+
+    let trace_out = run_kndo(
+        root,
+        &["trace", "app/page.ts", "src/auth/token.ts", "--root", "."],
+        &[],
+    );
+    assert!(trace_out.status.success());
+
+    let impact_out = run_kndo(
+        root,
+        &["impact", "src/auth/token.ts#verifyToken", "--root", "."],
+        &[("LC_ALL", "en_US.UTF-8")],
+    );
+    assert!(impact_out.status.success());
+    let imp_str = String::from_utf8_lossy(&impact_out.stdout);
+    assert!(imp_str.contains("direct"), "{imp_str}");
+    assert!(imp_str.contains("requireAuth"), "{imp_str}");
+
+    // kndo fix --dry-run (does not modify disk)
+    let before_token = fs::read_to_string(root.join("src/auth/token.ts")).expect("read token");
+    let fix_dry = run_kndo(root, &["fix", ".", "--dry-run"], &[]);
+    assert!(fix_dry.status.success());
+    let fix_str = String::from_utf8_lossy(&fix_dry.stdout);
+    assert!(fix_str.contains("planned"), "{fix_str}");
+    assert!(fix_str.contains("changed files"), "{fix_str}");
+    assert_eq!(
+        fs::read_to_string(root.join("src/auth/token.ts")).expect("read token after"),
+        before_token
+    );
+
+    // kndo fix --dry-run --format json preserves FixOutcome schema
+    let fix_json = run_kndo(root, &["fix", ".", "--dry-run", "--format", "json"], &[]);
+    assert!(fix_json.status.success());
+    let fix_val: serde_json::Value =
+        serde_json::from_slice(&fix_json.stdout).expect("valid FixOutcome JSON");
+    assert_eq!(fix_val.get("dry_run").and_then(|v| v.as_bool()), Some(true));
+    assert!(fix_val.get("applied").and_then(|v| v.as_array()).is_some());
+    assert!(fix_val.get("skipped").and_then(|v| v.as_array()).is_some());
+
+    // kndo init --format json & kndo baseline --format json
+    let init_json = run_kndo(root, &["init", ".", "--dry-run", "--format", "json"], &[]);
+    assert!(init_json.status.success());
+    let init_val: serde_json::Value =
+        serde_json::from_slice(&init_json.stdout).expect("valid init JSON");
+    assert!(init_val.get("detected_presets").is_some());
+    assert!(init_val.get("toml").is_some());
+
+    let base_json = run_kndo(root, &["baseline", ".", "--format", "json"], &[]);
+    assert!(base_json.status.success());
+    let base_val: serde_json::Value =
+        serde_json::from_slice(&base_json.stdout).expect("valid baseline JSON");
+    assert!(base_val.get("findings").is_some());
+
+    // Multi-format rendering for health, trace, impact
+    for fmt in ["markdown", "html"] {
+        let h = run_kndo(root, &["health", ".", "--format", fmt], &[]);
+        assert!(h.status.success(), "health {fmt} failed");
+        let t = run_kndo(
+            root,
+            &[
+                "trace",
+                "app/page.ts",
+                "src/auth/token.ts",
+                "--root",
+                ".",
+                "--format",
+                fmt,
+            ],
+            &[],
+        );
+        assert!(t.status.success(), "trace {fmt} failed");
+        let imp = run_kndo(
+            root,
+            &[
+                "impact",
+                "src/auth/token.ts#verifyToken",
+                "--root",
+                ".",
+                "--format",
+                fmt,
+            ],
+            &[],
+        );
+        assert!(imp.status.success(), "impact {fmt} failed");
+    }
+
+    // Bare `kndo` defaults to `check` and accepts global `--full` / `--format json`
+    let bare_json = run_kndo(root, &["--format", "json", "--full"], &[]);
+    assert_eq!(bare_json.status.code(), Some(1));
+    let bare_val: serde_json::Value =
+        serde_json::from_slice(&bare_json.stdout).expect("valid bare check JSON");
+    assert!(bare_val.get("findings").is_some());
+}
+
+#[test]
+fn baseline_diff_detects_new_findings_and_full_preserves_info_severity() {
+    let dir = create_sample_repo();
+    let root = dir.path();
+
+    // Add an exported-but-only-used-internally function (`internal-only` -> Severity::Info)
+    fs::write(
+        root.join("src/auth/internal_mod.ts"),
+        r#"export function onlyUsedInside(): number {
+    return 7;
+}
+
+export function usedFromApp(): number {
+    return onlyUsedInside() + 1;
+}
+"#,
+    )
+    .expect("write internal_mod.ts");
+
+    fs::write(
+        root.join("app/page.ts"),
+        r#"import { computeInvoice } from "../src/billing/invoice";
+import { requireAuth } from "../src/auth/middleware";
+import { usedFromApp } from "../src/auth/internal_mod";
+
+export default function Page(): number {
+    requireAuth();
+    return computeInvoice() + usedFromApp();
+}
+"#,
+    )
+    .expect("update app/page.ts");
+
+    // Save baseline
+    let base = run_kndo(root, &["baseline", "."], &[]);
+    assert!(base.status.success());
+
+    // Introduce a new unused function after baseline
+    fs::write(
+        root.join("src/auth/extra_unused.ts"),
+        "export function addedAfterBaseline(): number { return 99; }\n",
+    )
+    .expect("write extra_unused.ts");
+
+    let diff_out = run_kndo(
+        root,
+        &["check", ".", "--baseline", "--fail-on", "warning"],
+        &[],
+    );
+    assert_eq!(diff_out.status.code(), Some(1));
+    let diff_str = String::from_utf8_lossy(&diff_out.stdout);
+    assert!(diff_str.contains("+1 added"), "{diff_str}");
+    assert!(diff_str.contains("extra_unused.ts"), "{diff_str}");
+
+    // `--full` renders Info findings in `info (...)` section rather than mislabeling as `warning`
+    let full = run_kndo(root, &["check", ".", "--full", "--fail-on", "none"], &[]);
+    assert_eq!(full.status.code(), Some(0));
+    let full_str = String::from_utf8_lossy(&full.stdout);
+    assert!(full_str.contains("info ("), "{full_str}");
+    assert!(full_str.contains("onlyUsedInside"), "{full_str}");
+}
+
+#[test]
+fn surco_tui_surface_renders_kndo_screen() {
+    let doc =
+        surco_core::Doc::new().with(surco_core::components::Headline::done("kndo").fact("ready"));
+    let screen =
+        surco_core::components::Screen::new(surco_core::components::Region::of_a_page(doc));
+    let (bytes, laid, _buf) = surco_tui::draw_screen_ansi(
+        &screen,
+        100,
+        24,
+        &surco_core::Look::plain(),
+        Some(&surco_tokens::Theme::dark()),
+    )
+    .expect("surco-tui draws screen");
+    assert!(!bytes.is_empty());
+    assert!(laid.main.page > 0);
+}
+
+#[test]
+fn exit_codes_and_broken_pipe_across_formats() {
+    let dir = create_sample_repo();
+    let root = dir.path();
+
+    // Exit code 1 when severity threshold breached
+    let fail1 = run_kndo(root, &["check", ".", "--fail-on", "warning"], &[]);
+    assert_eq!(fail1.status.code(), Some(1));
+
+    // Exit code 2 on invalid check name / missing selector
+    let fail2 = run_kndo(root, &["check", ".", "--only", "nonexistent-check"], &[]);
+    assert_eq!(fail2.status.code(), Some(2));
+
+    let missing_desc = run_kndo(
+        root,
+        &["describe", "does/not/exist.ts#nope", "--root", "."],
+        &[],
+    );
+    assert_eq!(missing_desc.status.code(), Some(2));
+
+    // BrokenPipe across text, json, markdown, html
+    for fmt in ["text", "json", "markdown", "html"] {
+        let mut child = Command::new(bin())
+            .current_dir(root)
+            .args(["packs", ".", "--format", fmt])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn kndo packs");
+
+        let mut stdout = child.stdout.take().expect("stdout");
+        let mut buf = [0u8; 1];
+        let n = stdout.read(&mut buf).expect("read 1 byte");
+        assert_eq!(n, 1, "format={fmt}");
+        drop(stdout);
+
+        let output = child.wait_with_output().expect("wait child");
+        assert!(
+            output.status.success(),
+            "BrokenPipe failed for format={fmt}: {:?}, stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "non-empty stderr on BrokenPipe for format={fmt}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn regression_cycle_full_and_safe_fix_gating() {
+    // 1) Hard cycle (no type-only edges, 0 safe fixes) under --only cyclic --full and --only cycle --full
+    let hard_dir = TempDir::new().expect("tempdir");
+    let hard_root = hard_dir.path();
+    fs::write(
+        hard_root.join("package.json"),
+        r#"{"name": "hard-cycle", "version": "1.0.0", "private": true}"#,
+    )
+    .expect("write package.json");
+    fs::write(
+        hard_root.join("index.ts"),
+        "import { alpha } from \"./a\";\nexport function main(): number { return alpha(); }\n",
+    )
+    .expect("write index.ts");
+    fs::write(
+        hard_root.join("a.ts"),
+        "import { beta } from \"./b\";\nexport function alpha(): number { return beta(); }\n",
+    )
+    .expect("write a.ts");
+    fs::write(
+        hard_root.join("b.ts"),
+        "import { alpha } from \"./a\";\nexport function beta(): number { return alpha(); }\n",
+    )
+    .expect("write b.ts");
+
+    for flag in ["cyclic", "cycle"] {
+        let out = run_kndo(
+            hard_root,
+            &[
+                "check",
+                ".",
+                "--only",
+                flag,
+                "--full",
+                "--fail-on",
+                "none",
+                "--color",
+                "never",
+            ],
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("import cycle"), "{text}");
+        assert!(text.contains("edges"), "{text}");
+        assert!(
+            text.contains("-->") && text.contains("^^^"),
+            "expected Problem source snippet in `--only {flag} --full`: {text}"
+        );
+        assert!(
+            !text.contains("kndo check --only cyclic --full"),
+            "must not self-recommend `--only cyclic --full` when already at Depth::Full: {text}"
+        );
+        assert!(
+            text.contains("kndo check --only cyclic --dig"),
+            "expected `--dig` next step when at Depth::Full: {text}"
+        );
+        assert!(
+            !text.contains("safe fix: import type"),
+            "hard cycle must not claim a safe fix: {text}"
+        );
+        assert!(
+            !text.contains("kndo fix --only cyclic"),
+            "hard cycle must not suggest `kndo fix --only cyclic`: {text}"
+        );
+    }
+
+    // 2) Sample repo has a 3-file cycle (`invoice -> tax -> pricing -> invoice`) where `kndo fix`
+    //    plans 0 fixes; verify UI does NOT promise `✓ safe fix: import type` or `kndo fix --only cyclic`.
+    let sample = create_sample_repo();
+    let sample_cyc = run_kndo(
+        sample.path(),
+        &[
+            "check",
+            ".",
+            "--only",
+            "cyclic",
+            "--full",
+            "--fail-on",
+            "none",
+            "--color",
+            "never",
+        ],
+        &[],
+    );
+    assert_eq!(sample_cyc.status.code(), Some(0));
+    let sample_text = String::from_utf8_lossy(&sample_cyc.stdout);
+    assert!(sample_text.contains("-->") && sample_text.contains("^^^"));
+    assert!(!sample_text.contains("kndo check --only cyclic --full"));
+    assert!(!sample_text.contains("safe fix: import type"));
+    assert!(!sample_text.contains("kndo fix --only cyclic"));
+
+    // 3) Cycle where `kndo fix --only cyclic` DOES plan a Safe fix (`a.ts -> b.ts` type-only):
+    //    verify UI shows `✓ safe fix: import type` and `kndo fix --only cyclic` consistently.
+    let fixable_dir = TempDir::new().expect("tempdir");
+    let fixable_root = fixable_dir.path();
+    fs::write(
+        fixable_root.join("package.json"),
+        r#"{"name": "fixable-cycle", "version": "1.0.0", "private": true}"#,
+    )
+    .expect("write package.json");
+    fs::write(
+        fixable_root.join("index.ts"),
+        "import { runA } from \"./a\";\nexport function main(): number { return runA(); }\n",
+    )
+    .expect("write index.ts");
+    fs::write(
+        fixable_root.join("a.ts"),
+        "import { BType } from \"./b\";\nexport function runA(): number {\n  const x: BType = { n: 1 };\n  return x.n;\n}\n",
+    )
+    .expect("write a.ts");
+    fs::write(
+        fixable_root.join("b.ts"),
+        "import { runA } from \"./a\";\nexport interface BType { n: number; }\nexport function runB(): number { return runA(); }\n",
+    )
+    .expect("write b.ts");
+
+    let fixable_out = run_kndo(
+        fixable_root,
+        &[
+            "check",
+            ".",
+            "--only",
+            "cyclic",
+            "--full",
+            "--fail-on",
+            "none",
+            "--color",
+            "never",
+        ],
+        &[],
+    );
+    assert_eq!(fixable_out.status.code(), Some(0));
+    let fixable_text = String::from_utf8_lossy(&fixable_out.stdout);
+    assert!(
+        fixable_text.contains("✓ safe fix: import type"),
+        "expected safe fix marker when kndo fix plans one: {fixable_text}"
+    );
+    assert!(
+        fixable_text.contains("kndo fix --only cyclic"),
+        "expected `kndo fix --only cyclic` next step: {fixable_text}"
+    );
+    assert!(!fixable_text.contains("kndo check --only cyclic --full"));
+}
+
+#[test]
+fn regression_tab_and_wide_utf8_underline_alignment() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    fs::write(
+        root.join("package.json"),
+        r#"{"name": "tab-align", "version": "1.0.0", "private": true, "main": "index.ts"}"#,
+    )
+    .expect("write package.json");
+    fs::write(
+        root.join("index.ts"),
+        "import { usedHelper } from \"./legacy\";\nexport function entry(): number { return usedHelper(); }\n",
+    )
+    .expect("write index.ts");
+    fs::write(
+        root.join("legacy.ts"),
+        concat!(
+            "export function usedHelper(): number { return 42; }\n",
+            "\texport interface LegacyClaims {\n",
+            "\t\tid: string;\n",
+            "\t}\n",
+            "\t/* 日本語 🚀 */ export function unusedTabEmoji(): number { return 1; }\n",
+        ),
+    )
+    .expect("write legacy.ts");
+
+    let out = run_kndo(
+        root,
+        &[
+            "check",
+            ".",
+            "--full",
+            "--fail-on",
+            "none",
+            "--color",
+            "never",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+
+    // Check 1: `\texport interface LegacyClaims {` -> tab expanded to 4 spaces; carets directly under `LegacyClaims`
+    let idx_legacy = lines
+        .iter()
+        .position(|l| l.contains("│ ") && l.contains("export interface LegacyClaims"))
+        .unwrap_or_else(|| panic!("missing LegacyClaims source line in:\n{text}"));
+    let src_legacy = lines[idx_legacy]
+        .split_once("│ ")
+        .expect("gutter in source line")
+        .1;
+    let caret_legacy = lines[idx_legacy + 1]
+        .split_once("│ ")
+        .expect("gutter in caret line")
+        .1;
+    let token_start = src_legacy
+        .find("LegacyClaims")
+        .expect("LegacyClaims in src");
+    let caret_start = caret_legacy.find('^').expect("caret in caret_legacy");
+    assert_eq!(
+        caret_start, token_start,
+        "tab-indented underline misaligned:\nsrc:   {src_legacy:?}\ncaret: {caret_legacy:?}"
+    );
+    assert_eq!(caret_legacy.trim(), "^^^^^^^^^^^^");
+
+    // Check 2: `\t/* 日本語 🚀 */ export function unusedTabEmoji(): number { return 1; }`
+    let idx_emoji = lines
+        .iter()
+        .position(|l| l.contains("│ ") && l.contains("unusedTabEmoji"))
+        .unwrap_or_else(|| panic!("missing unusedTabEmoji source line in:\n{text}"));
+    let src_emoji = lines[idx_emoji]
+        .split_once("│ ")
+        .expect("gutter in emoji source line")
+        .1;
+    let caret_emoji = lines[idx_emoji + 1]
+        .split_once("│ ")
+        .expect("gutter in emoji caret line")
+        .1;
+    let prefix_before_tok = &src_emoji[..src_emoji
+        .find("unusedTabEmoji")
+        .expect("unusedTabEmoji in src")];
+    let expected_cols = surco_core::width::cell_width(prefix_before_tok);
+    let actual_lead_spaces = caret_emoji.chars().take_while(|&c| c == ' ').count();
+    assert_eq!(
+        actual_lead_spaces, expected_cols,
+        "tab + wide UTF-8 underline misaligned:\nsrc:   {src_emoji:?}\ncaret: {caret_emoji:?}"
+    );
+    assert_eq!(caret_emoji.trim(), "^".repeat("unusedTabEmoji".len()));
+}
+
+#[test]
+fn regression_impact_diamond_graph_uses_level_order_bfs() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    fs::write(
+        root.join("package.json"),
+        r#"{"name": "diamond-bfs", "version": "1.0.0", "private": true}"#,
+    )
+    .expect("write package.json");
+    fs::create_dir_all(root.join("src/auth")).expect("mkdir auth");
+    fs::create_dir_all(root.join("src/api")).expect("mkdir api");
+    fs::create_dir_all(root.join("app")).expect("mkdir app");
+
+    fs::write(
+        root.join("src/auth/token.ts"),
+        "export function verifyToken(): boolean {\n    return true;\n}\n",
+    )
+    .expect("write token.ts");
+
+    // Alphabetically earlier branch (3 hops to sharedLeaf)
+    fs::write(
+        root.join("src/api/alpha.ts"),
+        "import { verifyToken } from \"../auth/token\";\nexport function alphaCaller(): boolean {\n    return verifyToken();\n}\n",
+    )
+    .expect("write alpha.ts");
+    fs::write(
+        root.join("src/api/beta.ts"),
+        "import { alphaCaller } from \"./alpha\";\nexport function betaCaller(): boolean {\n    return alphaCaller();\n}\n",
+    )
+    .expect("write beta.ts");
+
+    // Alphabetically later branch (2 hops to sharedLeaf)
+    fs::write(
+        root.join("src/api/zeta.ts"),
+        "import { verifyToken } from \"../auth/token\";\nexport function zetaCaller(): boolean {\n    return verifyToken();\n}\n",
+    )
+    .expect("write zeta.ts");
+
+    fs::write(
+        root.join("src/api/shared.ts"),
+        "import { betaCaller } from \"./beta\";\nimport { zetaCaller } from \"./zeta\";\nexport function sharedLeaf(): boolean {\n    return betaCaller() && zetaCaller();\n}\n",
+    )
+    .expect("write shared.ts");
+
+    fs::write(
+        root.join("app/page.ts"),
+        "import { sharedLeaf } from \"../src/api/shared\";\nexport default function Page(): boolean {\n    return sharedLeaf();\n}\n",
+    )
+    .expect("write page.ts");
+
+    // Symbol-level impact: sharedLeaf must be (hop 2) under zetaCaller, not (hop 3) under betaCaller
+    let sym_out = run_kndo(
+        root,
+        &[
+            "impact",
+            "src/auth/token.ts#verifyToken",
+            "--root",
+            ".",
+            "--color",
+            "never",
+        ],
+        &[],
+    );
+    assert!(sym_out.status.success());
+    let sym_text = String::from_utf8_lossy(&sym_out.stdout);
+    assert!(
+        sym_text.contains("sharedLeaf (hop 2)"),
+        "expected sharedLeaf at (hop 2) via BFS:\n{sym_text}"
+    );
+    assert!(
+        !sym_text.contains("sharedLeaf (hop 3)"),
+        "sharedLeaf must not be mislabeled as (hop 3) via DFS:\n{sym_text}"
+    );
+    let pos_zeta = sym_text.find("zetaCaller").expect("zetaCaller");
+    let pos_shared = sym_text.find("sharedLeaf (hop 2)").expect("sharedLeaf");
+    assert!(
+        pos_shared > pos_zeta,
+        "expected sharedLeaf under zetaCaller:\n{sym_text}"
+    );
+
+    // File-level impact: src/api/shared.ts must be (hop 2) under src/api/zeta.ts
+    let file_out = run_kndo(
+        root,
+        &[
+            "impact",
+            "src/auth/token.ts",
+            "--root",
+            ".",
+            "--color",
+            "never",
+        ],
+        &[],
+    );
+    assert!(file_out.status.success());
+    let file_text = String::from_utf8_lossy(&file_out.stdout);
+    assert!(
+        file_text.contains("src/api/shared.ts (hop 2)"),
+        "expected src/api/shared.ts at (hop 2) via BFS:\n{file_text}"
+    );
+    assert!(
+        !file_text.contains("src/api/shared.ts (hop 3)"),
+        "src/api/shared.ts must not be mislabeled as (hop 3) via DFS:\n{file_text}"
+    );
+}
+
+#[test]
+fn regression_bare_help_and_subcommand_help_color_never() {
+    let dir = create_sample_repo();
+    let root = dir.path();
+
+    // Bare `kndo help` routes to Surco Wordmark help_doc()
+    let bare_help = run_kndo(root, &["help"], &[("LC_ALL", "en_US.UTF-8")]);
+    assert!(bare_help.status.success());
+    let bare_out = String::from_utf8_lossy(&bare_help.stdout);
+    assert!(
+        bare_out.contains("█▄▀ █▄ █ █▀▄ █▀█"),
+        "bare `kndo help` should render Surco Wordmark: {bare_out}"
+    );
+    assert!(bare_out.contains("diagnose"), "{bare_out}");
+
+    // `kndo help check` stays on Clap's styled `check` subcommand help
+    let help_sub = run_kndo(root, &["help", "check"], &[]);
+    assert!(help_sub.status.success());
+    let help_sub_out = String::from_utf8_lossy(&help_sub.stdout);
+    assert!(
+        help_sub_out.contains("--fail-on") && help_sub_out.contains("--min-confidence"),
+        "`kndo help check` should show Clap check help: {help_sub_out}"
+    );
+
+    // `kndo check --help --color never` and `kndo --color never check --help` emit 0 ANSI escapes
+    for args in [
+        &["check", "--help", "--color", "never"][..],
+        &["--color", "never", "check", "--help"][..],
+    ] {
+        let out = run_kndo(root, args, &[("CLICOLOR_FORCE", "1")]);
+        assert!(out.status.success(), "args={args:?}");
+        let s = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !s.contains('\x1b'),
+            "unexpected ANSI escape for {args:?}: {s}"
+        );
+        assert!(
+            s.contains("--fail-on"),
+            "missing --fail-on for {args:?}: {s}"
+        );
+    }
+}
+
+#[test]
+fn remaining_commands_support_markdown_and_html_formats() {
+    let dir = create_sample_repo();
+    let root = dir.path();
+
+    let cases: &[(&[&str], &str, &str)] = &[
+        (&["--help"], "**kndo**", "diagnose"),
+        (&["init", ".", "--dry-run"], "# ", "nextjs"),
+        (&["packs", "."], "# ", "nextjs"),
+        (&["baseline", "."], "# ", "baseline saved"),
+        (&["check", ".", "--baseline"], "# ", "baseline"),
+        (&["find", "verifyToken", "--root", "."], "# ", "verifyToken"),
+        (
+            &["describe", "src/auth/token.ts#verifyToken", "--root", "."],
+            "# ",
+            "verifyToken",
+        ),
+        (
+            &["uses", "src/auth/middleware.ts#requireAuth", "--root", "."],
+            "# ",
+            "verifyToken",
+        ),
+        (
+            &["used-by", "src/auth/token.ts#verifyToken", "--root", "."],
+            "# ",
+            "requireAuth",
+        ),
+    ];
+
+    for (base_args, md_marker, expected) in cases {
+        let mut md_args: Vec<&str> = base_args.to_vec();
+        md_args.extend(["--format", "markdown"]);
+        let md = run_kndo(root, &md_args, &[]);
+        assert!(
+            md.status.success(),
+            "markdown failed for {base_args:?}: status={:?} stderr={}",
+            md.status,
+            String::from_utf8_lossy(&md.stderr)
+        );
+        let md_out = String::from_utf8_lossy(&md.stdout);
+        assert!(
+            md_out.contains(md_marker),
+            "expected markdown marker `{md_marker}` for {base_args:?}: {md_out}"
+        );
+        assert!(
+            md_out.contains(expected),
+            "missing `{expected}` in markdown for {base_args:?}: {md_out}"
+        );
+
+        let mut html_args: Vec<&str> = base_args.to_vec();
+        html_args.extend(["--format", "html"]);
+        let html = run_kndo(root, &html_args, &[]);
+        assert!(
+            html.status.success(),
+            "html failed for {base_args:?}: status={:?} stderr={}",
+            html.status,
+            String::from_utf8_lossy(&html.stderr)
+        );
+        let html_out = String::from_utf8_lossy(&html.stdout);
+        assert!(
+            html_out.contains("<html") && html_out.contains("--s-ground"),
+            "expected Surco HTML page for {base_args:?}: {html_out}"
+        );
+        assert!(
+            html_out.contains(expected),
+            "missing `{expected}` in html for {base_args:?}: {html_out}"
+        );
+    }
+}
+
+#[test]
+fn adversarial_xss_filenames_and_identifiers_escaped_in_html_and_markdown() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    fs::write(
+        root.join("package.json"),
+        r#"{"name": "xss-demo", "version": "1.0.0", "private": true, "main": "index.ts"}"#,
+    )
+    .expect("write package.json");
+    fs::write(
+        root.join("index.ts"),
+        "export function main(): number { return 1; }\n",
+    )
+    .expect("write index.ts");
+
+    // Hostile filename containing HTML/XSS payload (`/` omitted so Unix filename is valid).
+    let hostile_name = "<script>alert(1)<img src=x onerror=alert(2)>.ts";
+    fs::write(
+        root.join(hostile_name),
+        "export function xss_payload_unused(): string {\n  return \"</script><script>alert(3)</script>\";\n}\n",
+    )
+    .expect("write hostile ts");
+
+    for extra in [&[][..], &["--full"][..]] {
+        let mut html_args = vec![
+            "check",
+            ".",
+            "--format",
+            "html",
+            "--color",
+            "never",
+            "--fail-on",
+            "none",
+        ];
+        html_args.extend_from_slice(extra);
+        let html = run_kndo(root, &html_args, &[]);
+        assert_eq!(html.status.code(), Some(0));
+        let html_out = String::from_utf8_lossy(&html.stdout);
+        assert!(html_out.contains("<html") && html_out.contains("--s-ground"));
+        assert!(
+            !html_out.contains("<script>alert(") && !html_out.contains("<img src=x"),
+            "raw HTML/XSS payload leaked in HTML output ({extra:?}): {html_out}"
+        );
+        assert!(
+            html_out.contains("&lt;script&gt;alert(1)&lt;img src=x onerror=alert(2)&gt;"),
+            "expected escaped hostile filename in HTML output ({extra:?}): {html_out}"
+        );
+
+        let mut md_args = vec![
+            "check",
+            ".",
+            "--format",
+            "markdown",
+            "--color",
+            "never",
+            "--fail-on",
+            "none",
+        ];
+        md_args.extend_from_slice(extra);
+        let md = run_kndo(root, &md_args, &[]);
+        assert_eq!(md.status.code(), Some(0));
+        let md_out = String::from_utf8_lossy(&md.stdout);
+        assert!(md_out.contains("# "), "expected markdown heading: {md_out}");
+        assert!(
+            md_out.contains("alert(1)"),
+            "expected hostile filename fact preserved in markdown: {md_out}"
+        );
+    }
+}
+
+#[test]
+fn color_always_and_never_honored_across_all_doc_commands() {
+    let dir = create_sample_repo();
+    let root = dir.path();
+
+    let deterministic_commands: &[&[&str]] = &[
+        &["--help"],
+        &["health", "."],
+        &["init", "."],
+        &["packs", "."],
+        &["baseline", "."],
+        &["find", "verifyToken", "--root", "."],
+        &["describe", "src/auth/token.ts#verifyToken", "--root", "."],
+        &["uses", "src/auth/middleware.ts#requireAuth", "--root", "."],
+        &["used-by", "src/auth/token.ts#verifyToken", "--root", "."],
+        &["trace", "app/page.ts", "src/auth/token.ts", "--root", "."],
+        &["impact", "src/auth/token.ts#verifyToken", "--root", "."],
+    ];
+
+    for base_args in deterministic_commands {
+        if base_args.first() == Some(&"init") {
+            let _ = fs::remove_file(root.join("kndo.toml"));
+        }
+        let mut always_args: Vec<&str> = base_args.to_vec();
+        always_args.extend(["--color", "always"]);
+        let always = run_kndo(root, &always_args, &[("LC_ALL", "en_US.UTF-8")]);
+        assert!(
+            always.status.success(),
+            "--color always failed for {base_args:?}: {}",
+            String::from_utf8_lossy(&always.stderr)
+        );
+        let always_out = String::from_utf8_lossy(&always.stdout);
+        assert!(
+            always_out.contains("\x1b["),
+            "expected ANSI escapes under --color always for {base_args:?}: {always_out}"
+        );
+
+        if base_args.first() == Some(&"init") {
+            let _ = fs::remove_file(root.join("kndo.toml"));
+        }
+        let mut never_args: Vec<&str> = base_args.to_vec();
+        never_args.extend(["--color", "never"]);
+        let never = run_kndo(
+            root,
+            &never_args,
+            &[("CLICOLOR_FORCE", "1"), ("LC_ALL", "en_US.UTF-8")],
+        );
+        assert!(
+            never.status.success(),
+            "--color never failed for {base_args:?}: {}",
+            String::from_utf8_lossy(&never.stderr)
+        );
+        let never_out = String::from_utf8_lossy(&never.stdout);
+        assert!(
+            !never_out.contains('\x1b'),
+            "unexpected ANSI escape under --color never for {base_args:?}: {never_out}"
+        );
+        assert_eq!(
+            surco_test::normalized_words(&never_out),
+            surco_test::normalized_words(&surco_cli::strip_sgr(&always_out)),
+            "color mode altered extracted facts for {base_args:?}"
+        );
+    }
+
+    // `fix --dry-run` embeds elapsed ms, so verify ANSI toggling + SGR-stripped fact parity directly
+    let fix_always = run_kndo(
+        root,
+        &["fix", ".", "--dry-run", "--color", "always"],
+        &[("LC_ALL", "en_US.UTF-8")],
+    );
+    assert!(fix_always.status.success());
+    let fix_always_out = String::from_utf8_lossy(&fix_always.stdout);
+    assert!(
+        fix_always_out.contains("\x1b["),
+        "expected ANSI escapes under `fix --dry-run --color always`: {fix_always_out}"
+    );
+    assert_eq!(
+        surco_test::normalized_words(&fix_always_out),
+        surco_test::normalized_words(&surco_cli::strip_sgr(&fix_always_out))
+    );
+
+    let fix_never = run_kndo(
+        root,
+        &["fix", ".", "--dry-run", "--color", "never"],
+        &[("CLICOLOR_FORCE", "1"), ("LC_ALL", "en_US.UTF-8")],
+    );
+    assert!(fix_never.status.success());
+    let fix_never_out = String::from_utf8_lossy(&fix_never.stdout);
+    assert!(!fix_never_out.contains('\x1b'));
+    assert!(fix_never_out.contains("planned"));
+    assert!(fix_never_out.contains("changed files"));
+}
+
+#[test]
+fn json_backwards_compatibility_across_remaining_subcommands() {
+    let dir = create_sample_repo();
+    let root = dir.path();
+
+    // `packs --format json`
+    let packs_out = run_kndo(root, &["packs", ".", "--format", "json"], &[]);
+    assert!(packs_out.status.success());
+    let packs_val: serde_json::Value =
+        serde_json::from_slice(&packs_out.stdout).expect("valid packs JSON");
+    let packs_arr = packs_val.as_array().expect("packs JSON array");
+    assert!(!packs_arr.is_empty());
+    let nextjs = packs_arr
+        .iter()
+        .find(|p| p.get("name").and_then(|v| v.as_str()) == Some("nextjs"))
+        .expect("nextjs in packs JSON");
+    assert_eq!(nextjs.get("detected").and_then(|v| v.as_bool()), Some(true));
+    assert!(nextjs.get("ecosystem").is_some());
+    assert!(nextjs.get("extends").and_then(|v| v.as_array()).is_some());
+    assert!(nextjs.get("rules").and_then(|v| v.as_u64()).is_some());
+    assert!(nextjs.get("description").and_then(|v| v.as_str()).is_some());
+
+    // `find --format json`
+    let find_out = run_kndo(
+        root,
+        &["find", "verifyToken", "--root", ".", "--format", "json"],
+        &[],
+    );
+    assert!(find_out.status.success());
+    let find_val: serde_json::Value =
+        serde_json::from_slice(&find_out.stdout).expect("valid find JSON");
+    let find_arr = find_val.as_array().expect("find JSON array");
+    let hit = find_arr
+        .iter()
+        .find(|h| {
+            h.get("selector").and_then(|v| v.as_str()) == Some("src/auth/token.ts#verifyToken")
+        })
+        .expect("verifyToken hit");
+    assert!(hit.get("kind").is_some());
+    assert!(hit.get("path").is_some());
+    assert!(hit.get("lines").is_some());
+
+    // `describe --format json`
+    let desc_out = run_kndo(
+        root,
+        &[
+            "describe",
+            "src/auth/token.ts#verifyToken",
+            "--root",
+            ".",
+            "--format",
+            "json",
+        ],
+        &[],
+    );
+    assert!(desc_out.status.success());
+    let desc_val: serde_json::Value =
+        serde_json::from_slice(&desc_out.stdout).expect("valid describe JSON");
+    assert_eq!(
+        desc_val.get("selector").and_then(|v| v.as_str()),
+        Some("src/auth/token.ts#verifyToken")
+    );
+    assert!(desc_val.get("kind").is_some());
+    assert!(desc_val.get("visibility").is_some());
+    assert!(desc_val.get("lines").is_some());
+    assert!(desc_val.get("uses_count").is_some());
+    assert!(desc_val.get("used_by_count").is_some());
+    assert!(desc_val.get("members").and_then(|v| v.as_array()).is_some());
+    assert!(
+        desc_val
+            .get("supertypes")
+            .and_then(|v| v.as_array())
+            .is_some()
+    );
+
+    // `uses --format json`
+    let uses_out = run_kndo(
+        root,
+        &[
+            "uses",
+            "src/auth/middleware.ts#requireAuth",
+            "--root",
+            ".",
+            "--format",
+            "json",
+        ],
+        &[],
+    );
+    assert!(uses_out.status.success());
+    let uses_val: serde_json::Value =
+        serde_json::from_slice(&uses_out.stdout).expect("valid uses JSON");
+    let uses_arr = uses_val.as_array().expect("uses JSON array");
+    assert!(uses_arr.iter().any(|e| {
+        e.get("to").and_then(|v| v.as_str()) == Some("src/auth/token.ts#verifyToken")
+            && e.get("from").is_some()
+            && e.get("line").is_some()
+    }));
+
+    // `used-by --format json`
+    let used_by_out = run_kndo(
+        root,
+        &[
+            "used-by",
+            "src/auth/token.ts#verifyToken",
+            "--root",
+            ".",
+            "--format",
+            "json",
+        ],
+        &[],
+    );
+    assert!(used_by_out.status.success());
+    let used_by_val: serde_json::Value =
+        serde_json::from_slice(&used_by_out.stdout).expect("valid used-by JSON");
+    let used_by_arr = used_by_val.as_array().expect("used-by JSON array");
+    assert!(used_by_arr.iter().any(|e| {
+        e.get("from").and_then(|v| v.as_str()) == Some("src/auth/middleware.ts#requireAuth")
+            && e.get("to").is_some()
+            && e.get("line").is_some()
+    }));
+
+    // `trace --format json`
+    let trace_out = run_kndo(
+        root,
+        &[
+            "trace",
+            "app/page.ts",
+            "src/auth/token.ts",
+            "--root",
+            ".",
+            "--format",
+            "json",
+        ],
+        &[],
+    );
+    assert!(trace_out.status.success());
+    let trace_val: serde_json::Value =
+        serde_json::from_slice(&trace_out.stdout).expect("valid trace JSON");
+    let trace_arr = trace_val.as_array().expect("trace JSON array");
+    assert_eq!(
+        trace_arr.first().and_then(|v| v.as_str()),
+        Some("app/page.ts")
+    );
+    assert_eq!(
+        trace_arr.last().and_then(|v| v.as_str()),
+        Some("src/auth/token.ts")
+    );
+
+    // `impact --format json`
+    let impact_out = run_kndo(
+        root,
+        &[
+            "impact",
+            "src/auth/token.ts#verifyToken",
+            "--root",
+            ".",
+            "--format",
+            "json",
+        ],
+        &[],
+    );
+    assert!(impact_out.status.success());
+    let impact_val: serde_json::Value =
+        serde_json::from_slice(&impact_out.stdout).expect("valid impact JSON");
+    assert_eq!(
+        impact_val.get("root").and_then(|v| v.as_str()),
+        Some("src/auth/token.ts#verifyToken")
+    );
+    assert!(
+        impact_val
+            .get("affected_symbols")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a
+                .iter()
+                .any(|s| s.as_str() == Some("src/auth/middleware.ts#requireAuth")))
+    );
+    assert!(
+        impact_val
+            .get("affected_files")
+            .and_then(|v| v.as_array())
+            .is_some()
+    );
+
+    // `check --baseline --format json`
+    let base = run_kndo(root, &["baseline", "."], &[]);
+    assert!(base.status.success());
+    let base_check = run_kndo(root, &["check", ".", "--baseline", "--format", "json"], &[]);
+    assert_eq!(base_check.status.code(), Some(0));
+    let diff_val: serde_json::Value =
+        serde_json::from_slice(&base_check.stdout).expect("valid check --baseline JSON");
+    assert!(diff_val.get("added").and_then(|v| v.as_array()).is_some());
+    assert!(diff_val.get("fixed").and_then(|v| v.as_array()).is_some());
+    assert!(
+        diff_val
+            .get("unchanged")
+            .and_then(|v| v.as_u64())
+            .is_some_and(|n| n > 0)
+    );
+}
+
+#[test]
+fn packs_full_shows_unclipped_inheritance_at_80_columns() {
+    let dir = create_sample_repo();
+    let root = dir.path();
+
+    let out = run_kndo(
+        root,
+        &["packs", ".", "--full", "--color", "never"],
+        &[("COLUMNS", "80")],
+    );
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    for expected in [
+        "(extends: react)",
+        "(extends: vue)",
+        "(extends: pydantic)",
+        "(extends: tokio)",
+    ] {
+        assert!(
+            text.contains(expected),
+            "expected unclipped `{expected}` at COLUMNS=80:\n{text}"
+        );
+    }
+    assert!(
+        !text.contains("(extends:..."),
+        "inheritance chain must not be truncated at COLUMNS=80:\n{text}"
+    );
+
+    // Markdown and HTML also preserve full inheritance chains under --full
+    for fmt in ["markdown", "html"] {
+        let fmt_out = run_kndo(root, &["packs", ".", "--full", "--format", fmt], &[]);
+        assert!(fmt_out.status.success(), "packs --full --format {fmt}");
+        let rendered = String::from_utf8_lossy(&fmt_out.stdout);
+        for expected in [
+            "(extends: react)",
+            "(extends: vue)",
+            "(extends: pydantic)",
+            "(extends: tokio)",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "expected `{expected}` in {fmt} output:\n{rendered}"
+            );
+        }
+    }
+}

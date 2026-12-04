@@ -1,15 +1,30 @@
 //! Thin CLI frontend over `kndo` — zero analysis or resolution logic lives here.
 
-use clap::{Parser, Subcommand, ValueEnum};
-use kndo::analyze::{CheckOptions, CoverageMap};
+mod explore;
+mod views;
+
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use kndo::analyze::{Baseline, CheckOptions, CoverageMap};
 use kndo::{
-    CacheConfig, Check, Confidence, DiskSource, FixOptions, GitSource, Kndo, Severity, Workspace,
-    format, rule_packs,
+    CacheConfig, Check, Confidence, DiskSource, Finding, FindingId, Fix, FixOptions, FixOutcome,
+    FixSafety, FixVerification, GitSource, Kndo, ProjectPath, Severity, Workspace, rule_packs,
 };
-use std::collections::HashSet;
-use std::io::{BufRead, Write};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
+use surco_cli::interact::CrosstermHost;
+use surco_cli::{ColorWhen, TerminalEnv, clap_styles};
+use surco_core::{Depth, Doc};
+
+use views::DocSurface;
+
+fn cli_styles(color: ColorWhen) -> clap::builder::Styles {
+    let env = TerminalEnv::detect();
+    let look = env.look(env.is_stdout_tty(), None, color);
+    clap_styles(look.paint)
+}
 
 #[derive(Parser)]
 #[command(
@@ -21,14 +36,39 @@ struct Cli {
     /// Bypass the incremental IR cache and re-extract every file from scratch
     #[arg(long, global = true)]
     no_cache: bool,
+    /// Expand output with source snippets, context, and fix rationale
+    #[arg(long, global = true)]
+    full: bool,
+    /// Include raw traces, resolution stats, and stable finding IDs
+    #[arg(long, global = true)]
+    dig: bool,
+    /// Color mode (`auto`, `always`, `never`)
+    #[arg(long, value_enum, global = true, default_value_t = ColorWhen::Auto)]
+    color: ColorWhen,
+    /// Output format (`text`, `json`, `markdown`, `html`)
+    #[arg(long, value_enum, global = true, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
     #[command(subcommand)]
     command: Option<Command>,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum OutputFormat {
     Text,
     Json,
+    Markdown,
+    Html,
+}
+
+impl OutputFormat {
+    fn as_doc_surface(self) -> Option<DocSurface> {
+        match self {
+            OutputFormat::Text => Some(DocSurface::Text),
+            OutputFormat::Markdown => Some(DocSurface::Markdown),
+            OutputFormat::Html => Some(DocSurface::Html),
+            OutputFormat::Json => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -85,8 +125,6 @@ enum Command {
         /// Compare against saved `.kndo/baseline.json`
         #[arg(long)]
         baseline: bool,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
         /// Optional comma-separated subset of checks (e.g. unused,cyclic,duplicate,crap)
         #[arg(long)]
         only: Option<String>,
@@ -143,8 +181,6 @@ enum Command {
         /// External `.toml` or `.json` RulePack file(s)
         #[arg(long = "pack")]
         packs: Vec<PathBuf>,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
     },
     /// Generate a tailored `kndo.toml` with auto-detected framework presets
     Init {
@@ -164,15 +200,11 @@ enum Command {
         /// Show only packs auto-detected for this project
         #[arg(long)]
         detected: bool,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
     },
     /// Project health & resolution accuracy summary
     Health {
         #[arg(default_value = ".")]
         path: PathBuf,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
     },
     /// Save current findings as `.kndo/baseline.json`
     Baseline {
@@ -188,24 +220,18 @@ enum Command {
         kind: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
     },
     /// Describe one file or symbol (`path`, `path#name`, `path#Owner.name`)
     Describe {
         selector: String,
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
     },
     /// Direct outgoing dependencies of a file or symbol
     Uses {
         selector: String,
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
     },
     /// Direct incoming references to a file or symbol
     #[command(name = "used-by")]
@@ -213,8 +239,6 @@ enum Command {
         selector: String,
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
     },
     /// Shortest dependency path between two selectors
     Trace {
@@ -222,29 +246,106 @@ enum Command {
         to: String,
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
     },
     /// Transitive blast radius of changing/deleting a file or symbol
     Impact {
         selector: String,
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
+    },
+    /// Interactive full-screen code graph and findings browser
+    Explore {
+        #[arg(default_value = ".")]
+        path: PathBuf,
     },
 }
 
+struct RunCtx {
+    no_cache: bool,
+    depth: Depth,
+    color: ColorWhen,
+    format: OutputFormat,
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let no_cache = cli.no_cache;
+    let args: Vec<String> = std::env::args().collect();
+    let (help_fmt, help_color) = scan_help_output_flags(&args);
+    let clap_color = match help_color {
+        ColorWhen::Auto => clap::ColorChoice::Auto,
+        ColorWhen::Always => clap::ColorChoice::Always,
+        ColorWhen::Never => clap::ColorChoice::Never,
+    };
+    let mut cmd_def = Cli::command()
+        .styles(cli_styles(help_color))
+        .color(clap_color);
+    let matches = match cmd_def.try_get_matches_from_mut(&args) {
+        Ok(m) => m,
+        Err(err) => match err.kind() {
+            clap::error::ErrorKind::DisplayHelp => {
+                if is_top_level_help(&args) {
+                    let res = match help_fmt {
+                        OutputFormat::Json => {
+                            let payload = serde_json::json!({
+                                "name": "kndo",
+                                "version": env!("CARGO_PKG_VERSION"),
+                                "commands": [
+                                    "check", "health", "baseline", "fix", "init", "packs",
+                                    "explore", "find", "describe", "uses", "used-by", "trace",
+                                    "impact"
+                                ]
+                            });
+                            write_json(serde_json::to_string_pretty(&payload))
+                        }
+                        _ => emit_doc(
+                            &views::help::help_doc(),
+                            help_fmt,
+                            help_color,
+                            "kndo — help",
+                        ),
+                    };
+                    return match res {
+                        Ok(()) => ExitCode::SUCCESS,
+                        Err(e) => {
+                            eprintln!("kndo: {e}");
+                            ExitCode::from(2)
+                        }
+                    };
+                }
+                let _ = err.print();
+                return ExitCode::SUCCESS;
+            }
+            clap::error::ErrorKind::DisplayVersion => {
+                let _ = err.print();
+                return ExitCode::SUCCESS;
+            }
+            _ => {
+                let code = u8::try_from(err.exit_code()).unwrap_or(2);
+                let _ = err.print();
+                return ExitCode::from(code);
+            }
+        },
+    };
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(err) => {
+            let code = u8::try_from(err.exit_code()).unwrap_or(2);
+            let _ = err.print();
+            return ExitCode::from(code);
+        }
+    };
+
+    let ctx = RunCtx {
+        no_cache: cli.no_cache,
+        depth: Depth::of(cli.full, cli.dig),
+        color: cli.color,
+        format: cli.format,
+    };
     let cmd = cli.command.unwrap_or(Command::Check {
         path: PathBuf::from("."),
         diff: None,
         since: None,
         staged: false,
         baseline: false,
-        format: OutputFormat::Text,
         only: None,
         min_confidence: ConfidenceArg::Possible,
         fail_on: FailOnArg::Info,
@@ -254,7 +355,7 @@ fn main() -> ExitCode {
         crap_threshold: None,
     });
 
-    match run(cmd, no_cache) {
+    match run(cmd, &ctx) {
         Ok(should_fail) => {
             if should_fail {
                 ExitCode::from(1)
@@ -267,6 +368,65 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn is_top_level_help(args: &[String]) -> bool {
+    const SUBCOMMANDS: &[&str] = &[
+        "check", "fix", "init", "packs", "health", "baseline", "explore", "find", "describe",
+        "uses", "used-by", "trace", "impact",
+    ];
+    let mut skip_next = false;
+    for arg in args.iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(arg.as_str(), "--color" | "--format") {
+            skip_next = true;
+            continue;
+        }
+        if arg == "-h" || arg == "--help" {
+            return true;
+        }
+        if !arg.starts_with('-') && SUBCOMMANDS.contains(&arg.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn scan_help_output_flags(args: &[String]) -> (OutputFormat, ColorWhen) {
+    let mut fmt = OutputFormat::Text;
+    let mut color = ColorWhen::Auto;
+    let mut i = 1usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--format=") {
+            if let Ok(parsed) = OutputFormat::from_str(val, true) {
+                fmt = parsed;
+            }
+        } else if arg == "--format"
+            && let Some(val) = args.get(i + 1)
+        {
+            if let Ok(parsed) = OutputFormat::from_str(val, true) {
+                fmt = parsed;
+            }
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--color=") {
+            if let Ok(parsed) = ColorWhen::from_str(val, true) {
+                color = parsed;
+            }
+        } else if arg == "--color"
+            && let Some(val) = args.get(i + 1)
+        {
+            if let Ok(parsed) = ColorWhen::from_str(val, true) {
+                color = parsed;
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    (fmt, color)
 }
 
 /// Write to stdout, treating `BrokenPipe` (e.g. `kndo packs | grep -q ...` or
@@ -291,6 +451,19 @@ fn write_stdout_line(s: &str) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
         Err(e) => Err(format!("failed writing to stdout: {e}")),
     }
+}
+
+fn write_json(serialized: Result<String, serde_json::Error>) -> Result<(), String> {
+    let text = serialized.map_err(|e| e.to_string())?;
+    write_stdout_line(&text)
+}
+
+fn emit_doc(doc: &Doc, format: OutputFormat, color: ColorWhen, title: &str) -> Result<(), String> {
+    if let Some(surface) = format.as_doc_surface() {
+        let rendered = views::render_doc(doc, surface, color, title);
+        write_stdout(&rendered)?;
+    }
+    Ok(())
 }
 
 fn open_workspace(path: &Path, no_cache: bool) -> Result<Workspace, String> {
@@ -321,7 +494,7 @@ fn open_staged(path: &Path, no_cache: bool) -> Result<Workspace, String> {
         .map_err(|e| e.to_string())
 }
 
-fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
+fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
     match cmd {
         Command::Check {
             path,
@@ -329,7 +502,6 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             since,
             staged,
             baseline,
-            format: fmt,
             only,
             min_confidence,
             fail_on,
@@ -338,6 +510,7 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             packs,
             crap_threshold,
         } => {
+            let t0 = Instant::now();
             let mut opts = parse_check_options(only.as_deref())?;
             if let Some(th) = crap_threshold {
                 opts = opts.with_crap_threshold(th);
@@ -366,9 +539,9 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 opts = opts.with_coverage(cov);
             }
             let ws = if staged {
-                open_staged(&path, no_cache)?
+                open_staged(&path, ctx.no_cache)?
             } else {
-                open_workspace(&path, no_cache)?
+                open_workspace(&path, ctx.no_cache)?
             };
             let min_conf = min_confidence.into_confidence();
             let min_conf_rank = kndo::confidence_rank(min_conf);
@@ -378,11 +551,18 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 let mut d = ws.diff_git(&base_ref, opts).map_err(|e| e.to_string())?;
                 d.added
                     .retain(|f| kndo::confidence_rank(f.confidence) >= min_conf_rank);
-                match fmt {
-                    OutputFormat::Json => {
-                        write_stdout_line(&serde_json::to_string_pretty(&d).unwrap())?;
+                match ctx.format {
+                    OutputFormat::Json => write_json(serde_json::to_string_pretty(&d))?,
+                    _ => {
+                        let doc = views::check::diff_doc(
+                            &ws,
+                            &d,
+                            &format!("diff {base_ref}"),
+                            t0.elapsed().as_millis(),
+                            ctx.depth,
+                        );
+                        emit_doc(&doc, ctx.format, ctx.color, "kndo check --diff")?;
                     }
-                    OutputFormat::Text => write_stdout(&format::render_diff_compact(&d))?,
                 }
                 return Ok(kndo::should_fail_findings(&d.added, fail_sev));
             }
@@ -390,14 +570,23 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 let mut d = ws.diff_baseline(opts).map_err(|e| e.to_string())?;
                 d.added
                     .retain(|f| kndo::confidence_rank(f.confidence) >= min_conf_rank);
-                match fmt {
-                    OutputFormat::Json => {
-                        write_stdout_line(&serde_json::to_string_pretty(&d).unwrap())?;
+                match ctx.format {
+                    OutputFormat::Json => write_json(serde_json::to_string_pretty(&d))?,
+                    _ => {
+                        let doc = views::check::diff_doc(
+                            &ws,
+                            &d,
+                            "baseline",
+                            t0.elapsed().as_millis(),
+                            ctx.depth,
+                        );
+                        emit_doc(&doc, ctx.format, ctx.color, "kndo check --baseline")?;
                     }
-                    OutputFormat::Text => write_stdout(&format::render_diff_compact(&d))?,
                 }
                 return Ok(kndo::should_fail_findings(&d.added, fail_sev));
             }
+
+            let view_check_opts = clone_check_options(&opts);
             let mut report = ws.check(opts);
             kndo::filter_report_by_confidence(&mut report, min_conf);
             if let Some(ref since_ref) = since {
@@ -408,11 +597,21 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                     kndo::git_changed_files(root, since_ref).map_err(|e| e.to_string())?;
                 kndo::filter_report_by_paths(&mut report, &changed);
             }
-            match fmt {
-                OutputFormat::Json => {
-                    write_stdout_line(&serde_json::to_string_pretty(&report).unwrap())?;
+            match ctx.format {
+                OutputFormat::Json => write_json(serde_json::to_string_pretty(&report))?,
+                _ => {
+                    let doc = views::check::check_doc(views::check::CheckViewCtx {
+                        ws: &ws,
+                        report: &report,
+                        depth: ctx.depth,
+                        elapsed_ms: t0.elapsed().as_millis(),
+                        no_cache: ctx.no_cache,
+                        min_confidence: min_conf,
+                        only: only.as_deref(),
+                        check_options: &view_check_opts,
+                    });
+                    emit_doc(&doc, ctx.format, ctx.color, "kndo check")?;
                 }
-                OutputFormat::Text => write_stdout(&format::render_report_compact(&report))?,
             }
             Ok(kndo::should_fail_findings(&report.findings, fail_sev))
         }
@@ -428,8 +627,8 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             min_confidence,
             presets,
             packs,
-            format: fmt,
         } => {
+            let t0 = Instant::now();
             let mut check_opts = parse_check_options(only.as_deref())?;
             for name in &presets {
                 let pack = rule_packs::by_name(name).ok_or_else(|| {
@@ -445,7 +644,7 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 check_opts = check_opts.with_rule_pack(pack);
             }
 
-            let ws = open_workspace(&path, no_cache)?;
+            let mut ws = open_workspace(&path, ctx.no_cache)?;
             let only_paths = if let Some(ref since_ref) = since {
                 let root = ws
                     .root_dir()
@@ -454,71 +653,179 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             } else {
                 None
             };
+            let min_conf = min_confidence.into_confidence();
             let fix_opts = FixOptions {
-                check_options: check_opts,
-                min_confidence: min_confidence.into_confidence(),
+                check_options: clone_check_options(&check_opts),
+                min_confidence: min_conf,
                 include_unsafe,
                 delete_files: !no_delete_files,
                 cascade,
                 max_iterations: 10,
-                only_paths,
+                only_paths: only_paths.clone(),
             };
 
+            let PlannedFixSplit {
+                eligible: planned,
+                mut gated_unsafe,
+                finding_by_id,
+            } = plan_fix_split(
+                &ws,
+                &check_opts,
+                min_conf,
+                only_paths.as_ref(),
+                include_unsafe,
+                !no_delete_files,
+            )?;
+
+            let mut user_skipped: Vec<(ProjectPath, String)> = Vec::new();
             let outcome = if interactive {
-                let planned = ws.plan_fixes(&fix_opts).map_err(|e| e.to_string())?;
-                let mut chosen = Vec::new();
-                let mut accept_all = false;
-                let stdin = std::io::stdin();
-                let mut stdin_lines = stdin.lock().lines();
-                let mut stdout = std::io::stdout();
-
-                for (i, fix) in planned.iter().enumerate() {
-                    if accept_all {
-                        chosen.push(fix.clone());
-                        continue;
-                    }
-                    let preview = ws.preview_single_fix(fix).unwrap_or_default();
-                    let _ = writeln!(
-                        stdout,
-                        "\n[{}/{}] [{} {}] {}",
-                        i + 1,
-                        planned.len(),
-                        fix.safety.as_str(),
-                        fix.check.as_str(),
-                        fix.title
-                    );
-                    if !preview.is_empty() {
-                        let _ = write!(stdout, "{preview}");
-                    }
-                    let _ = write!(stdout, "Apply fix? [y]es / [n]o / [a]ll / [q]uit: ");
-                    let _ = stdout.flush();
-                    let answer = stdin_lines
-                        .next()
-                        .transpose()
+                if planned.is_empty() {
+                    ws.apply_selected_fixes(&[], dry_run)
                         .map_err(|e| e.to_string())?
-                        .unwrap_or_default();
-                    match answer.trim().to_ascii_lowercase().as_str() {
-                        "y" | "yes" => chosen.push(fix.clone()),
-                        "a" | "all" => {
-                            accept_all = true;
-                            chosen.push(fix.clone());
+                } else {
+                    let items = build_interactive_items(&ws, &planned, &finding_by_id)?;
+                    let mut host = CrosstermHost::detect().with_color(ctx.color);
+                    let review = views::fix::review_fixes_interactively(&mut host, &items)?;
+                    if review.cancelled {
+                        match ctx.format {
+                            OutputFormat::Json => {
+                                let empty = FixOutcome {
+                                    dry_run: true,
+                                    iterations: 1,
+                                    ..FixOutcome::default()
+                                };
+                                write_json(serde_json::to_string_pretty(&empty))?;
+                            }
+                            _ => {
+                                let doc = Doc::new().with(surco_core::components::Noted::new(
+                                    surco_core::Mark::Caution,
+                                    "cancelled interactive fix review; no files modified",
+                                ));
+                                emit_doc(&doc, ctx.format, ctx.color, "kndo fix")?;
+                            }
                         }
-                        "q" | "quit" => break,
-                        _ => {}
+                        return Ok(false);
                     }
+                    user_skipped.extend(review.user_skipped);
+                    let mut outcome = ws
+                        .apply_selected_fixes(&review.chosen, dry_run)
+                        .map_err(|e| e.to_string())?;
+
+                    if cascade && !dry_run && !review.quit_early && !review.chosen.is_empty() {
+                        let mut all_modified: BTreeSet<ProjectPath> =
+                            outcome.files_modified.iter().cloned().collect();
+                        let mut all_deleted: BTreeSet<ProjectPath> =
+                            outcome.files_deleted.iter().cloned().collect();
+                        for iter in 2..=fix_opts.max_iterations {
+                            ws = ws.reopen_after_edits().map_err(|e| e.to_string())?;
+                            let PlannedFixSplit {
+                                eligible: next_planned,
+                                gated_unsafe: next_gated,
+                                finding_by_id: next_findings,
+                            } = plan_fix_split(
+                                &ws,
+                                &check_opts,
+                                min_conf,
+                                only_paths.as_ref(),
+                                include_unsafe,
+                                !no_delete_files,
+                            )?;
+                            gated_unsafe = next_gated;
+                            if next_planned.is_empty() {
+                                break;
+                            }
+                            let next_items =
+                                build_interactive_items(&ws, &next_planned, &next_findings)?;
+                            let next_review =
+                                views::fix::review_fixes_interactively(&mut host, &next_items)?;
+                            if next_review.cancelled {
+                                for f in &next_planned {
+                                    let p = f
+                                        .ops
+                                        .first()
+                                        .map(|op| op.path().clone())
+                                        .unwrap_or_else(|| ProjectPath::new(""));
+                                    user_skipped.push((p, f.title.clone()));
+                                }
+                                break;
+                            }
+                            user_skipped.extend(next_review.user_skipped);
+                            if next_review.chosen.is_empty() {
+                                break;
+                            }
+                            let round = ws
+                                .apply_selected_fixes(&next_review.chosen, false)
+                                .map_err(|e| e.to_string())?;
+                            outcome.iterations = iter;
+                            outcome.applied.extend(round.applied);
+                            outcome.skipped.extend(round.skipped);
+                            for p in round.files_modified {
+                                all_modified.insert(p);
+                            }
+                            for p in round.files_deleted {
+                                all_modified.remove(&p);
+                                all_deleted.insert(p);
+                            }
+                            if !round.unified_diff.is_empty() {
+                                if !outcome.unified_diff.is_empty()
+                                    && !outcome.unified_diff.ends_with('\n')
+                                {
+                                    outcome.unified_diff.push('\n');
+                                }
+                                outcome.unified_diff.push_str(&round.unified_diff);
+                            }
+                            if next_review.quit_early {
+                                break;
+                            }
+                        }
+                        outcome.files_modified = all_modified.into_iter().collect();
+                        outcome.files_deleted = all_deleted.into_iter().collect();
+                    }
+                    outcome
                 }
-                ws.apply_selected_fixes(&chosen, dry_run)
-                    .map_err(|e| e.to_string())?
+            } else if cascade && !dry_run {
+                let outcome = ws
+                    .apply_fixes(&fix_opts, false)
+                    .map_err(|e| e.to_string())?;
+                if !include_unsafe
+                    && !outcome.applied.is_empty()
+                    && ctx.format != OutputFormat::Json
+                {
+                    ws = ws.reopen_after_edits().map_err(|e| e.to_string())?;
+                    let split = plan_fix_split(
+                        &ws,
+                        &check_opts,
+                        min_conf,
+                        only_paths.as_ref(),
+                        false,
+                        !no_delete_files,
+                    )?;
+                    gated_unsafe = split.gated_unsafe;
+                }
+                outcome
             } else {
-                ws.apply_fixes(&fix_opts, dry_run)
+                ws.apply_selected_fixes(&planned, dry_run)
                     .map_err(|e| e.to_string())?
             };
 
-            match fmt {
-                OutputFormat::Json => {
-                    write_stdout_line(&serde_json::to_string_pretty(&outcome).unwrap())?;
+            match ctx.format {
+                OutputFormat::Json => write_json(serde_json::to_string_pretty(&outcome))?,
+                _ => {
+                    let manifest_labels = collect_manifest_labels(&ws, &outcome);
+                    let summary_ctx = views::fix::FixSummaryCtx {
+                        include_unsafe,
+                        gated_unsafe,
+                        user_skipped,
+                        manifest_labels,
+                    };
+                    let doc = views::fix::fix_outcome_doc_with_ctx(
+                        &outcome,
+                        t0.elapsed().as_millis(),
+                        ctx.depth,
+                        &summary_ctx,
+                    );
+                    emit_doc(&doc, ctx.format, ctx.color, "kndo fix")?;
                 }
-                OutputFormat::Text => write_stdout(&format::render_fix_outcome_compact(&outcome))?,
             }
             Ok(false)
         }
@@ -527,38 +834,47 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             force,
             dry_run,
         } => {
-            let ws = open_workspace(&path, no_cache)?;
+            let ws = open_workspace(&path, ctx.no_cache)?;
             let detected = ws.detect_presets();
             let toml_text = render_init_toml(&detected);
             let target = path.join("kndo.toml");
-            if dry_run {
+
+            if dry_run && ctx.format == OutputFormat::Text {
                 write_stdout(&toml_text)?;
                 return Ok(false);
             }
-            if target.exists() && !force {
-                return Err(format!(
-                    "{} already exists (pass `--force` to overwrite or `--dry-run` to preview)",
-                    target.display()
-                ));
-            }
-            std::fs::write(&target, toml_text).map_err(|e| e.to_string())?;
-            write_stdout_line(&format!(
-                "wrote {} (detected presets: {})",
-                target.display(),
-                if detected.is_empty() {
-                    "none".to_string()
-                } else {
-                    detected.join(", ")
+            if !dry_run {
+                if target.exists() && !force {
+                    return Err(format!(
+                        "{} already exists (pass `--force` to overwrite or `--dry-run` to preview)",
+                        target.display()
+                    ));
                 }
-            ))?;
+                std::fs::write(&target, &toml_text).map_err(|e| e.to_string())?;
+            }
+
+            match ctx.format {
+                OutputFormat::Json => {
+                    let payload = serde_json::json!({
+                        "path": target.display().to_string(),
+                        "dry_run": dry_run,
+                        "detected_presets": detected,
+                        "toml": toml_text,
+                    });
+                    write_json(serde_json::to_string_pretty(&payload))?;
+                }
+                _ => {
+                    let doc = views::misc::init_doc(&ws, dry_run, ctx.depth);
+                    emit_doc(&doc, ctx.format, ctx.color, "kndo init")?;
+                }
+            }
             Ok(false)
         }
         Command::Packs {
             path,
             detected: only_detected,
-            format: fmt,
         } => {
-            let detected_set: HashSet<&str> = match open_workspace(&path, no_cache) {
+            let detected_set: HashSet<&str> = match open_workspace(&path, ctx.no_cache) {
                 Ok(ws) => ws.detect_presets().into_iter().collect(),
                 Err(_) => HashSet::new(),
             };
@@ -566,7 +882,7 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                 .into_iter()
                 .filter(|p| !only_detected || detected_set.contains(p.name.as_str()))
                 .collect();
-            match fmt {
+            match ctx.format {
                 OutputFormat::Json => {
                     let payload: Vec<_> = catalog
                         .iter()
@@ -581,50 +897,49 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
                             })
                         })
                         .collect();
-                    write_stdout_line(&serde_json::to_string_pretty(&payload).unwrap())?;
+                    write_json(serde_json::to_string_pretty(&payload))?;
                 }
-                OutputFormat::Text => {
-                    if catalog.is_empty() {
-                        write_stdout_line("no matching packs")?;
-                    } else {
-                        for p in &catalog {
-                            let tag = if detected_set.contains(p.name.as_str()) {
-                                " [detected]"
-                            } else {
-                                ""
-                            };
-                            let ext = if p.extends.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" (extends: {})", p.extends.join(", "))
-                            };
-                            write_stdout_line(&format!(
-                                "{:<12} {:<8} {:>2} rules{}{} — {}",
-                                p.name, p.ecosystem, p.rule_count, tag, ext, p.description
-                            ))?;
-                        }
-                    }
+                _ => {
+                    let doc = views::misc::packs_doc(&catalog, &detected_set, ctx.depth);
+                    emit_doc(&doc, ctx.format, ctx.color, "kndo packs")?;
                 }
             }
             Ok(false)
         }
-        Command::Health { path, format: fmt } => {
-            let ws = open_workspace(&path, no_cache)?;
+        Command::Health { path } => {
+            let ws = open_workspace(&path, ctx.no_cache)?;
             let health = ws.health();
-            match fmt {
-                OutputFormat::Json => {
-                    write_stdout_line(&serde_json::to_string_pretty(&health).unwrap())?;
+            match ctx.format {
+                OutputFormat::Json => write_json(serde_json::to_string_pretty(&health))?,
+                _ => {
+                    let doc = views::health::health_doc(&ws, &health, ctx.depth);
+                    emit_doc(&doc, ctx.format, ctx.color, "kndo health")?;
                 }
-                OutputFormat::Text => write_stdout(&format::render_health_compact(&health))?,
             }
             Ok(false)
         }
         Command::Baseline { path } => {
-            let ws = open_workspace(&path, no_cache)?;
+            let ws = open_workspace(&path, ctx.no_cache)?;
             let saved = ws
                 .save_baseline(CheckOptions::default())
                 .map_err(|e| e.to_string())?;
-            write_stdout_line(&format!("saved baseline to {}", saved.display()))?;
+            let count = std::fs::read(&saved)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Baseline>(&bytes).ok())
+                .map_or(0, |b| b.ids.len());
+            match ctx.format {
+                OutputFormat::Json => {
+                    let payload = serde_json::json!({
+                        "path": saved.display().to_string(),
+                        "findings": count,
+                    });
+                    write_json(serde_json::to_string_pretty(&payload))?;
+                }
+                _ => {
+                    let doc = views::misc::baseline_doc(&saved, count);
+                    emit_doc(&doc, ctx.format, ctx.color, "kndo baseline")?;
+                }
+            }
             Ok(false)
         }
         Command::Find {
@@ -632,104 +947,211 @@ fn run(cmd: Command, no_cache: bool) -> Result<bool, String> {
             root,
             kind,
             limit,
-            format: fmt,
         } => {
-            let ws = open_workspace(&root, no_cache)?;
+            let ws = open_workspace(&root, ctx.no_cache)?;
             let hits = ws.find(&query, kind.as_deref(), limit);
-            match fmt {
-                OutputFormat::Json => {
-                    write_stdout_line(&serde_json::to_string_pretty(&hits).unwrap())?;
+            match ctx.format {
+                OutputFormat::Json => write_json(serde_json::to_string_pretty(&hits))?,
+                _ => {
+                    let doc = views::misc::find_doc(&query, &hits);
+                    emit_doc(&doc, ctx.format, ctx.color, "kndo find")?;
                 }
-                OutputFormat::Text => write_stdout(&format::render_hits_compact(&hits))?,
             }
             Ok(false)
         }
-        Command::Describe {
-            selector,
-            root,
-            format: fmt,
-        } => {
-            let ws = open_workspace(&root, no_cache)?;
+        Command::Describe { selector, root } => {
+            let ws = open_workspace(&root, ctx.no_cache)?;
             let desc = ws
                 .describe(&selector)
                 .ok_or_else(|| format!("not found: {selector}"))?;
-            match fmt {
-                OutputFormat::Json => {
-                    write_stdout_line(&serde_json::to_string_pretty(&desc).unwrap())?;
+            match ctx.format {
+                OutputFormat::Json => write_json(serde_json::to_string_pretty(&desc))?,
+                _ => {
+                    let doc = views::misc::describe_doc(&desc);
+                    emit_doc(&doc, ctx.format, ctx.color, "kndo describe")?;
                 }
-                OutputFormat::Text => write_stdout(&format::render_description_compact(&desc))?,
             }
             Ok(false)
         }
-        Command::Uses {
-            selector,
-            root,
-            format: fmt,
-        } => {
-            let ws = open_workspace(&root, no_cache)?;
+        Command::Uses { selector, root } => {
+            let ws = open_workspace(&root, ctx.no_cache)?;
             let edges = ws
                 .uses(&selector)
                 .ok_or_else(|| format!("not found: {selector}"))?;
-            match fmt {
-                OutputFormat::Json => {
-                    write_stdout_line(&serde_json::to_string_pretty(&edges).unwrap())?;
+            match ctx.format {
+                OutputFormat::Json => write_json(serde_json::to_string_pretty(&edges))?,
+                _ => {
+                    let doc = views::misc::edges_doc(&selector, &edges, false);
+                    emit_doc(&doc, ctx.format, ctx.color, "kndo uses")?;
                 }
-                OutputFormat::Text => write_stdout(&format::render_edges_compact(&edges))?,
             }
             Ok(false)
         }
-        Command::UsedBy {
-            selector,
-            root,
-            format: fmt,
-        } => {
-            let ws = open_workspace(&root, no_cache)?;
+        Command::UsedBy { selector, root } => {
+            let ws = open_workspace(&root, ctx.no_cache)?;
             let edges = ws
                 .used_by(&selector)
                 .ok_or_else(|| format!("not found: {selector}"))?;
-            match fmt {
-                OutputFormat::Json => {
-                    write_stdout_line(&serde_json::to_string_pretty(&edges).unwrap())?;
+            match ctx.format {
+                OutputFormat::Json => write_json(serde_json::to_string_pretty(&edges))?,
+                _ => {
+                    let doc = views::misc::edges_doc(&selector, &edges, true);
+                    emit_doc(&doc, ctx.format, ctx.color, "kndo used-by")?;
                 }
-                OutputFormat::Text => write_stdout(&format::render_edges_compact(&edges))?,
             }
             Ok(false)
         }
-        Command::Trace {
-            from,
-            to,
-            root,
-            format: fmt,
-        } => {
-            let ws = open_workspace(&root, no_cache)?;
+        Command::Trace { from, to, root } => {
+            let ws = open_workspace(&root, ctx.no_cache)?;
             let path = ws
                 .trace(&from, &to)
                 .ok_or_else(|| format!("no path found from {from} to {to}"))?;
-            match fmt {
-                OutputFormat::Json => {
-                    write_stdout_line(&serde_json::to_string_pretty(&path).unwrap())?;
+            match ctx.format {
+                OutputFormat::Json => write_json(serde_json::to_string_pretty(&path))?,
+                _ => {
+                    let doc = views::graph::trace_doc(&ws, &from, &to, &path, ctx.depth);
+                    emit_doc(&doc, ctx.format, ctx.color, "kndo trace")?;
                 }
-                OutputFormat::Text => write_stdout_line(&path.join(" -> "))?,
             }
             Ok(false)
         }
-        Command::Impact {
-            selector,
-            root,
-            format: fmt,
-        } => {
-            let ws = open_workspace(&root, no_cache)?;
+        Command::Impact { selector, root } => {
+            let ws = open_workspace(&root, ctx.no_cache)?;
             let res = ws
                 .impact(&selector)
                 .ok_or_else(|| format!("not found: {selector}"))?;
-            match fmt {
-                OutputFormat::Json => {
-                    write_stdout_line(&serde_json::to_string_pretty(&res).unwrap())?;
+            match ctx.format {
+                OutputFormat::Json => write_json(serde_json::to_string_pretty(&res))?,
+                _ => {
+                    let doc = views::graph::impact_doc(&ws, &selector, &res, ctx.depth);
+                    emit_doc(&doc, ctx.format, ctx.color, "kndo impact")?;
                 }
-                OutputFormat::Text => write_stdout(&format::render_impact_compact(&res))?,
             }
             Ok(false)
         }
+        Command::Explore { path } => {
+            if ctx.format == OutputFormat::Json {
+                return Err(
+                    "`kndo explore` is an interactive TUI and does not support `--format json`"
+                        .to_string(),
+                );
+            }
+            let ws = open_workspace(&path, ctx.no_cache)?;
+            explore::run_explore(ws, ctx.color)?;
+            Ok(false)
+        }
+    }
+}
+
+struct PlannedFixSplit {
+    eligible: Vec<Fix>,
+    gated_unsafe: Vec<Fix>,
+    finding_by_id: HashMap<FindingId, Finding>,
+}
+
+fn plan_fix_split(
+    ws: &Workspace,
+    check_opts: &CheckOptions,
+    min_confidence: Confidence,
+    only_paths: Option<&HashSet<ProjectPath>>,
+    include_unsafe: bool,
+    delete_files: bool,
+) -> Result<PlannedFixSplit, String> {
+    let mut report = ws.check(clone_check_options(check_opts));
+    kndo::filter_report_by_confidence(&mut report, min_confidence);
+    if let Some(paths) = only_paths {
+        kndo::filter_report_by_paths(&mut report, paths);
+    }
+    let all_opts = FixOptions {
+        check_options: clone_check_options(check_opts),
+        min_confidence,
+        include_unsafe: true,
+        delete_files,
+        cascade: false,
+        max_iterations: 1,
+        only_paths: only_paths.cloned(),
+    };
+    let all_fixes = ws
+        .plan_fixes_for_report(&report, &all_opts)
+        .map_err(|e| e.to_string())?;
+    let finding_by_id: HashMap<FindingId, Finding> = report
+        .findings
+        .into_iter()
+        .map(|f| (f.id.clone(), f))
+        .collect();
+    let mut eligible = Vec::new();
+    let mut gated_unsafe = Vec::new();
+    for fix in all_fixes {
+        if fix.safety == FixSafety::Safe || include_unsafe {
+            eligible.push(fix);
+        } else {
+            gated_unsafe.push(fix);
+        }
+    }
+    Ok(PlannedFixSplit {
+        eligible,
+        gated_unsafe,
+        finding_by_id,
+    })
+}
+
+fn build_interactive_items(
+    ws: &Workspace,
+    planned: &[Fix],
+    finding_by_id: &HashMap<FindingId, Finding>,
+) -> Result<Vec<(Fix, surco_cli::interact::DiffFix)>, String> {
+    let total = planned.len();
+    let mut items = Vec::with_capacity(total);
+    for (idx, fix) in planned.iter().enumerate() {
+        let preview = ws.inspect_fix(fix).map_err(|e| e.to_string())?;
+        let df = views::fix::build_diff_fix(
+            idx,
+            total,
+            fix,
+            &preview,
+            finding_by_id.get(&fix.finding_id),
+        );
+        items.push((fix.clone(), df));
+    }
+    Ok(items)
+}
+
+fn collect_manifest_labels(
+    ws: &Workspace,
+    outcome: &FixOutcome,
+) -> BTreeMap<ProjectPath, &'static str> {
+    let mut labels = BTreeMap::new();
+    if outcome.dry_run {
+        for fix in &outcome.applied {
+            if let Ok(preview) = ws.inspect_fix(fix)
+                && let FixVerification::ManifestValid { label } = preview.verification
+                && outcome.files_modified.contains(&preview.path)
+            {
+                labels.insert(preview.path, label);
+            }
+        }
+        return labels;
+    }
+    let Some(root) = ws.root_dir() else {
+        return labels;
+    };
+    for path in &outcome.files_modified {
+        if let Ok(bytes) = std::fs::read(root.join(path.as_str()))
+            && let Some(Ok(label)) = ws.validate_manifest_bytes(path, &bytes)
+        {
+            labels.insert(path.clone(), label);
+        }
+    }
+    labels
+}
+
+fn clone_check_options(opts: &CheckOptions) -> CheckOptions {
+    CheckOptions {
+        checks: opts.checks.clone(),
+        rule_packs: opts.rule_packs.clone(),
+        custom_checks: Vec::new(),
+        coverage: opts.coverage.clone(),
+        crap_threshold: opts.crap_threshold,
     }
 }
 
@@ -757,10 +1179,14 @@ fn parse_check_options(only: Option<&str>) -> Result<CheckOptions, String> {
     };
     let mut selected = Vec::new();
     for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let canonical = match part {
+            "cycle" => "cyclic",
+            other => other,
+        };
         let check = Check::ALL
             .iter()
             .copied()
-            .find(|c| c.as_str() == part)
+            .find(|c| c.as_str() == canonical)
             .ok_or_else(|| format!("unknown check `{part}`"))?;
         selected.push(check);
     }

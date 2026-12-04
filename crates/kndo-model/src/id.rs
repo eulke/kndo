@@ -121,14 +121,23 @@ pub struct ProjectPath(SmolStr);
 
 impl ProjectPath {
     pub fn new(raw: impl AsRef<str>) -> Self {
-        let s = raw.as_ref().replace('\\', "/");
-        let trimmed = s.trim_start_matches("./").trim_start_matches('/');
-        Self(SmolStr::new(trimmed))
+        normalize_rel_path(raw.as_ref())
     }
 
     #[inline]
     pub fn as_str(&self) -> &str {
         self.0.as_str()
+    }
+
+    /// Returns `true` if this path is non-empty and contains only safe relative segments
+    /// (no `.`, `..`, empty segments, backslashes, or NUL bytes).
+    pub fn is_safe_relative(&self) -> bool {
+        let s = self.0.as_str();
+        !s.is_empty()
+            && !s.contains('\0')
+            && !s.contains('\\')
+            && s.split('/')
+                .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
     }
 
     pub fn dir(&self) -> &str {
@@ -174,17 +183,66 @@ impl From<String> for ProjectPath {
 }
 
 /// Resolve `.` and `..` segments cleanly in a project-relative path.
+///
+/// Any `..` segment that escapes above the project root (or any path containing
+/// NUL bytes) resolves to an empty `ProjectPath`.
 pub fn normalize_rel_path(path: &str) -> ProjectPath {
+    if path.contains('\0') {
+        return ProjectPath(SmolStr::new_static(""));
+    }
     let mut parts: Vec<&str> = Vec::new();
     let normalized = path.replace('\\', "/");
     for seg in normalized.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
-                parts.pop();
+                if parts.pop().is_none() {
+                    return ProjectPath(SmolStr::new_static(""));
+                }
             }
             other => parts.push(other),
         }
     }
     ProjectPath(SmolStr::new(parts.join("/")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_path_normalizes_valid_and_rejects_escaping_traversal() {
+        assert_eq!(ProjectPath::new("src/main.rs").as_str(), "src/main.rs");
+        assert_eq!(ProjectPath::new("./src/main.rs").as_str(), "src/main.rs");
+        assert_eq!(ProjectPath::new("/src/main.rs").as_str(), "src/main.rs");
+        assert_eq!(ProjectPath::new("src\\main.rs").as_str(), "src/main.rs");
+        assert_eq!(
+            ProjectPath::new(".github/workflows/ci.yml").as_str(),
+            ".github/workflows/ci.yml"
+        );
+        assert_eq!(ProjectPath::new("src/a/../b.rs").as_str(), "src/b.rs");
+        assert_eq!(ProjectPath::new("src/../lib.rs").as_str(), "lib.rs");
+
+        // Escaping `..` or NUL resolves to empty and is rejected by `is_safe_relative`.
+        for unsafe_raw in [
+            "../secret.txt",
+            "src/../../secret.txt",
+            "..\\secret.txt",
+            "..",
+            ".",
+            "src/..",
+            "a\0b",
+        ] {
+            let p = ProjectPath::new(unsafe_raw);
+            assert_eq!(p.as_str(), "", "raw={unsafe_raw:?}");
+            assert!(!p.is_safe_relative(), "raw={unsafe_raw:?}");
+        }
+
+        // Deserialized `..` path bypassing `ProjectPath::new` is also flagged unsafe.
+        let de: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
+            serde::de::IntoDeserializer::into_deserializer("../secret.txt");
+        let deser = ProjectPath::deserialize(de).unwrap();
+        assert!(!deser.is_safe_relative());
+        assert!(ProjectPath::new("src/main.rs").is_safe_relative());
+    }
 }

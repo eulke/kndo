@@ -7,23 +7,23 @@
 ## Safety Guarantees
 
 1. **Two explicit tiers (`Safe` vs `Unsafe`).** By default, `kndo fix` applies **only `Safe` fixes**. Opt-in fixes that can affect dynamic loading, reflection, or symbol naming require `--unsafe`.
-2. **Tree-sitter syntax guard.** Before writing any modified file to disk, `kndo` re-parses the resulting bytes with that language's Tree-sitter grammar. If an edit introduces even a single new parse error (`ERROR` / missing node), the edit is automatically rejected and reported as `skipped (syntax guard)` — the original file stays untouched.
-3. **Manifest parse validation.** Removing a dependency from `package.json`, `Cargo.toml`, or `pyproject.toml` is validated with `serde_json` / `toml` before writing (including stripping trailing commas in JSON when deleting the last item).
+2. **Tree-sitter syntax guard.** Before writing any modified file to disk, `kndo` re-parses the resulting bytes with that language's Tree-sitter grammar. If an edit introduces even a single new parse error (`ERROR` / missing node), the edit is automatically rejected and reported as `skipped (syntax guard)` — the original file stays untouched. Passed edits show `tree-sitter-<lang>: 0 errors` in `fix -i` review cards.
+3. **Manifest parse validation.** Removing a dependency from `package.json`, `Cargo.toml`, or `pyproject.toml` is validated with `serde_json` / `toml` before writing (including stripping trailing commas in JSON when deleting the last item), surfacing `JSON valid` or `TOML valid` badges in `fix` summaries and `fix -i` review cards.
 4. **Multi-file atomicity & atomic disk writes.** Multi-file fixes (such as Go package-wide unexport renames) succeed or skip as one unit, and modified files are written via sibling temp file + atomic `rename`.
-5. **Preview first.** `--dry-run` computes the exact edits, runs the syntax guard, and prints a unified diff without touching disk.
+5. **Preview first.** `--dry-run` computes the exact edits, runs the syntax guard, and prints a diffstat and unified diff (capped at 40 lines unless `--full` is passed) without touching disk.
 
 ---
 
 ## Usage
 
 ```sh
-# 1. Preview exact unified diff without modifying any files
+# 1. Preview diffstat and unified diff without modifying any files
 kndo fix . --dry-run
 
 # 2. Apply Safe fixes only
 kndo fix .
 
-# 3. Interactive review (shows unified diff per fix: [y]es / [n]o / [a]ll / [q]uit)
+# 3. Interactive review (shows a DiffReviewer card per fix with word-diff & verification badge)
 kndo fix . -i
 
 # 4. Fixed-point cascade (re-runs via warm DiskIrCache to clean newly orphaned code/deps)
@@ -38,6 +38,25 @@ kndo fix . --since origin/main --cascade
 # 7. Edit files in place without deleting whole unused files
 kndo fix . --no-delete-files
 ```
+
+---
+
+## Interactive Review (`-i`)
+
+`kndo fix -i` presents an inline `DiffReviewer` card for each eligible fix, showing the `safe`/`unsafe` pill, file path and line number, word-diff hunk, syntax/manifest verification badge (`tree-sitter-<lang>: 0 errors`, `JSON valid`, or `TOML valid`; omitted for file deletions), and action list.
+
+| Key | Action |
+|---|---|
+| `y` | Apply this fix |
+| `n` | Skip this fix |
+| `a` | Apply this and all remaining `Safe` fixes (shown when the current fix is `Safe` and more `Safe` fixes remain; under `--unsafe`, `Unsafe` fixes still prompt individually) |
+| `q` | Stop review early, applying already-confirmed fixes (including trailing `Safe` fixes covered by an earlier `a`) and exiting `0` |
+| `↑` / `↓` / `j` / `k` / `Tab` / `Shift-Tab` / `1`–`4` + `Enter` | Move between action rows and confirm the highlighted action |
+| `Esc` | Cancel the interactive session with **zero** files modified (exits `0`) |
+| `Ctrl-C` / EOF | Interrupt and exit `2` without applying that round |
+
+- **Non-TTY behavior:** when eligible fixes exist, `kndo fix -i` requires an interactive terminal and exits `2` otherwise (if `0` eligible fixes exist, it exits `0` without requiring a TTY).
+- **`--cascade -i`:** after applying a non-cancelled round, `kndo` re-opens the workspace and prompts for newly exposed fixes (up to 10 passes).
 
 ---
 
