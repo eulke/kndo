@@ -1077,7 +1077,8 @@ fn is_ancestor_dir(ancestor: &str, child: &str) -> bool {
 
 /// External packages imported by a unit's files that are not declared in its manifest,
 /// honoring `[runtime]` and `[[implied_deps]]` from active rule packs.
-/// An import in unused code goes away with it, so it does not count.
+/// A package only unused code imports is resolved by the `unused` findings of
+/// that code: removing all of it removes every import.
 pub fn undeclared_dependencies(
     graph: &CodeGraph,
     unused: &UnusedCode,
@@ -1127,7 +1128,7 @@ pub fn undeclared_dependencies(
             })
             .map(|(_, u)| u)
             .collect();
-        for pkg in used {
+        for (pkg, imports) in used {
             if overlay.is_stdlib(Some(unit.ecosystem.as_str()), pkg.as_str())
                 || implied.satisfies_undeclared(u_idx, pkg.as_str(), unit.subpackage_separator)
             {
@@ -1149,7 +1150,7 @@ pub fn undeclared_dependencies(
                     })
                 });
             if !declared {
-                out.push(Finding::new(
+                let mut finding = Finding::new(
                     Check::UndeclaredDependency,
                     Severity::Warning,
                     Confidence::Probable,
@@ -1162,7 +1163,11 @@ pub fn undeclared_dependencies(
                         "package `{pkg}` is imported in unit `{}` but not declared in its manifest",
                         unit.name
                     ),
-                ));
+                );
+                if let Some(holders) = imports.iter().copied().collect::<Option<Vec<_>>>() {
+                    finding.resolve_by(holders);
+                }
+                out.push(finding);
             }
         }
     }
@@ -1224,30 +1229,33 @@ pub fn unresolved_imports(graph: &CodeGraph, packs: &[RulePack]) -> Vec<Finding>
 }
 
 /// Workspace units declaring the same external package with different version specifiers.
-/// A declaration `removed` reports as an unused dependency goes, so it skews
-/// nothing that lasts.
+/// A skew that lasts only while declarations `removed` reports as unused
+/// dependencies stay is resolved by those findings: the declarations of every
+/// version but the one that stays.
 pub fn version_skew(graph: &CodeGraph, removed: &[&Finding]) -> Vec<Finding> {
-    let mut by_pkg: BTreeMap<SmolStr, BTreeMap<SmolStr, Vec<SmolStr>>> = BTreeMap::new();
+    // Each version of each package, with each unit declaring it and the
+    // finding that removes that declaration.
+    type Declarations<'a> = Vec<(SmolStr, Option<&'a Finding>)>;
+    let mut by_pkg: BTreeMap<SmolStr, BTreeMap<SmolStr, Declarations>> = BTreeMap::new();
     for (u_idx, unit) in graph.units.iter().enumerate() {
         if has_colocated_primary_unit(graph, u_idx, unit) {
             continue;
         }
         for dep in &unit.dependencies {
-            if dep.is_workspace_local
-                || removed.iter().any(|f| {
-                    matches!(&f.subject, Subject::Dependency { unit: u, package }
-                        if *u == unit.name && *package == dep.name)
-                })
-            {
+            if dep.is_workspace_local {
                 continue;
             }
+            let removal = removed.iter().copied().find(|f| {
+                matches!(&f.subject, Subject::Dependency { unit: u, package }
+                    if *u == unit.name && *package == dep.name)
+            });
             if let Some(ver) = &dep.version {
                 by_pkg
                     .entry(dep.name.clone())
                     .or_default()
                     .entry(ver.clone())
                     .or_default()
-                    .push(unit.name.clone());
+                    .push((unit.name.clone(), removal));
             }
         }
     }
@@ -1257,9 +1265,17 @@ pub fn version_skew(graph: &CodeGraph, removed: &[&Finding]) -> Vec<Finding> {
         if versions.len() > 1 {
             let summary: Vec<String> = versions
                 .iter()
-                .map(|(v, us)| format!("{v} ({})", us.join(", ")))
+                .map(|(v, decls)| {
+                    let units: Vec<&str> = decls.iter().map(|(u, _)| u.as_str()).collect();
+                    format!("{v} ({})", units.join(", "))
+                })
                 .collect();
-            out.push(Finding::new(
+            let staying: Vec<&SmolStr> = versions
+                .iter()
+                .filter(|(_, decls)| decls.iter().any(|(_, removal)| removal.is_none()))
+                .map(|(v, _)| v)
+                .collect();
+            let mut finding = Finding::new(
                 Check::VersionSkew,
                 Severity::Info,
                 Confidence::Certain,
@@ -1272,7 +1288,16 @@ pub fn version_skew(graph: &CodeGraph, removed: &[&Finding]) -> Vec<Finding> {
                     "package `{pkg}` has multiple versions across workspace: {}",
                     summary.join(" vs ")
                 ),
-            ));
+            );
+            if staying.len() <= 1 {
+                finding.resolve_by(
+                    versions
+                        .iter()
+                        .filter(|(v, _)| !staying.contains(v))
+                        .flat_map(|(_, decls)| decls.iter().filter_map(|(_, removal)| *removal)),
+                );
+            }
+            out.push(finding);
         }
     }
     out
@@ -1280,10 +1305,12 @@ pub fn version_skew(graph: &CodeGraph, removed: &[&Finding]) -> Vec<Finding> {
 
 /// Exported functions/methods whose declared return or parameter type is a non-exported
 /// type declared in the same file (gated by strict signature visibility & published library API).
-/// A function `narrowed` reports as internal-only leaks nothing: narrowing it ends the leak.
+/// A leak through code that `unused` removes, or that is or sits in a symbol
+/// `narrowed` reports as internal-only, is resolved by that finding.
 pub fn private_type_leak(
     graph: &CodeGraph,
     liveness: &Liveness,
+    unused: &UnusedCode,
     narrowed: &[&Finding],
 ) -> Vec<Finding> {
     let mut out = Vec::new();
@@ -1343,10 +1370,6 @@ pub fn private_type_leak(
                 || !sym.kind.is_callable()
                 || liveness.is_test_root(sid)
                 || !all_owners_exported(graph, liveness, sid)
-                || narrowed.iter().any(|n| {
-                    matches!(&n.subject, Subject::Symbol { path, owner: None, name, .. }
-                        if *path == f.path && *name == sym.name && owner_name.is_none())
-                })
             {
                 continue;
             }
@@ -1363,7 +1386,18 @@ pub fn private_type_leak(
             if !leaked.is_empty() {
                 leaked.sort();
                 leaked.dedup();
-                out.push(Finding::new(
+                // The top-level symbol holding `sid`, the only one internal-only narrows.
+                let mut top = sid;
+                let mut seen = HashSet::new();
+                while let Some(owner) = graph.symbol_owner(top).filter(|&o| seen.insert(o)) {
+                    top = owner;
+                }
+                let (top_path, top_name) = (&graph.file(top.file).path, &graph.symbol(top).name);
+                let narrowing = narrowed.iter().copied().find(|n| {
+                    matches!(&n.subject, Subject::Symbol { path, owner: None, name, .. }
+                        if path == top_path && name == top_name)
+                });
+                let mut finding = Finding::new(
                     Check::PrivateTypeLeak,
                     Severity::Warning,
                     Confidence::Certain,
@@ -1380,7 +1414,9 @@ pub fn private_type_leak(
                         sym.name,
                         leaked.join(", ")
                     ),
-                ));
+                );
+                finding.resolve_by(unused.finding_for(f.id, Some(sid)).or(narrowing));
+                out.push(finding);
             }
         }
     }
@@ -1439,8 +1475,8 @@ fn collect_leaked_types<'a>(
 
 /// Structurally identical callable bodies (alpha-normalized Type-1 + Type-2 clones),
 /// with liveness-aware filtering for test roots, test-mounted files, and trait/interface witnesses.
-/// Unused code goes, so it duplicates nothing that lasts: its `unused` finding
-/// says what to do with it.
+/// A duplicate in unused code is resolved by the `unused` finding that removes
+/// it; one whose earlier bodies are all unused code, by the findings removing them.
 pub fn duplicate(graph: &CodeGraph, liveness: &Liveness, unused: &UnusedCode) -> Vec<Finding> {
     const MIN_NON_BRANCHING_DUPLICATE_LINES: u32 = 15;
     let mut groups: BTreeMap<(&str, u64), Vec<SymbolId>> = BTreeMap::new();
@@ -1476,10 +1512,7 @@ pub fn duplicate(graph: &CodeGraph, liveness: &Liveness, unused: &UnusedCode) ->
             if is_in_test_root_chain(graph, liveness, sid) {
                 continue;
             }
-            if liveness.is_witness(sid)
-                || is_structural_witness(graph, f, sid, sym)
-                || unused.finding_for(f.id, Some(sid)).is_some()
-            {
+            if liveness.is_witness(sid) || is_structural_witness(graph, f, sid, sym) {
                 continue;
             }
             groups
@@ -1508,13 +1541,14 @@ pub fn duplicate(graph: &CodeGraph, liveness: &Liveness, unused: &UnusedCode) ->
         let c_line = c_file.line_of(c_sym.span.start);
         let group_size = members.len();
 
-        for &dup in &members[1..] {
+        let removal = |sid: SymbolId| unused.finding_for(sid.file, Some(sid));
+        for (k, &dup) in members.iter().enumerate().skip(1) {
             let df = graph.file(dup.file);
             let ds = graph.symbol(dup);
             let owner = graph
                 .symbol_owner(dup)
                 .map(|oid| graph.symbol(oid).name.clone());
-            out.push(Finding::new(
+            let mut finding = Finding::new(
                 Check::Duplicate,
                 Severity::Info,
                 Confidence::Probable,
@@ -1534,7 +1568,17 @@ pub fn duplicate(graph: &CodeGraph, liveness: &Liveness, unused: &UnusedCode) ->
                     c_line,
                     ds.body_lines,
                 ),
-            ));
+            );
+            let earlier = members.iter().take(k).map(|&sid| removal(sid));
+            match removal(dup) {
+                Some(own) => finding.resolve_by([own]),
+                None => {
+                    if let Some(removals) = earlier.collect::<Option<Vec<_>>>() {
+                        finding.resolve_by(removals);
+                    }
+                }
+            }
+            out.push(finding);
         }
     }
     out
@@ -1739,12 +1783,14 @@ fn collect_unit_external_imports<'a>(
     map
 }
 
-fn collect_unit_external_imports_for_undeclared(
+/// The external packages each unit's files import, each with one entry per
+/// import of it: the `unused` finding of the code it sits in, `None` in used code.
+fn collect_unit_external_imports_for_undeclared<'a>(
     graph: &CodeGraph,
-    unused: &UnusedCode,
+    unused: &'a UnusedCode,
     overlay: &RuntimeOverlay,
-) -> HashMap<usize, BTreeSet<SmolStr>> {
-    let mut map: HashMap<usize, BTreeSet<SmolStr>> = HashMap::new();
+) -> HashMap<usize, BTreeMap<SmolStr, Vec<Option<&'a Finding>>>> {
+    let mut map: HashMap<usize, BTreeMap<SmolStr, Vec<Option<&'a Finding>>>> = HashMap::new();
     for f in &graph.files {
         if f.ir.role == FileRole::Tooling {
             continue;
@@ -1754,10 +1800,7 @@ fn collect_unit_external_imports_for_undeclared(
         };
         let entry = map.entry(uid.index()).or_default();
         for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
-            if imp.span.start == imp.span.end
-                || imp.timing == ImportTiming::Optional
-                || unused.finding_at(graph, f.id, imp.span).is_some()
-            {
+            if imp.span.start == imp.span.end || imp.timing == ImportTiming::Optional {
                 continue;
             }
             if let ImportResolution::ExternalPackage(pkg) = res {
@@ -1766,7 +1809,10 @@ fn collect_unit_external_imports_for_undeclared(
                 {
                     continue;
                 }
-                entry.insert(pkg.clone());
+                entry
+                    .entry(pkg.clone())
+                    .or_default()
+                    .push(unused.finding_at(graph, f.id, imp.span));
             }
         }
         let unit = &graph.units[uid.index()];
@@ -1786,7 +1832,7 @@ fn collect_unit_external_imports_for_undeclared(
                     .iter()
                     .any(|d| d.matches_import(pkg, unit.subpackage_separator))
             {
-                entry.insert(SmolStr::new(pkg));
+                entry.entry(SmolStr::new(pkg)).or_default().push(None);
             }
         }
     }

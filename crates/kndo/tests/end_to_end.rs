@@ -4613,3 +4613,239 @@ public class Main {
         "expected >=2 field-read edges on Adapter.delegate, got {field_used_by:?}"
     );
 }
+
+/// The finding `check` reports on `subject`, as `Subject::render` writes it.
+fn finding_on<'a>(report: &'a kndo::Report, check: Check, subject: &str) -> &'a kndo::Finding {
+    report
+        .findings
+        .iter()
+        .find(|f| f.check == check && f.subject.render() == subject)
+        .unwrap_or_else(|| panic!("no {check:?} finding on {subject}: {:#?}", report.findings))
+}
+
+/// The ids of the findings on `subjects`, sorted as `resolved_by` keeps them.
+fn ids_of(report: &kndo::Report, subjects: &[(Check, &str)]) -> Vec<kndo::FindingId> {
+    let mut ids: Vec<kndo::FindingId> = subjects
+        .iter()
+        .map(|&(check, subject)| finding_on(report, check, subject).id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn a_leak_through_code_other_findings_report_stays_with_what_resolves_it() {
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            r#"{"name":"fixture","version":"1.0.0","main":"src/index.ts"}"#,
+        ),
+        (
+            "src/index.ts",
+            "import { run } from './run';\nimport { kept } from './old';\n\
+             export function main(): number {\n  return run() + kept();\n}\n",
+        ),
+        (
+            "src/old.ts",
+            "import { make } from './run';\nimport { gone } from './missing';\n\
+             export function kept(): number {\n  return 0;\n}\n\
+             function legacy(): number {\n  return make().n + gone();\n}\n",
+        ),
+        (
+            "src/run.ts",
+            "interface Shape { n: number }\n\
+             export function make(): Shape {\n  return { n: 0 };\n}\n\
+             export function run(): number {\n  return make().n;\n}\n\
+             export function oldMake(): Shape {\n  return { n: 1 };\n}\n",
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::default());
+
+    // `make` is internal-only only because `legacy`, which a probable finding
+    // reports unused, uses it: the leak holds until that narrowing is written.
+    let leak = finding_on(&report, Check::PrivateTypeLeak, "src/run.ts#make");
+    assert_eq!(
+        leak.message,
+        "exported function `make` exposes non-exported type(s): Shape"
+    );
+    assert_eq!(leak.confidence, kndo::Confidence::Certain);
+    assert!(leak.depends_on.is_empty());
+    assert_eq!(
+        leak.resolved_by,
+        ids_of(&report, &[(Check::InternalOnly, "src/run.ts#make")])
+    );
+    let unused_leak = finding_on(&report, Check::PrivateTypeLeak, "src/run.ts#oldMake");
+    assert_eq!(
+        unused_leak.resolved_by,
+        ids_of(&report, &[(Check::Unused, "src/run.ts#oldMake")])
+    );
+}
+
+#[test]
+fn a_skew_unused_declarations_hold_stays_with_what_resolves_it() {
+    let manifest = |name: &str, deps: &str| {
+        format!(
+            "{{\"name\":\"{name}\",\"private\":true,\"main\":\"src/index.ts\",\"dependencies\":{{{deps}}}}}"
+        )
+    };
+    let ws = Kndo::from_memory([
+        (
+            "package.json".to_string(),
+            r#"{"name":"fixture","private":true,"workspaces":["packages/*"]}"#.to_string(),
+        ),
+        (
+            "packages/a/package.json".to_string(),
+            manifest("a", r#""left-pad":"1.0.0","chalk":"5.0.0""#),
+        ),
+        (
+            "packages/a/src/index.ts".to_string(),
+            "import leftPad from 'left-pad';\nimport chalk from 'chalk';\n\
+             export function main(): string { return leftPad('a', 3) + chalk.red('b'); }\n"
+                .to_string(),
+        ),
+        (
+            "packages/b/package.json".to_string(),
+            manifest("b", r#""left-pad":"1.3.0","chalk":"4.0.0""#),
+        ),
+        (
+            "packages/b/src/index.ts".to_string(),
+            "export function main(): number { return 1; }\n".to_string(),
+        ),
+        (
+            "packages/c/package.json".to_string(),
+            manifest("c", r#""left-pad":"2.0.0","chalk":"4.0.0""#),
+        ),
+        (
+            "packages/c/src/index.ts".to_string(),
+            "import chalk from 'chalk';\nexport function main(): string { return chalk.red('c'); }\n"
+                .to_string(),
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::default());
+
+    // Every version but the one `a` imports goes with an unused declaration.
+    let skew = finding_on(&report, Check::VersionSkew, "workspace -> left-pad");
+    assert_eq!(
+        skew.message,
+        "package `left-pad` has multiple versions across workspace: \
+         1.0.0 (a) vs 1.3.0 (b) vs 2.0.0 (c)"
+    );
+    assert_eq!(
+        skew.resolved_by,
+        ids_of(
+            &report,
+            &[
+                (Check::UnusedDependency, "b -> left-pad"),
+                (Check::UnusedDependency, "c -> left-pad"),
+            ]
+        )
+    );
+    // `c` imports chalk 4.0.0, so removing `b`'s declaration ends nothing.
+    let skew = finding_on(&report, Check::VersionSkew, "workspace -> chalk");
+    assert!(skew.resolved_by.is_empty(), "{skew:?}");
+}
+
+#[test]
+fn a_duplicate_unused_code_holds_stays_with_what_resolves_it() {
+    let body = |name: &str, export: &str| {
+        format!(
+            "{export}function {name}(n: number): number {{\n  if (n > 1) {{\n    return n * 2;\n  }}\n  \
+             if (n < -1) {{\n    return n * 3;\n  }}\n  return n;\n}}\n"
+        )
+    };
+    let index = format!(
+        "{}{}{}export function main(): number {{\n  return third(2);\n}}\n",
+        body("first", ""),
+        body("second", ""),
+        body("third", "")
+    );
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            r#"{"name":"fixture","private":true,"main":"src/index.ts"}"#,
+        ),
+        ("src/index.ts", index.as_str()),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::default());
+
+    // `second` goes with its own removal; `third` stays a duplicate until
+    // both bodies before it go.
+    let second = finding_on(&report, Check::Duplicate, "src/index.ts#second");
+    assert_eq!(
+        second.message,
+        "function `second` duplicates `first` at src/index.ts:1 (3 structurally identical bodies, 9 lines)"
+    );
+    assert_eq!(
+        second.resolved_by,
+        ids_of(&report, &[(Check::Unused, "src/index.ts#second")])
+    );
+    let third = finding_on(&report, Check::Duplicate, "src/index.ts#third");
+    assert_eq!(
+        third.resolved_by,
+        ids_of(
+            &report,
+            &[
+                (Check::Unused, "src/index.ts#first"),
+                (Check::Unused, "src/index.ts#second"),
+            ]
+        )
+    );
+}
+
+#[test]
+fn an_undeclared_package_unused_code_imports_stays_with_what_resolves_it() {
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            r#"{"name":"fixture","private":true,"main":"src/index.ts"}"#,
+        ),
+        (
+            "src/index.ts",
+            "import { pad } from 'left-pad-x';\n\
+             export function main(): string {\n  return pad('a');\n}\n\
+             function oneYaml(): string {\n  const y = require('yaml-x');\n  return y.name;\n}\n\
+             function otherYaml(): string {\n  const y = require('yaml-x');\n  return y.name;\n}\n",
+        ),
+        (
+            "src/old.ts",
+            "import { pad } from 'left-pad-x';\nimport chalk from 'chalk-x';\n\
+             export function padded(): string {\n  return pad('b') + chalk.red('c');\n}\n",
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::default());
+
+    let used = finding_on(
+        &report,
+        Check::UndeclaredDependency,
+        "fixture -> left-pad-x",
+    );
+    assert!(used.resolved_by.is_empty(), "{used:?}");
+    let in_unused_file = finding_on(&report, Check::UndeclaredDependency, "fixture -> chalk-x");
+    assert_eq!(
+        in_unused_file.message,
+        "package `chalk-x` is imported in unit `fixture` but not declared in its manifest"
+    );
+    assert_eq!(
+        in_unused_file.resolved_by,
+        ids_of(&report, &[(Check::Unused, "src/old.ts")])
+    );
+    let in_two_functions = finding_on(&report, Check::UndeclaredDependency, "fixture -> yaml-x");
+    assert_eq!(
+        in_two_functions.resolved_by,
+        ids_of(
+            &report,
+            &[
+                (Check::Unused, "src/index.ts#oneYaml"),
+                (Check::Unused, "src/index.ts#otherYaml"),
+            ]
+        )
+    );
+}

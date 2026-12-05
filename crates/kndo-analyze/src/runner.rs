@@ -113,7 +113,9 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
             }
             Check::VersionSkew => raw.extend(checks::version_skew(graph, &removed)),
             Check::PrivateTypeLeak => {
-                raw.extend(checks::private_type_leak(graph, &liveness, &narrowed));
+                raw.extend(checks::private_type_leak(
+                    graph, &liveness, &unused, &narrowed,
+                ));
             }
             Check::Duplicate => raw.extend(checks::duplicate(graph, &liveness, &unused)),
             Check::Untested => {

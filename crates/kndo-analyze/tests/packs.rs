@@ -547,7 +547,7 @@ fn private_type_leak_gates_owners_aliases_and_generics_cleanly() {
     wire_hierarchy(&mut g);
 
     let liveness = compute_liveness(&g, &[]);
-    let leaks = private_type_leak(&g, &liveness, &[]);
+    let leaks = private_type_leak(&g, &liveness, &UnusedCode::default(), &[]);
     let rendered: Vec<String> = leaks.iter().map(|f| f.subject.render()).collect();
     assert_eq!(
         rendered,
@@ -1700,7 +1700,7 @@ fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_fi
     );
     add_file(&mut g_alias, f_alias);
     let liv_alias = compute_liveness(&g_alias, &[]);
-    let leaks = private_type_leak(&g_alias, &liv_alias, &[]);
+    let leaks = private_type_leak(&g_alias, &liv_alias, &UnusedCode::default(), &[]);
     let leak_subjects: Vec<String> = leaks.iter().map(|f| f.subject.render()).collect();
     assert_eq!(leak_subjects, vec!["lib/api.src#leak_cyclic"]);
 
