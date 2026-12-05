@@ -1072,12 +1072,17 @@ fn is_ancestor_dir(ancestor: &str, child: &str) -> bool {
 
 /// External packages imported by a unit's files that are not declared in its manifest,
 /// honoring `[runtime]` and `[[implied_deps]]` from active rule packs.
-pub fn undeclared_dependencies(graph: &CodeGraph, packs: &[RulePack]) -> Vec<Finding> {
+/// An import in unused code goes away with it, so it does not count.
+pub fn undeclared_dependencies(
+    graph: &CodeGraph,
+    unused: &UnusedCode,
+    packs: &[RulePack],
+) -> Vec<Finding> {
     let mut out = Vec::new();
     let overlay = RuntimeOverlay::from_packs(packs);
     let overrides = OverrideSet::from_packs(packs);
     let implied = ImpliedDepsIndex::from_packs(graph, packs, &overrides);
-    let unit_imported = collect_unit_external_imports_for_undeclared(graph, &overlay);
+    let unit_imported = collect_unit_external_imports_for_undeclared(graph, unused, &overlay);
 
     for (u_idx, unit) in graph.units.iter().enumerate() {
         if matches!(
@@ -1731,6 +1736,7 @@ fn collect_unit_external_imports<'a>(
 
 fn collect_unit_external_imports_for_undeclared(
     graph: &CodeGraph,
+    unused: &UnusedCode,
     overlay: &RuntimeOverlay,
 ) -> HashMap<usize, BTreeSet<SmolStr>> {
     let mut map: HashMap<usize, BTreeSet<SmolStr>> = HashMap::new();
@@ -1743,7 +1749,10 @@ fn collect_unit_external_imports_for_undeclared(
         };
         let entry = map.entry(uid.index()).or_default();
         for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
-            if imp.span.start == imp.span.end || imp.timing == ImportTiming::Optional {
+            if imp.span.start == imp.span.end
+                || imp.timing == ImportTiming::Optional
+                || unused.finding_at(graph, f.id, imp.span).is_some()
+            {
                 continue;
             }
             if let ImportResolution::ExternalPackage(pkg) = res {
@@ -1907,7 +1916,7 @@ mod tests {
             "optional import should still credit declared dependency"
         );
         assert!(
-            undeclared_dependencies(&graph, &[]).is_empty(),
+            undeclared_dependencies(&graph, &UnusedCode::default(), &[]).is_empty(),
             "optional import should not trigger undeclared-dependency"
         );
         assert!(
@@ -1940,7 +1949,7 @@ mod tests {
         );
 
         assert!(
-            undeclared_dependencies(&graph, &[]).is_empty(),
+            undeclared_dependencies(&graph, &UnusedCode::default(), &[]).is_empty(),
             "FileRole::Tooling should not emit undeclared-dependency"
         );
     }

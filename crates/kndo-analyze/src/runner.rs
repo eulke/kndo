@@ -106,7 +106,7 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
             Check::Cyclic => raw.extend(checks::cyclic(graph)),
             Check::UnusedDependency => raw.extend(unused_dependencies.iter().cloned()),
             Check::UndeclaredDependency => {
-                raw.extend(checks::undeclared_dependencies(graph, &opts.packs));
+                raw.extend(checks::undeclared_dependencies(graph, &unused, &opts.packs));
             }
             Check::UnresolvedImport => {
                 raw.extend(checks::unresolved_imports(graph, &opts.packs));

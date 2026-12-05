@@ -327,11 +327,12 @@ fn unused_dependencies_resolves_cross_unit_files_without_affecting_undeclared() 
     add_file(&mut g, app_f);
 
     let liveness = compute_liveness(&g, &[]);
-    let unused_deps = unused_dependencies(&g, &compute_unused_code(&g, &liveness, &[]), &[]);
+    let unused = compute_unused_code(&g, &liveness, &[]);
+    let unused_deps = unused_dependencies(&g, &unused, &[]);
     let names: Vec<String> = unused_deps.iter().map(|f| f.subject.render()).collect();
     assert_eq!(names, vec!["app -> unused-dep"]);
 
-    let undeclared = undeclared_dependencies(&g, &[]);
+    let undeclared = undeclared_dependencies(&g, &unused, &[]);
     assert!(
         undeclared.is_empty(),
         "cross-unit Files imports must never trigger undeclared_dependencies; got {undeclared:?}"

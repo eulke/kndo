@@ -1,6 +1,6 @@
 //! The code the `unused` check reports, computed once per run and read by
-//! every check that weighs references: `unused`, `test-only`, `internal-only`
-//! and `unused-dependency`.
+//! every check that weighs references or imports: `unused`, `test-only`,
+//! `internal-only`, `unused-dependency` and `undeclared-dependency`.
 //!
 //! A reference is evidence of use only when the code it sits in is not itself
 //! unused. The unused symbols are therefore a greatest fixed point: start from

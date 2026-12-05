@@ -560,6 +560,52 @@ fn typescript_an_unused_dependency_skews_no_version() {
     assert!(unsafe_too.wrote_fix_for("b -> left-pad"));
 }
 
+/// undeclared-dependency × unused: a package only unused code imports is no
+/// undeclared dependency, so removing that code ends no finding. Code the
+/// user keeps stays, and so does what it imports.
+#[test]
+fn typescript_an_import_in_unused_code_declares_nothing() {
+    let files = [
+        (
+            "package.json",
+            "{\n  \"name\": \"one-round\",\n  \"private\": true,\n  \"main\": \"src/main.ts\"\n}\n",
+        ),
+        (
+            "src/main.ts",
+            "import { used, kept } from './lib';\n\n\
+             export function main(): string {\n  return used() + kept();\n}\n",
+        ),
+        (
+            "src/old.ts",
+            "import { pad } from 'left-pad-x';\n\n\
+             export function padded(): string {\n  return pad('a');\n}\n",
+        ),
+        (
+            "src/lib.ts",
+            "import { pad } from 'left-pad-x';\n\n\
+             export function used(): string {\n  return pad('b');\n}\n\n\
+             export function kept(): string {\n  return 'k';\n}\n\n\
+             function neverCalled(): string {\n  const fs = require('fs-extra-x');\n  \
+               return fs.name;\n}\n\n\
+             // kndo-ignore: unused -- kept for a plugin\n\
+             function forPlugin(): string {\n  const y = require('yaml-x');\n  return y.name;\n}\n",
+        ),
+    ];
+    let (safe, _) = assert_one_round_holds(&files);
+    let undeclared: Vec<String> = safe
+        .first
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::UndeclaredDependency)
+        .map(|f| f.subject.render())
+        .collect();
+    assert_eq!(
+        undeclared,
+        ["one-round -> left-pad-x", "one-round -> yaml-x"]
+    );
+    assert!(safe.wrote_fix_for("src/lib.ts#neverCalled"));
+}
+
 /// unused × unused: a type used through a re-export keeps the module it is
 /// nested in, so no fix removes the module from under the re-export.
 #[test]
