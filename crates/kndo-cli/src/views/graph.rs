@@ -365,43 +365,49 @@ struct Group<'a> {
 fn groups(links: &Links) -> Vec<Group<'_>> {
     let mut groups: Vec<Group> = Vec::new();
     for link in &links.links {
-        let at = match groups.iter().position(|group| *group.file == link.file) {
-            Some(at) => at,
+        match groups.iter_mut().find(|group| *group.file == link.file) {
+            Some(group) => group.add(link),
             None => {
-                groups.push(Group {
+                let mut group = Group {
                     file: &link.file,
                     in_test: link.in_test,
                     own: link.file == links.file,
                     links: Vec::new(),
                     symbols: Vec::new(),
-                });
-                groups.len() - 1
+                };
+                group.add(link);
+                groups.push(group);
             }
-        };
-        let group = &mut groups[at];
-        group.links.push(link);
-        let Some(line) = link.line else {
-            continue;
-        };
-        let symbol = link.symbol.as_deref().unwrap_or("top-level code");
-        match group.symbols.iter_mut().find(|(name, _)| *name == symbol) {
-            Some((_, lines)) => lines.push(line),
-            None => group.symbols.push((symbol, vec![line])),
         }
     }
     for group in &mut groups {
         for (_, lines) in &mut group.symbols {
             lines.sort_unstable();
         }
-        group
-            .symbols
-            .sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.1[0].cmp(&b.1[0])));
+        group.symbols.sort_by(|a, b| {
+            b.1.len()
+                .cmp(&a.1.len())
+                .then(a.1.first().cmp(&b.1.first()))
+        });
     }
     groups.sort_by(|a, b| b.links.len().cmp(&a.links.len()).then(a.file.cmp(b.file)));
     groups
 }
 
-impl Group<'_> {
+impl<'a> Group<'a> {
+    /// Adds `link`, and its line under the symbol it comes from or goes to.
+    fn add(&mut self, link: &'a Link) {
+        self.links.push(link);
+        let Some(line) = link.line else {
+            return;
+        };
+        let symbol = link.symbol.as_deref().unwrap_or("top-level code");
+        match self.symbols.iter_mut().find(|(name, _)| *name == symbol) {
+            Some((_, lines)) => lines.push(line),
+            None => self.symbols.push((symbol, vec![line])),
+        }
+    }
+
     /// The group under `doc`: its file and count as a heading, then its
     /// symbols with how many links each. With `lines`, the first symbol says
     /// where its first link is, or with `--full` every symbol gives every
@@ -417,24 +423,27 @@ impl Group<'_> {
         if self.symbols.is_empty() || (self.own && !full) {
             return doc;
         }
-        let shown = match full {
-            true => self.symbols.len(),
-            false => SHOWN_SYMBOLS.min(self.symbols.len()),
+        let (listed, rest) = match full {
+            true => (self.symbols.as_slice(), &[][..]),
+            false => self
+                .symbols
+                .split_at_checked(SHOWN_SYMBOLS)
+                .unwrap_or((&self.symbols, &[])),
         };
         let mut table = Table::new(vec![
             Column::new("symbol", Holds::Words),
             Column::new("references", Holds::Words),
             Column::new("lines", Holds::Prose),
         ]);
-        for (at, (symbol, at_lines)) in self.symbols[..shown].iter().enumerate() {
-            let where_ = match (lines, full, at) {
+        for (at, (symbol, at_lines)) in listed.iter().enumerate() {
+            let where_ = match (lines, full, at_lines.first()) {
                 (false, _, _) => String::new(),
                 (true, true, _) => at_lines
                     .iter()
                     .map(|line| format!(":{line}"))
                     .collect::<Vec<_>>()
                     .join(" "),
-                (true, false, 0) => format!("first at :{}", at_lines[0]),
+                (true, false, Some(first)) if at == 0 => format!("first at :{first}"),
                 (true, false, _) => String::new(),
             };
             table = table.row(Row::new(vec![
@@ -443,7 +452,6 @@ impl Group<'_> {
                 Cell::toned(Tone::Muted, where_),
             ]));
         }
-        let rest = &self.symbols[shown..];
         if !rest.is_empty() {
             let references = rest.iter().map(|(_, lines)| lines.len()).sum();
             table = table.row(Row::new(vec![
@@ -481,13 +489,13 @@ pub fn trace_doc(ws: &Workspace, from: &str, to: &str, path: &[String], depth: D
     }
 
     let mut steps = Labelled::new();
-    for pair in path.windows(2) {
-        let step_line = lookup_edge_line(ws, &pair[0], &pair[1]);
+    for (from, to) in path.iter().zip(path.iter().skip(1)) {
+        let step_line = lookup_edge_line(ws, from, to);
         let label = match step_line {
-            Some(line) => format!("{}:{}", pair[0], line),
-            None => pair[0].clone(),
+            Some(line) => format!("{from}:{line}"),
+            None => from.clone(),
         };
-        steps = steps.row(Line::new().push(Tone::Muted, label), Some(pair[1].as_str()));
+        steps = steps.row(Line::new().push(Tone::Muted, label), Some(to.as_str()));
     }
 
     let mut doc = Doc::new()
@@ -580,11 +588,11 @@ fn build_symbol_bfs_tree(
         line: 0,
         children: Vec::new(),
     }];
-    let mut frontier: VecDeque<(usize, SymbolId)> = VecDeque::new();
-    frontier.push_back((0, root_sid));
+    let mut frontier: VecDeque<(usize, usize, SymbolId)> = VecDeque::new();
+    frontier.push_back((0, 0, root_sid));
     let mut emitted = 0usize;
 
-    while let Some((parent_idx, target)) = frontier.pop_front() {
+    while let Some((parent_idx, parent_hop, target)) = frontier.pop_front() {
         if emitted >= max_nodes {
             break;
         }
@@ -604,7 +612,7 @@ fn build_symbol_bfs_tree(
         raw.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
         raw.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
 
-        let child_hop = arena[parent_idx].hop + 1;
+        let child_hop = parent_hop + 1;
         for (label, from_sym, line) in raw {
             if emitted >= max_nodes {
                 break;
@@ -622,22 +630,27 @@ fn build_symbol_bfs_tree(
                 line,
                 children: Vec::new(),
             });
-            arena[parent_idx].children.push(child_idx);
+            if let Some(parent) = arena.get_mut(parent_idx) {
+                parent.children.push(child_idx);
+            }
             if let Some(fs) = from_sym {
-                frontier.push_back((child_idx, fs));
+                frontier.push_back((child_idx, child_hop, fs));
             }
         }
     }
 
-    assemble_symbol_tree(&arena, 0)
+    match arena.first() {
+        Some(root) => assemble_symbol_tree(&arena, root),
+        None => TreeNode::line(styled_selector_line(root_label, None, true)),
+    }
 }
 
-fn assemble_symbol_tree(arena: &[BfsSymbolNode], idx: usize) -> TreeNode {
-    let item = &arena[idx];
+fn assemble_symbol_tree(arena: &[BfsSymbolNode], item: &BfsSymbolNode) -> TreeNode {
     let children: Vec<TreeNode> = item
         .children
         .iter()
-        .map(|&child_idx| assemble_symbol_tree(arena, child_idx))
+        .filter_map(|&child_idx| arena.get(child_idx))
+        .map(|child| assemble_symbol_tree(arena, child))
         .collect();
     if item.hop == 0 {
         return TreeNode::line(styled_selector_line(&item.label, None, true)).children(children);
@@ -674,38 +687,37 @@ fn build_file_bfs_tree(
         line: None,
         children: Vec::new(),
     }];
-    let mut frontier: VecDeque<(usize, FileId)> = VecDeque::new();
-    frontier.push_back((0, root_fid));
+    let mut frontier: VecDeque<(usize, usize, FileId)> = VecDeque::new();
+    frontier.push_back((0, 0, root_fid));
     let mut emitted = 0usize;
 
-    while let Some((parent_idx, target)) = frontier.pop_front() {
+    while let Some((parent_idx, parent_hop, target)) = frontier.pop_front() {
         if emitted >= max_nodes {
             break;
         }
-        let mut callers: Vec<(String, FileId, Option<u32>)> = graph.file_imported_by
-            [target.index()]
-        .iter()
-        .filter(|&&fid| !visited.contains(&fid))
-        .map(|&fid| {
-            let gf = graph.file(fid);
-            let line = gf
-                .ir
-                .imports
-                .iter()
-                .zip(&gf.import_resolutions)
-                .find_map(|(imp, res)| match res {
-                    kndo::ImportResolution::Files(targets) if targets.contains(&target) => {
-                        Some(gf.line_of(imp.span.start))
-                    }
-                    _ => None,
-                });
-            (gf.path.to_string(), fid, line)
-        })
-        .collect();
+        let mut callers: Vec<(String, FileId, Option<u32>)> = graph
+            .file_imported_by
+            .get(target.index())
+            .into_iter()
+            .flatten()
+            .filter(|&&fid| !visited.contains(&fid))
+            .map(|&fid| {
+                let gf = graph.file(fid);
+                let line = gf.ir.imports.iter().zip(&gf.import_resolutions).find_map(
+                    |(imp, res)| match res {
+                        kndo::ImportResolution::Files(targets) if targets.contains(&target) => {
+                            Some(gf.line_of(imp.span.start))
+                        }
+                        _ => None,
+                    },
+                );
+                (gf.path.to_string(), fid, line)
+            })
+            .collect();
         callers.sort_by(|a, b| a.0.cmp(&b.0));
         callers.dedup_by(|a, b| a.1 == b.1);
 
-        let child_hop = arena[parent_idx].hop + 1;
+        let child_hop = parent_hop + 1;
         for (label, fid, line) in callers {
             if emitted >= max_nodes {
                 break;
@@ -721,20 +733,25 @@ fn build_file_bfs_tree(
                 line,
                 children: Vec::new(),
             });
-            arena[parent_idx].children.push(child_idx);
-            frontier.push_back((child_idx, fid));
+            if let Some(parent) = arena.get_mut(parent_idx) {
+                parent.children.push(child_idx);
+            }
+            frontier.push_back((child_idx, child_hop, fid));
         }
     }
 
-    assemble_file_tree(&arena, 0)
+    match arena.first() {
+        Some(root) => assemble_file_tree(&arena, root),
+        None => TreeNode::line(styled_selector_line(root_label, None, true)),
+    }
 }
 
-fn assemble_file_tree(arena: &[BfsFileNode], idx: usize) -> TreeNode {
-    let item = &arena[idx];
+fn assemble_file_tree(arena: &[BfsFileNode], item: &BfsFileNode) -> TreeNode {
     let children: Vec<TreeNode> = item
         .children
         .iter()
-        .map(|&child_idx| assemble_file_tree(arena, child_idx))
+        .filter_map(|&child_idx| arena.get(child_idx))
+        .map(|child| assemble_file_tree(arena, child))
         .collect();
     if item.hop == 0 {
         return TreeNode::line(styled_selector_line(&item.label, None, true)).children(children);

@@ -223,11 +223,14 @@ fn shares(parts: &[u64]) -> Vec<String> {
         return vec![String::new(); parts.len()];
     }
     let mut tenths: Vec<u64> = parts.iter().map(|part| part * 1000 / whole).collect();
-    let mut closest: Vec<usize> = (0..parts.len()).collect();
-    closest.sort_by_key(|&at| std::cmp::Reverse(parts[at] * 1000 % whole));
     let left = 1000 - tenths.iter().sum::<u64>();
-    for &at in closest.iter().take(left as usize) {
-        tenths[at] += 1;
+    let mut closest: Vec<(&mut u64, u64)> = tenths
+        .iter_mut()
+        .zip(parts.iter().map(|part| part * 1000 % whole))
+        .collect();
+    closest.sort_by_key(|&(_, rest)| std::cmp::Reverse(rest));
+    for (filled, _) in closest.into_iter().take(left as usize) {
+        *filled += 1;
     }
     parts
         .iter()

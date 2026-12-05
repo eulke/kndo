@@ -406,33 +406,27 @@ fn is_top_level_help(args: &[String]) -> bool {
 fn scan_help_output_flags(args: &[String]) -> (OutputFormat, ColorWhen) {
     let mut fmt = OutputFormat::Text;
     let mut color = ColorWhen::Auto;
-    let mut i = 1usize;
-    while i < args.len() {
-        let arg = args[i].as_str();
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
         if let Some(val) = arg.strip_prefix("--format=") {
             if let Ok(parsed) = OutputFormat::from_str(val, true) {
                 fmt = parsed;
             }
         } else if arg == "--format"
-            && let Some(val) = args.get(i + 1)
+            && let Some(val) = rest.next()
+            && let Ok(parsed) = OutputFormat::from_str(val, true)
         {
-            if let Ok(parsed) = OutputFormat::from_str(val, true) {
-                fmt = parsed;
-            }
-            i += 1;
+            fmt = parsed;
         } else if let Some(val) = arg.strip_prefix("--color=") {
             if let Ok(parsed) = ColorWhen::from_str(val, true) {
                 color = parsed;
             }
         } else if arg == "--color"
-            && let Some(val) = args.get(i + 1)
+            && let Some(val) = rest.next()
+            && let Ok(parsed) = ColorWhen::from_str(val, true)
         {
-            if let Ok(parsed) = ColorWhen::from_str(val, true) {
-                color = parsed;
-            }
-            i += 1;
+            color = parsed;
         }
-        i += 1;
     }
     // Help has no SARIF form; `--format sarif --help` reads the text help.
     if fmt == OutputFormat::Sarif {

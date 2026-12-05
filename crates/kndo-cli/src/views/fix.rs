@@ -557,20 +557,20 @@ fn left_alone(report: &Report, triage: &Triage) -> Vec<(String, String)> {
     }
     groups
         .into_iter()
-        .map(|((check, confidence), members)| {
+        .filter_map(|((check, confidence), members)| {
             let heading = format!(
                 "left alone · {} {} {} `{}`: {}",
                 members.len(),
                 check.as_str(),
                 plural(members.len(), "is", "are"),
                 confidence.as_str(),
-                no_fix_said(members[0])
+                no_fix_said(members.first()?)
             );
             let names: Vec<String> = members
                 .iter()
                 .map(|f| format!("`{}`", name_of(f)))
                 .collect();
-            (heading, names.join(" "))
+            Some((heading, names.join(" ")))
         })
         .collect()
 }
@@ -590,7 +590,7 @@ fn what_is_left(doc: Doc, ctx: &FixViewCtx<'_>, left: &Left) -> Doc {
     let before: HashSet<&FindingId> = ctx.before.findings.iter().map(|f| &f.id).collect();
     let mut lines = Vec::new();
     for group in new_groups(left, &before) {
-        lines.extend(group.lines(ctx, left));
+        lines.extend(group.lines(ctx, left).into_iter().flatten());
     }
     lines.extend(
         as_they_were(findings, &before)
@@ -665,13 +665,13 @@ fn new_groups(left: &Left, before: &HashSet<&FindingId>) -> Vec<NewGroup> {
 impl NewGroup {
     /// Three lines: how many are new and the fix that left them, where they
     /// are with what kndo knows of them, and their names.
-    fn lines(&self, ctx: &FixViewCtx<'_>, left: &Left) -> [Line; 3] {
+    fn lines(&self, ctx: &FixViewCtx<'_>, left: &Left) -> Option<[Line; 3]> {
         let members: Vec<&Finding> = self
             .findings
             .iter()
             .filter_map(|&at| left.report.findings.get(at))
             .collect();
-        let first = members[0];
+        let first = *members.first()?;
         let mut said = format!("{} new {}", self.findings.len(), self.check.as_str());
         let here: Vec<&Fixing> = ctx
             .fixed
@@ -718,14 +718,14 @@ impl NewGroup {
             .iter()
             .map(|f| format!("`{}`", name_of(f)))
             .collect();
-        [
+        Some([
             lead(first.severity).plain(said),
             place,
             Line::new()
                 .plain(INDENT)
                 .plain(INDENT)
                 .plain(names.join(" ")),
-        ]
+        ])
     }
 }
 
@@ -746,16 +746,18 @@ fn as_they_were(findings: &[Finding], before: &HashSet<&FindingId>) -> Option<St
     let said: Vec<String> = groups
         .iter()
         .map(|(check, members)| {
-            let confidence = members[0].confidence;
-            let shared = members.iter().all(|f| f.confidence == confidence);
-            match shared && confidence != Confidence::Certain {
-                true => format!(
+            let shared = members.first().map(|f| f.confidence).filter(|&confidence| {
+                confidence != Confidence::Certain
+                    && members.iter().all(|f| f.confidence == confidence)
+            });
+            match shared {
+                Some(confidence) => format!(
                     "the {} `{}` {}",
                     members.len(),
                     confidence.as_str(),
                     check.as_str()
                 ),
-                false => format!("the {} {}", members.len(), check.as_str()),
+                None => format!("the {} {}", members.len(), check.as_str()),
             }
         })
         .collect();
@@ -803,8 +805,10 @@ fn next(ctx: &FixViewCtx<'_>) -> Next {
             .filter_map(|(at, _)| left.triage.fix(at))
             .filter(|planned| planned.fix.safety == FixSafety::Safe)
             .collect();
-        if !fresh.is_empty() && !ctx.cascade {
-            let check = fresh[0].fix.check;
+        if let Some(first) = fresh.first()
+            && !ctx.cascade
+        {
+            let check = first.fix.check;
             let one_check = fresh.iter().all(|planned| planned.fix.check == check);
             next.push(
                 ctx.rerun.fix("--cascade"),
@@ -974,15 +978,14 @@ impl Proposal {
     /// Where the fix edits and what kndo knows of its finding, as the row
     /// `kndo check` draws it: `path:line › Owner · check · confidence`.
     fn place(&self) -> String {
-        match &self.finding {
-            Some(finding) => finding_row(finding, None, Rowed::Page { with_id: false })[1]
-                .text()
-                .trim()
-                .to_string(),
-            None => match self.preview.line {
-                Some(line) => format!("{}:{line}", self.preview.path),
-                None => self.preview.path.to_string(),
-            },
+        if let Some(finding) = &self.finding
+            && let Some(row) = finding_row(finding, None, Rowed::Page { with_id: false }).get(1)
+        {
+            return row.text().trim().to_string();
+        }
+        match self.preview.line {
+            Some(line) => format!("{}:{line}", self.preview.path),
+            None => self.preview.path.to_string(),
         }
     }
 
@@ -1013,11 +1016,13 @@ impl Proposal {
             rows.iter().partition(|row| row.at < from);
         let mut lines = Vec::new();
         for (run, most) in [(above, 2), (rest, 3)] {
-            let shown = match run.len() <= most + 1 {
-                true => run.len(),
-                false => most,
+            // A run one row longer than `most` shows that row instead of a
+            // line saying one more.
+            let (shown, hidden) = match run.split_at_checked(most) {
+                Some((shown, hidden)) if hidden.len() > 1 => (shown, hidden),
+                _ => (run.as_slice(), &[][..]),
             };
-            for row in &run[..shown] {
+            for row in shown {
                 let (tone, sign) = match row.added {
                     true => (Tone::Added, "+"),
                     false => (Tone::Removed, "−"),
@@ -1028,7 +1033,6 @@ impl Proposal {
                         .cut(room, glyphs),
                 );
             }
-            let hidden = &run[shown..];
             if !hidden.is_empty() {
                 let done = match (
                     hidden.iter().all(|row| !row.added),
@@ -1267,8 +1271,9 @@ pub fn review_fixes_interactively<H: PromptHost + ?Sized>(
             review.chosen.push(fix.clone());
             continue;
         }
-        let then_safe = proposals[at + 1..]
+        let then_safe = proposals
             .iter()
+            .skip(at + 1)
             .filter(|later| later.fix.safety == FixSafety::Safe)
             .count();
         let mut card = FixCard::new(
@@ -1328,7 +1333,7 @@ pub fn review_fixes_interactively<H: PromptHost + ?Sized>(
                 auto_accept_safe = true;
             }
             DiffAction::Quit => {
-                for later in &proposals[at..] {
+                for later in proposals.iter().skip(at) {
                     if auto_accept_safe && later.fix.safety == FixSafety::Safe {
                         review.chosen.push(later.fix.clone());
                     } else {

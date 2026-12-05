@@ -31,8 +31,8 @@ use crate::views::fix::{FixCard, Proposal};
 use crate::views::graph::{Toward, impact_doc, links_doc};
 use kndo::analyze::CheckOptions;
 use kndo::{
-    Confidence, Fix, Keep, LineSpan, Pile, ProjectPath, Report, Severity, SymbolKind, Triage,
-    Visibility, Workspace,
+    Confidence, Finding, Fix, Keep, LineSpan, Pile, ProjectPath, Report, Severity, SymbolKind,
+    Triage, Visibility, Workspace,
 };
 use std::collections::{HashMap, HashSet};
 use surco_cli::interact::DiffAction;
@@ -183,7 +183,9 @@ impl Analysis {
         let mut piles = vec![Pile::Noted; report.findings.len()];
         for group in triage.groups() {
             for &at in &group.findings {
-                piles[at] = group.pile;
+                if let Some(pile) = piles.get_mut(at) {
+                    *pile = group.pile;
+                }
             }
         }
         let texts = report
@@ -209,8 +211,11 @@ impl Analysis {
                 path: file.path.clone(),
                 language: file.ir.language.to_string(),
                 symbols: file.ir.symbols.len(),
-                imports: graph.file_imports[file.id.index()].len(),
-                imported_by: graph.file_imported_by[file.id.index()].len(),
+                imports: graph.file_imports.get(file.id.index()).map_or(0, Vec::len),
+                imported_by: graph
+                    .file_imported_by
+                    .get(file.id.index())
+                    .map_or(0, Vec::len),
                 text: format!("{} {}", file.path, file.ir.language).to_lowercase(),
             })
             .collect();
@@ -253,7 +258,6 @@ impl Analysis {
         Opening {
             ws: &self.ws,
             findings: &self.report.findings,
-            triage: &self.triage,
             lists: Lists::Key,
         }
     }
@@ -331,7 +335,12 @@ impl ExploreApp {
 
     fn matches(&self, at: usize) -> bool {
         let needle = self.needle();
-        needle.is_empty() || self.now.texts[at].contains(&needle)
+        needle.is_empty()
+            || self
+                .now
+                .texts
+                .get(at)
+                .is_some_and(|text| text.contains(&needle))
     }
 
     /// The findings of `group` the filter keeps.
@@ -383,7 +392,7 @@ impl ExploreApp {
 
     fn pile_of(&self, entry: Entry) -> Pile {
         match entry {
-            Entry::Finding(at) => self.now.piles[at],
+            Entry::Finding(at) => self.now.piles.get(at).copied().unwrap_or(Pile::Noted),
             Entry::Group(pile, _) => pile,
         }
     }
@@ -392,10 +401,13 @@ impl ExploreApp {
         self.now.triage.pile(pile).nth(index)
     }
 
-    /// The pointed finding, when a finding is pointed at.
-    fn finding(&self) -> Option<usize> {
+    /// The pointed finding and its index in the report, when a finding is
+    /// pointed at.
+    fn finding(&self) -> Option<(usize, &Finding)> {
         match (self.view, self.entry()) {
-            (View::Triage, Some(Entry::Finding(at))) => Some(at),
+            (View::Triage, Some(Entry::Finding(at))) => {
+                Some((at, self.now.report.findings.get(at)?))
+            }
             _ => None,
         }
     }
@@ -436,9 +448,8 @@ impl ExploreApp {
     fn selector(&self) -> Option<String> {
         match self.view {
             View::Triage => {
-                let at = self.finding()?;
-                node_of(&self.now.ws, &self.now.report.findings[at].subject)
-                    .map(|node| node.selector)
+                let (_, f) = self.finding()?;
+                node_of(&self.now.ws, &f.subject).map(|node| node.selector)
             }
             View::Files => self.file().map(|file| file.path.to_string()),
             View::Symbols => self.symbol().map(|symbol| symbol.selector.clone()),
@@ -483,15 +494,20 @@ impl ExploreApp {
                     .and_then(|entry| sequence.iter().position(|e| *e == entry))
                     .unwrap_or(0);
                 let to = at.saturating_add_signed(by).min(last);
-                self.pointed = Some(sequence[to]);
+                self.pointed = sequence.get(to).copied();
             }
             View::Files | View::Symbols => {
-                let (slot, len) = match self.view {
-                    View::Files => (0, self.files().len()),
-                    _ => (1, self.symbols().len()),
+                let len = match self.view {
+                    View::Files => self.files().len(),
+                    _ => self.symbols().len(),
                 };
                 let last = len.saturating_sub(1);
-                self.at[slot] = self.at[slot].min(last).saturating_add_signed(by).min(last);
+                let [files_at, symbols_at] = &mut self.at;
+                let at = match self.view {
+                    View::Files => files_at,
+                    _ => symbols_at,
+                };
+                *at = (*at).min(last).saturating_add_signed(by).min(last);
             }
         }
     }
@@ -517,11 +533,10 @@ impl ExploreApp {
         if self.refuses_to_write() {
             return;
         }
-        let Some(at) = self.finding() else {
+        let Some((at, f)) = self.finding() else {
             return;
         };
         let Some(planned) = self.now.triage.fix(at) else {
-            let f = &self.now.report.findings[at];
             self.said = Some(Noted::new(
                 Mark::Skipped,
                 format!("no fix · {}", no_fix_said(f)),
@@ -545,10 +560,10 @@ impl ExploreApp {
         if self.refuses_to_write() {
             return;
         }
-        let Some(at) = self.finding() else {
+        let Some((at, f)) = self.finding() else {
             return;
         };
-        match self.now.ws.keep_at(&self.now.report.findings[at]) {
+        match self.now.ws.keep_at(f) {
             Ok(keep) => {
                 self.asking = Asking::Keep {
                     at,
@@ -856,7 +871,7 @@ impl ExploreApp {
             .map(|hidden| Line::new().plain(INDENT).then(hidden))
             .into_iter()
             .collect();
-        for &entry in &entries[skip..] {
+        for &entry in entries.iter().skip(skip) {
             let on = Some(entry) == pointed;
             rows.push(self.entry_row(entry, on, shape));
             if on {
@@ -893,18 +908,18 @@ impl ExploreApp {
     fn entry_row(&self, entry: Entry, on: bool, shape: &Shape) -> Line {
         let mut lead = Line::pointed(on, shape.glyphs);
         if let Entry::Finding(at) = entry
-            && matches!(self.now.piles[at], Pile::OneCause | Pile::Noted)
+            && matches!(self.now.piles.get(at), Some(Pile::OneCause | Pile::Noted))
         {
             lead = lead.plain(INDENT);
         }
         let cells = shape.cells.saturating_sub(cell_width(&lead.text()));
         let row = match entry {
-            Entry::Finding(at) => finding_row(
-                &self.now.report.findings[at],
-                self.now.triage.fix(at),
-                Rowed::Listed { cells },
-            )
-            .remove(0),
+            Entry::Finding(at) => match self.now.report.findings.get(at) {
+                Some(f) => {
+                    finding_row(f, self.now.triage.fix(at), Rowed::Listed { cells }).remove(0)
+                }
+                None => Line::new(),
+            },
             Entry::Group(pile, index) => self.group_row(pile, index, cells),
         };
         lead.then(row).on_the_selection(on)
@@ -920,15 +935,18 @@ impl ExploreApp {
         let findings = &self.now.report.findings;
         let severity = members
             .first()
-            .map_or(Severity::Info, |&at| findings[at].severity);
+            .and_then(|&at| findings.get(at))
+            .map_or(Severity::Info, |f| f.severity);
         let check = group.check.as_str();
         let (said, short) = match pile {
             Pile::OneCause => {
                 let name = group.name.as_deref().unwrap_or_default();
-                let reach = self
-                    .now
-                    .opening()
-                    .reach(&members.iter().map(|&at| &findings[at]).collect::<Vec<_>>());
+                let reach = self.now.opening().reach(
+                    &members
+                        .iter()
+                        .filter_map(|&at| findings.get(at))
+                        .collect::<Vec<_>>(),
+                );
                 (
                     marked(severity)
                         .plain(cause_said(group.check, name))
@@ -1067,11 +1085,13 @@ impl ExploreApp {
     /// A finding as `kndo check --full` opens it: a warning or error with
     /// its source, an info finding as its row, then what kndo knows of it.
     fn finding_detail(&self, at: usize) -> Doc {
+        let Some(f) = self.now.report.findings.get(at) else {
+            return Doc::new();
+        };
         let opening = self.now.opening();
         let mut sources = HashMap::new();
-        let problem = opening.problem(at, &mut sources);
-        let facts = opening.facts(at, &problem);
-        let f = &self.now.report.findings[at];
+        let problem = opening.problem(f, &mut sources);
+        let facts = opening.facts(f, self.now.triage.fix(at), &problem);
         let doc = match f.severity {
             Severity::Info => Doc::new().with(Block::Lines(finding_row(
                 f,
@@ -1097,7 +1117,8 @@ impl ExploreApp {
                 let members = self.members(group);
                 let severity = members
                     .first()
-                    .map_or(Severity::Info, |&at| self.now.report.findings[at].severity);
+                    .and_then(|&at| self.now.report.findings.get(at))
+                    .map_or(Severity::Info, |f| f.severity);
                 Doc::new().with(Block::Lines(vec![
                     views::finding::lead(severity).plain(format!(
                         "{} {} · {}",
@@ -1299,7 +1320,13 @@ impl ExploreApp {
     }
 
     fn keep_overlay(&self, at: usize, keep: &Keep, reason: &TypedLine) -> Overlay {
-        let f = &self.now.report.findings[at];
+        let name = self
+            .now
+            .report
+            .findings
+            .get(at)
+            .map(|f| named(&self.now.ws, f))
+            .unwrap_or_default();
         let asked = Line::new().plain(format!(
             "kndo writes `{}` above line {} of {}",
             keep.comment("<reason>"),
@@ -1309,11 +1336,7 @@ impl ExploreApp {
         let answer = TypedAnswer::new(asked, TypedRow::from_line("reason: ", reason))
             .placeholder("why it stays")
             .hint("enter writes it · an empty reason or esc writes nothing");
-        Overlay::new(
-            format!("keep {}", named(&self.now.ws, f)),
-            Doc::new().with(answer),
-        )
-        .legend(
+        Overlay::new(format!("keep {name}"), Doc::new().with(answer)).legend(
             Legend::new()
                 .key("enter", "write it")
                 .key("esc", "write nothing"),
@@ -1500,8 +1523,13 @@ fn window_source(
     }
     let target = center_line.clamp(1, total);
     let start_idx = target.saturating_sub(1 + context_before);
-    let end_idx = (start_idx + max_lines).min(total);
-    let slice = lines[start_idx..end_idx].join("\n");
+    let slice = lines
+        .iter()
+        .skip(start_idx)
+        .take(max_lines)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
     (slice, start_idx + 1, total)
 }
 

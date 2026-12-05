@@ -83,8 +83,10 @@ pub fn workspace_name(ws: &Workspace) -> String {
     {
         return u.name.to_string();
     }
-    if ws.graph().units.len() == 1 && ws.graph().units[0].name != "root" {
-        return ws.graph().units[0].name.to_string();
+    if let [unit] = ws.graph().units.as_slice()
+        && unit.name != "root"
+    {
+        return unit.name.to_string();
     }
     if let Some(root) = ws.root_dir()
         && let Some(name) = root
@@ -164,15 +166,15 @@ pub fn format_subject_short(subject: &Subject, lines: Option<LineSpan>) -> Strin
 
 /// Format a cycle chain concisely (collapsing shared directory prefix for tail items).
 pub fn format_cycle_chain(files: &[kndo::ProjectPath]) -> String {
-    let Some(first) = files.first() else {
+    let Some((first, rest)) = files.split_first() else {
         return String::new();
     };
-    if files.len() == 1 {
+    if rest.is_empty() {
         return first.to_string();
     }
     let first_dir = first.dir();
     let mut parts = vec![first.to_string()];
-    for p in &files[1..] {
+    for p in rest {
         if !first_dir.is_empty() && p.dir() == first_dir {
             let rel = p
                 .as_str()

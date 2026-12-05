@@ -359,7 +359,7 @@ impl<'a> Page<'a> {
         let members: Vec<&Finding> = groups
             .iter()
             .flat_map(|group| &group.findings)
-            .map(|&at| &self.findings[at])
+            .filter_map(|&at| self.findings.get(at))
             .collect();
         let count = members.len();
         if self.listing == Listing::Whole {
@@ -434,10 +434,13 @@ impl<'a> Page<'a> {
     fn opened(&self, mut doc: Doc, groups: &[&Group], sources: &mut Sources) -> Doc {
         let mut quiet: Vec<Line> = Vec::new();
         for group in groups {
-            let Some((&head, rest)) = group.findings.split_first() else {
+            let Some((head, rest)) = group.findings.split_first() else {
                 continue;
             };
-            if self.findings[head].severity == Severity::Info {
+            let Some(head) = self.findings.get(*head) else {
+                continue;
+            };
+            if head.severity == Severity::Info {
                 quiet.extend(group.findings.iter().flat_map(|&at| self.row(at)));
                 continue;
             }
@@ -446,31 +449,37 @@ impl<'a> Page<'a> {
                     Tone::Muted,
                     format!("and {} more, one to a line", rest.len()),
                 ))
-                .chain(rest.iter().map(|&at| {
-                    let f = &self.findings[at];
-                    let line = Line::new()
-                        .plain(INDENT)
-                        .plain(INDENT)
-                        .plain(INDENT)
-                        .plain(place_of(f));
-                    match self.depth == Depth::Dig {
-                        true => line.push(Tone::Muted, format!(" · {}", f.id.as_str())),
-                        false => line,
-                    }
-                }));
+                .chain(
+                    rest.iter()
+                        .filter_map(|&at| self.findings.get(at))
+                        .map(|f| {
+                            let line = Line::new()
+                                .plain(INDENT)
+                                .plain(INDENT)
+                                .plain(INDENT)
+                                .plain(place_of(f));
+                            match self.depth == Depth::Dig {
+                                true => line.push(Tone::Muted, format!(" · {}", f.id.as_str())),
+                                false => line,
+                            }
+                        }),
+                );
                 doc = doc
                     .with(self.opening().problem(head, sources))
                     .with(Block::Lines(others.collect()));
                 continue;
             }
             for &at in &group.findings {
-                if self.findings[at].severity == Severity::Info {
+                let Some(f) = self.findings.get(at) else {
+                    continue;
+                };
+                if f.severity == Severity::Info {
                     quiet.extend(self.row(at));
                     continue;
                 }
                 let opening = self.opening();
-                let problem = opening.problem(at, sources);
-                let facts = opening.facts(at, &problem);
+                let problem = opening.problem(f, sources);
+                let facts = opening.facts(f, self.triage.fix(at), &problem);
                 doc = doc.with(problem).with(facts);
             }
         }
@@ -484,14 +493,16 @@ impl<'a> Page<'a> {
         Opening {
             ws: self.ws,
             findings: self.findings,
-            triage: self.triage,
             lists: Lists::Command(self.rerun),
         }
     }
 
     fn row(&self, at: usize) -> Vec<Line> {
+        let Some(f) = self.findings.get(at) else {
+            return Vec::new();
+        };
         finding_row(
-            &self.findings[at],
+            f,
             self.triage.fix(at),
             Rowed::Page {
                 with_id: self.depth == Depth::Dig,
@@ -569,7 +580,6 @@ impl<'a> Page<'a> {
 pub(crate) struct Opening<'a> {
     pub ws: &'a Workspace,
     pub findings: &'a [Finding],
-    pub triage: &'a Triage,
     /// What the `used by` and `uses` facts point at to list the edges.
     pub lists: Lists<'a>,
 }
@@ -592,8 +602,9 @@ impl Opening<'_> {
             0..=4 => spread.len(),
             _ => 3,
         };
-        let mut said: Vec<String> = spread[..shown]
+        let mut said: Vec<String> = spread
             .iter()
+            .take(shown)
             .map(|(place, count)| format!("{place} {count}"))
             .collect();
         if spread.len() > shown {
@@ -608,7 +619,7 @@ impl Opening<'_> {
         let members: Vec<&Finding> = group
             .findings
             .iter()
-            .map(|&at| &self.findings[at])
+            .filter_map(|&at| self.findings.get(at))
             .collect();
         let Some(first) = members.first() else {
             return Vec::new();
@@ -667,8 +678,7 @@ impl Opening<'_> {
 
     /// A warning or error with its source; the owner, when it has one, beside
     /// the marked name.
-    pub(crate) fn problem(&self, at: usize, sources: &mut Sources) -> Problem {
-        let f = &self.findings[at];
+    pub(crate) fn problem(&self, f: &Finding, sources: &mut Sources) -> Problem {
         let severity = match f.severity {
             Severity::Error => SurcoSeverity::Error,
             Severity::Warning | Severity::Info => SurcoSeverity::Warning,
@@ -684,8 +694,12 @@ impl Opening<'_> {
 
     /// What kndo knows about one finding: who uses it and what it uses, the
     /// fix or why there is none, how to keep it, and its id.
-    pub(crate) fn facts(&self, at: usize, problem: &Problem) -> Labelled {
-        let f = &self.findings[at];
+    pub(crate) fn facts(
+        &self,
+        f: &Finding,
+        fix: Option<&PlannedFix>,
+        problem: &Problem,
+    ) -> Labelled {
         let lead = match &problem.at {
             Some(place) => format!("{INDENT}{} ", place.pad()),
             None => format!("{INDENT}{INDENT}"),
@@ -701,7 +715,7 @@ impl Opening<'_> {
                 )
                 .row(label("uses"), Some(self.reached(uses, "uses", &node)));
         }
-        facts = match self.triage.fix(at) {
+        facts = match fix {
             Some(planned) => {
                 let word = match planned.fix.safety {
                     FixSafety::Safe => "fix",
@@ -820,8 +834,14 @@ impl Node {
                 )
             }
             NodeRef::File(file) => (
-                (graph.file_imported_by[file.index()].len(), "file"),
-                (graph.file_imports[file.index()].len(), "file"),
+                (
+                    graph.file_imported_by.get(file.index()).map_or(0, Vec::len),
+                    "file",
+                ),
+                (
+                    graph.file_imports.get(file.index()).map_or(0, Vec::len),
+                    "file",
+                ),
             ),
         }
     }
@@ -1180,57 +1200,54 @@ fn order_cycle_files(ws: &Workspace, files: &[ProjectPath]) -> Vec<ProjectPath> 
         return files.to_vec();
     }
     let graph = ws.graph();
-    let fids: Vec<Option<kndo::FileId>> = files
+    let Some(ids) = files
         .iter()
         .map(|p| graph.file_by_path(p).map(|gf| gf.id))
-        .collect();
-    if fids.iter().any(Option::is_none) {
+        .collect::<Option<Vec<kndo::FileId>>>()
+    else {
         return files.to_vec();
+    };
+    let Some(&first) = ids.first() else {
+        return files.to_vec();
+    };
+
+    fn loads(graph: &kndo::CodeGraph, from: kndo::FileId, to: kndo::FileId) -> bool {
+        graph.file_imports.get(from.index()).is_some_and(|imports| {
+            imports
+                .iter()
+                .any(|&(t, timing)| t == to && timing == ImportTiming::Load)
+        })
     }
-    let ids: Vec<kndo::FileId> = fids.into_iter().flatten().collect();
-    let n = ids.len();
 
     // Find a Hamiltonian cycle among `ids` using Load-time imports.
     fn dfs(
-        cur_idx: usize,
+        cur: kndo::FileId,
         ids: &[kndo::FileId],
         graph: &kndo::CodeGraph,
-        used: &mut [bool],
         order: &mut Vec<usize>,
     ) -> bool {
         if order.len() == ids.len() {
-            let cur_fid = ids[cur_idx];
-            let first_fid = ids[order[0]];
-            return graph.file_imports[cur_fid.index()]
-                .iter()
-                .any(|&(t, timing)| t == first_fid && timing == ImportTiming::Load);
+            return ids.first().is_some_and(|&first| loads(graph, cur, first));
         }
-        let cur_fid = ids[cur_idx];
-        for (next_idx, &next_fid) in ids.iter().enumerate() {
-            if used[next_idx] {
+        for (next_idx, &next) in ids.iter().enumerate() {
+            if order.contains(&next_idx) || !loads(graph, cur, next) {
                 continue;
             }
-            let has_edge = graph.file_imports[cur_fid.index()]
-                .iter()
-                .any(|&(t, timing)| t == next_fid && timing == ImportTiming::Load);
-            if has_edge {
-                used[next_idx] = true;
-                order.push(next_idx);
-                if dfs(next_idx, ids, graph, used, order) {
-                    return true;
-                }
-                order.pop();
-                used[next_idx] = false;
+            order.push(next_idx);
+            if dfs(next, ids, graph, order) {
+                return true;
             }
+            order.pop();
         }
         false
     }
 
-    let mut used = vec![false; n];
-    used[0] = true;
     let mut order = vec![0];
-    if dfs(0, &ids, graph, &mut used, &mut order) {
-        order.into_iter().map(|i| files[i].clone()).collect()
+    if dfs(first, &ids, graph, &mut order) {
+        order
+            .into_iter()
+            .filter_map(|i| files.get(i).cloned())
+            .collect()
     } else {
         files.to_vec()
     }
@@ -1242,9 +1259,7 @@ fn inspect_cycle_edges(
     finding_has_safe_fix: bool,
 ) -> Vec<CycleEdgeDetail> {
     let mut details = Vec::with_capacity(cycle_files.len());
-    for i in 0..cycle_files.len() {
-        let from_path = &cycle_files[i];
-        let to_path = &cycle_files[(i + 1) % cycle_files.len()];
+    for (from_path, to_path) in cycle_files.iter().zip(cycle_files.iter().cycle().skip(1)) {
         let from_file = ws.graph().file_by_path(from_path);
         let to_file = ws.graph().file_by_path(to_path);
 
