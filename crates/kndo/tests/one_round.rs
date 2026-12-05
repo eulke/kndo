@@ -469,6 +469,65 @@ fn typescript_a_cycle_converts_only_when_one_import_breaks_it() {
     assert!(!safe.wrote_fix_for("src/b.ts#B"));
 }
 
+/// private-type-leak × internal-only: a leak through an export only its
+/// file uses ends when the export narrows, so only the leak through an
+/// export used elsewhere is reported, and promoting its type keeps that
+/// type exposed. duplicate × unused: unused code duplicates nothing.
+#[test]
+fn typescript_leaks_and_duplicates_count_only_code_that_stays() {
+    let files = [
+        (
+            "package.json",
+            "{\n  \"name\": \"one-round\",\n  \"version\": \"1.0.0\",\n  \"main\": \"src/index.ts\"\n}\n",
+        ),
+        (
+            "src/index.ts",
+            "import { area } from './shape';\nimport { makeBox } from './box';\nimport { scaled } from './scale';\n\n\
+             export function total(): number {\n  return area() + makeBox().w + scaled(2);\n}\n",
+        ),
+        (
+            "src/shape.ts",
+            "interface Shape {\n  side: number;\n}\n\n\
+             export function makeShape(): Shape {\n  return { side: 2 };\n}\n\n\
+             export function area(): number {\n  return makeShape().side;\n}\n",
+        ),
+        (
+            "src/box.ts",
+            "interface Box {\n  w: number;\n}\n\n\
+             export function makeBox(): Box {\n  return { w: 1 };\n}\n",
+        ),
+        (
+            "src/scale.ts",
+            "export function scaled(n: number): number {\n  if (n > 1) {\n    return n * 2;\n  }\n  if (n < -1) {\n    return n * 3;\n  }\n  return n;\n}\n",
+        ),
+        (
+            "src/old.ts",
+            "function oldScaled(n: number): number {\n  if (n > 1) {\n    return n * 2;\n  }\n  if (n < -1) {\n    return n * 3;\n  }\n  return n;\n}\n",
+        ),
+    ];
+    let (safe, unsafe_too) = assert_one_round_holds(&files);
+    assert!(
+        safe.finding("src/shape.ts#makeShape")
+            .is_some_and(|f| f.check == Check::InternalOnly)
+    );
+    let leaks: Vec<String> = safe
+        .first
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::PrivateTypeLeak)
+        .map(|f| f.subject.render())
+        .collect();
+    assert_eq!(leaks, ["src/box.ts#makeBox"]);
+    assert!(unsafe_too.wrote_fix_for("src/box.ts#makeBox"));
+    assert!(
+        !safe
+            .first
+            .findings
+            .iter()
+            .any(|f| f.check == Check::Duplicate)
+    );
+}
+
 /// unused × unused: a type used through a re-export keeps the module it is
 /// nested in, so no fix removes the module from under the re-export.
 #[test]

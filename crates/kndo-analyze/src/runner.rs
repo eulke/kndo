@@ -78,6 +78,17 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
     let overrides = OverrideSet::from_packs(&opts.packs);
     let liveness = compute_liveness(graph, &opts.packs);
     let unused = compute_unused_code(graph, &liveness, &opts.packs);
+    let internal_only = match opts.checks.contains(&Check::InternalOnly)
+        && !overrides.is_check_disabled(Check::InternalOnly)
+    {
+        true => checks::internal_only(graph, &liveness, &unused),
+        false => Vec::new(),
+    };
+    // The internal-only findings the user does not keep, which kndo narrows.
+    let narrowed: Vec<&Finding> = internal_only
+        .iter()
+        .filter(|f| !overrides.is_exempt(graph, f) && !is_suppressed(graph, f))
+        .collect();
     let mut raw: Vec<Finding> = Vec::new();
 
     for &check in &opts.checks {
@@ -86,7 +97,7 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
         }
         match check {
             Check::Unused => raw.extend(unused.findings().iter().cloned()),
-            Check::InternalOnly => raw.extend(checks::internal_only(graph, &liveness, &unused)),
+            Check::InternalOnly => raw.extend(internal_only.iter().cloned()),
             Check::TestOnly => {
                 raw.extend(checks::test_only(graph, &liveness, &unused, &opts.packs))
             }
@@ -101,8 +112,10 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
                 raw.extend(checks::unresolved_imports(graph, &opts.packs));
             }
             Check::VersionSkew => raw.extend(checks::version_skew(graph)),
-            Check::PrivateTypeLeak => raw.extend(checks::private_type_leak(graph, &liveness)),
-            Check::Duplicate => raw.extend(checks::duplicate(graph, &liveness)),
+            Check::PrivateTypeLeak => {
+                raw.extend(checks::private_type_leak(graph, &liveness, &narrowed));
+            }
+            Check::Duplicate => raw.extend(checks::duplicate(graph, &liveness, &unused)),
             Check::Untested => {
                 if let Some(ref cov) = opts.coverage {
                     raw.extend(coverage::untested(graph, &liveness, cov));

@@ -1263,7 +1263,12 @@ pub fn version_skew(graph: &CodeGraph) -> Vec<Finding> {
 
 /// Exported functions/methods whose declared return or parameter type is a non-exported
 /// type declared in the same file (gated by strict signature visibility & published library API).
-pub fn private_type_leak(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
+/// A function `narrowed` reports as internal-only leaks nothing: narrowing it ends the leak.
+pub fn private_type_leak(
+    graph: &CodeGraph,
+    liveness: &Liveness,
+    narrowed: &[&Finding],
+) -> Vec<Finding> {
     let mut out = Vec::new();
     for f in &graph.files {
         if !f.semantics.strict_signature_visibility
@@ -1321,6 +1326,10 @@ pub fn private_type_leak(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding>
                 || !sym.kind.is_callable()
                 || liveness.is_test_root(sid)
                 || !all_owners_exported(graph, liveness, sid)
+                || narrowed.iter().any(|n| {
+                    matches!(&n.subject, Subject::Symbol { path, owner: None, name, .. }
+                        if *path == f.path && *name == sym.name && owner_name.is_none())
+                })
             {
                 continue;
             }
@@ -1413,7 +1422,9 @@ fn collect_leaked_types<'a>(
 
 /// Structurally identical callable bodies (alpha-normalized Type-1 + Type-2 clones),
 /// with liveness-aware filtering for test roots, test-mounted files, and trait/interface witnesses.
-pub fn duplicate(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
+/// Unused code goes, so it duplicates nothing that lasts: its `unused` finding
+/// says what to do with it.
+pub fn duplicate(graph: &CodeGraph, liveness: &Liveness, unused: &UnusedCode) -> Vec<Finding> {
     const MIN_NON_BRANCHING_DUPLICATE_LINES: u32 = 15;
     let mut groups: BTreeMap<(&str, u64), Vec<SymbolId>> = BTreeMap::new();
     for f in &graph.files {
@@ -1448,7 +1459,10 @@ pub fn duplicate(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
             if is_in_test_root_chain(graph, liveness, sid) {
                 continue;
             }
-            if liveness.is_witness(sid) || is_structural_witness(graph, f, sid, sym) {
+            if liveness.is_witness(sid)
+                || is_structural_witness(graph, f, sid, sym)
+                || unused.finding_for(f.id, Some(sid)).is_some()
+            {
                 continue;
             }
             groups

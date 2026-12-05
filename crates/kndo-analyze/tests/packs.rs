@@ -3,7 +3,7 @@
 
 use kndo_analyze::runner::run_checks;
 use kndo_analyze::{
-    CheckOptions, compute_liveness, compute_unused_code, private_type_leak, test_only,
+    CheckOptions, UnusedCode, compute_liveness, compute_unused_code, private_type_leak, test_only,
     undeclared_dependencies, unresolved_imports, unused_dependencies,
 };
 use kndo_graph::cache::CacheStats;
@@ -546,7 +546,7 @@ fn private_type_leak_gates_owners_aliases_and_generics_cleanly() {
     wire_hierarchy(&mut g);
 
     let liveness = compute_liveness(&g, &[]);
-    let leaks = private_type_leak(&g, &liveness);
+    let leaks = private_type_leak(&g, &liveness, &[]);
     let rendered: Vec<String> = leaks.iter().map(|f| f.subject.render()).collect();
     assert_eq!(
         rendered,
@@ -1699,7 +1699,7 @@ fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_fi
     );
     add_file(&mut g_alias, f_alias);
     let liv_alias = compute_liveness(&g_alias, &[]);
-    let leaks = private_type_leak(&g_alias, &liv_alias);
+    let leaks = private_type_leak(&g_alias, &liv_alias, &[]);
     let leak_subjects: Vec<String> = leaks.iter().map(|f| f.subject.render()).collect();
     assert_eq!(leak_subjects, vec!["lib/api.src#leak_cyclic"]);
 
@@ -2676,7 +2676,7 @@ fn fn1_scoped_ambiguous_names_respects_units_visibility_ecosystems_and_modes() {
     );
 
     // Quick sanity check that `duplicate` is exported from `kndo_analyze`
-    let _ = duplicate(&g, &liv);
+    let _ = duplicate(&g, &liv, &compute_unused_code(&g, &liv, &[]));
 }
 
 #[test]
@@ -2817,7 +2817,7 @@ fn fp18_duplicate_exempts_witnesses_test_roots_and_short_linear_wrappers() {
     };
 
     let liv = compute_liveness(&g, &[pack]);
-    let dups = duplicate(&g, &liv);
+    let dups = duplicate(&g, &liv, &UnusedCode::default());
     let subjects: Vec<String> = dups.iter().map(|f| f.subject.render()).collect();
 
     assert_eq!(

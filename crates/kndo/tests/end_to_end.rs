@@ -1095,7 +1095,8 @@ export function differentLogic(items: number[]): number {
     .unwrap();
 
     let liveness = analyze::compute_liveness(ws.graph(), ws.active_packs());
-    let dups = analyze::duplicate(ws.graph(), &liveness);
+    let unused = analyze::compute_unused_code(ws.graph(), &liveness, ws.active_packs());
+    let dups = analyze::duplicate(ws.graph(), &liveness, &unused);
     assert_eq!(
         dups.len(),
         1,
