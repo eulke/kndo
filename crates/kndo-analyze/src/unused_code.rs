@@ -12,11 +12,13 @@
 //! has no known enclosing symbol, so it stays evidence.
 //!
 //! Code nested in an unused symbol, such as the constructor of an unused class,
-//! is removed with it, so it is unused code too. A symbol the user keeps with
-//! `kndo-ignore` or a pack exemption is not unused code: it stays in the
-//! source, so what it refers to stays used. Its own finding is still produced
-//! so the runner counts it as suppressed. An unused file the user keeps is not
-//! unused code either.
+//! is removed with it, so it is unused code too, unless code outside the set
+//! refers to it: then it is used, and so is what it refers to. A member declared
+//! outside its type's body, as in a Rust `impl` block, cannot outlive the type,
+//! so a used one keeps the type. A symbol the user keeps with `kndo-ignore` or a
+//! pack exemption is not unused code: it stays in the source, so what it refers
+//! to stays used. Its own finding is still produced so the runner counts it as
+//! suppressed. An unused file the user keeps is not unused code either.
 //!
 //! A finding that holds only because the code using its subject is unused
 //! lists those `unused` findings in `depends_on`, names them in its message,
@@ -181,14 +183,11 @@ pub fn compute_unused_code(
         .filter(|(_, c)| c.symbol.is_none() && !c.kept)
         .map(|(i, c)| (c.file, i))
         .collect();
-    let kept_symbols: HashSet<SymbolId> = candidates
-        .iter()
-        .filter(|c| c.kept)
-        .filter_map(|c| c.symbol)
-        .collect();
-    // Code whose references always count: reached by the flood, or kept.
+    // Code outside the unused set whose references count: reached by the
+    // flood, exempt, or a candidate out of the set (kept, or used from outside
+    // it). Read only after checking the set itself.
     let is_used = |sid: SymbolId| {
-        liveness.is_symbol_alive(sid) || liveness.is_exempt(sid) || kept_symbols.contains(&sid)
+        liveness.is_symbol_alive(sid) || liveness.is_exempt(sid) || candidate_of.contains_key(&sid)
     };
     let mut unused: HashSet<SymbolId> = candidates
         .iter()
@@ -236,6 +235,23 @@ pub fn compute_unused_code(
                 }
             });
         }
+        // Members declared outside the type: unused ones release it when they
+        // are used, without being what its finding depends on.
+        let mut members: Vec<SymbolId> = Vec::new();
+        for &member in graph.type_members.get(&sid).into_iter().flatten() {
+            if has_live_use {
+                break;
+            }
+            if graph.symbol(member).owner_type.is_none()
+                || (has_any_live_file && !liveness.is_file_alive(member.file))
+            {
+                continue;
+            }
+            match unused_from(Some(member)) {
+                Some(from) => members.push(from),
+                None => has_live_use = true,
+            }
+        }
         if has_live_use {
             if !candidate.kept {
                 queue.push_back(sid);
@@ -243,7 +259,7 @@ pub fn compute_unused_code(
             continue;
         }
         if !candidate.kept {
-            for &from in &found.symbols {
+            for &from in found.symbols.iter().chain(&members) {
                 uses.entry(from).or_default().push(sid);
             }
         }
@@ -253,15 +269,11 @@ pub fn compute_unused_code(
         unused.remove(sid);
     }
 
-    // Greatest fixed point. A symbol out of the set is used code once no
-    // symbol it is nested in is still unused; from then on what it and the
-    // code nested in it refer to is used too.
+    // Greatest fixed point. A symbol out of the set is used code, and so is
+    // what it and the code nested in it refer to.
     let nested = nested_symbols(graph, &candidates);
     let mut now_used: HashSet<SymbolId> = HashSet::new();
     while let Some(dropped) = queue.pop_front() {
-        if nearest_unused(graph, dropped, &unused, &is_used).is_some() {
-            continue;
-        }
         let mut stack = vec![dropped];
         while let Some(sid) = stack.pop() {
             if !now_used.insert(sid) {
@@ -329,6 +341,7 @@ pub fn compute_unused_code(
 }
 
 /// The nearest unused symbol `sid` is or is nested in, stopping at used code.
+/// `None` for code in a file the flood never reached, which the caller weighs.
 fn nearest_unused(
     graph: &CodeGraph,
     sid: SymbolId,
@@ -572,8 +585,8 @@ mod tests {
     use kndo_graph::{GraphFile, ResolvedEdge};
     use kndo_model::{
         AmbiguityReason, FileIR, FileRole, FindingId, LanguageSemantics, ProjectPath, Receiver,
-        RefIdx, RefKind, Reference, Resolution, Suppression, Symbol, UnreadSpan, Visibility,
-        VisibilityModel,
+        RefIdx, RefKind, Reference, Resolution, Suppression, Symbol, TypeExpr, UnreadSpan,
+        Visibility, VisibilityModel,
     };
     use std::collections::BTreeMap;
 
@@ -958,6 +971,40 @@ mod tests {
         // Once the type is used, so is what its constructor refers to.
         fx.refer_ambiguously(main, None, "Shape", Receiver::None);
         assert!(fx.unused().findings().is_empty());
+    }
+
+    #[test]
+    fn used_code_nested_in_an_unused_symbol_keeps_what_it_refers_to() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        let module = fx.symbol(main, "extra", SymbolKind::Module, None);
+        let run = fx.symbol(main, "run", SymbolKind::Function, Some(module));
+        let helper = fx.function(main, "helper");
+        fx.refer(main, Some(run), helper);
+        fx.refer_ambiguously(main, None, "run", Receiver::None);
+
+        assert_eq!(reported(&fx.unused()), ["src/main.x#extra"]);
+    }
+
+    #[test]
+    fn a_used_member_declared_outside_its_type_keeps_the_type() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        let module = fx.symbol(main, "extra", SymbolKind::Module, None);
+        let events = fx.symbol(main, "Events", SymbolKind::Type, Some(module));
+        // An `impl Events` block inside the module: its methods sit in the
+        // module and belong to the type.
+        let new = fx.symbol(main, "new", SymbolKind::Method, None);
+        let symbol = &mut fx.graph.files[main.index()].ir.symbols[new.index.index()];
+        symbol.owner = Some(module.index);
+        symbol.owner_type = Some(TypeExpr::named("Events"));
+        fx.graph.type_members.entry(events).or_default().push(new);
+        fx.refer(main, Some(module), events);
+        fx.refer_ambiguously(main, None, "new", Receiver::Unknown);
+
+        assert_eq!(reported(&fx.unused()), ["src/main.x#extra"]);
     }
 
     #[test]
