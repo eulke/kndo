@@ -1,4 +1,5 @@
 //! End-to-end tests for deterministic autofixing, syntax guard, and fixed-point cascade.
+#![cfg(test)]
 
 use kndo::analyze::CheckOptions;
 use kndo::{

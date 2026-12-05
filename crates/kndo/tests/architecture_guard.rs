@@ -1,6 +1,7 @@
 //! Architectural guard: verifies that all language-agnostic shared crates
 //! (`kndo-model`, `kndo-syntax`, `kndo-graph`, `kndo-analyze`) remain 100% blind
 //! to specific languages, ecosystems, and Tree-sitter grammar node kinds.
+#![cfg(test)]
 
 use std::path::PathBuf;
 

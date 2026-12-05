@@ -1,4 +1,5 @@
 //! Adversarial hardening, composition, manifest-tool, and CI-filtering tests.
+#![cfg(test)]
 
 use kndo::analyze::CheckOptions;
 use kndo::{

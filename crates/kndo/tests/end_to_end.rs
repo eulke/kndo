@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use kndo::analyze::{self, CheckOptions};
 use kndo::{Check, Kndo, Subject};
 
