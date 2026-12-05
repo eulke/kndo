@@ -6,7 +6,7 @@ It builds one real cross-file `SymbolId -> SymbolId` graph across your codebase 
 
 - **Real resolution, not name-guessing.** Every reference resolves to `Project`, `External`, or `Ambiguous`. When syntax is ambiguous, `kndo` degrades gracefully instead of reporting false positives.
 - **Deterministic & fast.** An incremental content-addressed IR cache (`.kndo/cache/ir-v1.bin`) makes warm runs take **12–90 ms** on typical repositories while staying byte-identical to `--no-cache`.
-- **Safe deterministic autofixes.** `kndo fix` previews unified diffs (`--dry-run`), separates `Safe` vs opt-in `--unsafe` edits, supports fixed-point `--cascade` cleanup, and re-parses every modified file with Tree-sitter before writing so it never leaves broken syntax on disk.
+- **Safe deterministic autofixes.** `kndo fix` names every fix it plans (`--dry-run`), separates `Safe` vs opt-in `--unsafe` edits, re-parses every modified file with Tree-sitter before writing so it never leaves broken syntax on disk, and after writing says which findings the fixes left behind, for fixed-point `--cascade` cleanup.
 - **Runs anywhere.** Ships as a single static CLI (`kndo`), a live-reloading stdio MCP server (`kndo-mcp`), and an embeddable Rust library (`kndo`) with zero daemon and zero cloud account.
 
 ---
@@ -71,9 +71,9 @@ The first line says whether the run `failed` against `--fail-on` or `finished`, 
 **3. Preview and apply safe deterministic fixes**
 
 ```sh
-kndo fix . --dry-run      # inspect exact unified diffs without touching disk
-kndo fix .                # apply Safe fixes with Tree-sitter syntax verification
-kndo fix . -i             # review each fix in an interactive DiffReviewer card (y/n/a/q or Esc)
+kndo fix . --dry-run      # every planned fix, named and grouped by check, without touching disk
+kndo fix .                # write Safe fixes with Tree-sitter syntax verification, then see what is left
+kndo fix . -i             # decide each fix on a card (y/n/a/q or Esc)
 kndo fix . --cascade      # clean newly orphaned code until fixed point
 ```
 

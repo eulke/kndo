@@ -8,7 +8,7 @@ Every `kndo` command runs over the exact same resolved `CodeGraph` and increment
 
 | Flag | Default | Description |
 |---|---|---|
-| `--full` | `false` | Expand output with source snippets (`-->`/`^^^`), fix rationale, complete diffs (`fix`), `(extends: ...)` inheritance (`packs`), and all undetected packs in active ecosystems (`init`) |
+| `--full` | `false` | Expand output with source snippets (`-->`/`^^^`), fix rationale, the whole unified diff (`fix`), `(extends: ...)` inheritance (`packs`), and all undetected packs in active ecosystems (`init`) |
 | `--dig` | `false` | Include resolution telemetry, stable 16-char finding IDs, raw resolution counters (`health`), full `trace` node labels, and uncapped `impact` trees (overrides `--full` if both are passed) |
 | `--format <FMT>` | `text` | Output format: `text`, `json`, `markdown`, or `html` (`kndo check` also takes `sarif`) |
 | `--color <WHEN>` | `auto` | Color mode: `auto`, `always`, or `never` (honors `NO_COLOR`, `CLICOLOR`/`CLICOLOR_FORCE`, `TERM=dumb`, `SURCO_LOOK`, `SURCO_GLYPHS=ascii`, and `COLUMNS`) |
@@ -98,12 +98,12 @@ kndo check . --coverage coverage/lcov.info --crap-threshold 25
 
 ### `kndo fix [PATH]`
 
-Deterministically fixes eligible findings with Tree-sitter and manifest verification. See [AUTOFIX.md](AUTOFIX.md) for safety tiers, verification badges, `--cascade`, and `-i` `DiffReviewer` keybindings.
+Deterministically fixes eligible findings with Tree-sitter and manifest verification. A dry run names every planned fix, grouped by check, and the findings it leaves alone with the reason. After writing, kndo analyses the project again and says what is left: how many findings remain and which are new. See [AUTOFIX.md](AUTOFIX.md#reading-the-page) for the page, safety tiers, `--cascade`, and the `-i` card.
 
 ```sh
-kndo fix . --dry-run            # preview diffstat and unified diff (capped at 40 lines; --full prints all)
-kndo fix .                      # apply Safe fixes
-kndo fix . -i                   # interactive DiffReviewer review per fix
+kndo fix . --dry-run            # name every planned fix without writing (--full adds the whole diff)
+kndo fix .                      # write Safe fixes, then say what is left
+kndo fix . -i                   # decide each fix on a card
 kndo fix . --no-delete-files    # edit existing files without deleting unreachable files
 kndo fix . --cascade --since origin/main
 kndo fix . --unsafe --cascade --pack ./packs/team.toml

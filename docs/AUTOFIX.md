@@ -7,23 +7,23 @@
 ## Safety Guarantees
 
 1. **Two explicit tiers (`Safe` vs `Unsafe`).** By default, `kndo fix` applies **only `Safe` fixes**. Opt-in fixes that can affect dynamic loading, reflection, or symbol naming require `--unsafe`.
-2. **Tree-sitter syntax guard.** Before writing any modified file to disk, `kndo` re-parses the resulting bytes with that language's Tree-sitter grammar. If an edit introduces even a single new parse error (`ERROR` / missing node), the edit is automatically rejected and reported as `skipped (syntax guard)` — the original file stays untouched. Passed edits show `tree-sitter-<lang>: 0 errors` in `fix -i` review cards.
-3. **Manifest parse validation.** Removing a dependency from `package.json`, `Cargo.toml`, or `pyproject.toml` is validated with `serde_json` / `toml` before writing (including stripping trailing commas in JSON when deleting the last item), surfacing `JSON valid` or `TOML valid` badges in `fix` summaries and `fix -i` review cards.
+2. **Tree-sitter syntax guard.** Before writing any modified file to disk, `kndo` re-parses the resulting bytes with that language's Tree-sitter grammar. If an edit introduces even a single new parse error (`ERROR` / missing node), the edit is rejected and named under `skipped` with the reason, and the original file stays untouched. The line under the page's headline says what the guard read (`all 40 edits parse with 0 syntax errors (tree-sitter-rust)`); after writing, kndo reads each written file again (`parsed again`).
+3. **Manifest parse validation.** Removing a dependency from `package.json`, `Cargo.toml`, or `pyproject.toml` is validated with `serde_json` / `toml` before writing (including stripping trailing commas in JSON when deleting the last item), said as `JSON valid` or `TOML valid` on the page and on the `fix -i` card.
 4. **Multi-file atomicity & atomic disk writes.** Multi-file fixes (such as Go package-wide unexport renames) succeed or skip as one unit, and modified files are written via sibling temp file + atomic `rename`.
-5. **Preview first.** `--dry-run` computes the exact edits, runs the syntax guard, and prints a diffstat and unified diff (capped at 40 lines unless `--full` is passed) without touching disk.
+5. **Preview first.** `--dry-run` computes the exact edits, runs the syntax guard, and names every planned fix without touching disk. `--full` adds the whole unified diff.
 
 ---
 
 ## Usage
 
 ```sh
-# 1. Preview diffstat and unified diff without modifying any files
+# 1. Name every planned fix without modifying any files (--full adds the whole diff)
 kndo fix . --dry-run
 
-# 2. Apply Safe fixes only
+# 2. Write Safe fixes only, then see what is left
 kndo fix .
 
-# 3. Interactive review (shows a DiffReviewer card per fix with word-diff & verification badge)
+# 3. Decide each fix on a card: the finding, where it is, the change, the guard's verdict
 kndo fix . -i
 
 # 4. Fixed-point cascade (re-runs via warm DiskIrCache to clean newly orphaned code/deps)
@@ -41,16 +41,40 @@ kndo fix . --no-delete-files
 
 ---
 
+## Reading the Page
+
+A dry run opens with `◌ <project> · dry run · 40 safe fixes in 30 files · nothing written`, then the lines the fixes add and remove and what the syntax guard read. Every planned fix is named, grouped by check in the order `kndo check` lists them:
+
+- A group whose fixes each edit one line in place (`make private · 31 internal-only in 21 files`) lists one row per file with the names it edits.
+- Any other group (`remove · 9 unused`) lists one row per fix, largest first: `path:line`, what it removes (``method `push_commit` ``), and its lines.
+- `left alone` names the findings kndo will not edit, with the reason (``4 unused are `probable`: kndo edits only what it is certain about``).
+- `left out` names the unsafe fixes a run without `--unsafe` does not write; `skipped` names the fixes kndo could not write, with the reason.
+- `next` gives the commands to write them, decide each one (`-i`), or read the whole diff (`--dry-run --full`), with your path and flags.
+
+After writing, the page opens with `✓ <project> · finished · 40 fixes written in 30 files`. kndo analyses the project again, and `what is left` says how many findings remain and names the new ones: findings whose id the analysis before the fixes did not hold, grouped by check and file, with whether they have a safe fix.
+
+```text
+what is left · 273 findings: 86 warnings, 187 info
+  ▲ 5 new unused in the file `listed` was removed from
+    crates/surco/src/surface/terminal/pane/listed.rs · unused · certain · safe fix −106
+    `closed_up` `lists` `one_after_the_other` `windowed` `around_the_lists`
+  the 4 `probable` unused and the 77 unresolved-import are as they were
+```
+
+When new findings have a safe fix, `next` offers `kndo fix --cascade <path>`. After `--cascade`, the headline says how many rounds ran and nothing new is offered. `--dry-run` never analyses again.
+
+---
+
 ## Interactive Review (`-i`)
 
-`kndo fix -i` presents an inline `DiffReviewer` card for each eligible fix, showing the `safe`/`unsafe` pill, file path and line number, word-diff hunk, syntax/manifest verification badge (`tree-sitter-<lang>: 0 errors`, `JSON valid`, or `TOML valid`; omitted for file deletions), and action list.
+`kndo fix -i` asks about each eligible fix on a card under `◆ kndo fix · needs you · fix 1 of 40 · safe`. The card opens with the finding's message, then where it is (`path:line › Owner · check · confidence`), then the lines the edit changes, then what the guard found (`verified  the file parses with 0 syntax errors after the edit (tree-sitter-rust)`, or `package.json is JSON valid after the edit`). A longer change shows two lines above the finding's line and three from it on, and says how many lines it leaves out; `kndo fix --dry-run --full` prints them all. Each option says what choosing it does. Chosen fixes are written when the review ends, and the page that follows names the ones you skipped under `skipped by you`.
 
 | Key | Action |
 |---|---|
-| `y` | Apply this fix |
+| `y` | Choose this fix |
 | `n` | Skip this fix |
-| `a` | Apply this and all remaining `Safe` fixes (shown when the current fix is `Safe` and more `Safe` fixes remain; under `--unsafe`, `Unsafe` fixes still prompt individually) |
-| `q` | Stop review early, applying already-confirmed fixes (including trailing `Safe` fixes covered by an earlier `a`) and exiting `0` |
+| `a` | Choose this and every `Safe` fix after it (shown when the current fix is `Safe` and more `Safe` fixes remain; under `--unsafe`, `Unsafe` fixes still prompt individually) |
+| `q` | Stop the review, write the fixes chosen so far (including trailing `Safe` fixes covered by an earlier `a`), and exit `0` |
 | `↑` / `↓` / `j` / `k` / `Tab` / `Shift-Tab` / `1`–`4` + `Enter` | Move between action rows and confirm the highlighted action |
 | `Esc` | Cancel the interactive session with **zero** files modified (exits `0`) |
 | `Ctrl-C` / EOF | Interrupt and exit `2` without applying that round |

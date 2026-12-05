@@ -149,7 +149,7 @@ enum Command {
     Fix {
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Preview planned fixes and unified diff without modifying any files
+        /// Name every planned fix without modifying any files (`--full` adds the whole unified diff)
         #[arg(long)]
         dry_run: bool,
         /// Include opt-in unsafe fixes (manifest dependency removal, fields/variants, Go renames, private-type promotion)
