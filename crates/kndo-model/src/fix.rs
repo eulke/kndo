@@ -65,14 +65,39 @@ pub struct Fix {
     pub ops: Vec<FileOp>,
 }
 
-/// Fix that was planned but not written, and why: an overlap, a syntax-guard
-/// rejection, a fix it depends on that is not written, or a removal written
-/// in the same call that takes its code.
+/// Why a planned fix was not written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum SkipKind {
+    /// It overlaps an edit written in the same call, or the syntax guard
+    /// rejects it once joined with a removal it overlaps: the next run,
+    /// which reads the edited file, can write it.
+    Overlap,
+    /// A finding it depends on keeps its code: no fix written removes it.
+    MissingDependency,
+    /// The syntax or manifest guard rejects the file it leaves.
+    SyntaxGuard,
+    /// A path it writes is unsafe, a symlink, or outside the project.
+    UnsafePath,
+    /// A file it edits could not be read.
+    Unreadable,
+    /// Its edits do not fit the file: a span out of bounds or off a
+    /// character boundary, or two of its edits overlap.
+    InvalidEdit,
+    /// It sits in code a removal written in the same call takes, so its
+    /// finding goes with that code.
+    Covered,
+}
+
+/// Fix that was planned but not written: what kind of reason, and the
+/// reason said for a reader.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SkippedFix {
     pub finding_id: FindingId,
     pub title: String,
+    pub kind: SkipKind,
     pub reason: String,
 }
 

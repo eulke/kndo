@@ -18,12 +18,13 @@ use crate::{
 use kndo_graph::GraphFile;
 use kndo_model::{
     Check, Confidence, DeclIdx, FileId, FileOp, Finding, FindingId, Fix, FixOutcome, FixSafety,
-    ImportResolution, ImportTiming, ProjectPath, RefKind, Report, Resolution, SkippedFix, Span,
-    Subject, Symbol, SymbolId, TextEdit, Visibility,
+    ImportResolution, ImportTiming, LineSpan, ProjectPath, RefKind, Report, Resolution, SkipKind,
+    SkippedFix, Span, Subject, Symbol, SymbolId, TextEdit, Visibility,
 };
 use kndo_syntax::{ImportFixRequest, Language, ManifestReader, SymbolFixRequest};
 use smol_str::SmolStr;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -196,95 +197,99 @@ pub fn plan_fixes_for_report(
 
     drop_fixes_missing_dependencies(ws, &report.findings, &mut fixes);
     fixes.retain(|fix| fix.safety == FixSafety::Safe || opts.include_unsafe);
-    order_outer_removals_first(&mut fixes);
     Ok(fixes)
 }
 
-/// Puts each fix after the fixes whose removals hold one of its edits, so
-/// writing them in order writes the outer removal and skips the edits it
-/// already removes, rather than skipping the outer removal that code nested
-/// in it depends on.
-fn order_outer_removals_first(fixes: &mut Vec<Fix>) {
-    let removals: Vec<(usize, &TextEdit)> = fixes
-        .iter()
-        .enumerate()
-        .flat_map(|(i, fix)| {
-            fix.ops.iter().filter_map(move |op| match op {
-                FileOp::Edit(edit) if edit.replacement.trim().is_empty() => Some((i, edit)),
-                _ => None,
-            })
-        })
-        .collect();
-    let inside: Vec<bool> = fixes
-        .iter()
-        .enumerate()
-        .map(|(i, fix)| {
-            fix.ops.iter().any(|op| match op {
-                FileOp::Edit(edit) => removals.iter().any(|&(j, outer)| {
-                    j != i
-                        && outer.path == edit.path
-                        && outer.span != edit.span
-                        && outer.span.start <= edit.span.start
-                        && edit.span.end <= outer.span.end
-                }),
-                FileOp::DeleteFile { .. } => false,
-            })
-        })
-        .collect();
-    let mut ordered: Vec<(bool, Fix)> = inside.into_iter().zip(fixes.drain(..)).collect();
-    ordered.sort_by_key(|(inside, _)| *inside);
-    fixes.extend(ordered.into_iter().map(|(_, fix)| fix));
+/// Whether `edit` only takes code out: it leaves nothing but whitespace.
+fn is_removal(edit: &TextEdit) -> bool {
+    edit.replacement.trim().is_empty()
 }
 
-/// The code each `unused` fix in `fixes` removes, by the file it is in: the
-/// whole file (`None`) or the span of its symbol, with the fix's index.
-fn removed_code<'f>(
-    ws: &Workspace,
-    by_id: &HashMap<&FindingId, &'f Finding>,
-    fixes: &[Fix],
-) -> HashMap<&'f ProjectPath, Vec<(Option<Span>, usize)>> {
+/// Whether the removal at `outer` takes the edit at `inner` with it: `inner`
+/// sits inside it, an insertion strictly inside rather than at an end.
+fn holds(outer: Span, inner: Span) -> bool {
+    outer.start <= inner.start
+        && inner.end <= outer.end
+        && (inner.start < inner.end || (outer.start < inner.start && inner.start < outer.end))
+}
+
+/// What the ops of `fixes` take out, by file: each deletion (`None`) and
+/// each removal's span, with the index of its fix.
+fn removed_code(fixes: &[Fix]) -> HashMap<&ProjectPath, Vec<(Option<Span>, usize)>> {
     let mut removed: HashMap<&ProjectPath, Vec<(Option<Span>, usize)>> = HashMap::new();
     for (at, fix) in fixes.iter().enumerate() {
-        let Some(f) = by_id
-            .get(&fix.finding_id)
-            .filter(|f| f.check == Check::Unused)
-        else {
-            continue;
-        };
-        let (path, span) = match &f.subject {
-            Subject::File { path } => (path, None),
-            _ => match symbol_span(ws, f) {
-                Some((path, span)) => (path, Some(span)),
-                None => continue,
-            },
-        };
-        removed.entry(path).or_default().push((span, at));
+        for op in &fix.ops {
+            match op {
+                FileOp::DeleteFile { path } => removed.entry(path).or_default().push((None, at)),
+                FileOp::Edit(edit) if is_removal(edit) => {
+                    removed
+                        .entry(&edit.path)
+                        .or_default()
+                        .push((Some(edit.span), at));
+                }
+                FileOp::Edit(_) => {}
+            }
+        }
     }
     removed
 }
 
-/// The indices of the fixes in `fixes` that remove the code of the finding
-/// `id`: its own fix first, then each removal that holds its symbol.
+/// The index of the first fix in `fixes` for each finding.
+fn fix_index(fixes: &[Fix]) -> HashMap<&FindingId, usize> {
+    let mut index = HashMap::new();
+    for (at, fix) in fixes.iter().enumerate() {
+        index.entry(&fix.finding_id).or_insert(at);
+    }
+    index
+}
+
+/// The indices of the fixes that remove the code of the finding `id`, whose
+/// code sits at `code`: its own fix first, then each fix that deletes its
+/// file or removes a span holding its code. `removed` and `index` are
+/// [`removed_code`] and [`fix_index`] of those fixes.
 fn removers(
-    ws: &Workspace,
-    by_id: &HashMap<&FindingId, &Finding>,
-    fixes: &[Fix],
+    index: &HashMap<&FindingId, usize>,
     removed: &HashMap<&ProjectPath, Vec<(Option<Span>, usize)>>,
     id: &FindingId,
+    code: Option<(&ProjectPath, Option<Span>)>,
 ) -> Vec<usize> {
-    let own = fixes.iter().position(|fix| &fix.finding_id == id);
-    let declared = by_id.get(id).and_then(|f| symbol_span(ws, f));
-    let around = declared.into_iter().flat_map(|(path, span)| {
+    let own = index.get(id).copied();
+    let around = code.into_iter().flat_map(|(path, span)| {
         removed
             .get(path)
             .into_iter()
             .flatten()
-            .filter(move |(whole, _)| {
-                whole.is_none_or(|w| w.start <= span.start && span.end <= w.end)
+            .filter(move |(taken, _)| match (taken, span) {
+                (None, _) => true,
+                (Some(taken), Some(span)) => taken.start <= span.start && span.end <= taken.end,
+                (Some(_), None) => false,
             })
             .map(|&(_, at)| at)
     });
     own.into_iter().chain(around).collect()
+}
+
+/// Where the code of each finding of `findings` that a fix of `fixes`
+/// depends on sits (see [`finding_span`]).
+fn dependency_code<'f>(
+    ws: &Workspace,
+    by_id: &HashMap<&FindingId, &'f Finding>,
+    fixes: &[Fix],
+) -> HashMap<&'f FindingId, (&'f ProjectPath, Option<Span>)> {
+    let mut bytes = HashMap::new();
+    let mut code = HashMap::new();
+    let depends_on = fixes
+        .iter()
+        .filter_map(|fix| by_id.get(&fix.finding_id))
+        .flat_map(|f| &f.depends_on);
+    for d in depends_on {
+        if let Some(f) = by_id.get(d)
+            && let Some(at) = finding_span(ws, f, &mut bytes)
+        {
+            code.insert(&f.id, at);
+        }
+    }
+    code
 }
 
 /// Drops each fix whose finding depends on code that no other fix removes,
@@ -297,10 +302,12 @@ pub fn drop_fixes_missing_dependencies(
     fixes: &mut Vec<Fix>,
 ) -> Vec<SkippedFix> {
     let by_id: HashMap<&FindingId, &Finding> = findings.iter().map(|f| (&f.id, f)).collect();
+    let code = dependency_code(ws, &by_id, fixes);
     let mut dropped = Vec::new();
     // Each pass drops a fix or makes a safe one unsafe, or is the last.
     for _ in 0..=2 * fixes.len() {
-        let removed = removed_code(ws, &by_id, fixes);
+        let removed = removed_code(fixes);
+        let index = fix_index(fixes);
         // For each fix, its safety after this pass, or the findings it
         // depends on whose code no fix removes.
         let next_safety: Vec<Result<FixSafety, Vec<&FindingId>>> = fixes
@@ -312,7 +319,7 @@ pub fn drop_fixes_missing_dependencies(
                 let mut safety = Ok(fix.safety);
                 for d in depends_on {
                     // The safest fix that removes the code of `d`.
-                    let removal = removers(ws, &by_id, fixes, &removed, d)
+                    let removal = removers(&index, &removed, d, code.get(d).copied())
                         .into_iter()
                         .filter_map(|at| fixes.get(at))
                         .map(|remover| remover.safety)
@@ -345,22 +352,11 @@ pub fn drop_fixes_missing_dependencies(
                 true
             }
             Some(Err(missing)) => {
-                let named: Vec<&Finding> = missing
-                    .iter()
-                    .filter_map(|d| by_id.get(d).copied())
-                    .collect();
-                let reason = match named.is_empty() {
-                    // A finding this run filtered out, as `--since` does.
-                    true => "needs the fix for a finding this run leaves out".to_string(),
-                    false => format!(
-                        "needs the fix for {}",
-                        dependency_names(&named, "not written")
-                    ),
-                };
                 dropped.push(SkippedFix {
                     finding_id: fix.finding_id.clone(),
                     title: fix.title.clone(),
-                    reason,
+                    kind: SkipKind::MissingDependency,
+                    reason: needs_reason(&by_id, &missing),
                 });
                 false
             }
@@ -368,6 +364,22 @@ pub fn drop_fixes_missing_dependencies(
         });
     }
     dropped
+}
+
+/// Why a fix waits: it needs the fixes for `missing`, which are not written.
+fn needs_reason(by_id: &HashMap<&FindingId, &Finding>, missing: &[&FindingId]) -> String {
+    let named: Vec<&Finding> = missing
+        .iter()
+        .filter_map(|d| by_id.get(d).copied())
+        .collect();
+    match named.is_empty() {
+        // A finding this run filtered out, as `--since` does.
+        true => "needs the fix for a finding this run leaves out".to_string(),
+        false => format!(
+            "needs the fix for {}",
+            dependency_names(&named, "not written")
+        ),
+    }
 }
 
 /// `fix` and the fixes among `planned` it is written with: for each finding
@@ -380,52 +392,111 @@ pub fn dependency_fixes(
     fix: &Fix,
 ) -> Option<Vec<Fix>> {
     let by_id: HashMap<&FindingId, &Finding> = findings.iter().map(|f| (&f.id, f)).collect();
-    let removed = removed_code(ws, &by_id, planned);
+    let code = dependency_code(ws, &by_id, planned);
+    let removed = removed_code(planned);
+    let index = fix_index(planned);
     let mut chosen = vec![fix.clone()];
     let mut at = 0;
     while let Some(next) = chosen.get(at) {
         let depends_on = by_id
             .get(&next.finding_id)
             .map_or(&[][..], |f| &f.depends_on);
+        let mut needed = Vec::new();
         for d in depends_on {
-            let removes_it = removers(ws, &by_id, planned, &removed, d);
-            let found = removes_it.iter().filter_map(|&i| planned.get(i));
-            if found
-                .clone()
-                .any(|r| chosen.iter().any(|c| c.finding_id == r.finding_id))
-            {
+            let removes_it = removers(&index, &removed, d, code.get(d).copied());
+            let mut found = removes_it.iter().filter_map(|&i| planned.get(i));
+            if found.clone().any(|r| {
+                chosen
+                    .iter()
+                    .chain(&needed)
+                    .any(|c| c.finding_id == r.finding_id)
+            }) {
                 continue;
             }
-            chosen.push(found.into_iter().next()?.clone());
+            needed.push(found.next()?.clone());
         }
+        chosen.extend(needed);
         at += 1;
     }
     Some(chosen)
 }
 
-/// The path and span of the symbol `finding` reports.
-fn symbol_span<'a>(ws: &Workspace, finding: &'a Finding) -> Option<(&'a ProjectPath, Span)> {
-    let Subject::Symbol {
-        path,
-        owner,
-        name,
-        nth,
-    } = &finding.subject
-    else {
-        return None;
+/// Where in its file the code `finding` is about sits: the span, or `None`
+/// for the whole file. A symbol is the declaration its subject names when
+/// that one stands on the finding's lines, since some checks count in `nth`
+/// something other than declarations; else the finding's lines say where.
+/// `bytes` holds the files read for that.
+fn finding_span<'f>(
+    ws: &Workspace,
+    finding: &'f Finding,
+    bytes: &mut HashMap<ProjectPath, Vec<u8>>,
+) -> Option<(&'f ProjectPath, Option<Span>)> {
+    let (path, declared) = match &finding.subject {
+        Subject::File { path } => return Some((path, None)),
+        Subject::Symbol {
+            path,
+            owner,
+            name,
+            nth,
+        } => (path, find_symbol(ws, path, owner.as_deref(), name, *nth)),
+        Subject::Import { path, .. } => (path, None),
+        Subject::Cycle { .. }
+        | Subject::Dependency { .. }
+        | Subject::Unit { .. }
+        | Subject::Dir { .. }
+        | Subject::Repo => return None,
     };
-    find_symbol(ws, path, owner.as_deref(), name, *nth).map(|(_, _, sym)| (path, sym.span))
+    if let Some((file, _, symbol)) = declared
+        && finding
+            .lines
+            .is_none_or(|lines| file.line_span(symbol.span) == lines)
+    {
+        return Some((path, Some(symbol.span)));
+    }
+    let lines = finding.lines?;
+    let file = ws.graph.file_by_path(path)?;
+    let text = read_cached(ws, path, bytes)?;
+    Some((path, Some(lines_span(file, text, lines))))
+}
+
+/// The span of `lines` in `text`, the bytes of `file`: from the first byte
+/// of the first line that is no whitespace to the last such byte of the
+/// last line.
+fn lines_span(file: &GraphFile, text: &[u8], lines: LineSpan) -> Span {
+    let end_of_text = u32::try_from(text.len()).unwrap_or(u32::MAX);
+    let start_of = |line: u32| {
+        file.line_starts
+            .get(line.saturating_sub(1) as usize)
+            .copied()
+            .unwrap_or(end_of_text)
+    };
+    let (start, end) = (start_of(lines.start), start_of(lines.end + 1));
+    let piece = text.get(start as usize..end as usize).unwrap_or_default();
+    let lead = piece.iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let trail = piece
+        .iter()
+        .rev()
+        .take_while(|b| b.is_ascii_whitespace())
+        .count();
+    if lead == piece.len() {
+        return Span::new(start, end);
+    }
+    Span::new(
+        start.saturating_add(lead as u32),
+        end.saturating_sub(trail as u32),
+    )
 }
 
 /// Whether the fix for `finding`, an `unused` one, removes the code at `span`
 /// in `path`: the file it deletes, or the symbol it removes.
 fn removes(ws: &Workspace, finding: &Finding, path: &ProjectPath, span: Span) -> bool {
     finding.check == Check::Unused
-        && match &finding.subject {
-            Subject::File { path: deleted } => deleted == path,
-            _ => symbol_span(ws, finding).is_some_and(|(declared, whole)| {
+        && match finding_span(ws, finding, &mut HashMap::new()) {
+            Some((removed, None)) => removed == path,
+            Some((declared, Some(whole))) => {
                 declared == path && whole.start <= span.start && span.end <= whole.end
-            }),
+            }
+            None => false,
         }
 }
 
@@ -522,7 +593,15 @@ pub fn remaining_findings(ws: &Workspace, findings: &[Finding], written: &[Fix])
     let inside_removed_code = |finding: &Finding| match &finding.subject {
         Subject::File { path } => deleted.contains(path),
         Subject::Cycle { files } => files.iter().any(|path| deleted.contains(path)),
-        Subject::Symbol { path, .. } => removed(path, symbol_span(ws, finding).map(|(_, s)| s)),
+        Subject::Symbol {
+            path,
+            owner,
+            name,
+            nth,
+        } => removed(
+            path,
+            find_symbol(ws, path, owner.as_deref(), name, *nth).map(|(_, _, sym)| sym.span),
+        ),
         Subject::Import { path, specifier } => {
             let file = ws.graph.file_by_path(path);
             let import = file.and_then(|file| {
@@ -559,12 +638,13 @@ pub fn apply_fixes(
 
 /// Write `fixes`, planned from `findings`, or preview them when `dry_run`.
 ///
-/// Every writer goes through here, so here a fix is written only with the
-/// fixes that remove the code its finding depends on: a fix turned back
-/// here, by an overlap or the syntax guard, turns back the fixes that need
-/// it too, until none is left without what it needs, before anything is
-/// written. Each fix is written whole or not at all, never makes a file
-/// parse worse than it did, and lands on disk by an atomic rename.
+/// Every writer goes through here, so here a fix is written whole or not
+/// at all, and only with the fixes that remove the code its finding
+/// depends on: one the syntax guard, an overlap or a missing dependency
+/// turns back has no effect at all, and turns back the fixes that need it.
+/// Everything is decided in memory before anything is written, no file is
+/// left parsing worse than it did, and each file lands on disk by an
+/// atomic rename.
 pub fn apply_selected_fixes(
     ws: &Workspace,
     findings: &[Finding],
@@ -574,23 +654,9 @@ pub fn apply_selected_fixes(
     if !dry_run && ws.root_dir().is_none() {
         return Err(KndoError::NoDiskRoot);
     }
-    let mut fixes = fixes.to_vec();
-    order_outer_removals_first(&mut fixes);
     let mut sources: HashMap<ProjectPath, (Vec<u8>, Option<usize>)> = HashMap::new();
-    let mut needing = Vec::new();
-    // Each pass either keeps every fix it writes or turns back at least one.
-    let (mut outcome, edited, deleted) = loop {
-        let simulated = simulate_writes(ws, findings, &fixes, &mut sources);
-        let mut written = simulated.0.applied.clone();
-        let dropped = drop_fixes_missing_dependencies(ws, findings, &mut written);
-        if dropped.is_empty() {
-            break simulated;
-        }
-        fixes.retain(|fix| !dropped.iter().any(|d| d.finding_id == fix.finding_id));
-        needing.extend(dropped);
-    };
+    let (mut outcome, edited, deleted) = simulate_writes(ws, findings, fixes, &mut sources);
     outcome.dry_run = dry_run;
-    outcome.skipped.extend(needing);
 
     let mut diff = String::new();
     for (path, after) in &edited {
@@ -629,233 +695,196 @@ pub fn apply_selected_fixes(
 }
 
 /// The edits written in one file, each with the finding of the fix it
-/// came from.
+/// came from. Removals stay as each fix asked for them, and are joined
+/// only when the file is edited ([`joined_removals`]).
 type WrittenEdits<'f> = Vec<(TextEdit, &'f FindingId)>;
 
-/// Writes `fixes`, planned from `findings`, in memory and in order: which
-/// are written, which are skipped and why, which go with a removal written
-/// before them, the files they change with their bytes after, and the
-/// files they delete. `sources` keeps each file's bytes and syntax errors
-/// as they stand, read once across calls.
+/// What one fix writes on top of the fixes accepted before it, worked out
+/// without writing it.
+struct FixWrite<'f> {
+    /// Each file it edits: every edit written there with it, and the
+    /// file's bytes after them.
+    files: Vec<(ProjectPath, WrittenEdits<'f>, Vec<u8>)>,
+    /// The files it deletes.
+    deletes: Vec<ProjectPath>,
+    /// Its ops that write something; the rest sit in code already taken
+    /// out.
+    ops: Vec<FileOp>,
+    /// The finding of the fix that takes out the code its first such op
+    /// sits in.
+    covered_by: Option<&'f FindingId>,
+}
+
+/// Writes `fixes`, planned from `findings`, in memory: which are written,
+/// which are skipped and why, which go with code a written fix takes out,
+/// the files they change with their bytes after, and the files they
+/// delete. `sources` keeps each file's bytes and syntax errors as they
+/// stand, read once.
 ///
-/// An edit inside a file deleted or code removed by a fix written before
-/// it goes with that code, so a fix whose every edit does is covered, not
-/// skipped. A removal that overlaps one written before it is written with
-/// it as one removal of both spans, keeping what the one that starts first
-/// leaves in their place: the other's replacement stands at a point inside
-/// the first, which removes it. Any other overlap is skipped for the next
-/// run.
-fn simulate_writes(
+/// Fixes are weighed in [`write_order`], a group at a time: each fix of the
+/// group is tried on top of what is accepted, then each one written must
+/// find the code of every finding it depends on taken out by what is
+/// accepted: its file deleted, a removal holding it, or the finding's own
+/// fix written. A fix that does not is skipped, everything its group wrote
+/// is undone, and the rest of the group is tried again. What a fix depends
+/// on is settled before it is weighed, so no decision is taken back once
+/// its group is done, and nothing is written until every fix is decided.
+///
+/// An op in a file deleted or code removed by a fix accepted before it goes
+/// with that code, so a fix whose every op does is covered, not skipped.
+/// An edit equal to one accepted is written by it. Removals that overlap
+/// are written as the union of their spans. Any other overlap is skipped
+/// for the next run.
+fn simulate_writes<'f>(
     ws: &Workspace,
-    findings: &[Finding],
-    fixes: &[Fix],
+    findings: &'f [Finding],
+    fixes: &'f [Fix],
     sources: &mut HashMap<ProjectPath, (Vec<u8>, Option<usize>)>,
 ) -> (
     FixOutcome,
     BTreeMap<ProjectPath, Vec<u8>>,
     BTreeSet<ProjectPath>,
 ) {
-    let mut outcome = FixOutcome::default();
-    let not_written = |fix: &Fix, reason: String| SkippedFix {
+    let by_id: HashMap<&FindingId, &Finding> = findings.iter().map(|f| (&f.id, f)).collect();
+    let code = dependency_code(ws, &by_id, fixes);
+    // Each decision with the index of its fix, to report in the order the
+    // fixes were given whatever order they were weighed in.
+    let mut applied: Vec<(usize, Fix)> = Vec::new();
+    let mut skipped: Vec<(usize, SkippedFix)> = Vec::new();
+    let mut covered: Vec<(usize, SkippedFix)> = Vec::new();
+    let mut accepted: BTreeMap<ProjectPath, WrittenEdits<'f>> = BTreeMap::new();
+    let mut file_buffers: BTreeMap<ProjectPath, Vec<u8>> = BTreeMap::new();
+    let mut deleted_by: BTreeMap<ProjectPath, &'f FindingId> = BTreeMap::new();
+    // The findings whose fix is written.
+    let mut written: HashSet<&'f FindingId> = HashSet::new();
+    let not_written = |fix: &Fix, kind: SkipKind, reason: String| SkippedFix {
         finding_id: fix.finding_id.clone(),
         title: fix.title.clone(),
+        kind,
         reason,
     };
-    let is_removal = |edit: &TextEdit| edit.replacement.trim().is_empty();
-    // What a covered fix goes with, named by the finding of the fix that
-    // removes it.
-    let inside = |owner: &FindingId| {
-        let named: Vec<&Finding> = findings.iter().filter(|f| &f.id == owner).collect();
-        match named.is_empty() {
-            true => "inside code this run removes".to_string(),
-            false => format!("inside {}", dependency_names(&named, "removed in this run")),
-        }
-    };
 
-    // Paths first, and the files deleted, so no edit goes to one of them.
-    let mut deleted_by: BTreeMap<ProjectPath, &FindingId> = BTreeMap::new();
-    let mut edit_fixes: Vec<&Fix> = Vec::new();
-    for fix in fixes {
-        let path_err = fix.ops.iter().find_map(|op| {
-            let p = op.path();
-            if !p.is_safe_relative() {
-                return Some(format!("unsafe relative path `{p}`"));
-            }
-            ws.root_dir()
-                .and_then(|root| verify_contained_disk_path(root, p).err())
-        });
-        if let Some(reason) = path_err {
-            outcome.skipped.push(not_written(fix, reason));
-            continue;
-        }
-        let mut is_delete_only = true;
-        for op in &fix.ops {
-            if let FileOp::DeleteFile { path } = op {
-                deleted_by.entry(path.clone()).or_insert(&fix.finding_id);
-            } else {
-                is_delete_only = false;
-            }
-        }
-        if is_delete_only {
-            outcome.applied.push(fix.clone());
-        } else {
-            edit_fixes.push(fix);
-        }
-    }
-
-    let mut file_buffers: BTreeMap<ProjectPath, Vec<u8>> = BTreeMap::new();
-    let mut accepted: BTreeMap<ProjectPath, WrittenEdits<'_>> = BTreeMap::new();
-    for fix in edit_fixes {
-        let mut covered_by: Option<&FindingId> = None;
-        let mut edits_for_fix: BTreeMap<ProjectPath, Vec<TextEdit>> = BTreeMap::new();
-        // Per file, the written removals this fix's removals overlap.
-        let mut merged: BTreeMap<ProjectPath, BTreeSet<usize>> = BTreeMap::new();
-        let mut overlap_reason: Option<String> = None;
-        for op in &fix.ops {
-            let FileOp::Edit(edit) = op else {
-                continue;
-            };
-            let written = accepted.get(&edit.path).map_or(&[][..], Vec::as_slice);
-            let holder = deleted_by.get(&edit.path).copied().or_else(|| {
-                written.iter().find_map(|(removal, owner)| {
-                    let holds = removal.span.start <= edit.span.start
-                        && edit.span.end <= removal.span.end
-                        && (edit.span.start < edit.span.end
-                            || (removal.span.start < edit.span.start
-                                && edit.span.start < removal.span.end));
-                    (is_removal(removal) && holds).then_some(*owner)
-                })
-            });
-            if let Some(owner) = holder {
-                covered_by = covered_by.or(Some(owner));
-                continue;
-            }
-            let Some((orig, _)) = read_source(ws, sources, &edit.path) else {
-                overlap_reason = Some(format!("failed to read `{}`", edit.path));
-                break;
-            };
-            if edit.span.start > edit.span.end || edit.span.end as usize > orig.len() {
-                overlap_reason = Some(format!("span out of bounds in `{}`", edit.path));
-                break;
-            }
-            let overlapped: Vec<usize> = written
-                .iter()
-                .enumerate()
-                .filter(|(_, (e, _))| spans_overlap(e.span, edit.span))
-                .map(|(at, _)| at)
-                .collect();
-            let removals_only = is_removal(edit)
-                && overlapped
-                    .iter()
-                    .all(|&at| written.get(at).is_some_and(|(e, _)| is_removal(e)));
-            if !overlapped.is_empty() && !removals_only {
-                overlap_reason = Some(format!(
-                    "overlaps another edit in `{}`; {RUN_AGAIN}",
-                    edit.path
-                ));
-                break;
-            }
-            let local_list = edits_for_fix.entry(edit.path.clone()).or_default();
-            if local_list.iter().any(|e| spans_overlap(e.span, edit.span)) {
-                overlap_reason = Some(format!("self-overlapping edits in `{}`", edit.path));
-                break;
-            }
-            local_list.push(edit.clone());
-            if !overlapped.is_empty() {
-                merged
-                    .entry(edit.path.clone())
-                    .or_default()
-                    .extend(overlapped);
-            }
-        }
-        if let Some(reason) = overlap_reason {
-            outcome.skipped.push(not_written(fix, reason));
-            continue;
-        }
-        if edits_for_fix.is_empty() {
-            let reason =
-                covered_by.map_or_else(|| "inside code this run removes".to_string(), inside);
-            outcome.covered.push(not_written(fix, reason));
-            continue;
-        }
-
-        // Each touched file with this fix's edits: the edits written before,
-        // the removals this fix overlaps joined with its own into one, under
-        // the syntax guard.
-        let mut candidates: Vec<(ProjectPath, WrittenEdits<'_>, Vec<u8>)> = Vec::new();
-        let mut syntax_err_reason: Option<String> = None;
-        for (path, new_edits) in &edits_for_fix {
-            let joined = merged.get(path);
-            let mut combined: Vec<(TextEdit, &FindingId)> = Vec::new();
-            let mut joining: Vec<TextEdit> = Vec::new();
-            for (at, written) in accepted.get(path).into_iter().flatten().enumerate() {
-                match joined.is_some_and(|joined| joined.contains(&at)) {
-                    true => joining.push(written.0.clone()),
-                    false => combined.push(written.clone()),
-                }
-            }
-            for edit in new_edits {
-                let (overlapping, apart): (Vec<TextEdit>, Vec<TextEdit>) = joining
-                    .drain(..)
-                    .partition(|e| spans_overlap(e.span, edit.span));
-                joining = apart;
-                let one = overlapping.iter().fold(edit.clone(), |one, e| {
-                    let first = match e.span.start < one.span.start {
-                        true => e,
-                        false => &one,
-                    };
-                    TextEdit {
-                        path: one.path.clone(),
-                        span: Span::new(
-                            one.span.start.min(e.span.start),
-                            one.span.end.max(e.span.end),
-                        ),
-                        replacement: first.replacement.clone(),
-                    }
-                });
-                combined.push((one, &fix.finding_id));
-            }
-            let Some((orig, orig_errs)) = sources.get(path) else {
-                syntax_err_reason = Some(format!("failed to read `{path}`"));
-                break;
-            };
-            let edits: Vec<TextEdit> = combined.iter().map(|(e, _)| e.clone()).collect();
-            let Some(after) = apply_edits_to_bytes(orig, &edits) else {
-                syntax_err_reason = Some(format!("invalid byte boundary in `{path}`"));
-                break;
-            };
-            if let Err(reason) = verify_edited_syntax(ws, path, *orig_errs, &after) {
-                syntax_err_reason = Some(match joined {
-                    Some(_) => {
-                        format!("{reason}, once joined with the removal it overlaps; {RUN_AGAIN}")
-                    }
-                    None => reason,
-                });
-                break;
-            }
-            candidates.push((path.clone(), combined, after));
-        }
-        if let Some(reason) = syntax_err_reason {
-            outcome.skipped.push(not_written(fix, reason));
-            continue;
-        }
-
-        for (path, combined, after) in candidates {
-            accepted.insert(path.clone(), combined);
-            file_buffers.insert(path, after);
-        }
-        let ops = fix
-            .ops
+    for group in write_order(fixes, &by_id, &code) {
+        let mut members: Vec<(usize, &'f Fix)> = group
             .iter()
-            .filter(|op| match op {
-                FileOp::Edit(edit) => edits_for_fix
-                    .get(&edit.path)
-                    .is_some_and(|edits| edits.contains(edit)),
-                FileOp::DeleteFile { .. } => true,
-            })
-            .cloned()
+            .filter_map(|&at| Some((at, fixes.get(at)?)))
             .collect();
-        outcome.applied.push(Fix { ops, ..fix.clone() });
+        while !members.is_empty() {
+            let touched: BTreeSet<&ProjectPath> = members
+                .iter()
+                .flat_map(|(_, fix)| fix.ops.iter().map(FileOp::path))
+                .collect();
+            let saved: Vec<_> = touched
+                .iter()
+                .map(|&path| {
+                    (
+                        path.clone(),
+                        accepted.get(path).cloned(),
+                        file_buffers.get(path).cloned(),
+                        deleted_by.get(path).copied(),
+                    )
+                })
+                .collect();
+            let mut decided = Vec::new();
+            let mut newly_written = Vec::new();
+            for &(at, fix) in &members {
+                let decision = try_fix(ws, fix, &accepted, &deleted_by, sources).map(|write| {
+                    if !write.ops.is_empty() {
+                        for (path, edits, after) in write.files {
+                            accepted.insert(path.clone(), edits);
+                            file_buffers.insert(path, after);
+                        }
+                        for path in write.deletes {
+                            deleted_by.insert(path, &fix.finding_id);
+                        }
+                        if written.insert(&fix.finding_id) {
+                            newly_written.push(&fix.finding_id);
+                        }
+                    }
+                    (write.ops, write.covered_by)
+                });
+                decided.push((at, fix, decision));
+            }
+            let is_removed = |d: &FindingId| {
+                written.contains(d)
+                    || code.get(d).is_some_and(|&(path, span)| {
+                        deleted_by.contains_key(path)
+                            || span.is_some_and(|span| {
+                                let edits = accepted.get(path).map_or(&[][..], Vec::as_slice);
+                                joined_removals(edits).iter().any(|(r, _)| {
+                                    r.span.start <= span.start && span.end <= r.span.end
+                                })
+                            })
+                    })
+            };
+            let missing: Vec<(usize, &Fix, Vec<&FindingId>)> = decided
+                .iter()
+                .filter(|(_, _, decision)| matches!(decision, Ok((ops, _)) if !ops.is_empty()))
+                .filter_map(|&(at, fix, _)| {
+                    let depends_on = by_id
+                        .get(&fix.finding_id)
+                        .map_or(&[][..], |f| &f.depends_on);
+                    let needs: Vec<&FindingId> =
+                        depends_on.iter().filter(|d| !is_removed(d)).collect();
+                    (!needs.is_empty()).then_some((at, fix, needs))
+                })
+                .collect();
+            if missing.is_empty() {
+                for (at, fix, decision) in decided {
+                    match decision {
+                        Ok((ops, _)) if !ops.is_empty() => {
+                            applied.push((at, Fix { ops, ..fix.clone() }));
+                        }
+                        Ok((_, covered_by)) => {
+                            let named: Vec<&Finding> = covered_by
+                                .and_then(|owner| by_id.get(owner).copied())
+                                .into_iter()
+                                .collect();
+                            let reason = match named.is_empty() {
+                                true => "inside code this run removes".to_string(),
+                                false => format!(
+                                    "inside {}",
+                                    dependency_names(&named, "removed in this run")
+                                ),
+                            };
+                            covered.push((at, not_written(fix, SkipKind::Covered, reason)));
+                        }
+                        Err((kind, reason)) => skipped.push((at, not_written(fix, kind, reason))),
+                    }
+                }
+                break;
+            }
+            // Undo the group, then weigh it again without the fixes that
+            // miss what they depend on.
+            for (path, edits, after, deleter) in saved {
+                match edits {
+                    Some(edits) => accepted.insert(path.clone(), edits),
+                    None => accepted.remove(&path),
+                };
+                match after {
+                    Some(after) => file_buffers.insert(path.clone(), after),
+                    None => file_buffers.remove(&path),
+                };
+                match deleter {
+                    Some(deleter) => deleted_by.insert(path, deleter),
+                    None => deleted_by.remove(&path),
+                };
+            }
+            for id in newly_written {
+                written.remove(id);
+            }
+            for &(at, fix, ref needs) in &missing {
+                skipped.push((
+                    at,
+                    not_written(
+                        fix,
+                        SkipKind::MissingDependency,
+                        needs_reason(&by_id, needs),
+                    ),
+                ));
+            }
+            members.retain(|(at, _)| !missing.iter().any(|(m, _, _)| m == at));
+        }
     }
 
     file_buffers.retain(|path, after| {
@@ -863,7 +892,323 @@ fn simulate_writes(
             && sources.get(path).is_some_and(|(before, _)| before != after)
     });
     let deleted = deleted_by.into_keys().collect();
+    fn in_given_order<T>(mut decided: Vec<(usize, T)>) -> Vec<T> {
+        decided.sort_by_key(|&(at, _)| at);
+        decided.into_iter().map(|(_, it)| it).collect()
+    }
+    let outcome = FixOutcome {
+        applied: in_given_order(applied),
+        skipped: in_given_order(skipped),
+        covered: in_given_order(covered),
+        ..FixOutcome::default()
+    };
     (outcome, file_buffers, deleted)
+}
+
+/// What writing `fix` on top of the `accepted` edits and the deletions in
+/// `deleted_by` takes, worked out without writing it, or why it cannot be
+/// written.
+fn try_fix<'f>(
+    ws: &Workspace,
+    fix: &'f Fix,
+    accepted: &BTreeMap<ProjectPath, WrittenEdits<'f>>,
+    deleted_by: &BTreeMap<ProjectPath, &'f FindingId>,
+    sources: &mut HashMap<ProjectPath, (Vec<u8>, Option<usize>)>,
+) -> Result<FixWrite<'f>, (SkipKind, String)> {
+    for op in &fix.ops {
+        let path = op.path();
+        if !path.is_safe_relative() {
+            return Err((
+                SkipKind::UnsafePath,
+                format!("unsafe relative path `{path}`"),
+            ));
+        }
+        if let Some(root) = ws.root_dir()
+            && let Err(reason) = verify_contained_disk_path(root, path)
+        {
+            return Err((SkipKind::UnsafePath, reason));
+        }
+    }
+
+    let mut write = FixWrite {
+        files: Vec::new(),
+        deletes: Vec::new(),
+        ops: Vec::new(),
+        covered_by: None,
+    };
+    let mut new_edits: BTreeMap<&ProjectPath, Vec<&TextEdit>> = BTreeMap::new();
+    for op in &fix.ops {
+        let edit = match op {
+            FileOp::DeleteFile { path } => {
+                match deleted_by.get(path) {
+                    Some(&owner) => {
+                        write.covered_by.get_or_insert(owner);
+                    }
+                    None => {
+                        write.deletes.push(path.clone());
+                        write.ops.push(op.clone());
+                    }
+                }
+                continue;
+            }
+            FileOp::Edit(edit) => edit,
+        };
+        let written = accepted.get(&edit.path).map_or(&[][..], Vec::as_slice);
+        let holder = deleted_by.get(&edit.path).copied().or_else(|| {
+            joined_removals(written)
+                .into_iter()
+                .find(|(removal, _)| holds(removal.span, edit.span))
+                .map(|(_, owner)| owner)
+        });
+        if let Some(owner) = holder {
+            write.covered_by.get_or_insert(owner);
+            continue;
+        }
+        write.ops.push(op.clone());
+        if written.iter().any(|(e, _)| e == edit) {
+            continue;
+        }
+        let Some((orig, _)) = read_source(ws, sources, &edit.path) else {
+            return Err((
+                SkipKind::Unreadable,
+                format!("failed to read `{}`", edit.path),
+            ));
+        };
+        if edit.span.start > edit.span.end || edit.span.end as usize > orig.len() {
+            return Err((
+                SkipKind::InvalidEdit,
+                format!("span out of bounds in `{}`", edit.path),
+            ));
+        }
+        new_edits.entry(&edit.path).or_default().push(edit);
+    }
+
+    // Each file this fix edits, with the edits written there before, under
+    // the syntax guard.
+    for (path, edits) in new_edits {
+        let written = accepted.get(path).map_or(&[][..], Vec::as_slice);
+        for (at, edit) in edits.iter().enumerate() {
+            if edits
+                .iter()
+                .skip(at + 1)
+                .any(|other| spans_overlap(other.span, edit.span))
+            {
+                return Err((
+                    SkipKind::InvalidEdit,
+                    format!("self-overlapping edits in `{path}`"),
+                ));
+            }
+            if written.iter().any(|(w, _)| {
+                spans_overlap(w.span, edit.span) && !(is_removal(w) && is_removal(edit))
+            }) {
+                return Err((
+                    SkipKind::Overlap,
+                    format!("overlaps another edit in `{path}`; {RUN_AGAIN}"),
+                ));
+            }
+        }
+        let joined = edits.iter().any(|edit| {
+            is_removal(edit)
+                && written
+                    .iter()
+                    .any(|(w, _)| spans_overlap(w.span, edit.span))
+        });
+        let mut combined = written.to_vec();
+        combined.extend(
+            edits
+                .into_iter()
+                .map(|edit| (edit.clone(), &fix.finding_id)),
+        );
+        let Some((orig, errors_before)) = sources.get(path) else {
+            return Err((SkipKind::Unreadable, format!("failed to read `{path}`")));
+        };
+        let spliced: Vec<TextEdit> = combined
+            .iter()
+            .filter(|(edit, _)| !is_removal(edit))
+            .map(|(edit, _)| edit.clone())
+            .chain(joined_removals(&combined).into_iter().map(|(edit, _)| edit))
+            .collect();
+        let Some(after) = apply_edits_to_bytes(orig, &spliced) else {
+            return Err((
+                SkipKind::InvalidEdit,
+                format!("invalid byte boundary in `{path}`"),
+            ));
+        };
+        if let Err(reason) = verify_edited_syntax(ws, path, *errors_before, &after) {
+            return Err(match joined {
+                true => (
+                    SkipKind::Overlap,
+                    format!("{reason}, once joined with the removal it overlaps; {RUN_AGAIN}"),
+                ),
+                false => (SkipKind::SyntaxGuard, reason),
+            });
+        }
+        write.files.push((path.clone(), combined, after));
+    }
+    Ok(write)
+}
+
+/// The removals among `edits` joined into disjoint spans where they
+/// overlap, through any chain of overlaps, each with the replacement and
+/// the finding of the removal that starts first: written in their place,
+/// they take out exactly the bytes the removals asked for.
+fn joined_removals<'f>(edits: &[(TextEdit, &'f FindingId)]) -> Vec<(TextEdit, &'f FindingId)> {
+    let mut removals: Vec<&(TextEdit, &FindingId)> =
+        edits.iter().filter(|(edit, _)| is_removal(edit)).collect();
+    removals.sort_by_key(|(edit, _)| (edit.span.start, edit.span.end));
+    let mut joined: Vec<(TextEdit, &FindingId)> = Vec::new();
+    for (edit, owner) in removals {
+        match joined.last_mut() {
+            Some((last, _)) if spans_overlap(last.span, edit.span) => {
+                last.span = Span::new(last.span.start, last.span.end.max(edit.span.end));
+            }
+            _ => joined.push((edit.clone(), *owner)),
+        }
+    }
+    joined
+}
+
+/// The order [`simulate_writes`] weighs `fixes` in, as groups weighed
+/// together. A removal comes before every edit it holds and a deletion
+/// before every edit in its file, so an edit goes with the code it sits in
+/// at any depth; and a fix comes after the fixes that remove the code its
+/// finding depends on, so what it needs is settled before it is weighed.
+/// Fixes that come round to each other this way form one group. Among the
+/// groups that are ready, the one holding the fix given first comes first.
+fn write_order(
+    fixes: &[Fix],
+    by_id: &HashMap<&FindingId, &Finding>,
+    code: &HashMap<&FindingId, (&ProjectPath, Option<Span>)>,
+) -> Vec<Vec<usize>> {
+    let removed = removed_code(fixes);
+    let index = fix_index(fixes);
+    let before: Vec<Vec<usize>> = fixes
+        .iter()
+        .enumerate()
+        .map(|(at, fix)| {
+            let mut before: BTreeSet<usize> = BTreeSet::new();
+            for op in &fix.ops {
+                let FileOp::Edit(edit) = op else {
+                    continue;
+                };
+                for &(taken, by) in removed.get(&edit.path).into_iter().flatten() {
+                    if by != at
+                        && taken.is_none_or(|taken| taken != edit.span && holds(taken, edit.span))
+                    {
+                        before.insert(by);
+                    }
+                }
+            }
+            let depends_on = by_id
+                .get(&fix.finding_id)
+                .map_or(&[][..], |f| &f.depends_on);
+            for d in depends_on {
+                let removes_it = removers(&index, &removed, d, code.get(d).copied());
+                if !removes_it.contains(&at) {
+                    before.extend(removes_it);
+                }
+            }
+            before.into_iter().collect()
+        })
+        .collect();
+    ordered_groups(&before)
+}
+
+/// The strongly connected components of the graph in which node `i` comes
+/// after each node in `before[i]`, each sorted, in an order that puts every
+/// component after the ones it comes after; among the components that are
+/// ready, the one holding the smallest node first.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "every index is a node below `before.len()`, as are the entries of `before`, or a component Tarjan's walk numbered below `components.len()`"
+)]
+fn ordered_groups(before: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    const UNSEEN: usize = usize::MAX;
+    let nodes = before.len();
+    // Tarjan's algorithm, walked with a stack of its own.
+    let mut order = vec![UNSEEN; nodes];
+    let mut low = vec![0; nodes];
+    let mut on_stack = vec![false; nodes];
+    let mut stack = Vec::new();
+    let mut component = vec![0; nodes];
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    let mut next = 0;
+    for root in 0..nodes {
+        if order[root] != UNSEEN {
+            continue;
+        }
+        order[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root);
+        on_stack[root] = true;
+        let mut walk = vec![(root, 0)];
+        while let Some(&(node, edge)) = walk.last() {
+            if let Some(&target) = before[node].get(edge) {
+                if let Some(top) = walk.last_mut() {
+                    top.1 += 1;
+                }
+                if order[target] == UNSEEN {
+                    order[target] = next;
+                    low[target] = next;
+                    next += 1;
+                    stack.push(target);
+                    on_stack[target] = true;
+                    walk.push((target, 0));
+                } else if on_stack[target] {
+                    low[node] = low[node].min(order[target]);
+                }
+                continue;
+            }
+            walk.pop();
+            if let Some(&(parent, _)) = walk.last() {
+                low[parent] = low[parent].min(low[node]);
+            }
+            if low[node] == order[node] {
+                let mut members = Vec::new();
+                while let Some(member) = stack.pop() {
+                    on_stack[member] = false;
+                    component[member] = components.len();
+                    members.push(member);
+                    if member == node {
+                        break;
+                    }
+                }
+                members.sort_unstable();
+                components.push(members);
+            }
+        }
+    }
+
+    // The components in order, by Kahn's algorithm.
+    let mut waits_on = vec![0usize; components.len()];
+    let mut then: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); components.len()];
+    for (node, firsts) in before.iter().enumerate() {
+        for &first in firsts {
+            let (from, to) = (component[first], component[node]);
+            if from != to && then[from].insert(to) {
+                waits_on[to] += 1;
+            }
+        }
+    }
+    let smallest = |members: &[usize]| members.first().copied().unwrap_or(UNSEEN);
+    let mut ready: BinaryHeap<Reverse<(usize, usize)>> = components
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| waits_on[*at] == 0)
+        .map(|(at, members)| Reverse((smallest(members), at)))
+        .collect();
+    let mut groups = Vec::with_capacity(components.len());
+    while let Some(Reverse((_, at))) = ready.pop() {
+        for &to in &then[at] {
+            waits_on[to] = waits_on[to].saturating_sub(1);
+            if waits_on[to] == 0 {
+                ready.push(Reverse((smallest(&components[to]), to)));
+            }
+        }
+        groups.push(std::mem::take(&mut components[at]));
+    }
+    groups
 }
 
 /// The bytes of `path` as they stand and the syntax errors its grammar finds
@@ -1762,6 +2107,9 @@ fn spans_overlap(a: Span, b: Span) -> bool {
     a.start < b.end && b.start < a.end
 }
 
+/// `orig` with `edits` spliced in, or `None` when one falls outside it or
+/// two overlap: spliced over each other, they would cut bytes neither asked
+/// for.
 fn apply_edits_to_bytes(orig: &[u8], edits: &[TextEdit]) -> Option<Vec<u8>> {
     let mut sorted: Vec<&TextEdit> = edits.iter().collect();
     sorted.sort_by(|a, b| {
@@ -1771,13 +2119,17 @@ fn apply_edits_to_bytes(orig: &[u8], edits: &[TextEdit]) -> Option<Vec<u8>> {
             .then(b.span.end.cmp(&a.span.end))
     });
     let mut buf = orig.to_vec();
+    // Spliced from the end, each edit ends where the one after it starts at
+    // the latest.
+    let mut bound = orig.len();
     for edit in sorted {
         let s = edit.span.start as usize;
         let e = edit.span.end as usize;
-        if s > e || e > buf.len() {
+        if s > e || e > bound {
             return None;
         }
         buf.splice(s..e, edit.replacement.as_bytes().iter().copied());
+        bound = s;
     }
     Some(buf)
 }

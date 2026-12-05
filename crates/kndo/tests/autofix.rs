@@ -1003,3 +1003,249 @@ fn overlapping_removals_that_break_syntax_once_joined_skip_the_second() {
     let on_disk = std::fs::read_to_string(dir.path().join("src/index.ts")).unwrap();
     assert_eq!(on_disk, "export const v = (2);\n");
 }
+
+/// A project of `files` on disk, and its workspace.
+fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, kndo::Workspace) {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, text) in files {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let ws = open(dir.path());
+    (dir, ws)
+}
+
+/// An `unused` finding about the file `path`, for fixes made by hand.
+fn file_finding(path: &str) -> kndo::Finding {
+    kndo::Finding::new(
+        Check::Unused,
+        kndo::Severity::Warning,
+        kndo::Confidence::Certain,
+        Subject::File {
+            path: ProjectPath::new(path),
+        },
+        None,
+        format!("`{path}` is unused"),
+    )
+}
+
+fn fix_for(finding: &kndo::Finding, ops: Vec<FileOp>) -> Fix {
+    Fix {
+        finding_id: finding.id.clone(),
+        check: finding.check,
+        title: format!("fix {}", finding.subject.render()),
+        safety: FixSafety::Safe,
+        ops,
+    }
+}
+
+fn edit(path: &str, start: u32, end: u32, replacement: &str) -> FileOp {
+    FileOp::Edit(TextEdit {
+        path: ProjectPath::new(path),
+        span: Span::new(start, end),
+        replacement: replacement.to_string(),
+    })
+}
+
+fn delete(path: &str) -> FileOp {
+    FileOp::DeleteFile {
+        path: ProjectPath::new(path),
+    }
+}
+
+fn read(dir: &tempfile::TempDir, path: &str) -> String {
+    std::fs::read_to_string(dir.path().join(path)).unwrap()
+}
+
+/// Removals that overlap are written as the union of their spans, through
+/// any chain of overlaps, and nothing outside it goes.
+#[test]
+fn overlapping_removals_delete_exactly_the_union_of_their_spans() {
+    let (dir, ws) = project(&[("index.ts", "//abcdefghij\nconst KEEP=1;\n")]);
+    let (a, b) = (file_finding("a"), file_finding("b"));
+    let fixes = [
+        fix_for(&a, vec![edit("index.ts", 4, 10, "")]),
+        fix_for(
+            &b,
+            vec![edit("index.ts", 2, 5, ""), edit("index.ts", 9, 12, "")],
+        ),
+    ];
+    let outcome = ws.apply_selected_fixes(&[], &fixes, false).unwrap();
+    assert_eq!(outcome.applied.len(), 2, "{outcome:?}");
+    assert_eq!(read(&dir, "index.ts"), "//\nconst KEEP=1;\n");
+}
+
+/// A fix is written whole or not at all: an edit the guard turns back keeps
+/// the file its fix deletes, and the fix that needs that file gone waits.
+#[test]
+fn a_fix_the_guard_turns_back_deletes_no_file() {
+    let (dir, ws) = project(&[
+        ("index.ts", "const KEEP=1;\n"),
+        ("gone.ts", "const KEEP=2;\n"),
+    ]);
+    let a = file_finding("gone.ts");
+    let mut b = file_finding("index.ts");
+    b.depends_on = vec![a.id.clone()];
+    let fixes = [
+        fix_for(&a, vec![delete("gone.ts"), edit("index.ts", 0, 0, "}")]),
+        fix_for(&b, vec![edit("index.ts", 11, 12, "3")]),
+    ];
+    let outcome = ws.apply_selected_fixes(&[a, b], &fixes, false).unwrap();
+    assert!(outcome.applied.is_empty(), "{outcome:?}");
+    assert!(outcome.files_deleted.is_empty(), "{outcome:?}");
+    assert!(dir.path().join("gone.ts").exists());
+    assert_eq!(read(&dir, "index.ts"), "const KEEP=1;\n");
+    let reasons: Vec<&str> = outcome.skipped.iter().map(|s| s.reason.as_str()).collect();
+    assert_eq!(
+        reasons,
+        [
+            "syntax guard rejected edit in `index.ts` (0 -> 1 parse errors)",
+            "needs the fix for `gone.ts`, which is not written"
+        ]
+    );
+}
+
+/// A fix that loses an overlap to one turned back for what it needs is
+/// written after all, and so is the fix that needs it.
+#[test]
+fn a_fix_turned_back_for_what_it_needs_leaves_room_for_the_others() {
+    let (dir, ws) = project(&[("index.ts", "const KEEP=1;\n")]);
+    let missing = file_finding("missing.ts");
+    let mut a = file_finding("a");
+    a.depends_on = vec![missing.id.clone()];
+    let b = file_finding("b");
+    let mut c = file_finding("c");
+    c.depends_on = vec![b.id.clone()];
+    let fixes = [
+        fix_for(&a, vec![edit("index.ts", 11, 12, "2")]),
+        fix_for(&b, vec![edit("index.ts", 11, 12, "3")]),
+        fix_for(&c, vec![edit("index.ts", 6, 10, "NAME")]),
+    ];
+    let findings = [missing, a.clone(), b.clone(), c.clone()];
+    let outcome = ws.apply_selected_fixes(&findings, &fixes, false).unwrap();
+    assert_eq!(read(&dir, "index.ts"), "const NAME=3;\n");
+    let applied: Vec<&FindingId> = outcome.applied.iter().map(|f| &f.finding_id).collect();
+    assert_eq!(applied, [&b.id, &c.id]);
+    let skipped: Vec<(&FindingId, &str)> = outcome
+        .skipped
+        .iter()
+        .map(|s| (&s.finding_id, s.reason.as_str()))
+        .collect();
+    assert_eq!(
+        skipped,
+        [(
+            &a.id,
+            "needs the fix for `missing.ts`, which is not written"
+        )]
+    );
+}
+
+/// An edit inside a file another fix deletes goes with the file, while the
+/// rest of its fix is written.
+#[test]
+fn an_edit_in_a_deleted_file_goes_with_it_and_the_rest_of_its_fix_is_written() {
+    let (dir, ws) = project(&[
+        ("index.ts", "const KEEP=1;\n"),
+        ("gone.ts", "const KEEP=2;\n"),
+    ]);
+    let (a, b) = (file_finding("gone.ts"), file_finding("index.ts"));
+    let fixes = [
+        fix_for(&a, vec![delete("gone.ts")]),
+        fix_for(
+            &b,
+            vec![edit("index.ts", 11, 12, "3"), edit("gone.ts", 11, 12, "4")],
+        ),
+    ];
+    let outcome = ws.apply_selected_fixes(&[a, b], &fixes, false).unwrap();
+    assert_eq!(outcome.applied.len(), 2, "{outcome:?}");
+    assert!(outcome.covered.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.applied.last().unwrap().ops.len(), 1);
+    assert_eq!(read(&dir, "index.ts"), "const KEEP=3;\n");
+    assert!(!dir.path().join("gone.ts").exists());
+}
+
+/// Removals nested three deep are written outermost first whatever order
+/// they come in: when the outermost is turned back, the middle one is
+/// written and the edit inside it goes with it.
+#[test]
+fn nested_removals_are_written_outermost_first_at_every_depth() {
+    let text = "function outer() {\n  function middle() { return 1; }\n}\nexport const v = 2;\n";
+    let (dir, ws) = project(&[("index.ts", text)]);
+    let at = |s: &str| text.find(s).unwrap() as u32;
+    let (inner, middle, outer) = (
+        file_finding("inner"),
+        file_finding("middle"),
+        file_finding("outer"),
+    );
+    let one = at("1;");
+    let middle_end = at("}\n}") + 1;
+    let fixes = [
+        // Replaces the `1` inside `middle`.
+        fix_for(&inner, vec![edit("index.ts", one, one + 1, "7")]),
+        fix_for(
+            &middle,
+            vec![edit("index.ts", at("function middle"), middle_end, "")],
+        ),
+        // Leaves the closing brace of `outer` behind, which does not parse.
+        fix_for(&outer, vec![edit("index.ts", 0, middle_end, "")]),
+    ];
+    let outcome = ws.apply_selected_fixes(&[], &fixes, false).unwrap();
+    let titles = |list: &[kndo::SkippedFix]| -> Vec<String> {
+        list.iter().map(|s| s.title.clone()).collect()
+    };
+    let applied: Vec<&str> = outcome.applied.iter().map(|f| f.title.as_str()).collect();
+    assert_eq!(applied, ["fix middle"], "{outcome:?}");
+    assert_eq!(titles(&outcome.covered), ["fix inner"]);
+    assert_eq!(titles(&outcome.skipped), ["fix outer"]);
+    assert_eq!(
+        read(&dir, "index.ts"),
+        "function outer() {\n  \n}\nexport const v = 2;\n"
+    );
+}
+
+/// A dependency counts as removed only by what is written: a fix for a file
+/// finding that edits the file, rather than delete it, removes none of the
+/// code in it.
+#[test]
+fn a_dependency_is_removed_only_by_what_is_written() {
+    let (dir, ws) = project(&[
+        ("index.ts", "const KEEP=1;\n"),
+        ("x.ts", "export function helper() { return 1; }\n"),
+    ]);
+    let file = file_finding("x.ts");
+    let helper = kndo::Finding::new(
+        Check::Unused,
+        kndo::Severity::Warning,
+        kndo::Confidence::Certain,
+        Subject::Symbol {
+            path: ProjectPath::new("x.ts"),
+            owner: None,
+            name: "helper".into(),
+            nth: 0,
+        },
+        Some(kndo::LineSpan::new(1, 1)),
+        "function `helper` is unused",
+    );
+    let mut user = file_finding("index.ts");
+    user.depends_on = vec![helper.id.clone()];
+    let one = "export function helper() { return ".len() as u32;
+    let fixes = [
+        fix_for(&file, vec![edit("x.ts", one, one + 1, "2")]),
+        fix_for(&user, vec![edit("index.ts", 11, 12, "3")]),
+    ];
+    let findings = [file.clone(), helper, user.clone()];
+    let outcome = ws.apply_selected_fixes(&findings, &fixes, false).unwrap();
+    let applied: Vec<&FindingId> = outcome.applied.iter().map(|f| &f.finding_id).collect();
+    assert_eq!(applied, [&file.id]);
+    let skipped: Vec<(&FindingId, &str)> = outcome
+        .skipped
+        .iter()
+        .map(|s| (&s.finding_id, s.reason.as_str()))
+        .collect();
+    assert_eq!(
+        skipped,
+        [(&user.id, "needs the fix for `helper`, which is not written")]
+    );
+    assert_eq!(read(&dir, "index.ts"), "const KEEP=1;\n");
+}
