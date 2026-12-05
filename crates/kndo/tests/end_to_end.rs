@@ -2655,13 +2655,15 @@ export function run(): number { return accept(emptyNs); }
         }),
         "kndo fix must NOT plan deleting live empty namespace module src/empty.ts; got {ts_plan:?}"
     );
+    // Its import in `src/main.ts` sits outside `deadFn` and stays, so
+    // deleting the file would break it.
     assert!(
-        ts_plan.iter().any(|fix| {
+        !ts_plan.iter().any(|fix| {
             fix.ops.iter().any(|op| {
                 matches!(op, kndo::FileOp::DeleteFile { path } if path.as_str() == "src/unused_empty.ts")
             })
         }),
-        "kndo fix SHOULD plan deleting unused empty module src/unused_empty.ts; got {ts_plan:?}"
+        "kndo fix must NOT plan deleting src/unused_empty.ts while src/main.ts imports it; got {ts_plan:?}"
     );
 
     // 2. Python dotted `import pkg.mod` passed as value + package `__init__.py` + dotted member chain.

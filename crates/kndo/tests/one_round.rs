@@ -250,7 +250,8 @@ fn typescript_unused_code_is_reported_with_what_only_it_uses() {
 }
 
 /// test-only × unused (an ambiguous call inside an unused function),
-/// unused-dependency × unused (a qualified path inside an unused function).
+/// unused-dependency × unused (a qualified path inside an unused function),
+/// unused × unused (a type only the field of an unused struct names).
 #[test]
 fn rust_unused_code_is_reported_with_what_only_it_uses() {
     let files = [
@@ -261,7 +262,7 @@ fn rust_unused_code_is_reported_with_what_only_it_uses() {
         ),
         (
             "src/main.rs",
-            "mod heading;\nmod marked;\n\nuse marked::Marked;\n\n\
+            "mod footing;\nmod heading;\nmod marked;\n\nuse marked::Marked;\n\n\
              fn main() {\n    \
                println!(\"{} {}\", Marked { item: true }.size(), heading::Heading.is_item());\n}\n\n\
              fn listed(rows: &[Marked], from: usize) -> usize {\n    \
@@ -280,13 +281,60 @@ fn rust_unused_code_is_reported_with_what_only_it_uses() {
                pub(crate) fn is_item(&self) -> bool {\n        self.item\n    }\n}\n",
         ),
         (
+            "src/footing.rs",
+            "struct Footing {\n    above: Above,\n}\n\nstruct Above {\n    lines: usize,\n}\n",
+        ),
+        (
             "src/heading.rs",
             "pub struct Heading;\n\n\
              impl Heading {\n    pub fn is_item(&self) -> bool {\n        false\n    }\n}\n",
         ),
     ];
-    let (_, unsafe_too) = assert_one_round_holds(&files);
+    let (safe, unsafe_too) = assert_one_round_holds(&files);
     assert!(unsafe_too.wrote_fix_for("one-round -> serde_json"));
+    // Only an unsafe fix removes the field, but the struct's removal takes it.
+    assert!(safe.wrote_fix_for("src/footing.rs#Above"));
+}
+
+/// unused × unused: an unused file goes with the unused files that import
+/// it; one that used code imports stays, and so does what only it uses.
+#[test]
+fn typescript_an_unused_file_goes_only_with_its_importers() {
+    let files = [
+        (
+            "package.json",
+            "{\n  \"name\": \"one-round\",\n  \"private\": true,\n  \"main\": \"src/index.ts\"\n}\n",
+        ),
+        (
+            "src/index.ts",
+            "import { stale } from './stale';\nimport { run } from './run';\n\n\
+             export function main(): number {\n  return run();\n}\n",
+        ),
+        (
+            "src/run.ts",
+            "export function run(): number {\n  return 1;\n}\n\n\
+             export function forStale(): number {\n  return 2;\n}\n",
+        ),
+        (
+            "src/stale.ts",
+            "import { forStale } from './run';\n\n\
+             export function stale(): number {\n  return forStale();\n}\n",
+        ),
+        (
+            "src/old.ts",
+            "import { older } from './older';\n\n\
+             export function old(): number {\n  return older();\n}\n",
+        ),
+        (
+            "src/older.ts",
+            "export function older(): number {\n  return 3;\n}\n",
+        ),
+    ];
+    let (safe, _) = assert_one_round_holds(&files);
+    assert!(safe.wrote_fix_for("src/old.ts"));
+    assert!(safe.wrote_fix_for("src/older.ts"));
+    assert!(!safe.wrote_fix_for("src/stale.ts"));
+    assert!(!safe.wrote_fix_for("src/run.ts#forStale"));
 }
 
 /// unused × unused: a type used through a re-export keeps the module it is

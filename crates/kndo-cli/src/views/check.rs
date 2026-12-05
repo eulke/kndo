@@ -732,7 +732,10 @@ impl FindingDetail<'_> {
                 };
                 facts.row(label(word), Some(self.fix_summary(planned)))
             }
-            None => facts.row(label("no fix"), Some(no_fix_reason(f))),
+            None => facts.row(
+                label("no fix"),
+                Some(no_fix_reason(self.ws, self.findings, f)),
+            ),
         };
         if let Ok(plan) = self.ws.plan_keep(f) {
             facts = facts.row(

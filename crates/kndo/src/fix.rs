@@ -11,9 +11,9 @@ use crate::{
 };
 use kndo_graph::GraphFile;
 use kndo_model::{
-    Check, Confidence, DeclIdx, FileOp, Finding, Fix, FixOutcome, FixSafety, ImportResolution,
-    ImportTiming, ProjectPath, RefKind, Report, Resolution, SkippedFix, Span, Subject, Symbol,
-    SymbolId, TextEdit, Visibility,
+    Check, Confidence, DeclIdx, FileOp, Finding, FindingId, Fix, FixOutcome, FixSafety,
+    ImportResolution, ImportTiming, ProjectPath, RefKind, Report, Resolution, SkippedFix, Span,
+    Subject, Symbol, SymbolId, TextEdit, Visibility,
 };
 use kndo_syntax::{ImportFixRequest, Language, ManifestReader, SymbolFixRequest};
 use smol_str::SmolStr;
@@ -87,7 +87,7 @@ pub fn plan_fixes_for_report(
     for finding in &report.findings {
         let proposed = match (finding.check, &finding.subject) {
             (Check::Unused, Subject::File { path }) => {
-                plan_delete_file(ws, finding, path, opts.delete_files)
+                plan_delete_file(ws, &report.findings, finding, path, opts.delete_files)
             }
             (
                 Check::Unused,
@@ -168,14 +168,144 @@ pub fn plan_fixes_for_report(
         };
 
         if let Some(fix) = proposed
-            && (fix.safety == FixSafety::Safe || opts.include_unsafe)
             && !fix.ops.is_empty()
         {
             fixes.push(fix);
         }
     }
 
+    drop_fixes_missing_dependencies(ws, &report.findings, &mut fixes);
+    fixes.retain(|fix| fix.safety == FixSafety::Safe || opts.include_unsafe);
     Ok(fixes)
+}
+
+/// Drops each fix whose finding depends on code that no other fix removes,
+/// and makes a fix as unsafe as the fixes it depends on, until nothing
+/// changes: a fix never removes what code that stays uses.
+fn drop_fixes_missing_dependencies(ws: &Workspace, findings: &[Finding], fixes: &mut Vec<Fix>) {
+    let by_id: HashMap<&FindingId, &Finding> = findings.iter().map(|f| (&f.id, f)).collect();
+    // Each pass drops a fix or makes a safe one unsafe, or is the last.
+    for _ in 0..=2 * fixes.len() {
+        // For each fix, its safety after this pass, `None` to drop it.
+        let next_safety: Vec<Option<FixSafety>> = fixes
+            .iter()
+            .map(|fix| {
+                let depends_on = by_id
+                    .get(&fix.finding_id)
+                    .map_or(&[][..], |f| &f.depends_on);
+                depends_on.iter().try_fold(fix.safety, |safety, d| {
+                    match removal_safety(ws, &by_id, fixes, d)? {
+                        FixSafety::Unsafe => Some(FixSafety::Unsafe),
+                        FixSafety::Safe => Some(safety),
+                    }
+                })
+            })
+            .collect();
+        if fixes
+            .iter()
+            .zip(&next_safety)
+            .all(|(fix, next)| *next == Some(fix.safety))
+        {
+            return;
+        }
+        let mut next_safety = next_safety.into_iter();
+        fixes.retain_mut(|fix| match next_safety.next().flatten() {
+            Some(safety) => {
+                fix.safety = safety;
+                true
+            }
+            None => false,
+        });
+    }
+}
+
+/// The safety of the safest fix that removes the code of the finding `id`:
+/// its own fix, or one that removes the code it is declared in. `None` when
+/// no fix does.
+fn removal_safety(
+    ws: &Workspace,
+    by_id: &HashMap<&FindingId, &Finding>,
+    fixes: &[Fix],
+    id: &FindingId,
+) -> Option<FixSafety> {
+    let declared = by_id.get(id).and_then(|f| symbol_span(ws, f));
+    fixes
+        .iter()
+        .filter(|fix| {
+            &fix.finding_id == id
+                || declared.is_some_and(|(path, span)| {
+                    by_id
+                        .get(&fix.finding_id)
+                        .is_some_and(|f| removes(ws, f, path, span))
+                })
+        })
+        .map(|fix| fix.safety)
+        .min_by_key(|safety| *safety == FixSafety::Unsafe)
+}
+
+/// The path and span of the symbol `finding` reports.
+fn symbol_span<'a>(ws: &Workspace, finding: &'a Finding) -> Option<(&'a ProjectPath, Span)> {
+    let Subject::Symbol {
+        path,
+        owner,
+        name,
+        nth,
+    } = &finding.subject
+    else {
+        return None;
+    };
+    find_symbol(ws, path, owner.as_deref(), name, *nth).map(|(_, _, sym)| (path, sym.span))
+}
+
+/// Whether the fix for `finding`, an `unused` one, removes the code at `span`
+/// in `path`: the file it deletes, or the symbol it removes.
+fn removes(ws: &Workspace, finding: &Finding, path: &ProjectPath, span: Span) -> bool {
+    finding.check == Check::Unused
+        && match &finding.subject {
+            Subject::File { path: deleted } => deleted == path,
+            _ => symbol_span(ws, finding).is_some_and(|(declared, whole)| {
+                declared == path && whole.start <= span.start && span.end <= whole.end
+            }),
+        }
+}
+
+/// The files that import the file `finding` reports from code that none of
+/// the findings it depends on removes: deleting the file breaks them.
+pub fn used_importers(ws: &Workspace, findings: &[Finding], finding: &Finding) -> Vec<ProjectPath> {
+    let Subject::File { path } = &finding.subject else {
+        return Vec::new();
+    };
+    let Some(file) = ws.graph.file_by_path(path) else {
+        return Vec::new();
+    };
+    let dependencies: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| finding.depends_on.contains(&f.id))
+        .collect();
+    let mut importers = Vec::new();
+    for &importer in ws
+        .graph
+        .file_imported_by
+        .get(file.id.index())
+        .into_iter()
+        .flatten()
+    {
+        let g = ws.graph.file(importer);
+        let breaks =
+            g.ir.imports
+                .iter()
+                .zip(&g.import_resolutions)
+                .any(|(import, res)| {
+                    matches!(res, ImportResolution::Files(targets) if targets.contains(&file.id))
+                        && !dependencies
+                            .iter()
+                            .any(|d| removes(ws, d, &g.path, import.span))
+                });
+        if breaks {
+            importers.push(g.path.clone());
+        }
+    }
+    importers
 }
 
 /// Apply `opts` in either preview (`dry_run = true`) or write (`dry_run = false`) mode,
@@ -916,11 +1046,15 @@ fn extract_preview_hunk(
 
 fn plan_delete_file(
     ws: &Workspace,
+    findings: &[Finding],
     finding: &Finding,
     path: &ProjectPath,
     allow_delete: bool,
 ) -> Option<Fix> {
-    if !allow_delete || !certain_enough_to_edit(finding) {
+    if !allow_delete
+        || !certain_enough_to_edit(finding)
+        || !used_importers(ws, findings, finding).is_empty()
+    {
         return None;
     }
     let f = ws.graph.file_by_path(path)?;

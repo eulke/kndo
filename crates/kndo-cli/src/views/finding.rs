@@ -9,7 +9,7 @@
 use crate::views::finding_label;
 use kndo::{
     Check, DeclIdx, Finding, FixSafety, LineDelta, PlannedFix, ProjectPath, Severity, Subject,
-    SymbolId, Workspace, certain_enough_to_edit,
+    SymbolId, Workspace, certain_enough_to_edit, used_importers,
 };
 use surco_core::figures;
 use surco_core::width::{INDENT, cell_width};
@@ -191,13 +191,25 @@ pub fn changed_lines(delta: LineDelta) -> String {
     }
 }
 
-/// Why kndo plans no fix for a finding.
-pub fn no_fix_reason(f: &Finding) -> &'static str {
-    match certain_enough_to_edit(f) {
-        false => "kndo edits only what it is certain about",
-        true => "kndo has no edit for this finding",
+/// Why kndo plans no fix for `f`, one of `findings`.
+pub fn no_fix_reason(ws: &Workspace, findings: &[Finding], f: &Finding) -> String {
+    if !certain_enough_to_edit(f) {
+        return UNCERTAIN.to_string();
     }
+    let importers = used_importers(ws, findings, f);
+    if !importers.is_empty() {
+        let names: Vec<String> = importers.iter().map(|p| format!("`{p}`")).collect();
+        return format!(
+            "remove the {} in {} first",
+            plural(importers.len(), "import", "imports"),
+            names.join(", ")
+        );
+    }
+    "kndo has no edit for this finding".to_string()
 }
+
+/// Why kndo plans no fix for a finding it is not certain enough to edit.
+pub const UNCERTAIN: &str = "kndo edits only what it is certain about";
 
 /// What a check's safe fixes do, said for the fix now tally.
 pub fn fix_description(check: Check) -> &'static str {

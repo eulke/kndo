@@ -23,6 +23,10 @@
 //! is still produced so the runner counts it as suppressed. An unused file the
 //! user keeps is not unused code either.
 //!
+//! An unused file is deleted whole, which breaks every import of it that
+//! stays. Its finding depends on the unused code its imports sit in; an import
+//! in used code stays, so the finding names the file that imports it instead.
+//!
 //! A finding that holds only because the code using its subject is unused
 //! lists those `unused` findings in `depends_on`, names them in its message,
 //! and is never more confident than they are.
@@ -33,8 +37,8 @@ use crate::packs::OverrideSet;
 use crate::runner::is_suppressed;
 use kndo_graph::CodeGraph;
 use kndo_model::{
-    Check, Confidence, DeclIdx, FileId, Finding, RulePack, Severity, Span, Subject, SymbolId,
-    SymbolKind,
+    Check, Confidence, DeclIdx, FileId, Finding, ImportResolution, RulePack, Severity, Span,
+    Subject, SymbolId, SymbolKind,
 };
 use smol_str::SmolStr;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -75,16 +79,7 @@ impl UnusedCode {
         if self.symbols.is_empty() {
             return self.finding_for(file, None);
         }
-        let innermost = graph
-            .file(file)
-            .ir
-            .symbols
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.span.start <= span.start && span.end <= s.span.end)
-            .min_by_key(|(_, s)| s.span.end.saturating_sub(s.span.start))
-            .map(|(i, _)| SymbolId::new(file, DeclIdx(i as u32)));
-        self.finding_for(file, innermost)
+        self.finding_for(file, innermost_symbol(graph, file, span))
     }
 
     /// Whether used code has an ambiguous reference that can target `sid`, as
@@ -114,10 +109,17 @@ impl UnusedCode {
 /// Names the unused code in `dependencies` for a message: "`a`, `b`, `c` and
 /// 2 more, which are unused".
 pub(crate) fn unused_names(dependencies: &[&Finding]) -> String {
-    const NAMED: usize = 3;
     let mut subjects: Vec<&Subject> = dependencies.iter().map(|f| &f.subject).collect();
     subjects.sort();
-    let mut names: Vec<String> = subjects.into_iter().map(short_name).collect();
+    let (list, count) = name_list(subjects.into_iter().map(short_name).collect());
+    let verb = if count == 1 { "is" } else { "are" };
+    format!("{list}, which {verb} unused")
+}
+
+/// `names` for a message, in order and without repeats: "`a`, `b`, `c` and
+/// 2 more". Also how many names there are.
+fn name_list(mut names: Vec<String>) -> (String, usize) {
+    const NAMED: usize = 3;
     let mut seen = HashSet::new();
     names.retain(|n| seen.insert(n.clone()));
     let shown: Vec<String> = names.iter().take(NAMED).map(|n| format!("`{n}`")).collect();
@@ -127,8 +129,7 @@ pub(crate) fn unused_names(dependencies: &[&Finding]) -> String {
         (Some((last, rest)), 0) => format!("{} and {last}", rest.join(", ")),
         (Some(_), more) => format!("{} and {more} more", shown.join(", ")),
     };
-    let verb = if names.len() == 1 { "is" } else { "are" };
-    format!("{list}, which {verb} unused")
+    (list, names.len())
 }
 
 fn short_name(subject: &Subject) -> String {
@@ -301,12 +302,50 @@ pub fn compute_unused_code(
         }
     }
 
+    // The candidate whose finding removes the code at `span` in `file`.
+    let unused_at = |file: FileId, span: Span| match file_candidate_of.get(&file) {
+        Some(&index) => Some(index),
+        None => innermost_symbol(graph, file, span)
+            .and_then(|s| nearest_unused(graph, s, &unused, &is_used))
+            .and_then(|s| candidate_of.get(&s).copied()),
+    };
+
     // `None` for a candidate that is not reported, else the candidates its
     // finding depends on.
     let mut dependencies: Vec<Option<Vec<usize>>> = Vec::with_capacity(candidates.len());
-    for candidate in &candidates {
+    // For an unused file, the used files that import it.
+    let mut used_importers: HashMap<usize, Vec<FileId>> = HashMap::new();
+    for (index, candidate) in candidates.iter().enumerate() {
         let Some(sid) = candidate.symbol else {
-            dependencies.push(Some(Vec::new()));
+            // Deleting the file breaks every import of it that stays: one in
+            // unused code goes with that code, one in used code keeps the file.
+            let mut depends_on: Vec<usize> = Vec::new();
+            let mut used: Vec<FileId> = Vec::new();
+            for &importer in graph
+                .file_imported_by
+                .get(candidate.file.index())
+                .into_iter()
+                .flatten()
+            {
+                let g = graph.file(importer);
+                for (import, resolution) in g.ir.imports.iter().zip(&g.import_resolutions) {
+                    if !matches!(resolution, ImportResolution::Files(targets) if targets.contains(&candidate.file))
+                    {
+                        continue;
+                    }
+                    match unused_at(importer, import.span) {
+                        Some(on) => depends_on.push(on),
+                        None => used.push(importer),
+                    }
+                }
+            }
+            depends_on.sort_unstable();
+            depends_on.dedup();
+            used.dedup();
+            if !used.is_empty() {
+                used_importers.insert(index, used);
+            }
+            dependencies.push(Some(depends_on));
             continue;
         };
         let reported = unused.contains(&sid) || candidate.kept;
@@ -343,6 +382,7 @@ pub fn compute_unused_code(
         graph,
         &candidates,
         &dependencies,
+        &used_importers,
         &unused,
         &is_used,
         &nested,
@@ -370,6 +410,19 @@ fn nearest_unused(
         current = SymbolId::new(current.file, owner);
     }
     None
+}
+
+/// The innermost symbol whose span holds `span` in `file`.
+fn innermost_symbol(graph: &CodeGraph, file: FileId, span: Span) -> Option<SymbolId> {
+    graph
+        .file(file)
+        .ir
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.span.start <= span.start && span.end <= s.span.end)
+        .min_by_key(|(_, s)| s.span.end.saturating_sub(s.span.start))
+        .map(|(i, _)| SymbolId::new(file, DeclIdx(i as u32)))
 }
 
 /// Every symbol nested in `sid`, at any depth, as `nested` lists them.
@@ -548,33 +601,51 @@ fn build_unused_code(
     graph: &CodeGraph,
     candidates: &[Candidate],
     dependencies: &[Option<Vec<usize>>],
+    used_importers: &HashMap<usize, Vec<FileId>>,
     unused: &HashSet<SymbolId>,
     is_used: &impl Fn(SymbolId) -> bool,
     nested: &HashMap<SymbolId, Vec<SymbolId>>,
 ) -> UnusedCode {
     let mut out = UnusedCode::default();
-    for (candidate, on) in candidates.iter().zip(dependencies) {
+    for (index, (candidate, on)) in candidates.iter().zip(dependencies).enumerate() {
         let Some(on) = on else {
             continue;
         };
         let mut finding = candidate.finding.clone();
-        if let Some(sid) = candidate.symbol
-            && !on.is_empty()
-        {
-            let on: Vec<&Finding> = on
-                .iter()
-                .filter_map(|&d| candidates.get(d))
-                .map(|c| &c.finding)
-                .collect();
-            let sym = graph.symbol(sid);
-            finding.message = format!(
-                "{} `{}` is only used by {}",
-                sym.kind.as_str(),
-                sym.name,
-                unused_names(&on)
-            );
-            finding.depend_on(on);
+        let on: Vec<&Finding> = on
+            .iter()
+            .filter_map(|&d| candidates.get(d))
+            .map(|c| &c.finding)
+            .collect();
+        let path = &graph.file(candidate.file).path;
+        match (candidate.symbol, used_importers.get(&index)) {
+            (None, Some(importers)) => {
+                let mut paths: Vec<String> = importers
+                    .iter()
+                    .map(|&f| graph.file(f).path.to_string())
+                    .collect();
+                paths.sort();
+                let (list, count) = name_list(paths);
+                let verb = if count == 1 { "uses" } else { "use" };
+                finding.message =
+                    format!("file `{path}` is imported by {list}, which {verb} nothing from it");
+            }
+            (None, None) if !on.is_empty() => {
+                finding.message =
+                    format!("file `{path}` is only imported by {}", unused_names(&on));
+            }
+            (Some(sid), _) if !on.is_empty() => {
+                let sym = graph.symbol(sid);
+                finding.message = format!(
+                    "{} `{}` is only used by {}",
+                    sym.kind.as_str(),
+                    sym.name,
+                    unused_names(&on)
+                );
+            }
+            _ => {}
         }
+        finding.depend_on(on);
         let index = out.findings.len();
         out.findings.push(finding);
         match candidate.symbol {
@@ -604,9 +675,10 @@ mod tests {
     use crate::liveness::compute_liveness;
     use kndo_graph::{GraphFile, ResolvedEdge};
     use kndo_model::{
-        AmbiguityReason, FileIR, FileRole, FindingId, LanguageSemantics, LivenessRule, ProjectPath,
-        Receiver, RefIdx, RefKind, Reference, Resolution, RuleEffect, RuleTrigger, Suppression,
-        Symbol, TypeExpr, UnreadSpan, Visibility, VisibilityModel,
+        AmbiguityReason, FileIR, FileRole, FindingId, Import, ImportShape, ImportTiming,
+        LanguageSemantics, LivenessRule, ProjectPath, Receiver, RefIdx, RefKind, Reference,
+        Resolution, RuleEffect, RuleTrigger, Suppression, Symbol, TypeExpr, UnreadSpan, Visibility,
+        VisibilityModel,
     };
     use std::collections::BTreeMap;
 
@@ -771,6 +843,21 @@ mod tests {
                 candidates: Default::default(),
             };
             self.reference(file, from, name, receiver, resolution);
+        }
+
+        /// An import at `span` in `from` of the file `to`.
+        fn import(&mut self, from: FileId, span: Span, to: FileId) {
+            let f = &mut self.graph.files[from.index()];
+            f.ir.imports.push(Import {
+                specifier: SmolStr::new("other"),
+                shape: ImportShape::Bindings(Vec::new()),
+                timing: ImportTiming::Load,
+                span,
+            });
+            f.import_resolutions
+                .push(ImportResolution::Files(std::iter::once(to).collect()));
+            self.graph.file_imports[from.index()].push((to, ImportTiming::Load));
+            self.graph.file_imported_by[to.index()].push(from);
         }
 
         fn keep(&mut self, sid: SymbolId) {
@@ -943,6 +1030,59 @@ mod tests {
             helper.message,
             "function `helper` is only used by `src/old.x`, which is unused"
         );
+    }
+
+    #[test]
+    fn a_file_only_unused_code_imports_depends_on_it() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        let fetched = fx.function(main, "fetched");
+        let lazy = fx.file("src/lazy.x", false);
+        let old = fx.file("src/old.x", false);
+        let older = fx.file("src/older.x", false);
+        // An import inside `fetched`.
+        let inside = fx.graph.symbol(fetched).span.start + 1;
+        fx.import(main, Span::new(inside, inside + 1), lazy);
+        fx.import(old, Span::new(0, 1), older);
+
+        let unused = fx.unused();
+
+        let fetched = finding(&unused, "fetched").unwrap();
+        let lazy = unused.finding_for(lazy, None).unwrap();
+        assert_eq!(lazy.depends_on, std::slice::from_ref(&fetched.id));
+        assert_eq!(
+            lazy.message,
+            "file `src/lazy.x` is only imported by `fetched`, which is unused"
+        );
+        let old = unused.finding_for(old, None).unwrap();
+        let older = unused.finding_for(older, None).unwrap();
+        assert_eq!(older.depends_on, std::slice::from_ref(&old.id));
+        assert_eq!(
+            older.message,
+            "file `src/older.x` is only imported by `src/old.x`, which is unused"
+        );
+    }
+
+    #[test]
+    fn a_file_used_code_imports_names_the_importer() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        let stale = fx.file("src/stale.x", false);
+        let old = fx.file("src/old.x", false);
+        fx.import(main, Span::new(100, 101), stale);
+        fx.import(old, Span::new(0, 1), stale);
+
+        let unused = fx.unused();
+
+        let old = unused.finding_for(old, None).unwrap();
+        let stale = unused.finding_for(stale, None).unwrap();
+        assert_eq!(
+            stale.message,
+            "file `src/stale.x` is imported by `src/main.x`, which uses nothing from it"
+        );
+        assert_eq!(stale.depends_on, std::slice::from_ref(&old.id));
     }
 
     #[test]

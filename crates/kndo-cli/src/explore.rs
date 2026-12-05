@@ -547,7 +547,10 @@ impl ExploreApp {
         let Some(planned) = self.analysis.triage.fix(at) else {
             self.status = Some(Noted::new(
                 Mark::Skipped,
-                format!("no fix · {}", no_fix_reason(f)),
+                format!(
+                    "no fix · {}",
+                    no_fix_reason(&self.analysis.ws, &self.analysis.report.findings, f)
+                ),
             ));
             return;
         };

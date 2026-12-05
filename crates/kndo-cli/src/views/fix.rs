@@ -21,8 +21,8 @@
 use crate::views::check::Rerun;
 use crate::views::counted;
 use crate::views::finding::{
-    RowLayout, append_facts, cascade_hint, finding_row, fix_verb, indented_mark, kind_and_name,
-    name_of, new_findings_origin, no_fix_reason, path_of, place_of, plural, signed_delta,
+    RowLayout, UNCERTAIN, append_facts, cascade_hint, finding_row, fix_verb, indented_mark,
+    kind_and_name, name_of, new_findings_origin, path_of, place_of, plural, signed_delta,
 };
 use kndo::{
     Check, Confidence, FileOp, Finding, FindingId, Fix, FixOutcome, FixPreview, FixSafety,
@@ -557,20 +557,19 @@ fn uncertain_groups(report: &Report, triage: &Triage) -> Vec<(String, String)> {
     }
     groups
         .into_iter()
-        .filter_map(|((check, confidence), members)| {
+        .map(|((check, confidence), members)| {
             let heading = format!(
-                "left alone · {} {} {} `{}`: {}",
+                "left alone · {} {} {} `{}`: {UNCERTAIN}",
                 members.len(),
                 check.as_str(),
                 plural(members.len(), "is", "are"),
                 confidence.as_str(),
-                no_fix_reason(members.first()?)
             );
             let names: Vec<String> = members
                 .iter()
                 .map(|f| format!("`{}`", name_of(f)))
                 .collect();
-            Some((heading, names.join(" ")))
+            (heading, names.join(" "))
         })
         .collect()
 }

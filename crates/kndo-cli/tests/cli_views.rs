@@ -2267,7 +2267,7 @@ export function run(): number {
 }
 
 #[test]
-fn fix_write_names_the_findings_its_fixes_leave_behind() {
+fn fix_keeps_an_unused_file_that_used_code_imports() {
     let dir = create_unused_file_still_imported_repo();
     let root = dir.path();
 
@@ -2278,23 +2278,45 @@ fn fix_write_names_the_findings_its_fixes_leave_behind() {
         !dry_out.contains("what is left"),
         "a dry run must not analyse again: {dry_out}"
     );
+    assert!(dry_out.contains("no fix to write"), "{dry_out}");
 
+    // Deleting the file would break the import in `src/main.ts`.
     let written = run_kndo(root, &["fix", ".", "--color", "never"], &[]);
     assert!(written.status.success());
     let out = String::from_utf8_lossy(&written.stdout);
-    assert!(!root.join("src/stale.ts").exists());
+    assert!(root.join("src/stale.ts").exists());
+    assert!(
+        out.contains("leaves-demo · finished · nothing to fix"),
+        "{out}"
+    );
+    assert!(out.contains("what is left · 1 finding: 1 warning"), "{out}");
+    assert!(out.contains("the 1 unused is as it was"), "{out}");
 
-    assert!(
-        out.contains("leaves-demo · finished · 1 fix written in 1 file"),
-        "{out}"
+    let full = run_kndo(
+        root,
+        &[
+            "check",
+            ".",
+            "--full",
+            "--fail-on",
+            "none",
+            "--color",
+            "never",
+        ],
+        &[],
     );
-    assert!(out.contains("what is left · 1 finding: 1 error"), "{out}");
-    assert!(out.contains("1 new unresolved-import"), "{out}");
+    let full_out = String::from_utf8_lossy(&full.stdout);
     assert!(
-        out.contains("src/main.ts · unresolved-import · certain"),
-        "{out}"
+        full_out.contains("file `src/stale.ts` is imported by `src/main.ts`, which uses"),
+        "{full_out}"
     );
-    assert!(out.contains("`./stale`"), "{out}");
+    assert!(
+        full_out
+            .lines()
+            .any(|l| l.trim_start().starts_with("no fix")
+                && l.contains("remove the import in `src/main.ts` first")),
+        "{full_out}"
+    );
 }
 
 #[test]
