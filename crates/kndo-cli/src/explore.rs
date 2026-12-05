@@ -299,9 +299,9 @@ pub struct ExploreApp {
     filter_input: TypedLine,
     overlay: ActiveOverlay,
     status: Option<Noted>,
-    /// Set when a write went through and the analysis after it failed: the
-    /// page then shows the project as it was before the write, so its lines
-    /// and offsets are not safe to edit from.
+    /// Set when a write failed, or went through and the analysis after it
+    /// failed: the page may then show the project as it was before the
+    /// write, so its lines and offsets are not safe to edit from.
     stale: bool,
 }
 
@@ -632,6 +632,8 @@ impl ExploreApp {
         ) {
             Ok(outcome) => outcome,
             Err(err) => {
+                // What is on disk may no longer be what the page shows.
+                self.stale = true;
                 self.status = Some(Noted::new(Mark::Failed, err.to_string()));
                 return;
             }
@@ -1852,6 +1854,58 @@ export function b(): number {
         assert!(!dir.path().join("src/stale.ts").exists());
         let h = std::fs::read_to_string(dir.path().join("src/h.ts")).expect("h.ts");
         assert!(!h.contains("legacy"), "{h}");
+    }
+
+    /// A write that fails leaves the page stale: it writes nothing more
+    /// until it is opened again.
+    #[cfg(unix)]
+    #[test]
+    fn explore_writes_nothing_more_after_a_write_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (path, text) in crate::views::fix::tests::NEEDS_STALE {
+            let (path, text) = match path {
+                "src/stale.ts" => ("src/locked/stale.ts", text.replace("'./h'", "'../h'")),
+                _ => (path, text.to_string()),
+            };
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, text).expect("write");
+        }
+        let locked = dir.path().join("src/locked");
+        let mode = |m| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m)).expect("mode")
+        };
+        mode(0o555);
+        // Someone allowed to write anywhere cannot be made to fail this way.
+        if std::fs::write(locked.join("probe"), "").is_ok() {
+            mode(0o755);
+            return;
+        }
+        let ws = Kndo::builder()
+            .source(kndo::DiskSource::new(dir.path()).expect("source"))
+            .no_cache()
+            .build()
+            .expect("workspace");
+        let mut driver =
+            TestDriver::tui_with(ExploreApp::new(ws), 120, 36, RunConfig::new(unicode()))
+                .expect("tui driver");
+        driver.press(Stroke::Insert('/')).expect("filter");
+        driver.type_text("legacy\n").expect("only legacy");
+        driver.press(Stroke::Insert('f')).expect("fix");
+        driver.press(Stroke::Insert('y')).expect("apply");
+        let failed = text(&driver);
+        driver.press(Stroke::Insert('f')).expect("fix again");
+        let again = text(&driver);
+        mode(0o755);
+        assert!(
+            failed.contains("could not write `src/locked/stale.ts`"),
+            "{failed}"
+        );
+        assert!(
+            again.contains("this page is older than the last write"),
+            "{again}"
+        );
     }
 
     #[test]

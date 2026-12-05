@@ -1262,3 +1262,48 @@ fn a_dependency_is_removed_only_by_what_is_written() {
     );
     assert_eq!(read(&dir, "index.ts"), "const KEEP=1;\n");
 }
+
+/// A write that fails partway puts back every file the call already wrote
+/// or deleted: the function a deleted file imports is not left removed
+/// while the file stays.
+#[cfg(unix)]
+#[test]
+fn a_write_that_fails_partway_puts_back_what_it_wrote() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = "export function other(): number { return 3; }\n\
+             export function legacy(): number { return 4; }\n";
+    let (dir, ws) = project(&[
+        (
+            "package.json",
+            r#"{"name":"needs","private":true,"main":"src/main.ts"}"#,
+        ),
+        (
+            "src/main.ts",
+            "import { other } from './h';\nexport function main(): number { return other(); }\n",
+        ),
+        ("src/h.ts", h),
+        (
+            "src/locked/stale.ts",
+            "import { legacy } from '../h';\nexport function stale(): number { return legacy(); }\n",
+        ),
+    ]);
+    let locked = dir.path().join("src/locked");
+    let mode = |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    // Someone allowed to write anywhere cannot be made to fail this way.
+    if std::fs::write(locked.join("probe"), "").is_ok() {
+        mode(0o755);
+        return;
+    }
+    let result = ws.apply_fixes(&FixOptions::default(), false);
+    mode(0o755);
+    let err = result.expect_err("the deletion fails");
+    assert!(err.to_string().contains("src/locked/stale.ts"), "{err}");
+    assert_eq!(read(&dir, "src/h.ts"), h);
+    assert!(dir.path().join("src/locked/stale.ts").exists());
+    let left: Vec<_> = std::fs::read_dir(dir.path().join("src"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left.len(), 3, "no temporary file is left: {left:?}");
+}

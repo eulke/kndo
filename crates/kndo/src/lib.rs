@@ -52,6 +52,31 @@ pub enum KndoError {
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    /// A write of fixes failed at `path`; the files written or deleted
+    /// before it are put back, all but `unrestored`.
+    #[error("could not write `{path}`: {error}; {}", put_back_said(.unrestored))]
+    Write {
+        path: ProjectPath,
+        #[source]
+        error: std::io::Error,
+        unrestored: Vec<ProjectPath>,
+    },
+}
+
+/// What a failed write left: every file it changed put back, or the ones it
+/// could not put back.
+fn put_back_said(unrestored: &[ProjectPath]) -> String {
+    match unrestored {
+        [] => "every file written before it is as it was".to_string(),
+        _ => format!(
+            "could not put back {}",
+            unrestored
+                .iter()
+                .map(|path| format!("`{path}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
 }
 
 /// Load a standalone `.toml` or `.json` `RulePack` file from disk,

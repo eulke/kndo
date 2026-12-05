@@ -673,25 +673,86 @@ pub fn apply_selected_fixes(
     }
     outcome.unified_diff = diff;
 
-    // Containment is checked again right before each write.
     if !dry_run {
         let root = ws.root_dir().ok_or(KndoError::NoDiskRoot)?;
-        for (path, after) in &edited {
-            write_contained_file(root, path, after)?;
-        }
-        for path in &deleted {
-            let abs = verify_contained_disk_path(root, path).map_err(|reason| {
-                KndoError::Io(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    reason,
-                ))
-            })?;
-            if abs.symlink_metadata().is_ok() {
-                std::fs::remove_file(&abs)?;
-            }
-        }
+        write_to_disk(root, &edited, &deleted)?;
     }
     Ok(outcome)
+}
+
+/// A file as it stood before a write changed it, kept to put back.
+struct Original {
+    path: ProjectPath,
+    abs: std::path::PathBuf,
+    bytes: Vec<u8>,
+    permissions: std::fs::Permissions,
+}
+
+impl Original {
+    fn read(path: &ProjectPath, abs: std::path::PathBuf) -> Result<Self, KndoError> {
+        Ok(Self {
+            path: path.clone(),
+            bytes: std::fs::read(&abs)?,
+            permissions: std::fs::metadata(&abs)?.permissions(),
+            abs,
+        })
+    }
+
+    fn put_back(&self) -> std::io::Result<()> {
+        atomic_write(&self.abs, &self.bytes)?;
+        std::fs::set_permissions(&self.abs, self.permissions.clone())
+    }
+}
+
+/// Writes `edited` and deletes `deleted` under `root`, or leaves them as
+/// they were: every path is checked to stay in the project and every file
+/// kept as it stands before anything is written, and on the first write
+/// that fails every file written or deleted before it is put back. A
+/// dependent edit is never left on disk without the edit it depends on.
+fn write_to_disk(
+    root: &Path,
+    edited: &BTreeMap<ProjectPath, Vec<u8>>,
+    deleted: &BTreeSet<ProjectPath>,
+) -> Result<(), KndoError> {
+    let contained = |path: &ProjectPath| {
+        verify_contained_disk_path(root, path).map_err(|reason| {
+            KndoError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                reason,
+            ))
+        })
+    };
+    let mut writes: Vec<(Original, Option<&[u8]>)> = Vec::new();
+    for (path, after) in edited {
+        writes.push((Original::read(path, contained(path)?)?, Some(after)));
+    }
+    for path in deleted {
+        let abs = contained(path)?;
+        if abs.symlink_metadata().is_ok() {
+            writes.push((Original::read(path, abs)?, None));
+        }
+    }
+    for (at, (original, after)) in writes.iter().enumerate() {
+        let written = match after {
+            Some(after) => atomic_write(&original.abs, after),
+            None => std::fs::remove_file(&original.abs),
+        };
+        if let Err(error) = written {
+            let unrestored = writes
+                .iter()
+                .take(at)
+                .rev()
+                .filter(|(done, _)| done.put_back().is_err())
+                .map(|(done, _)| done.path.clone())
+                .collect();
+            return Err(KndoError::Write {
+                path: original.path.clone(),
+                error,
+                unrestored,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The edits written in one file, each with the finding of the fix it
@@ -1267,7 +1328,7 @@ pub(crate) fn write_contained_file(
             reason,
         ))
     })?;
-    atomic_write(&abs, bytes)
+    Ok(atomic_write(&abs, bytes)?)
 }
 
 fn verify_contained_disk_path(
@@ -2134,13 +2195,23 @@ fn apply_edits_to_bytes(orig: &[u8], edits: &[TextEdit]) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn atomic_write(target: &Path, content: &[u8]) -> Result<(), KndoError> {
+/// Writes `content` to `target` by a rename, so the file is either as it
+/// was or whole, with the permissions it had. No temporary file is left
+/// behind when the write fails.
+fn atomic_write(target: &Path, content: &[u8]) -> std::io::Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let seq = FIX_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".kndo-fix-{}-{seq}.tmp", std::process::id()));
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, target)?;
-    Ok(())
+    let written = std::fs::write(&tmp, content)
+        .and_then(|()| match std::fs::metadata(target) {
+            Ok(meta) => std::fs::set_permissions(&tmp, meta.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| std::fs::rename(&tmp, target));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 fn clone_check_options(opts: &CheckOptions) -> CheckOptions {
