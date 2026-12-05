@@ -205,6 +205,9 @@ pub fn no_fix_reason(ws: &Workspace, findings: &[Finding], f: &Finding) -> Strin
             names.join(", ")
         );
     }
+    if !f.depends_on.is_empty() {
+        return "kndo fixes it only with what it depends on".to_string();
+    }
     "kndo has no edit for this finding".to_string()
 }
 

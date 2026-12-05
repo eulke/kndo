@@ -2255,12 +2255,14 @@ export function run(): number {
     .expect("write main.ts");
     fs::write(
         root.join("src/lib.ts"),
-        "export function used(): number {\n  return 1;\n}\n",
+        "export function used(): number {\n  return 1;\n}\n\n\
+         export function forStale(): number {\n  return 2;\n}\n",
     )
     .expect("write lib.ts");
     fs::write(
         root.join("src/stale.ts"),
-        "export function stale(): number {\n  return 2;\n}\n",
+        "import { forStale } from \"./lib\";\n\n\
+         export function stale(): number {\n  return forStale();\n}\n",
     )
     .expect("write stale.ts");
     dir
@@ -2280,17 +2282,23 @@ fn fix_keeps_an_unused_file_that_used_code_imports() {
     );
     assert!(dry_out.contains("no fix to write"), "{dry_out}");
 
-    // Deleting the file would break the import in `src/main.ts`.
+    // Deleting the file would break the import in `src/main.ts`, and
+    // `forStale` goes only with the file that uses it.
     let written = run_kndo(root, &["fix", ".", "--color", "never"], &[]);
     assert!(written.status.success());
     let out = String::from_utf8_lossy(&written.stdout);
     assert!(root.join("src/stale.ts").exists());
+    let lib = fs::read_to_string(root.join("src/lib.ts")).expect("read lib.ts");
+    assert!(lib.contains("forStale"), "{lib}");
     assert!(
         out.contains("leaves-demo · finished · nothing to fix"),
         "{out}"
     );
-    assert!(out.contains("what is left · 1 finding: 1 warning"), "{out}");
-    assert!(out.contains("the 1 unused is as it was"), "{out}");
+    assert!(
+        out.contains("what is left · 2 findings: 2 warnings"),
+        "{out}"
+    );
+    assert!(out.contains("the 2 unused are as they were"), "{out}");
 
     let full = run_kndo(
         root,
@@ -2315,6 +2323,13 @@ fn fix_keeps_an_unused_file_that_used_code_imports() {
             .lines()
             .any(|l| l.trim_start().starts_with("no fix")
                 && l.contains("remove the import in `src/main.ts` first")),
+        "{full_out}"
+    );
+    assert!(
+        full_out
+            .lines()
+            .any(|l| l.trim_start().starts_with("no fix")
+                && l.contains("kndo fixes it only with what it depends on")),
         "{full_out}"
     );
 }
