@@ -366,6 +366,17 @@ impl PackResolver for KndoPackResolver<'_> {
     }
 }
 
+/// How the references in one language's files resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageResolution {
+    /// The language's name as people write it ([`Language::name`]).
+    pub language: SmolStr,
+    /// The files it reads, generated ones included.
+    pub files: u64,
+    /// Its references, counted as [`CodeGraph::stats`] counts them.
+    pub resolution: ResolutionStats,
+}
+
 /// An analyzed project workspace holding its resolved `CodeGraph` and configuration.
 ///
 /// Serves both navigation queries (`find`, `describe`, `uses`, `used_by`, `trace`, `impact`)
@@ -376,7 +387,6 @@ pub struct Workspace {
     ext_anchors: Vec<PathBuf>,
     #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
     pub(crate) source: Box<dyn FileSource>,
-    #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
     pub(crate) languages: Vec<Box<dyn Language>>,
     #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
     pub(crate) manifest_readers: Vec<Box<dyn ManifestReader>>,
@@ -501,6 +511,49 @@ impl Workspace {
 
     pub fn impact(&self, selector: &str) -> Option<ImpactResult> {
         self.graph.impact(selector)
+    }
+
+    /// How the references in each language's files resolved, counted as
+    /// [`CodeGraph::stats`] counts them all: the language with the most files
+    /// first, then the one with more references resolved, then by name.
+    pub fn resolution_by_language(&self) -> Vec<LanguageResolution> {
+        let mut by_language: Vec<LanguageResolution> = Vec::new();
+        for file in &self.graph.files {
+            let language = self
+                .languages
+                .iter()
+                .find(|language| language.id() == file.ir.language)
+                .map_or(file.ir.language.clone(), |language| {
+                    SmolStr::new_static(language.name())
+                });
+            let at = match by_language
+                .iter()
+                .position(|seen| seen.language == language)
+            {
+                Some(at) => at,
+                None => {
+                    by_language.push(LanguageResolution {
+                        language,
+                        files: 0,
+                        resolution: ResolutionStats::default(),
+                    });
+                    by_language.len() - 1
+                }
+            };
+            by_language[at].files += 1;
+            by_language[at]
+                .resolution
+                .add(&ResolutionStats::of_file(&file.ir, &file.ref_resolutions));
+        }
+        let resolved = |r: &ResolutionStats| r.resolved_project + r.resolved_external;
+        by_language.sort_by(|a, b| {
+            (b.files, resolved(&b.resolution), &a.language).cmp(&(
+                a.files,
+                resolved(&a.resolution),
+                &b.language,
+            ))
+        });
+        by_language
     }
 
     // --- Analyses (behind `analyze` feature, enabled by default) ---

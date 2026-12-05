@@ -947,6 +947,20 @@ fn html_css_and_ts_cross_language_graph_and_dead_styles() {
         || s.ends_with("#--brand")
         || s.ends_with("#fadeIn")
         || s == "src/main.ts"));
+
+    // Each language by the name people write, most files first, and the
+    // languages together count every reference the graph counts.
+    let languages = ws.resolution_by_language();
+    let named: Vec<(&str, u64)> = languages
+        .iter()
+        .map(|l| (l.language.as_str(), l.files))
+        .collect();
+    assert_eq!(named, [("CSS", 3), ("TypeScript", 1), ("HTML", 1)]);
+    let mut total = kndo::ResolutionStats::default();
+    for language in &languages {
+        total.add(&language.resolution);
+    }
+    assert_eq!(total, ws.health().resolution);
 }
 
 #[test]
