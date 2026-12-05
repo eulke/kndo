@@ -51,6 +51,13 @@ impl Language for TypeScriptLanguage {
         &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]
     }
 
+    fn comment(&self) -> Option<kndo_syntax::Comment> {
+        Some(kndo_syntax::Comment {
+            opens: "//",
+            closes: None,
+        })
+    }
+
     fn grammar_for(&self, path: &ProjectPath) -> tree_sitter::Language {
         if Self::is_tsx(path) {
             tree_sitter_typescript::LANGUAGE_TSX.into()

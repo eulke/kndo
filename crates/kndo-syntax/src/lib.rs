@@ -244,6 +244,14 @@ pub struct LocalBindingSummary {
     pub has_declared_type: bool,
 }
 
+/// How a language writes a comment on a line of its own: `opens` before the
+/// text, and `closes` after it where the comment needs closing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Comment {
+    pub opens: &'static str,
+    pub closes: Option<&'static str>,
+}
+
 /// Language definition: declarative `.scm` queries + minimal semantic hooks.
 pub trait Language: Send + Sync {
     /// Stable lowercase identifier.
@@ -254,6 +262,12 @@ pub trait Language: Send + Sync {
 
     /// File extensions claimed by this language (without leading dot).
     fn extensions(&self) -> &'static [&'static str];
+
+    /// How this language writes a comment on a line of its own, for an edit
+    /// that adds one. `None` when kndo writes no comments in it.
+    fn comment(&self) -> Option<Comment> {
+        None
+    }
 
     /// Tree-sitter grammar to parse `path` (not called if `extract_custom` returns `Some`).
     fn grammar_for(&self, _path: &ProjectPath) -> tree_sitter::Language {
@@ -492,6 +506,28 @@ pub trait Language: Send + Sync {
     /// a type-only import when every reference across that edge is in a type position.
     fn propose_import_type_fix(&self, _req: &ImportFixRequest<'_>) -> Option<Fix> {
         None
+    }
+
+    /// Whether the grammar reads the bytes in `span` of `source` as one
+    /// comment: a node the grammar marks as extra, so the text sits outside
+    /// any string or code. `None` for custom non-Tree-sitter extractors.
+    fn reads_comment(&self, path: &ProjectPath, source: &[u8], span: Span) -> Option<bool> {
+        if self.extract_custom(path, b"").is_some() {
+            return None;
+        }
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&self.grammar_for(path)).ok()?;
+        let tree = parser.parse(source, None)?;
+        let mut node = tree
+            .root_node()
+            .descendant_for_byte_range(span.start as usize, span.end as usize);
+        while let Some(n) = node {
+            if n.is_extra() {
+                return Some(!n.has_error());
+            }
+            node = n.parent();
+        }
+        Some(false)
     }
 
     /// Count Tree-sitter parse errors (`ERROR` / missing nodes) in `source`, used as a

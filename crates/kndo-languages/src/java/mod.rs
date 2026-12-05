@@ -43,6 +43,13 @@ impl Language for JavaLanguage {
         &["java"]
     }
 
+    fn comment(&self) -> Option<kndo_syntax::Comment> {
+        Some(kndo_syntax::Comment {
+            opens: "//",
+            closes: None,
+        })
+    }
+
     fn grammar_for(&self, _path: &ProjectPath) -> tree_sitter::Language {
         tree_sitter_java::LANGUAGE.into()
     }
