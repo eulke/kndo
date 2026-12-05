@@ -2,7 +2,7 @@ use crate::liveness::Liveness;
 use crate::packs::{ImpliedDepsIndex, OverrideSet, RuntimeOverlay};
 use crate::runner::is_suppressed;
 use crate::unused_code::{UnusedCode, dependency_names, unused_names};
-use kndo_graph::{CodeGraph, ResolvedEdge};
+use kndo_graph::{CodeGraph, GraphFile, ResolvedEdge};
 use kndo_model::{
     ApiSurface, Check, Confidence, DeclIdx, DepScope, DependencySpec, FileId, FileRole, Finding,
     FindingId, ImportResolution, ImportShape, ImportTiming, ManifestRole, ProjectPath, ReachColors,
@@ -272,6 +272,8 @@ pub fn internal_only(
             continue;
         }
 
+        // Built for the file's first type found.
+        let mut exposures: Option<Exposures> = None;
         for (i, sym) in f.ir.symbols.iter().enumerate() {
             let sid = SymbolId::new(f.id, DeclIdx(i as u32));
             if sym.visibility != Visibility::Exported
@@ -326,7 +328,7 @@ pub fn internal_only(
                     ),
                 );
                 let by = match sym.kind.is_type_like() {
-                    true => exposers(graph, sid),
+                    true => exposers(graph, exposures.get_or_insert_with(|| exposures_in(f)), sid),
                     false => Vec::new(),
                 };
                 internal_only_dependencies(
@@ -706,18 +708,16 @@ fn collect_type_expr_names_simple(ty: &TypeExpr, out: &mut HashSet<String>) {
     }
 }
 
-/// The exported symbols other than type `sid` that expose it: name it in
-/// their signature, field type, supertype or bound, directly or through the
-/// file's type aliases, or refer to it as a type from the same unit. While one
-/// of them stays exported, narrowing `sid` would leak it.
-fn exposers(graph: &CodeGraph, sid: SymbolId) -> Vec<SymbolId> {
-    let f = graph.file(sid.file);
-    let name = graph.symbol(sid).name.as_str();
+/// The exported symbols of a file by each type name they expose: one their
+/// signature, field type, supertype or bound names, directly or through the
+/// file's type aliases.
+type Exposures = HashMap<String, Vec<DeclIdx>>;
+
+fn exposures_in(f: &GraphFile) -> Exposures {
     // The names each type alias of the file stands for.
     let mut aliases: HashMap<&str, HashSet<String>> = HashMap::new();
-    for (j, alias) in f.ir.symbols.iter().enumerate() {
-        if j != sid.index.index()
-            && alias.kind == SymbolKind::Type
+    for alias in &f.ir.symbols {
+        if alias.kind == SymbolKind::Type
             && let Some(rhs) = &alias.declared_type
         {
             collect_type_expr_names_simple(rhs, aliases.entry(alias.name.as_str()).or_default());
@@ -725,7 +725,7 @@ fn exposers(graph: &CodeGraph, sid: SymbolId) -> Vec<SymbolId> {
     }
     let mut named: HashMap<usize, HashSet<String>> = HashMap::new();
     for (j, other) in f.ir.symbols.iter().enumerate() {
-        if j == sid.index.index() || other.visibility != Visibility::Exported {
+        if other.visibility != Visibility::Exported {
             continue;
         }
         let names = named.entry(j).or_default();
@@ -740,25 +740,38 @@ fn exposers(graph: &CodeGraph, sid: SymbolId) -> Vec<SymbolId> {
             collect_type_expr_names_simple(&rel.target, names);
         }
     }
-    let reaches = |names: &HashSet<String>| {
+    let mut exposures = Exposures::new();
+    for (j, names) in &named {
         let mut queue: Vec<&str> = names.iter().map(String::as_str).collect();
         let mut seen: HashSet<&str> = queue.iter().copied().collect();
         while let Some(n) = queue.pop() {
-            if n == name {
-                return true;
-            }
+            exposures
+                .entry(n.to_string())
+                .or_default()
+                .push(DeclIdx(*j as u32));
             for next in aliases.get(n).into_iter().flatten() {
                 if seen.insert(next.as_str()) {
                     queue.push(next.as_str());
                 }
             }
         }
-        false
-    };
-    let mut found: Vec<SymbolId> = named
-        .iter()
-        .filter(|(_, names)| reaches(names))
-        .map(|(&j, _)| SymbolId::new(sid.file, DeclIdx(j as u32)))
+    }
+    exposures
+}
+
+/// The exported symbols other than type `sid` that expose it, as
+/// `exposures` of its file has them or by referring to it as a type from
+/// the same unit. While one of them stays exported, narrowing `sid` would
+/// leak it.
+fn exposers(graph: &CodeGraph, exposures: &Exposures, sid: SymbolId) -> Vec<SymbolId> {
+    let f = graph.file(sid.file);
+    let name = graph.symbol(sid).name.as_str();
+    let mut found: Vec<SymbolId> = exposures
+        .get(name)
+        .into_iter()
+        .flatten()
+        .filter(|&&j| j != sid.index)
+        .map(|&j| SymbolId::new(sid.file, j))
         .collect();
     // Bounds and annotations in generic signatures (`fn foo<C: Spawning>()`)
     // reach the type as resolved type references.

@@ -197,10 +197,11 @@ pub fn compute_unused_code(
         .filter(|(_, c)| c.symbol.is_none() && !c.kept)
         .map(|(i, c)| (c.file, i))
         .collect();
-    // Code outside the unused set whose references count: reached by the
-    // flood, or a candidate out of the set (kept, or used from outside it).
-    // Read only after checking the set itself.
-    let is_used = |sid: SymbolId| liveness.is_symbol_alive(sid) || candidate_of.contains_key(&sid);
+    // Out of the unused set, code the flood reached or a candidate is used
+    // code, whose references count. Other code, such as an exempt symbol, is
+    // used or unused with the code it is nested in.
+    let is_alive_or_candidate =
+        |sid: SymbolId| liveness.is_symbol_alive(sid) || candidate_of.contains_key(&sid);
     let mut unused: HashSet<SymbolId> = candidates
         .iter()
         .filter(|c| !c.kept)
@@ -214,9 +215,12 @@ pub fn compute_unused_code(
     let mut queue: VecDeque<SymbolId> = VecDeque::new();
     // Without a live file the flood anchors nothing, so every symbol would be
     // unused code; there any reference counts as use, as before this rule.
-    // Code nested in a symbol is no reference to it, so it counts as ever.
+    // Code nested in a symbol is no reference to it and keeps it only when
+    // used, with or without a live file.
     let unused_from = |from: Option<SymbolId>| {
-        from.filter(|&s| has_any_live_file && nearest_unused(graph, s, &unused, &is_used).is_some())
+        from.filter(|&s| {
+            has_any_live_file && nearest_unused(graph, s, &unused, &is_alive_or_candidate).is_some()
+        })
     };
     for candidate in &candidates {
         let Some(sid) = candidate.symbol else {
@@ -271,7 +275,7 @@ pub fn compute_unused_code(
             if has_live_use {
                 break;
             }
-            match nearest_unused(graph, member, &unused, &is_used) {
+            match nearest_unused(graph, member, &unused, &is_alive_or_candidate) {
                 Some(from) if from == member => members.push(from),
                 Some(_) => inside.extend(graph.nested_symbols(member)),
                 None => has_live_use = true,
@@ -310,7 +314,7 @@ pub fn compute_unused_code(
         Some(&index) => Some(index),
         None => graph
             .innermost_symbol(file, span)
-            .and_then(|s| nearest_unused(graph, s, &unused, &is_used))
+            .and_then(|s| nearest_unused(graph, s, &unused, &is_alive_or_candidate))
             .and_then(|s| candidate_of.get(&s).copied()),
     };
 
@@ -360,7 +364,7 @@ pub fn compute_unused_code(
         let mut depends_on: Vec<usize> = Vec::new();
         let mut has_live_use = false;
         for &from in &found.symbols {
-            match nearest_unused(graph, from, &unused, &is_used) {
+            match nearest_unused(graph, from, &unused, &is_alive_or_candidate) {
                 Some(nearest) if nearest == sid => {}
                 Some(nearest) => depends_on.extend(candidate_of.get(&nearest).copied()),
                 None => has_live_use = true,
@@ -398,17 +402,18 @@ pub fn compute_unused_code(
         &dependencies,
         &used_importers,
         &unused,
-        &is_used,
+        &is_alive_or_candidate,
     )
 }
 
-/// The nearest unused symbol `sid` is or is nested in, stopping at used code.
+/// The nearest unused symbol `sid` is or is nested in, stopping at used code:
+/// a symbol out of `unused` that the flood reached or that is a candidate.
 /// `None` for code in a file the flood never reached, which the caller weighs.
 fn nearest_unused(
     graph: &CodeGraph,
     sid: SymbolId,
     unused: &HashSet<SymbolId>,
-    is_used: &impl Fn(SymbolId) -> bool,
+    is_alive_or_candidate: &impl Fn(SymbolId) -> bool,
 ) -> Option<SymbolId> {
     let mut current = sid;
     // Nesting has no cycle, so the chain ends; the bound guards against one.
@@ -416,7 +421,7 @@ fn nearest_unused(
         if unused.contains(&current) {
             return Some(current);
         }
-        if is_used(current) {
+        if is_alive_or_candidate(current) {
             return None;
         }
         current = graph.enclosing_symbol(current)?;
@@ -570,7 +575,7 @@ fn build_unused_code(
     dependencies: &[Option<Vec<usize>>],
     used_importers: &HashMap<usize, Vec<FileId>>,
     unused: &HashSet<SymbolId>,
-    is_used: &impl Fn(SymbolId) -> bool,
+    is_alive_or_candidate: &impl Fn(SymbolId) -> bool,
 ) -> UnusedCode {
     let mut out = UnusedCode::default();
     for (index, (candidate, on)) in candidates.iter().zip(dependencies).enumerate() {
@@ -622,7 +627,7 @@ fn build_unused_code(
                 out.symbols.insert(sid, index);
                 let mut stack: Vec<SymbolId> = graph.nested_symbols(sid).collect();
                 while let Some(member) = stack.pop() {
-                    if unused.contains(&member) || is_used(member) {
+                    if unused.contains(&member) || is_alive_or_candidate(member) {
                         continue;
                     }
                     out.symbols.insert(member, index);
