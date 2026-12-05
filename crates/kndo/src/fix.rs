@@ -198,6 +198,49 @@ fn drop_fixes_missing_dependencies(ws: &Workspace, findings: &[Finding], fixes: 
     let by_id: HashMap<&FindingId, &Finding> = findings.iter().map(|f| (&f.id, f)).collect();
     // Each pass drops a fix or makes a safe one unsafe, or is the last.
     for _ in 0..=2 * fixes.len() {
+        let fixed: HashMap<&FindingId, FixSafety> = fixes
+            .iter()
+            .map(|fix| (&fix.finding_id, fix.safety))
+            .collect();
+        // The code each `unused` fix removes: a whole file (`None`) or a span.
+        let mut removed: HashMap<&ProjectPath, Vec<(Option<Span>, FixSafety)>> = HashMap::new();
+        for fix in fixes.iter() {
+            let Some(f) = by_id
+                .get(&fix.finding_id)
+                .filter(|f| f.check == Check::Unused)
+            else {
+                continue;
+            };
+            let (path, span) = match &f.subject {
+                Subject::File { path } => (path, None),
+                _ => match symbol_span(ws, f) {
+                    Some((path, span)) => (path, Some(span)),
+                    None => continue,
+                },
+            };
+            removed.entry(path).or_default().push((span, fix.safety));
+        }
+        // The safest fix that removes the code of the finding `id`: its own
+        // fix, or one that removes the code it is declared in.
+        let removal_safety = |id: &FindingId| {
+            let declared = by_id.get(id).and_then(|f| symbol_span(ws, f));
+            let around = declared.into_iter().flat_map(|(path, span)| {
+                removed
+                    .get(path)
+                    .into_iter()
+                    .flatten()
+                    .filter(move |(whole, _)| {
+                        whole.is_none_or(|w| w.start <= span.start && span.end <= w.end)
+                    })
+                    .map(|(_, safety)| *safety)
+            });
+            fixed
+                .get(id)
+                .copied()
+                .into_iter()
+                .chain(around)
+                .min_by_key(|safety| *safety == FixSafety::Unsafe)
+        };
         // For each fix, its safety after this pass, `None` to drop it.
         let next_safety: Vec<Option<FixSafety>> = fixes
             .iter()
@@ -205,12 +248,12 @@ fn drop_fixes_missing_dependencies(ws: &Workspace, findings: &[Finding], fixes: 
                 let depends_on = by_id
                     .get(&fix.finding_id)
                     .map_or(&[][..], |f| &f.depends_on);
-                depends_on.iter().try_fold(fix.safety, |safety, d| {
-                    match removal_safety(ws, &by_id, fixes, d)? {
+                depends_on
+                    .iter()
+                    .try_fold(fix.safety, |safety, d| match removal_safety(d)? {
                         FixSafety::Unsafe => Some(FixSafety::Unsafe),
                         FixSafety::Safe => Some(safety),
-                    }
-                })
+                    })
             })
             .collect();
         if fixes
@@ -229,30 +272,6 @@ fn drop_fixes_missing_dependencies(ws: &Workspace, findings: &[Finding], fixes: 
             None => false,
         });
     }
-}
-
-/// The safety of the safest fix that removes the code of the finding `id`:
-/// its own fix, or one that removes the code it is declared in. `None` when
-/// no fix does.
-fn removal_safety(
-    ws: &Workspace,
-    by_id: &HashMap<&FindingId, &Finding>,
-    fixes: &[Fix],
-    id: &FindingId,
-) -> Option<FixSafety> {
-    let declared = by_id.get(id).and_then(|f| symbol_span(ws, f));
-    fixes
-        .iter()
-        .filter(|fix| {
-            &fix.finding_id == id
-                || declared.is_some_and(|(path, span)| {
-                    by_id
-                        .get(&fix.finding_id)
-                        .is_some_and(|f| removes(ws, f, path, span))
-                })
-        })
-        .map(|fix| fix.safety)
-        .min_by_key(|safety| *safety == FixSafety::Unsafe)
 }
 
 /// The path and span of the symbol `finding` reports.
