@@ -18,7 +18,7 @@ use surco_tokens::Tone;
 
 /// How a finding's row is laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Rowed {
+pub enum RowLayout {
     /// Two lines on a page: what is wrong, then where it is, the check, how
     /// sure kndo is and the fix it planned; the finding's id too when
     /// `with_id`.
@@ -30,10 +30,10 @@ pub enum Rowed {
 }
 
 /// A finding as a row. Every listing of findings uses it.
-pub fn finding_row(f: &Finding, fix: Option<&PlannedFix>, rowed: Rowed) -> Vec<Line> {
-    let with_id = match rowed {
-        Rowed::Page { with_id } => with_id,
-        Rowed::Listed { cells } => return vec![listed(f, cells)],
+pub fn finding_row(f: &Finding, fix: Option<&PlannedFix>, layout: RowLayout) -> Vec<Line> {
+    let with_id = match layout {
+        RowLayout::Page { with_id } => with_id,
+        RowLayout::Listed { cells } => return vec![listed(f, cells)],
     };
     let said = lead(f.severity).plain(f.message.as_str());
     let mut place = Line::new().plain(INDENT).plain(INDENT).plain(place_of(f));
@@ -52,7 +52,7 @@ pub fn finding_row(f: &Finding, fix: Option<&PlannedFix>, rowed: Rowed) -> Vec<L
     vec![said, place]
 }
 
-/// [`Rowed::Listed`]: the message when it fits beside the place, else the
+/// [`RowLayout::Listed`]: the message when it fits beside the place, else the
 /// name.
 fn listed(f: &Finding, cells: usize) -> Line {
     let line = f.lines.map(|l| format!(":{}", l.start)).unwrap_or_default();

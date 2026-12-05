@@ -12,8 +12,8 @@
 //! diagram page.
 
 use crate::views::finding::{
-    Rowed, cause_said, changed_lines, finding_row, finds, fix_does, lead, no_fix_said, owner_of,
-    path_of, place_of, plural, severity_noun, shared_severity, signed, symbol_of,
+    RowLayout, cause_said, changed_lines, finding_row, finds, fix_does, lead, no_fix_said,
+    owner_of, path_of, place_of, plural, severity_noun, shared_severity, signed, symbol_of,
 };
 use crate::views::{
     cache_label, counted, finding_label, format_cycle_chain, one_row, workspace_name,
@@ -338,7 +338,7 @@ impl<'a> Page<'a> {
             (Listing::Summary, Pile::OneCause) => {
                 for group in &groups {
                     doc = doc
-                        .with(Block::Lines(self.opening().cause(group, sources)))
+                        .with(Block::Lines(self.finding_detail().cause(group, sources)))
                         .with(one_row(self.rerun.check(&[group.check], None)));
                 }
                 doc
@@ -417,7 +417,7 @@ impl<'a> Page<'a> {
                     fix_does(group.check),
                     changed_lines(self.triage.lines(group)),
                 ),
-                false => (finds(group.check), self.opening().spread(group)),
+                false => (finds(group.check), self.finding_detail().spread(group)),
             };
             Row::new(vec![
                 Cell::plain(group.findings.len().to_string()),
@@ -465,7 +465,7 @@ impl<'a> Page<'a> {
                         }),
                 );
                 doc = doc
-                    .with(self.opening().problem(head, sources))
+                    .with(self.finding_detail().problem(head, sources))
                     .with(Block::Lines(others.collect()));
                 continue;
             }
@@ -477,9 +477,9 @@ impl<'a> Page<'a> {
                     quiet.extend(self.row(at));
                     continue;
                 }
-                let opening = self.opening();
-                let problem = opening.problem(f, sources);
-                let facts = opening.facts(f, self.triage.fix(at), &problem);
+                let detail = self.finding_detail();
+                let problem = detail.problem(f, sources);
+                let facts = detail.facts(f, self.triage.fix(at), &problem);
                 doc = doc.with(problem).with(facts);
             }
         }
@@ -489,11 +489,11 @@ impl<'a> Page<'a> {
         }
     }
 
-    fn opening(&self) -> Opening<'a> {
-        Opening {
+    fn finding_detail(&self) -> FindingDetail<'a> {
+        FindingDetail {
             ws: self.ws,
             findings: self.findings,
-            lists: Lists::Command(self.rerun),
+            edge_list_hint: EdgeListHint::Command(self.rerun),
         }
     }
 
@@ -504,7 +504,7 @@ impl<'a> Page<'a> {
         finding_row(
             f,
             self.triage.fix(at),
-            Rowed::Page {
+            RowLayout::Page {
                 with_id: self.depth == Depth::Dig,
             },
         )
@@ -577,15 +577,15 @@ impl<'a> Page<'a> {
 /// How a page opens findings, so `kndo check --full` and `kndo explore`
 /// say one the same way: a warning or error with its source and what kndo
 /// knows about it, a group with one cause said once.
-pub(crate) struct Opening<'a> {
+pub(crate) struct FindingDetail<'a> {
     pub ws: &'a Workspace,
     pub findings: &'a [Finding],
     /// What the `used by` and `uses` facts point at to list the edges.
-    pub lists: Lists<'a>,
+    pub edge_list_hint: EdgeListHint<'a>,
 }
 
 /// What the `used by` and `uses` facts point at to list a node's edges.
-pub(crate) enum Lists<'a> {
+pub(crate) enum EdgeListHint<'a> {
     /// The command that lists them, run in this project.
     Command(&'a Rerun),
     /// The key that lists them on the page itself: `u` for uses, `b` for
@@ -593,7 +593,7 @@ pub(crate) enum Lists<'a> {
     Key,
 }
 
-impl Opening<'_> {
+impl FindingDetail<'_> {
     /// Where a group's findings sit, most first: every place when four or
     /// fewer, else the first three and how many more.
     pub(crate) fn spread(&self, group: &Group) -> String {
@@ -740,14 +740,14 @@ impl Opening<'_> {
     /// `count` edges one way, and the command that lists them when the
     /// selector names this very node.
     fn reached(&self, (count, noun): (usize, &str), command: &str, node: &Node) -> String {
-        match (count, node.named_exactly, &self.lists) {
+        match (count, node.named_exactly, &self.edge_list_hint) {
             (0, _, _) => "nothing in the graph".to_string(),
-            (count, true, Lists::Command(rerun)) => format!(
+            (count, true, EdgeListHint::Command(rerun)) => format!(
                 "{} · {}",
                 counted(count, noun),
                 rerun.graph(command, &node.selector)
             ),
-            (count, true, Lists::Key) => {
+            (count, true, EdgeListHint::Key) => {
                 let key = match command {
                     "uses" => 'u',
                     _ => 'b',
@@ -980,7 +980,7 @@ pub fn diff_doc(
                 finding_row(
                     f,
                     None,
-                    Rowed::Page {
+                    RowLayout::Page {
                         with_id: depth == Depth::Dig,
                     },
                 )

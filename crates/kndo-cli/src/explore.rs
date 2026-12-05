@@ -23,9 +23,9 @@
 //! symbols under their file.
 
 use crate::views;
-use crate::views::check::{Lists, Opening, every_fix, load_source_cached, node_of};
+use crate::views::check::{EdgeListHint, FindingDetail, every_fix, load_source_cached, node_of};
 use crate::views::finding::{
-    Rowed, cause_said, finding_row, finds, marked, named, no_fix_said, plural,
+    RowLayout, cause_said, finding_row, finds, marked, named, no_fix_said, plural,
 };
 use crate::views::fix::{FixCard, Proposal};
 use crate::views::graph::{EdgeDirection, impact_doc, usages_doc};
@@ -254,11 +254,11 @@ impl Analysis {
         }
     }
 
-    fn opening(&self) -> Opening<'_> {
-        Opening {
+    fn finding_detail(&self) -> FindingDetail<'_> {
+        FindingDetail {
             ws: &self.ws,
             findings: &self.report.findings,
-            lists: Lists::Key,
+            edge_list_hint: EdgeListHint::Key,
         }
     }
 }
@@ -916,7 +916,7 @@ impl ExploreApp {
         let row = match entry {
             Entry::Finding(at) => match self.now.report.findings.get(at) {
                 Some(f) => {
-                    finding_row(f, self.now.triage.fix(at), Rowed::Listed { cells }).remove(0)
+                    finding_row(f, self.now.triage.fix(at), RowLayout::Listed { cells }).remove(0)
                 }
                 None => Line::new(),
             },
@@ -941,7 +941,7 @@ impl ExploreApp {
         let (said, short) = match pile {
             Pile::OneCause => {
                 let name = group.name.as_deref().unwrap_or_default();
-                let reach = self.now.opening().reach(
+                let reach = self.now.finding_detail().reach(
                     &members
                         .iter()
                         .filter_map(|&at| findings.get(at))
@@ -1088,15 +1088,15 @@ impl ExploreApp {
         let Some(f) = self.now.report.findings.get(at) else {
             return Doc::new();
         };
-        let opening = self.now.opening();
+        let detail = self.now.finding_detail();
         let mut sources = HashMap::new();
-        let problem = opening.problem(f, &mut sources);
-        let facts = opening.facts(f, self.now.triage.fix(at), &problem);
+        let problem = detail.problem(f, &mut sources);
+        let facts = detail.facts(f, self.now.triage.fix(at), &problem);
         let doc = match f.severity {
             Severity::Info => Doc::new().with(Block::Lines(finding_row(
                 f,
                 self.now.triage.fix(at),
-                Rowed::Page { with_id: false },
+                RowLayout::Page { with_id: false },
             ))),
             Severity::Error | Severity::Warning => Doc::new().with(problem),
         };
@@ -1107,11 +1107,11 @@ impl ExploreApp {
         let Some(group) = self.group(pile, index) else {
             return Doc::new();
         };
-        let opening = self.now.opening();
+        let detail = self.now.finding_detail();
         match pile {
             Pile::OneCause => {
                 let mut sources = HashMap::new();
-                Doc::new().with(Block::Lines(opening.cause(group, &mut sources)))
+                Doc::new().with(Block::Lines(detail.cause(group, &mut sources)))
             }
             _ => {
                 let members = self.members(group);
@@ -1129,7 +1129,7 @@ impl ExploreApp {
                     Line::new()
                         .plain(INDENT)
                         .plain(INDENT)
-                        .push(Tone::Muted, opening.spread(group)),
+                        .push(Tone::Muted, detail.spread(group)),
                 ]))
             }
         }
@@ -1171,7 +1171,11 @@ impl ExploreApp {
             .enumerate()
             .filter(|(_, f)| f.subject.path() == Some(&file.path))
             .flat_map(|(at, f)| {
-                finding_row(f, self.now.triage.fix(at), Rowed::Page { with_id: false })
+                finding_row(
+                    f,
+                    self.now.triage.fix(at),
+                    RowLayout::Page { with_id: false },
+                )
             })
             .collect();
         if !rows.is_empty() {

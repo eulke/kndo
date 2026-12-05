@@ -21,7 +21,7 @@
 use crate::views::check::Rerun;
 use crate::views::counted;
 use crate::views::finding::{
-    Rowed, cascade_said, finding_row, fix_verb, lead, left_by, name_of, named, no_fix_said,
+    RowLayout, cascade_said, finding_row, fix_verb, lead, left_by, name_of, named, no_fix_said,
     path_of, place_of, plural, signed, with_facts,
 };
 use kndo::{
@@ -46,14 +46,14 @@ use surco_tokens::Tone;
 /// A fix kndo planned and the finding it answers, with what it edits said
 /// while the workspace still holds it.
 #[derive(Debug, Clone)]
-pub struct Fixing {
+pub struct FixEntry {
     finding: Finding,
     planned: PlannedFix,
     /// What the fix edits, its kind before its name: method `push_commit`.
     what: String,
 }
 
-impl Fixing {
+impl FixEntry {
     /// The fixes `triage` planned that `keep` accepts, in the order the
     /// triage gives. `ws` is the workspace `report` was raised in.
     pub fn listed(
@@ -61,7 +61,7 @@ impl Fixing {
         report: &Report,
         triage: &Triage,
         keep: impl Fn(&Fix) -> bool,
-    ) -> Vec<Fixing> {
+    ) -> Vec<FixEntry> {
         triage
             .groups()
             .iter()
@@ -69,7 +69,7 @@ impl Fixing {
             .filter_map(|&at| {
                 let planned = triage.fix(at)?;
                 let finding = report.findings.get(at)?;
-                keep(&planned.fix).then(|| Fixing {
+                keep(&planned.fix).then(|| FixEntry {
                     finding: finding.clone(),
                     planned: planned.clone(),
                     what: named(ws, finding),
@@ -100,7 +100,7 @@ impl Fixing {
 
 /// What the syntax guard read in the files the fixes edit.
 #[derive(Debug, Clone, Default)]
-pub struct Parsed {
+pub struct SyntaxGuardSummary {
     /// By grammar: how many edits it read, and the syntax errors left in
     /// each file they edit.
     grammars: BTreeMap<&'static str, (usize, BTreeMap<ProjectPath, usize>)>,
@@ -112,10 +112,10 @@ pub struct Parsed {
     again: bool,
 }
 
-impl Parsed {
+impl SyntaxGuardSummary {
     /// Each fix checked on its own before anything is written.
     pub fn planned(ws: &Workspace, fixes: &[Fix]) -> Self {
-        let mut parsed = Self::default();
+        let mut summary = Self::default();
         for fix in fixes {
             let Ok(preview) = ws.inspect_fix(fix) else {
                 continue;
@@ -125,22 +125,22 @@ impl Parsed {
                     language_id,
                     after_errors,
                     ..
-                } => parsed.read(language_id, preview.path, after_errors),
+                } => summary.read(language_id, preview.path, after_errors),
                 FixVerification::ManifestValid { label } => {
-                    *parsed.manifests.entry(label).or_default() += 1;
+                    *summary.manifests.entry(label).or_default() += 1;
                 }
                 FixVerification::NotApplicable | FixVerification::Rejected { .. } => {
-                    parsed.deletes += usize::from(deletes(fix));
+                    summary.deletes += usize::from(deletes(fix));
                 }
             }
         }
-        parsed
+        summary
     }
 
     /// The files each written fix edits, read again from disk. `ws` reads
     /// the project as written.
     pub fn written(ws: &Workspace, fixes: &[Fix]) -> Self {
-        let mut parsed = Self {
+        let mut summary = Self {
             again: true,
             ..Self::default()
         };
@@ -150,19 +150,19 @@ impl Parsed {
                 FileOp::DeleteFile { .. } => None,
             });
             let Some(path) = edited else {
-                parsed.deletes += usize::from(deletes(fix));
+                summary.deletes += usize::from(deletes(fix));
                 continue;
             };
             if let Some(errors) = ws.syntax_errors(path) {
-                parsed.read(errors.language_id, path.clone(), errors.count);
+                summary.read(errors.language_id, path.clone(), errors.count);
             } else if let Some(root) = ws.root_dir()
                 && let Ok(bytes) = std::fs::read(root.join(path.as_str()))
                 && let Some(Ok(label)) = ws.validate_manifest_bytes(path, &bytes)
             {
-                *parsed.manifests.entry(label).or_default() += 1;
+                *summary.manifests.entry(label).or_default() += 1;
             }
         }
-        parsed
+        summary
     }
 
     fn read(&mut self, grammar: &'static str, path: ProjectPath, errors: usize) {
@@ -240,7 +240,7 @@ fn deletes(fix: &Fix) -> bool {
 }
 
 /// The project analysed again after the fixes were written.
-pub struct Left {
+pub struct Reanalysis {
     pub report: Report,
     pub triage: Triage,
 }
@@ -252,15 +252,15 @@ pub struct FixViewCtx<'a> {
     pub before: &'a Report,
     pub before_triage: &'a Triage,
     /// The fixes the run wrote, or would write on a dry run, in triage order.
-    pub fixed: &'a [Fixing],
+    pub fixed: &'a [FixEntry],
     /// Unsafe fixes left out because the run had no `--unsafe`.
-    pub gated: &'a [Fixing],
+    pub gated: &'a [FixEntry],
     pub outcome: &'a FixOutcome,
-    pub parsed: &'a Parsed,
+    pub syntax_guard: &'a SyntaxGuardSummary,
     /// Fixes the reader skipped in `kndo fix -i`: the file and the fix title.
     pub user_skipped: &'a [(ProjectPath, String)],
     /// The second analysis; `None` on a dry run.
-    pub left: Option<&'a Left>,
+    pub reanalysis: Option<&'a Reanalysis>,
     pub cascade: bool,
     /// Whether the project sits in a git work tree, so `git diff` reads it.
     pub in_git: bool,
@@ -278,7 +278,7 @@ pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
     if !signed(lines).is_empty() {
         changed.push(format!("{} lines", signed(lines)));
     }
-    changed.extend(ctx.parsed.said(outcome.applied.len()));
+    changed.extend(ctx.syntax_guard.said(outcome.applied.len()));
     if !changed.is_empty() {
         // Wrapped rather than cut: every part of the line is a fact.
         doc = doc.with(Gist {
@@ -298,7 +298,7 @@ pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
     doc = not_written(doc, ctx);
     if outcome.dry_run {
         if !ctx.gated.is_empty() {
-            let gated: Vec<&Fixing> = ctx.gated.iter().collect();
+            let gated: Vec<&FixEntry> = ctx.gated.iter().collect();
             doc = doc
                 .with(Block::Heading(format!(
                     "left out · {} {}: kndo writes them only with --unsafe",
@@ -311,8 +311,8 @@ pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
             doc = doc.with(Block::Heading(heading)).with(Prose(names));
         }
     }
-    if let Some(left) = ctx.left {
-        doc = what_is_left(doc, ctx, left);
+    if let Some(reanalysis) = ctx.reanalysis {
+        doc = what_is_left(doc, ctx, reanalysis);
     }
     if full && !outcome.unified_diff.trim().is_empty() {
         doc = doc
@@ -383,7 +383,7 @@ fn headline(ctx: &FixViewCtx<'_>) -> Headline {
 
 /// Lines the whole diff adds and removes.
 fn diff_lines(diff: &str) -> LineDelta {
-    changed_lines(diff)
+    parse_diff_lines(diff)
         .iter()
         .map(|row| LineDelta {
             added: usize::from(row.added),
@@ -396,7 +396,7 @@ fn diff_lines(diff: &str) -> LineDelta {
 struct Batch<'a> {
     check: Check,
     safety: FixSafety,
-    fixes: Vec<&'a Fixing>,
+    fixes: Vec<&'a FixEntry>,
 }
 
 impl Batch<'_> {
@@ -427,19 +427,19 @@ impl Batch<'_> {
 
 /// `fixed` grouped by check and safety, each group where its first fix
 /// stands.
-fn batches(fixed: &[Fixing]) -> Vec<Batch<'_>> {
+fn batches(fixed: &[FixEntry]) -> Vec<Batch<'_>> {
     let mut batches: Vec<Batch<'_>> = Vec::new();
-    for fixing in fixed {
-        let (check, safety) = (fixing.planned.fix.check, fixing.planned.fix.safety);
+    for entry in fixed {
+        let (check, safety) = (entry.planned.fix.check, entry.planned.fix.safety);
         match batches
             .iter_mut()
             .find(|batch| batch.check == check && batch.safety == safety)
         {
-            Some(batch) => batch.fixes.push(fixing),
+            Some(batch) => batch.fixes.push(entry),
             None => batches.push(Batch {
                 check,
                 safety,
-                fixes: vec![fixing],
+                fixes: vec![entry],
             }),
         }
     }
@@ -448,7 +448,7 @@ fn batches(fixed: &[Fixing]) -> Vec<Batch<'_>> {
 
 /// Whether every fix edits one line in place, so the fixes read best one
 /// file at a time.
-fn in_place(fixes: &[&Fixing]) -> bool {
+fn in_place(fixes: &[&FixEntry]) -> bool {
     fixes.iter().all(|fix| {
         fix.planned.lines
             == LineDelta {
@@ -460,13 +460,13 @@ fn in_place(fixes: &[&Fixing]) -> bool {
 
 /// Every fix named: one row per file with the names it edits when each fix
 /// edits one line in place, otherwise one row per fix, largest first.
-fn fix_table(fixes: &[&Fixing]) -> Table {
+fn fix_table(fixes: &[&FixEntry]) -> Table {
     if in_place(fixes) {
-        let mut files: BTreeMap<String, Vec<&Fixing>> = BTreeMap::new();
+        let mut files: BTreeMap<String, Vec<&FixEntry>> = BTreeMap::new();
         for fix in fixes {
             files.entry(fix.place().0).or_default().push(fix);
         }
-        let mut files: Vec<(String, Vec<&Fixing>)> = files.into_iter().collect();
+        let mut files: Vec<(String, Vec<&FixEntry>)> = files.into_iter().collect();
         files.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
         return Table::new(vec![
             Column::new("", Holds::Words),
@@ -577,8 +577,8 @@ fn left_alone(report: &Report, triage: &Triage) -> Vec<(String, String)> {
 
 /// What the second analysis found: how many findings remain, the new ones
 /// grouped by check and file, and the warnings that were there before.
-fn what_is_left(doc: Doc, ctx: &FixViewCtx<'_>, left: &Left) -> Doc {
-    let findings = &left.report.findings;
+fn what_is_left(doc: Doc, ctx: &FixViewCtx<'_>, reanalysis: &Reanalysis) -> Doc {
+    let findings = &reanalysis.report.findings;
     let heading = match findings.len() {
         0 => "what is left · no findings".to_string(),
         n => format!(
@@ -589,8 +589,8 @@ fn what_is_left(doc: Doc, ctx: &FixViewCtx<'_>, left: &Left) -> Doc {
     };
     let before: HashSet<&FindingId> = ctx.before.findings.iter().map(|f| &f.id).collect();
     let mut lines = Vec::new();
-    for group in new_groups(left, &before) {
-        lines.extend(group.lines(ctx, left).into_iter().flatten());
+    for group in new_groups(reanalysis, &before) {
+        lines.extend(group.lines(ctx, reanalysis).into_iter().flatten());
     }
     lines.extend(
         as_they_were(findings, &before)
@@ -628,10 +628,10 @@ struct NewGroup {
     findings: Vec<usize>,
 }
 
-fn new_groups(left: &Left, before: &HashSet<&FindingId>) -> Vec<NewGroup> {
+fn new_groups(reanalysis: &Reanalysis, before: &HashSet<&FindingId>) -> Vec<NewGroup> {
     type Key = (Check, String, Confidence, Option<FixSafety>);
     let mut groups: Vec<(Key, NewGroup)> = Vec::new();
-    for (at, finding) in left.report.findings.iter().enumerate() {
+    for (at, finding) in reanalysis.report.findings.iter().enumerate() {
         if before.contains(&finding.id) {
             continue;
         }
@@ -644,7 +644,7 @@ fn new_groups(left: &Left, before: &HashSet<&FindingId>) -> Vec<NewGroup> {
             finding.check,
             place.clone(),
             finding.confidence,
-            left.triage.fix(at).map(|planned| planned.fix.safety),
+            reanalysis.triage.fix(at).map(|planned| planned.fix.safety),
         );
         match groups.iter_mut().find(|(k, _)| *k == key) {
             Some((_, group)) => group.findings.push(at),
@@ -665,20 +665,20 @@ fn new_groups(left: &Left, before: &HashSet<&FindingId>) -> Vec<NewGroup> {
 impl NewGroup {
     /// Three lines: how many are new and the fix that left them, where they
     /// are with what kndo knows of them, and their names.
-    fn lines(&self, ctx: &FixViewCtx<'_>, left: &Left) -> Option<[Line; 3]> {
+    fn lines(&self, ctx: &FixViewCtx<'_>, reanalysis: &Reanalysis) -> Option<[Line; 3]> {
         let members: Vec<&Finding> = self
             .findings
             .iter()
-            .filter_map(|&at| left.report.findings.get(at))
+            .filter_map(|&at| reanalysis.report.findings.get(at))
             .collect();
         let first = *members.first()?;
         let mut said = format!("{} new {}", self.findings.len(), self.check.as_str());
-        let here: Vec<&Fixing> = ctx
+        let here: Vec<&FixEntry> = ctx
             .fixed
             .iter()
             .filter(|fix| self.path.is_some() && fix.path() == self.path.as_ref())
             .collect();
-        let same: Vec<&Fixing> = here
+        let same: Vec<&FixEntry> = here
             .iter()
             .copied()
             .filter(|fix| fix.planned.fix.check == self.check)
@@ -698,7 +698,7 @@ impl NewGroup {
         let planned: Vec<&PlannedFix> = self
             .findings
             .iter()
-            .filter_map(|&at| left.triage.fix(at))
+            .filter_map(|&at| reanalysis.triage.fix(at))
             .collect();
         let fix = planned.first().map(|first| {
             (
@@ -794,15 +794,15 @@ fn next(ctx: &FixViewCtx<'_>) -> Next {
             );
         }
     }
-    if let Some(left) = ctx.left {
+    if let Some(reanalysis) = ctx.reanalysis {
         let before: HashSet<&FindingId> = ctx.before.findings.iter().map(|f| &f.id).collect();
-        let fresh: Vec<&PlannedFix> = left
+        let fresh: Vec<&PlannedFix> = reanalysis
             .report
             .findings
             .iter()
             .enumerate()
             .filter(|(_, f)| !before.contains(&f.id))
-            .filter_map(|(at, _)| left.triage.fix(at))
+            .filter_map(|(at, _)| reanalysis.triage.fix(at))
             .filter(|planned| planned.fix.safety == FixSafety::Safe)
             .collect();
         if let Some(first) = fresh.first()
@@ -819,7 +819,7 @@ fn next(ctx: &FixViewCtx<'_>) -> Next {
         if ctx.in_git && fixes > 0 {
             next.push(ctx.rerun.git_diff(), "read what was written");
         }
-        let remain = left.report.findings.len();
+        let remain = reanalysis.report.findings.len();
         if remain > 0 {
             next.push(
                 ctx.rerun.check(&ctx.rerun.only, None),
@@ -871,7 +871,7 @@ fn diff_line(line: &str) -> Line {
 /// One changed line of a unified diff: the file, its line number (in the
 /// file before for a removed line, after for an added one), whether it was
 /// added, and its text.
-struct Changed<'a> {
+struct DiffLine<'a> {
     path: &'a str,
     at: usize,
     added: bool,
@@ -881,8 +881,8 @@ struct Changed<'a> {
 /// Every added and removed line of `diff`. Reads each hunk by the line
 /// counts its header gives, so a removed line that begins `--` is still a
 /// removed line.
-fn changed_lines(diff: &str) -> Vec<Changed<'_>> {
-    let mut changed = Vec::new();
+fn parse_diff_lines(diff: &str) -> Vec<DiffLine<'_>> {
+    let mut lines = Vec::new();
     let mut path = "";
     // Where the hunk stands in the file before and after, and how many of
     // its lines each has left.
@@ -897,7 +897,7 @@ fn changed_lines(diff: &str) -> Vec<Changed<'_>> {
                         true => &mut new,
                         false => &mut old,
                     };
-                    changed.push(Changed {
+                    lines.push(DiffLine {
                         path,
                         at: side.0,
                         added,
@@ -928,7 +928,7 @@ fn changed_lines(diff: &str) -> Vec<Changed<'_>> {
             (old, new) = (before, after);
         }
     }
-    changed
+    lines
 }
 
 /// `@@ -a,b +c,d @@`: where a hunk starts in the file before and after, and
@@ -979,7 +979,7 @@ impl Proposal {
     /// `kndo check` draws it: `path:line › Owner · check · confidence`.
     fn place(&self) -> String {
         if let Some(finding) = &self.finding
-            && let Some(row) = finding_row(finding, None, Rowed::Page { with_id: false }).get(1)
+            && let Some(row) = finding_row(finding, None, RowLayout::Page { with_id: false }).get(1)
         {
             return row.text().trim().to_string();
         }
@@ -993,7 +993,7 @@ impl Proposal {
     /// card shows: up to two above the finding's line and three from it
     /// on, each run closed by how many lines it leaves out.
     fn change(&self, room: usize, glyphs: Glyphs) -> Vec<Line> {
-        let rows: Vec<Changed<'_>> = changed_lines(&self.preview.unified_diff)
+        let rows: Vec<DiffLine<'_>> = parse_diff_lines(&self.preview.unified_diff)
             .into_iter()
             .filter(|row| row.path == self.preview.path.as_str())
             .collect();
@@ -1012,7 +1012,7 @@ impl Proposal {
                 .push(Tone::Muted, format!("{INDENT}{at:>width$} "))
                 .push(Tone::Faint, format!("{} ", glyphs.gutter()))
         };
-        let (above, rest): (Vec<&Changed<'_>>, Vec<&Changed<'_>>) =
+        let (above, rest): (Vec<&DiffLine<'_>>, Vec<&DiffLine<'_>>) =
             rows.iter().partition(|row| row.at < from);
         let mut lines = Vec::new();
         for (run, most) in [(above, 2), (rest, 3)] {
@@ -1488,7 +1488,7 @@ export function helperUsed(): number {
     }
 
     #[test]
-    fn changed_lines_reads_hunks_by_their_counts() {
+    fn parse_diff_lines_reads_hunks_by_their_counts() {
         let diff = "\
 --- a/src/query.sql
 +++ b/src/query.sql
@@ -1498,12 +1498,12 @@ export function helperUsed(): number {
 +++ added marker line
  SELECT 2;
 ";
-        let changed = changed_lines(diff);
-        assert_eq!(changed.len(), 2);
-        assert!(changed.iter().all(|row| row.path == "src/query.sql"));
-        assert_eq!((changed[0].at, changed[0].added), (2, false));
-        assert_eq!(changed[0].text, "-- legacy SQL comment");
-        assert_eq!((changed[1].at, changed[1].added), (2, true));
+        let lines = parse_diff_lines(diff);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|row| row.path == "src/query.sql"));
+        assert_eq!((lines[0].at, lines[0].added), (2, false));
+        assert_eq!(lines[0].text, "-- legacy SQL comment");
+        assert_eq!((lines[1].at, lines[1].added), (2, true));
         assert_eq!(
             diff_lines(diff),
             LineDelta {
