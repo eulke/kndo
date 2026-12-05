@@ -376,6 +376,40 @@ fn typescript_internal_only_exports_narrow_in_one_round() {
     assert!(!safe.wrote_fix_for("src/shape.ts#helper"));
 }
 
+/// internal-only × unused: an export only its file and an unused function
+/// in another file use narrows to its file, as the analysis weighs it.
+#[test]
+fn swift_internal_only_narrows_to_the_file_once_unused_code_goes() {
+    let files = [
+        (
+            "Package.swift",
+            "// swift-tools-version:5.7\nimport PackageDescription\n\n\
+             let package = Package(\n    name: \"one-round\",\n    targets: [\n        \
+               .executableTarget(name: \"App\", path: \"Sources/App\")\n    ]\n)\n",
+        ),
+        ("Sources/App/main.swift", "print(area() + kept())\n"),
+        (
+            "Sources/App/Shapes.swift",
+            "public func area() -> Int {\n    return helper() * 2\n}\n\n\
+             public func helper() -> Int {\n    return 3\n}\n",
+        ),
+        (
+            "Sources/App/Old.swift",
+            "func kept() -> Int {\n    return 1\n}\n\n\
+             private func legacy() -> Int {\n    return helper()\n}\n",
+        ),
+    ];
+    let (safe, _) = assert_one_round_holds(&files);
+    assert!(
+        safe.written
+            .applied
+            .iter()
+            .any(|fix| fix.title == "narrow visibility of `helper` to `private`"),
+        "{:?}",
+        safe.written.applied
+    );
+}
+
 /// unused × unused: a type used through a re-export keeps the module it is
 /// nested in, so no fix removes the module from under the re-export.
 #[test]

@@ -65,11 +65,13 @@ pub fn plan_fixes(ws: &Workspace, opts: &FixOptions) -> Result<Vec<Fix>, KndoErr
     plan_fixes_for_report(ws, &report, opts)
 }
 
-/// Whether kndo may edit for `finding` at its confidence: it removes code only
-/// when it is certain nothing reaches it, so a probable or possible `unused`
-/// finding gets no fix however it is planned.
+/// Whether kndo may edit for `finding` at its confidence: it removes code or
+/// narrows an export only when it is certain nothing else reaches it, so a
+/// probable or possible `unused` or `internal-only` finding gets no fix
+/// however it is planned.
 pub fn certain_enough_to_edit(finding: &Finding) -> bool {
-    finding.check != Check::Unused || finding.confidence == Confidence::Certain
+    !matches!(finding.check, Check::Unused | Check::InternalOnly)
+        || finding.confidence == Confidence::Certain
 }
 
 /// Plan deterministic fixes eligible under `opts` for an already-computed `report`
@@ -122,23 +124,29 @@ pub fn plan_fixes_for_report(
                     nth,
                 },
             ) => {
-                let target_vis = infer_internal_target_visibility(
-                    ws,
-                    path,
-                    owner.as_deref(),
-                    name.as_str(),
-                    *nth,
-                );
-                plan_symbol_fix(
-                    ws,
-                    finding,
-                    path,
-                    owner.as_deref(),
-                    name.as_str(),
-                    *nth,
-                    Some(target_vis),
-                    &mut source_cache,
-                )
+                if !certain_enough_to_edit(finding) {
+                    None
+                } else {
+                    let target_vis = infer_internal_target_visibility(
+                        ws,
+                        &report.findings,
+                        finding,
+                        path,
+                        owner.as_deref(),
+                        name.as_str(),
+                        *nth,
+                    );
+                    plan_symbol_fix(
+                        ws,
+                        finding,
+                        path,
+                        owner.as_deref(),
+                        name.as_str(),
+                        *nth,
+                        Some(target_vis),
+                        &mut source_cache,
+                    )
+                }
             }
             (
                 Check::PrivateTypeLeak,
@@ -1105,8 +1113,13 @@ fn plan_symbol_fix(
     lang.propose_symbol_fix(&req)
 }
 
+/// How far to narrow the symbol `finding`, an `internal-only` one of
+/// `findings`, reports: to its file when only code in that file refers to it,
+/// once the unused code the finding depends on goes, else to its unit.
 fn infer_internal_target_visibility(
     ws: &Workspace,
+    findings: &[Finding],
+    finding: &Finding,
     path: &ProjectPath,
     owner: Option<&str>,
     name: &str,
@@ -1115,7 +1128,19 @@ fn infer_internal_target_visibility(
     let Some((_, sid, _)) = find_symbol(ws, path, owner, name, nth) else {
         return Visibility::Unit;
     };
-    let incoming = ws.graph.incoming_for(sid);
+    let dependencies: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| finding.depends_on.contains(&f.id))
+        .collect();
+    let incoming: Vec<_> = ws
+        .graph
+        .incoming_for(sid)
+        .iter()
+        .filter(|e| {
+            let from = &ws.graph.file(e.from_file).path;
+            !dependencies.iter().any(|d| removes(ws, d, from, e.span))
+        })
+        .collect();
     if !incoming.is_empty() && incoming.iter().all(|e| e.from_file == sid.file) {
         Visibility::File
     } else {
