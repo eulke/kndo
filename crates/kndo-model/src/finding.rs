@@ -298,6 +298,11 @@ pub struct Finding {
     /// one is written only with the fixes for these. Sorted, without repeats.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<FindingId>,
+    /// The findings whose code is all that makes this one hold: it is true
+    /// while that code stays, and no longer holds once every one of them is
+    /// fixed or removed. Sorted, without repeats.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_by: Vec<FindingId>,
 }
 
 impl Finding {
@@ -321,6 +326,7 @@ impl Finding {
             rule_id: None,
             pack: None,
             depends_on: Vec::new(),
+            resolved_by: Vec::new(),
         }
     }
 
@@ -348,6 +354,7 @@ impl Finding {
             rule_id: Some(rule_id),
             pack,
             depends_on: Vec::new(),
+            resolved_by: Vec::new(),
         }
     }
 
@@ -360,6 +367,15 @@ impl Finding {
         }
         self.depends_on.sort();
         self.depends_on.dedup();
+    }
+
+    /// Records that this finding stops holding once every one of `findings`
+    /// is fixed or removed.
+    pub fn resolve_by<'a>(&mut self, findings: impl IntoIterator<Item = &'a Finding>) {
+        self.resolved_by
+            .extend(findings.into_iter().map(|f| f.id.clone()));
+        self.resolved_by.sort();
+        self.resolved_by.dedup();
     }
 }
 
