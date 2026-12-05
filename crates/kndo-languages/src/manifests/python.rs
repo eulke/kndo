@@ -90,6 +90,25 @@ impl ManifestReader for PythonManifestReader {
         let text = std::str::from_utf8(content).ok()?;
         remove_pyproject_dep(path, text, dep_name)
     }
+
+    fn validate_manifest(
+        &self,
+        path: &ProjectPath,
+        content: &[u8],
+    ) -> Option<Result<&'static str, String>> {
+        if path.file_name() != "pyproject.toml" {
+            return None;
+        }
+        let text = match std::str::from_utf8(content) {
+            Ok(t) => t,
+            Err(e) => return Some(Err(e.to_string())),
+        };
+        Some(
+            toml::from_str::<toml::Value>(text)
+                .map(|_| "TOML valid")
+                .map_err(|e| e.to_string()),
+        )
+    }
 }
 
 fn is_non_prod_py_path(path: &ProjectPath) -> bool {

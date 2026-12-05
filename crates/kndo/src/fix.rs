@@ -11,10 +11,10 @@ use crate::{
 };
 use kndo_model::{
     Check, Confidence, DeclIdx, FileOp, Finding, Fix, FixOutcome, FixSafety, ImportResolution,
-    ImportTiming, ProjectPath, RefKind, Resolution, SkippedFix, Span, Subject, SymbolId, TextEdit,
-    Visibility,
+    ImportTiming, ProjectPath, RefKind, Report, Resolution, SkippedFix, Span, Subject, SymbolId,
+    TextEdit, Visibility,
 };
-use kndo_syntax::{ImportFixRequest, Language, SymbolFixRequest};
+use kndo_syntax::{ImportFixRequest, Language, ManifestReader, SymbolFixRequest};
 use smol_str::SmolStr;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -61,7 +61,16 @@ pub fn plan_fixes(ws: &Workspace, opts: &FixOptions) -> Result<Vec<Fix>, KndoErr
     if let Some(ref only_paths) = opts.only_paths {
         filter_report_by_paths(&mut report, only_paths);
     }
+    plan_fixes_for_report(ws, &report, opts)
+}
 
+/// Plan deterministic fixes eligible under `opts` for an already-computed `report`
+/// without modifying any files or re-running `ws.check()`.
+pub fn plan_fixes_for_report(
+    ws: &Workspace,
+    report: &Report,
+    opts: &FixOptions,
+) -> Result<Vec<Fix>, KndoError> {
     let mut source_cache: HashMap<ProjectPath, Vec<u8>> = HashMap::new();
     let all_files = ws.source.list_files().unwrap_or_default();
     let mut fixes = Vec::new();
@@ -240,10 +249,33 @@ pub fn apply_selected_fixes(
         return Ok(outcome);
     }
 
-    // 1. Collect scheduled file deletions first.
+    // 1. Validate path containment and collect scheduled file deletions first.
     let mut delete_paths: BTreeSet<ProjectPath> = BTreeSet::new();
     let mut active_fix_indices: Vec<usize> = Vec::new();
     for (idx, fix) in fixes.iter().enumerate() {
+        let mut path_err: Option<String> = None;
+        for op in &fix.ops {
+            let p = op.path();
+            if !p.is_safe_relative() {
+                path_err = Some(format!("unsafe relative path `{p}`"));
+                break;
+            }
+            if let Some(root) = ws.root_dir()
+                && let Err(reason) = verify_contained_disk_path(root, p)
+            {
+                path_err = Some(reason);
+                break;
+            }
+        }
+        if let Some(reason) = path_err {
+            outcome.skipped.push(SkippedFix {
+                finding_id: fix.finding_id.clone(),
+                title: fix.title.clone(),
+                reason,
+            });
+            continue;
+        }
+
         let mut is_delete_only = true;
         for op in &fix.ops {
             if let FileOp::DeleteFile { path } = op {
@@ -356,6 +388,13 @@ pub fn apply_selected_fixes(
                     "syntax guard rejected edit in `{path}` ({orig_errs} -> {after_errs} parse errors)"
                 ));
                 break;
+            } else if language_for_path(ws, path).is_none()
+                && let Some(reader) = manifest_reader_for_path(ws, path)
+                && let Some(Err(err)) = reader.validate_manifest(path, &after)
+            {
+                syntax_err_reason =
+                    Some(format!("manifest guard rejected edit in `{path}`: {err}"));
+                break;
             }
             candidate_buffers.push((path.clone(), after));
         }
@@ -406,16 +445,26 @@ pub fn apply_selected_fixes(
     }
     outcome.unified_diff = diff_out;
 
-    // 4. Write atomically to disk if not dry_run.
+    // 4. Write atomically to disk if not dry_run (re-verifying containment right before IO).
     if !dry_run {
         let root = ws.root_dir().ok_or(KndoError::NoDiskRoot)?;
         for path in &outcome.files_modified {
-            let abs = root.join(path.as_str());
+            let abs = verify_contained_disk_path(root, path).map_err(|reason| {
+                KndoError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    reason,
+                ))
+            })?;
             atomic_write(&abs, &file_buffers[path])?;
         }
         for path in &outcome.files_deleted {
-            let abs = root.join(path.as_str());
-            if abs.exists() {
+            let abs = verify_contained_disk_path(root, path).map_err(|reason| {
+                KndoError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    reason,
+                ))
+            })?;
+            if abs.symlink_metadata().is_ok() {
                 std::fs::remove_file(&abs)?;
             }
         }
@@ -424,10 +473,352 @@ pub fn apply_selected_fixes(
     Ok(outcome)
 }
 
+fn verify_contained_disk_path(
+    root: &Path,
+    path: &ProjectPath,
+) -> Result<std::path::PathBuf, String> {
+    if !path.is_safe_relative() {
+        return Err(format!("unsafe relative path `{path}`"));
+    }
+    let canon_root =
+        std::fs::canonicalize(root).map_err(|e| format!("failed to canonicalize root: {e}"))?;
+    let mut cur = root.to_path_buf();
+    for comp in Path::new(path.as_str()).components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return Err(format!("unsafe path component in `{path}`"));
+        };
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("symlink path rejected: `{path}`"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("failed to inspect `{path}`: {e}")),
+        }
+    }
+    if std::fs::symlink_metadata(&cur).is_ok() {
+        let canon_target = std::fs::canonicalize(&cur)
+            .map_err(|e| format!("failed to canonicalize `{path}`: {e}"))?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(format!("path escapes project root: `{path}`"));
+        }
+    }
+    if let Some(parent) = cur.parent()
+        && std::fs::symlink_metadata(parent).is_ok()
+    {
+        let canon_parent = std::fs::canonicalize(parent)
+            .map_err(|e| format!("failed to canonicalize parent of `{path}`: {e}"))?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err(format!("parent directory escapes project root: `{path}`"));
+        }
+    }
+    Ok(cur)
+}
+
 /// Preview the unified diff of a single `Fix` (used by interactive mode `-i`).
 pub fn preview_single_fix(ws: &Workspace, fix: &Fix) -> Result<String, KndoError> {
     let outcome = apply_selected_fixes(ws, std::slice::from_ref(fix), true)?;
     Ok(outcome.unified_diff)
+}
+
+/// Post-edit syntax or manifest verification result for a [`FixPreview`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FixVerification {
+    TreeSitter {
+        language_id: &'static str,
+        before_errors: usize,
+        after_errors: usize,
+    },
+    ManifestValid {
+        label: &'static str,
+    },
+    Rejected {
+        reason: String,
+    },
+    NotApplicable,
+}
+
+impl FixVerification {
+    /// Human-readable verification badge detail when verification succeeded.
+    pub fn verified_detail(&self) -> Option<String> {
+        match self {
+            Self::TreeSitter {
+                language_id,
+                before_errors,
+                after_errors,
+            } if after_errors <= before_errors => {
+                Some(format!("tree-sitter-{language_id}: {after_errors} errors"))
+            }
+            Self::ManifestValid { label } => Some((*label).to_string()),
+            _ => None,
+        }
+    }
+}
+
+/// Structured preview of one planned [`Fix`] for interactive review and summaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixPreview {
+    pub path: ProjectPath,
+    pub line: Option<usize>,
+    pub start_line: usize,
+    pub existing: Option<String>,
+    pub proposed: String,
+    pub files_touched: usize,
+    pub edits_count: usize,
+    pub verification: FixVerification,
+    pub unified_diff: String,
+}
+
+const MAX_DELETE_PREVIEW_LINES: usize = 12;
+const MAX_EDIT_PREVIEW_LINES: usize = 14;
+
+/// Inspect a single planned [`Fix`], extracting its primary before/after hunk,
+/// genuine Tree-sitter or manifest syntax verification, and full unified diff
+/// without modifying disk.
+pub fn inspect_single_fix(ws: &Workspace, fix: &Fix) -> Result<FixPreview, KndoError> {
+    let unique_files: BTreeSet<ProjectPath> = fix.ops.iter().map(|op| op.path().clone()).collect();
+    let files_touched = unique_files.len();
+    let edits_count = fix.ops.len();
+
+    let mut edits_by_file: BTreeMap<ProjectPath, Vec<TextEdit>> = BTreeMap::new();
+    let mut delete_files: Vec<ProjectPath> = Vec::new();
+    let mut first_edit_path: Option<ProjectPath> = None;
+
+    for op in &fix.ops {
+        match op {
+            FileOp::Edit(edit) => {
+                if first_edit_path.is_none() {
+                    first_edit_path = Some(edit.path.clone());
+                }
+                edits_by_file
+                    .entry(edit.path.clone())
+                    .or_default()
+                    .push(edit.clone());
+            }
+            FileOp::DeleteFile { path } => {
+                delete_files.push(path.clone());
+            }
+        }
+    }
+
+    let Some(primary_path) = first_edit_path else {
+        let primary_path = delete_files
+            .first()
+            .cloned()
+            .unwrap_or_else(|| ProjectPath::new(""));
+        let before = ws.source.read_file(&primary_path).unwrap_or_default();
+        let text = String::from_utf8_lossy(&before);
+        let snippet: String = text
+            .lines()
+            .take(MAX_DELETE_PREVIEW_LINES)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut unified_diff = String::new();
+        for del in &delete_files {
+            let bytes = ws.source.read_file(del).unwrap_or_default();
+            unified_diff.push_str(&render_deleted_file_diff(del, &bytes));
+        }
+        return Ok(FixPreview {
+            path: primary_path,
+            line: Some(1),
+            start_line: 1,
+            existing: (!snippet.is_empty()).then_some(snippet),
+            proposed: String::new(),
+            files_touched,
+            edits_count,
+            verification: FixVerification::NotApplicable,
+            unified_diff,
+        });
+    };
+
+    let mut unified_diff = String::new();
+    let mut primary_pair: Option<(Vec<u8>, Vec<u8>)> = None;
+    let mut primary_verification = FixVerification::NotApplicable;
+    let mut fallback_verification = FixVerification::NotApplicable;
+    let mut rejected: Option<FixVerification> = None;
+
+    for (path, edits) in &edits_by_file {
+        let orig = ws.source.read_file(path)?;
+        let (after, ver) = match apply_edits_to_bytes(&orig, edits) {
+            Some(after) => {
+                let ver = verify_post_edit(ws, path, &orig, &after);
+                (after, ver)
+            }
+            None => (
+                orig.clone(),
+                FixVerification::Rejected {
+                    reason: format!("invalid byte boundary in `{path}`"),
+                },
+            ),
+        };
+        if matches!(ver, FixVerification::Rejected { .. }) && rejected.is_none() {
+            rejected = Some(ver.clone());
+        }
+        if path == &primary_path {
+            primary_verification = ver.clone();
+            primary_pair = Some((orig.clone(), after.clone()));
+        } else if matches!(fallback_verification, FixVerification::NotApplicable)
+            && !matches!(ver, FixVerification::NotApplicable)
+        {
+            fallback_verification = ver;
+        }
+        if orig != after {
+            unified_diff.push_str(&render_unified_diff(path, &orig, &after));
+        }
+    }
+    for del in &delete_files {
+        let bytes = ws.source.read_file(del).unwrap_or_default();
+        unified_diff.push_str(&render_deleted_file_diff(del, &bytes));
+    }
+
+    let verification = if let Some(rej) = rejected {
+        rej
+    } else if !matches!(primary_verification, FixVerification::NotApplicable) {
+        primary_verification
+    } else {
+        fallback_verification
+    };
+
+    let (orig, after) = primary_pair.unwrap_or_default();
+    let (line, start_line, existing, proposed) = extract_preview_hunk(&orig, &after);
+
+    Ok(FixPreview {
+        path: primary_path,
+        line,
+        start_line,
+        existing,
+        proposed,
+        files_touched,
+        edits_count,
+        verification,
+        unified_diff,
+    })
+}
+
+fn verify_post_edit(
+    ws: &Workspace,
+    path: &ProjectPath,
+    orig: &[u8],
+    after: &[u8],
+) -> FixVerification {
+    if let Some(lang) = language_for_path(ws, path) {
+        if let (Some(before_errors), Some(after_errors)) = (
+            lang.count_syntax_errors(path, orig),
+            lang.count_syntax_errors(path, after),
+        ) {
+            if after_errors > before_errors {
+                return FixVerification::Rejected {
+                    reason: format!(
+                        "syntax guard rejected edit in `{path}` ({before_errors} -> {after_errors} parse errors)"
+                    ),
+                };
+            }
+            return FixVerification::TreeSitter {
+                language_id: lang.id(),
+                before_errors,
+                after_errors,
+            };
+        }
+        return FixVerification::NotApplicable;
+    }
+    if let Some(reader) = manifest_reader_for_path(ws, path) {
+        return match reader.validate_manifest(path, after) {
+            Some(Ok(label)) => FixVerification::ManifestValid { label },
+            Some(Err(reason)) => FixVerification::Rejected { reason },
+            None => FixVerification::NotApplicable,
+        };
+    }
+    FixVerification::NotApplicable
+}
+
+fn extract_preview_hunk(
+    orig: &[u8],
+    after: &[u8],
+) -> (Option<usize>, usize, Option<String>, String) {
+    let old_text = String::from_utf8_lossy(orig);
+    let new_text = String::from_utf8_lossy(after);
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+    let ops = lcs_diff(&old_lines, &new_lines);
+
+    let Some(first_diff) = ops.iter().position(|op| !matches!(op, DiffOp::Equal(_))) else {
+        let preview = new_lines
+            .iter()
+            .take(MAX_EDIT_PREVIEW_LINES)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (Some(1), 1, None, preview);
+    };
+
+    let mut run_end = first_diff;
+    while run_end < ops.len() && !matches!(ops[run_end], DiffOp::Equal(_)) {
+        run_end += 1;
+    }
+
+    let has_insert = ops[first_diff..run_end]
+        .iter()
+        .any(|op| matches!(op, DiffOp::Insert(_)));
+    let has_delete = ops[first_diff..run_end]
+        .iter()
+        .any(|op| matches!(op, DiffOp::Delete(_)));
+
+    let first_changed_line = 1 + ops[..first_diff]
+        .iter()
+        .filter(|op| !matches!(op, DiffOp::Insert(_)))
+        .count();
+
+    if has_delete && !has_insert {
+        let del_lines: Vec<&str> = ops[first_diff..run_end]
+            .iter()
+            .filter_map(|op| match op {
+                DiffOp::Delete(l) => Some(*l),
+                _ => None,
+            })
+            .take(MAX_DELETE_PREVIEW_LINES)
+            .collect();
+        return (
+            Some(first_changed_line),
+            first_changed_line,
+            Some(del_lines.join("\n")),
+            String::new(),
+        );
+    }
+
+    let hunk_start = first_diff.saturating_sub(1);
+    let hunk_end = (run_end + 1).min(ops.len());
+    let start_line = 1 + ops[..hunk_start]
+        .iter()
+        .filter(|op| !matches!(op, DiffOp::Insert(_)))
+        .count();
+
+    let before_hunk = ops[hunk_start..hunk_end]
+        .iter()
+        .filter_map(|op| match op {
+            DiffOp::Equal(l) | DiffOp::Delete(l) => Some(*l),
+            DiffOp::Insert(_) => None,
+        })
+        .take(MAX_EDIT_PREVIEW_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let after_hunk = ops[hunk_start..hunk_end]
+        .iter()
+        .filter_map(|op| match op {
+            DiffOp::Equal(l) | DiffOp::Insert(l) => Some(*l),
+            DiffOp::Delete(_) => None,
+        })
+        .take(MAX_EDIT_PREVIEW_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    (
+        Some(first_changed_line),
+        start_line,
+        (!before_hunk.is_empty()).then_some(before_hunk),
+        after_hunk,
+    )
 }
 
 // --- Per-check planners ---
@@ -727,6 +1118,16 @@ fn language_for_path<'a>(ws: &'a Workspace, path: &ProjectPath) -> Option<&'a dy
         .map(Box::as_ref)
 }
 
+pub(crate) fn manifest_reader_for_path<'a>(
+    ws: &'a Workspace,
+    path: &ProjectPath,
+) -> Option<&'a dyn ManifestReader> {
+    ws.manifest_readers
+        .iter()
+        .find(|r| r.claims(path))
+        .map(Box::as_ref)
+}
+
 fn read_cached<'a>(
     ws: &Workspace,
     path: &ProjectPath,
@@ -791,7 +1192,10 @@ fn clone_check_options(opts: &CheckOptions) -> CheckOptions {
     }
 }
 
-fn rebuild_disk_workspace(root: &Path, prev: &Workspace) -> Result<Workspace, KndoError> {
+pub(crate) fn rebuild_disk_workspace(
+    root: &Path,
+    prev: &Workspace,
+) -> Result<Workspace, KndoError> {
     let src = DiskSource::new(root)?;
     let builder = Kndo::builder()
         .source(src)

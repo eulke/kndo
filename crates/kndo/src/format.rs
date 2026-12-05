@@ -531,7 +531,8 @@ pub fn render_pack_catalog_json(
     Value::Array(payload)
 }
 
-fn format_detect_spec(detect: Option<&DetectSpec>) -> String {
+/// Render a pack's `[pack.detect]` spec as one line (`any_dependencies=next & ...`).
+pub fn format_detect_spec(detect: Option<&DetectSpec>) -> String {
     match detect {
         None => "none".to_string(),
         Some(DetectSpec::Keyword(DetectKeyword::Always)) => "always".to_string(),

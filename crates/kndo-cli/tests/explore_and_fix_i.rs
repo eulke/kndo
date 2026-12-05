@@ -1,0 +1,1028 @@
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use tempfile::TempDir;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_kndo")
+}
+
+fn run_kndo(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = Command::new(bin());
+    cmd.args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("run kndo")
+}
+
+fn create_fixable_repo() -> TempDir {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    fs::write(
+        root.join("package.json"),
+        r#"{
+  "name": "fix-demo",
+  "version": "1.0.0",
+  "private": true,
+  "main": "src/main.ts",
+  "dependencies": {
+    "chalk": "^5.0.0",
+    "left-pad": "^1.3.0"
+  }
+}
+"#,
+    )
+    .expect("write package.json");
+
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+
+    fs::write(
+        root.join("src/main.ts"),
+        r#"import chalk from "chalk";
+import { roundCents } from "./calc";
+
+export function run(): string {
+  return chalk.green(String(roundCents(1.5)));
+}
+"#,
+    )
+    .expect("write main.ts");
+
+    fs::write(
+        root.join("src/calc.ts"),
+        r#"// Internal helper
+export function roundCents(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+export function unusedHelper(): number {
+  return 42;
+}
+
+export function secondUnused(): number {
+  return 7;
+}
+"#,
+    )
+    .expect("write calc.ts");
+
+    fs::write(
+        root.join("src/orphan.ts"),
+        r#"export function deadFn(): number {
+  return 99;
+}
+"#,
+    )
+    .expect("write orphan.ts");
+
+    dir
+}
+
+#[test]
+fn fix_interactive_non_tty_exits_2_without_modifying_disk() {
+    let dir = create_fixable_repo();
+    let root = dir.path();
+    let before_calc = fs::read_to_string(root.join("src/calc.ts")).expect("read calc");
+
+    let out = run_kndo(root, &["fix", ".", "-i"], &[]);
+    assert_eq!(out.status.code(), Some(2), "expected exit 2 on non-TTY -i");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("interactive terminal"),
+        "expected interactive terminal error, got: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("src/calc.ts")).expect("read calc after"),
+        before_calc
+    );
+    assert!(root.join("src/orphan.ts").exists());
+}
+
+#[test]
+fn fix_interactive_clean_repo_exits_0_without_tty() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name": "clean-repo", "private": true, "main": "src/main.ts"}"#,
+    )
+    .expect("write package.json");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    fs::write(
+        root.join("src/main.ts"),
+        "export function main(): number { return 1; }\n",
+    )
+    .expect("write main.ts");
+
+    let out = run_kndo(root, &["fix", ".", "-i"], &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "clean repo `fix -i` should exit 0 without TTY: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn fix_flags_cascade_unsafe_dry_run_no_delete_files_and_formats() {
+    let dir = create_fixable_repo();
+    let root = dir.path();
+
+    // `--unsafe --dry-run` previews unsafe manifest removal (`JSON valid`) without modifying disk
+    let dry_unsafe = run_kndo(
+        root,
+        &["fix", ".", "--unsafe", "--dry-run", "--color", "never"],
+        &[("COLUMNS", "140")],
+    );
+    assert!(dry_unsafe.status.success());
+    let dry_text = String::from_utf8_lossy(&dry_unsafe.stdout);
+    assert!(dry_text.contains("planned"), "{dry_text}");
+    assert!(dry_text.contains("JSON valid"), "{dry_text}");
+    assert!(
+        fs::read_to_string(root.join("package.json"))
+            .expect("read pkg")
+            .contains("left-pad")
+    );
+
+    // `--format markdown` and `--format html`
+    for fmt in ["markdown", "html"] {
+        let out = run_kndo(root, &["fix", ".", "--dry-run", "--format", fmt], &[]);
+        assert!(out.status.success(), "fix --format {fmt} failed");
+        let s = String::from_utf8_lossy(&out.stdout);
+        assert!(s.contains("changed files"), "{fmt}: {s}");
+    }
+
+    // `--no-delete-files` keeps `src/orphan.ts` on disk while still applying safe symbol fixes
+    let no_del = run_kndo(
+        root,
+        &[
+            "fix",
+            ".",
+            "--no-delete-files",
+            "--cascade",
+            "--color",
+            "never",
+        ],
+        &[],
+    );
+    assert!(no_del.status.success());
+    let no_del_text = String::from_utf8_lossy(&no_del.stdout);
+    assert!(no_del_text.contains("applied"), "{no_del_text}");
+    assert!(no_del_text.contains("requires --unsafe"), "{no_del_text}");
+    assert!(
+        no_del_text.contains("kndo fix --unsafe --dry-run"),
+        "{no_del_text}"
+    );
+    assert!(root.join("src/orphan.ts").exists());
+
+    // `--format json` preserves exact FixOutcome schema
+    let json_out = run_kndo(root, &["fix", ".", "--dry-run", "--format", "json"], &[]);
+    assert!(json_out.status.success());
+    let val: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("valid FixOutcome JSON");
+    assert!(val.get("dry_run").is_some());
+    assert!(val.get("iterations").is_some());
+    assert!(val.get("applied").is_some());
+    assert!(val.get("skipped").is_some());
+    assert!(val.get("files_modified").is_some());
+    assert!(val.get("files_deleted").is_some());
+    assert!(val.get("unified_diff").is_some());
+}
+
+#[test]
+fn explore_non_tty_and_json_exit_2_and_help_lists_explore() {
+    let dir = create_fixable_repo();
+    let root = dir.path();
+
+    // `kndo explore .` without interactive TTY exits 2 cleanly with empty stdout
+    let non_tty = run_kndo(root, &["explore", "."], &[]);
+    assert_eq!(non_tty.status.code(), Some(2));
+    assert!(non_tty.stdout.is_empty());
+    assert!(!non_tty.stderr.is_empty());
+
+    // `kndo explore . --format json` exits 2
+    let json_err = run_kndo(root, &["explore", ".", "--format", "json"], &[]);
+    assert_eq!(json_err.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&json_err.stderr);
+    assert!(
+        stderr.contains("does not support `--format json`"),
+        "{stderr}"
+    );
+
+    // `kndo --help` lists `kndo explore [path]` under `explore`
+    let help = run_kndo(root, &["--help", "--color", "never"], &[]);
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("kndo explore [path]"), "{help_text}");
+
+    // `kndo --help --format json` includes `"explore"`
+    let help_json = run_kndo(root, &["--help", "--format", "json"], &[]);
+    assert!(help_json.status.success());
+    let help_val: serde_json::Value = serde_json::from_slice(&help_json.stdout).expect("help json");
+    let cmds = help_val["commands"].as_array().expect("commands array");
+    assert!(cmds.iter().any(|c| c.as_str() == Some("explore")));
+
+    // `kndo explore --help` shows Clap help for `explore`
+    let sub_help = run_kndo(root, &["explore", "--help", "--color", "never"], &[]);
+    assert!(sub_help.status.success());
+    let sub_text = String::from_utf8_lossy(&sub_help.stdout);
+    assert!(sub_text.contains("[PATH]"), "{sub_text}");
+}
+
+#[cfg(unix)]
+fn run_in_pty(
+    cwd: &Path,
+    args: &[&str],
+    cols: u16,
+    rows: u16,
+    steps: &[(&str, &[u8])],
+) -> (i32, Vec<u8>) {
+    let steps_spec: Vec<String> = steps
+        .iter()
+        .map(|(marker, bytes)| {
+            let m_hex: String = marker
+                .as_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let b_hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            format!("{m_hex}:{b_hex}")
+        })
+        .collect();
+
+    let py = r#"
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
+
+exe = sys.argv[1]
+cwd = sys.argv[2]
+cols = int(sys.argv[3])
+rows = int(sys.argv[4])
+steps_raw = sys.argv[5].split(",") if sys.argv[5] else []
+cmd_args = sys.argv[6:]
+
+steps = []
+for s in steps_raw:
+    m_hex, b_hex = s.split(":", 1)
+    steps.append((bytes.fromhex(m_hex), bytes.fromhex(b_hex), False))
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+env["LC_ALL"] = "en_US.UTF-8"
+
+def child_setup():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+proc = subprocess.Popen(
+    [exe] + cmd_args,
+    cwd=cwd,
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    preexec_fn=child_setup,
+    close_fds=True,
+)
+os.close(slave)
+os.set_blocking(master, False)
+
+buf = bytearray()
+search_from = 0
+next_step = 0
+
+def drain():
+    global next_step, search_from
+    while True:
+        try:
+            data = os.read(master, 4096)
+        except (BlockingIOError, OSError):
+            break
+        if not data:
+            break
+        buf.extend(data)
+    while next_step < len(steps):
+        marker, payload, sent = steps[next_step]
+        if sent:
+            next_step += 1
+            continue
+        if not marker:
+            os.write(master, payload)
+            steps[next_step] = (marker, payload, True)
+            next_step += 1
+        else:
+            pos = buf.find(marker, search_from)
+            if pos == -1:
+                break
+            sync_end = buf.find(b"\x1b[?2026l", pos)
+            if sync_end == -1:
+                # Fallback for non-sync writers: wait briefly after marker
+                time.sleep(0.03)
+                search_from = pos + len(marker)
+            else:
+                search_from = sync_end + 8
+            os.write(master, payload)
+            steps[next_step] = (marker, payload, True)
+            next_step += 1
+
+deadline = time.monotonic() + 15.0
+exit_code = None
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        drain()
+    pid, status = os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)
+    if pid != 0:
+        if os.WIFSTOPPED(status):
+            os.kill(proc.pid, signal.SIGCONT)
+            continue
+        if os.WIFEXITED(status):
+            exit_code = os.WEXITSTATUS(status)
+            break
+        if os.WIFSIGNALED(status):
+            exit_code = 128 + os.WTERMSIG(status)
+            break
+
+drain()
+os.close(master)
+sys.stdout.buffer.write(buf)
+if exit_code is None:
+    proc.kill()
+    proc.wait()
+    sys.exit(99)
+
+sys.exit(exit_code)
+"#;
+
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .arg(bin())
+        .arg(cwd)
+        .arg(cols.to_string())
+        .arg(rows.to_string())
+        .arg(steps_spec.join(","))
+        .args(args)
+        .output()
+        .expect("spawn python3 pty helper");
+    (out.status.code().unwrap_or(-1), out.stdout)
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_kndo_fix_interactive_applies_y_and_stops_on_q() {
+    let dir = create_fixable_repo();
+    let root = dir.path();
+
+    let (code, raw) = run_in_pty(
+        root,
+        &["fix", ".", "-i", "--no-delete-files"],
+        100,
+        28,
+        &[("fix 1 of ", b"y"), ("fix 2 of ", b"q")],
+    );
+    assert_eq!(
+        code,
+        0,
+        "pty fix -i failed; output={}",
+        String::from_utf8_lossy(&raw)
+    );
+    let out = String::from_utf8_lossy(&raw);
+    assert!(out.contains("needs you"), "{out}");
+    assert!(out.contains("tree-sitter-typescript: 0 errors"), "{out}");
+    assert!(out.contains("applied 1 safe fix"), "{out}");
+    assert!(out.contains("2 skipped"), "{out}");
+    assert!(out.contains("(skipped)"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_kndo_explore_enters_alt_screen_and_restores_on_q() {
+    let dir = create_fixable_repo();
+    let root = dir.path();
+
+    let (code, raw) = run_in_pty(root, &["explore", "."], 120, 36, &[("explore", b"q")]);
+    assert_eq!(
+        code,
+        0,
+        "pty explore failed; output={}",
+        String::from_utf8_lossy(&raw)
+    );
+    let out = String::from_utf8_lossy(&raw);
+    assert!(out.contains("\x1b[?1049h"), "missing alt-screen enter");
+    assert!(out.contains("\x1b[?1049l"), "missing alt-screen leave");
+    assert!(out.contains("\x1b[?25h"), "missing show-cursor restore");
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_kndo_explore_ctrl_c_exits_2_and_restores_terminal() {
+    let dir = create_fixable_repo();
+    let root = dir.path();
+
+    let (code, raw) = run_in_pty(root, &["explore", "."], 120, 36, &[("explore", b"\x03")]);
+    assert_eq!(
+        code,
+        2,
+        "pty explore Ctrl-C should exit 2; output={}",
+        String::from_utf8_lossy(&raw)
+    );
+    let out = String::from_utf8_lossy(&raw);
+    assert!(out.contains("\x1b[?1049h"), "missing alt-screen enter");
+    assert!(out.contains("\x1b[?1049l"), "missing alt-screen leave");
+    assert!(out.contains("\x1b[?25h"), "missing show-cursor restore");
+    assert!(
+        out.contains("interactive exploration interrupted"),
+        "missing interrupt message: {out}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_kndo_fix_interactive_unsafe_a_then_q_applies_trailing_safe() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{
+  "name": "aq-demo",
+  "version": "1.0.0",
+  "private": true,
+  "main": "src/main.ts",
+  "dependencies": {
+    "left-pad": "^1.3.0"
+  }
+}
+"#,
+    )
+    .expect("write package.json");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    fs::write(
+        root.join("src/main.ts"),
+        r#"import { publicCaller } from "./keep";
+export function run(): number {
+  return publicCaller();
+}
+"#,
+    )
+    .expect("write main.ts");
+    fs::write(
+        root.join("src/keep.ts"),
+        r#"export function onlyInternal(): number {
+  return 7;
+}
+export function publicCaller(): number {
+  return onlyInternal() + 1;
+}
+"#,
+    )
+    .expect("write keep.ts");
+    fs::write(
+        root.join("src/dead.ts"),
+        r#"export function neverCalled(): number {
+  return 99;
+}
+"#,
+    )
+    .expect("write dead.ts");
+
+    let (code, raw) = run_in_pty(
+        root,
+        &["fix", ".", "-i", "--unsafe"],
+        100,
+        28,
+        &[("fix 1 of 3", b"a"), ("fix 2 of 3", b"q")],
+    );
+    let out = String::from_utf8_lossy(&raw);
+    assert_eq!(code, 0, "pty fix -i --unsafe a+q failed; output={out}");
+    assert!(
+        !root.join("src/dead.ts").exists(),
+        "expected first Safe fix (delete src/dead.ts) to be applied"
+    );
+    let keep_after = fs::read_to_string(root.join("src/keep.ts")).expect("read keep.ts");
+    assert!(
+        !keep_after.contains("export function onlyInternal"),
+        "expected trailing Safe fix (unexport onlyInternal) to be applied; keep.ts={keep_after}"
+    );
+    let pkg_after = fs::read_to_string(root.join("package.json")).expect("read package.json");
+    assert!(
+        pkg_after.contains("left-pad"),
+        "expected Unsafe fix on package.json to be skipped on `q`; package.json={pkg_after}"
+    );
+    assert!(out.contains("applied 2 fixes"), "{out}");
+    assert!(out.contains("1 skipped by user"), "{out}");
+    assert!(out.contains("package.json"), "{out}");
+}
+
+#[test]
+fn fix_dry_run_preserves_manifest_validation_labels_at_80_columns() {
+    // npm `package.json` -> `JSON valid` at COLUMNS=80
+    let npm_dir = create_fixable_repo();
+    let npm_out = run_kndo(
+        npm_dir.path(),
+        &["fix", ".", "--unsafe", "--dry-run", "--color", "never"],
+        &[("COLUMNS", "80")],
+    );
+    assert!(npm_out.status.success());
+    let npm_stdout = String::from_utf8_lossy(&npm_out.stdout);
+    let pkg_line = npm_stdout
+        .lines()
+        .find(|l| l.contains("package.json"))
+        .expect("package.json row");
+    assert!(
+        pkg_line.contains("JSON valid"),
+        "expected JSON valid at 80 cols: {pkg_line}"
+    );
+
+    // Cargo `Cargo.toml` -> `TOML valid` at COLUMNS=80
+    let cargo_dir = TempDir::new().expect("tempdir");
+    let cargo_root = cargo_dir.path();
+    fs::write(
+        cargo_root.join("Cargo.toml"),
+        r#"[package]
+name = "toml-col80-demo"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+unused_crate = "0.1.0"
+"#,
+    )
+    .expect("write Cargo.toml");
+    fs::create_dir_all(cargo_root.join("src")).expect("mkdir src");
+    fs::write(cargo_root.join("src/main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let cargo_out = run_kndo(
+        cargo_root,
+        &["fix", ".", "--unsafe", "--dry-run", "--color", "never"],
+        &[("COLUMNS", "80")],
+    );
+    assert!(cargo_out.status.success());
+    let cargo_stdout = String::from_utf8_lossy(&cargo_out.stdout);
+    let cargo_line = cargo_stdout
+        .lines()
+        .find(|l| l.contains("Cargo.toml"))
+        .expect("Cargo.toml row");
+    assert!(
+        cargo_line.contains("TOML valid"),
+        "expected TOML valid at 80 cols: {cargo_line}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_closed_master_before_fix_i_exits_without_spinning() {
+    let dir = create_fixable_repo();
+    let root = dir.path();
+
+    let py = r#"
+import os, pty, subprocess, sys
+exe, cwd = sys.argv[1], sys.argv[2]
+master, slave = pty.openpty()
+proc = subprocess.Popen(
+    [exe, "fix", ".", "-i"],
+    cwd=cwd,
+    stdin=slave,
+    stdout=slave,
+    stderr=subprocess.PIPE,
+    start_new_session=True,
+    close_fds=True,
+)
+os.close(slave)
+os.close(master)
+rc = proc.wait(timeout=5.0)
+sys.exit(0 if rc != 0 else 1)
+"#;
+
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .arg(bin())
+        .arg(root)
+        .output()
+        .expect("spawn closed-pty helper");
+    assert!(
+        out.status.success(),
+        "closed-pty `fix -i` hung or returned 0: status={:?}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+fn assert_mid_session_closed_pty_exits_promptly(cwd: &Path, args: &[&str], label: &str) {
+    let py = r#"
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
+
+exe, cwd, label = sys.argv[1], sys.argv[2], sys.argv[3]
+cmd_args = sys.argv[4:]
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+env["LC_ALL"] = "en_US.UTF-8"
+
+def child_setup():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    # Closing the master hangs up the session. With SIGHUP at its default the kernel
+    # kills kndo before its closed-PTY guard runs, and an inherited SIG_IGN would make
+    # the outcome depend on the caller. Ignore it so the test exercises kndo's guard.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+proc = subprocess.Popen(
+    [exe] + cmd_args,
+    cwd=cwd,
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    preexec_fn=child_setup,
+    close_fds=True,
+)
+os.close(slave)
+os.set_blocking(master, False)
+
+buf = bytearray()
+deadline = time.monotonic() + 10.0
+rendered = False
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        while True:
+            try:
+                chunk = os.read(master, 4096)
+            except (BlockingIOError, OSError):
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if b"\x1b[?2026l" in buf:
+            rendered = True
+            break
+    if proc.poll() is not None:
+        break
+
+if not rendered:
+    os.close(master)
+    proc.kill()
+    proc.wait()
+    sys.stderr.write(f"{label}: never saw sync end marker \\x1b[?2026l; bytes={len(buf)}\n")
+    sys.exit(2)
+
+# Let child enter blocking poll_event / held_sync before closing master_fd.
+time.sleep(0.05)
+t0 = time.monotonic()
+os.close(master)
+try:
+    rc = proc.wait(timeout=3.0)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    proc.wait()
+    sys.stderr.write(f"{label}: hung/spun >3s after mid-session PTY close\n")
+    sys.exit(3)
+
+elapsed = time.monotonic() - t0
+if rc == 0:
+    sys.stderr.write(f"{label}: unexpected zero exit rc=0 after PTY close\n")
+    sys.exit(4)
+if rc < 0 or rc == 101:
+    sys.stderr.write(f"{label}: panicked/aborted on closed PTY stderr (rc={rc})\n")
+    sys.exit(5)
+print(f"{label}: rc={rc} elapsed={elapsed:.3f}s")
+"#;
+
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .arg(bin())
+        .arg(cwd)
+        .arg(label)
+        .args(args)
+        .output()
+        .expect("spawn mid-session closed-pty helper");
+    assert!(
+        out.status.success(),
+        "mid-session closed-pty `{label}` failed: status={:?}, stdout={}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_mid_poll_closed_master_exits_promptly_on_fix_i_and_explore() {
+    let dir = create_fixable_repo();
+    let root = dir.path();
+
+    assert_mid_session_closed_pty_exits_promptly(root, &["fix", ".", "-i"], "kndo fix -i");
+    assert_mid_session_closed_pty_exits_promptly(root, &["explore", "."], "kndo explore");
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_kndo_explore_repeated_resizes_never_drop_q_or_spin() {
+    let dir = create_fixable_repo();
+    let root = dir.path();
+
+    let py = r#"
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+exe, cwd = sys.argv[1], sys.argv[2]
+cycles = 20
+
+for i in range(cycles):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 14, 40, 0, 0))
+    env = os.environ.copy()
+    env["TERM"] = "xterm-256color"
+    env["LC_ALL"] = "en_US.UTF-8"
+
+    def child_setup():
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+    proc = subprocess.Popen(
+        [exe, "explore", "."],
+        cwd=cwd,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=env,
+        preexec_fn=child_setup,
+        close_fds=True,
+    )
+    os.close(slave)
+    os.set_blocking(master, False)
+
+    buf = bytearray()
+    deadline = time.monotonic() + 10.0
+    rendered = False
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            while True:
+                try:
+                    chunk = os.read(master, 4096)
+                except (BlockingIOError, OSError):
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            if b"\x1b[?2026l" in buf:
+                rendered = True
+                break
+        if proc.poll() is not None:
+            break
+
+    if not rendered:
+        os.close(master)
+        proc.kill()
+        proc.wait()
+        sys.stderr.write(f"cycle {i}: never saw initial sync end marker; bytes={len(buf)}\n")
+        sys.exit(2)
+
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+    if i % 2 == 1:
+        # Let resize event settle and trigger a second frame before sending 'q'.
+        post_from = len(buf)
+        settle_deadline = time.monotonic() + 2.0
+        while time.monotonic() < settle_deadline:
+            r, _, _ = select.select([master], [], [], 0.02)
+            if r:
+                while True:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except (BlockingIOError, OSError):
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                if b"\x1b[?2026l" in buf[post_from:]:
+                    break
+            if proc.poll() is not None:
+                break
+
+    os.write(master, b"q")
+    rc = None
+    wait_deadline = time.monotonic() + 3.0
+    while time.monotonic() < wait_deadline:
+        r, _, _ = select.select([master], [], [], 0.02)
+        if r:
+            while True:
+                try:
+                    chunk = os.read(master, 65536)
+                except (BlockingIOError, OSError):
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+        rc = proc.poll()
+        if rc is not None:
+            break
+
+    if rc is None:
+        os.close(master)
+        proc.kill()
+        proc.wait()
+        sys.stderr.write(f"cycle {i}: hung/dropped 'q' after resize (mode={'post-frame' if i % 2 else 'simultaneous'})\n")
+        sys.exit(3)
+
+    # Drain remaining output after exit
+    while True:
+        try:
+            chunk = os.read(master, 65536)
+        except (BlockingIOError, OSError):
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+    attrs = termios.tcgetattr(master)
+    lflag = attrs[3]
+    os.close(master)
+
+    if rc != 0:
+        sys.stderr.write(f"cycle {i}: expected rc=0, got rc={rc}\n")
+        sys.exit(4)
+    if b"\x1b[?1049l" not in buf or b"\x1b[?25h" not in buf:
+        sys.stderr.write(f"cycle {i}: missing alt-screen leave or show-cursor restore\n")
+        sys.exit(5)
+    if not ((lflag & termios.ICANON) and (lflag & termios.ECHO)):
+        sys.stderr.write(f"cycle {i}: termios not restored\n")
+        sys.exit(6)
+"#;
+
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .arg(bin())
+        .arg(root)
+        .output()
+        .expect("spawn resize pty helper");
+    assert!(
+        out.status.success(),
+        "explore 20x PTY resize test failed: status={:?}, stdout={}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_fix_interactive_rdonly_stdin_closed_with_live_stderr_exits_2_promptly() {
+    let dir = create_fixable_repo();
+    let root = dir.path();
+    let before_calc = fs::read_to_string(root.join("src/calc.ts")).expect("read calc.ts");
+
+    let py = r#"
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+exe, cwd = sys.argv[1], sys.argv[2]
+
+m_in, s_in = pty.openpty()
+m_err, s_err = pty.openpty()
+fcntl.ioctl(s_in, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
+fcntl.ioctl(s_err, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
+stdin_ro = os.open(os.ttyname(s_in), os.O_RDONLY)
+
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+env["LC_ALL"] = "en_US.UTF-8"
+
+proc = subprocess.Popen(
+    [exe, "fix", ".", "-i"],
+    cwd=cwd,
+    stdin=stdin_ro,
+    stdout=s_err,
+    stderr=s_err,
+    env=env,
+    start_new_session=True,
+    close_fds=True,
+)
+os.close(stdin_ro)
+os.close(s_in)
+os.close(s_err)
+os.set_blocking(m_err, False)
+
+buf = bytearray()
+deadline = time.monotonic() + 10.0
+rendered = False
+while time.monotonic() < deadline:
+    r, _, _ = select.select([m_err], [], [], 0.05)
+    if r:
+        while True:
+            try:
+                chunk = os.read(m_err, 4096)
+            except (BlockingIOError, OSError):
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if b"\x1b[?2026l" in buf:
+            rendered = True
+            break
+    if proc.poll() is not None:
+        break
+
+if not rendered:
+    os.close(m_in)
+    os.close(m_err)
+    proc.kill()
+    proc.wait()
+    sys.stderr.write(f"never saw sync end marker \\x1b[?2026l; bytes={len(buf)}\n")
+    sys.exit(10)
+
+time.sleep(0.05)
+t0 = time.monotonic()
+os.close(m_in)
+rc = None
+close_deadline = t0 + 3.0
+while time.monotonic() < close_deadline:
+    r, _, _ = select.select([m_err], [], [], 0.02)
+    if r:
+        while True:
+            try:
+                chunk = os.read(m_err, 4096)
+            except (BlockingIOError, OSError):
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+    rc = proc.poll()
+    if rc is not None:
+        break
+
+if rc is None:
+    os.close(m_err)
+    proc.kill()
+    proc.wait()
+    sys.stderr.write("kndo fix -i hung/spun >3s when O_RDONLY stdin PTY closed with live stderr PTY\n")
+    sys.exit(11)
+
+elapsed = time.monotonic() - t0
+os.close(m_err)
+if rc != 2:
+    sys.stderr.write(f"expected rc=2 when O_RDONLY stdin PTY closed, got rc={rc} in {elapsed:.3f}s\n")
+    sys.exit(12)
+print(f"rdonly_stdin_closed_rc={rc} elapsed={elapsed:.3f}s")
+"#;
+
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .arg(bin())
+        .arg(root)
+        .output()
+        .expect("spawn rdonly stdin pty helper");
+    assert!(
+        out.status.success(),
+        "O_RDONLY closed-stdin PTY `fix -i` failed: status={:?}, stdout={}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("src/calc.ts")).expect("read calc.ts after"),
+        before_calc
+    );
+    assert!(root.join("src/orphan.ts").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_kndo_explore_osc_st_followed_by_q_and_bel_exits_0_promptly() {
+    let dir = create_fixable_repo();
+    let root = dir.path();
+
+    let t0 = std::time::Instant::now();
+    let (code, raw) = run_in_pty(
+        root,
+        &["explore", "."],
+        120,
+        36,
+        &[("explore", b"\x1b]11;rgb:1515/1313/1a1a\x1b\\q\x07")],
+    );
+    let elapsed = t0.elapsed();
+    let out = String::from_utf8_lossy(&raw);
+    assert_eq!(
+        code, 0,
+        "pty explore OSC ST+BEL `q` failed (elapsed={elapsed:?}); output={out}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "pty explore OSC ST+BEL `q` took too long ({elapsed:?})"
+    );
+    assert!(out.contains("\x1b[?1049h"), "missing alt-screen enter");
+    assert!(out.contains("\x1b[?1049l"), "missing alt-screen leave");
+    assert!(out.contains("\x1b[?25h"), "missing show-cursor restore");
+}

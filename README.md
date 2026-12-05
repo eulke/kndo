@@ -69,13 +69,14 @@ kndo check .
 ```sh
 kndo fix . --dry-run      # inspect exact unified diffs without touching disk
 kndo fix .                # apply Safe fixes with Tree-sitter syntax verification
-kndo fix . -i             # confirm fix-by-fix interactively (y/n/a/q)
+kndo fix . -i             # review each fix in an interactive DiffReviewer card (y/n/a/q or Esc)
 kndo fix . --cascade      # clean newly orphaned code until fixed point
 ```
 
 **4. Navigate your codebase from the same graph**
 
 ```sh
+kndo explore .                              # interactive full-screen code-graph & findings TUI
 kndo find Client --kind type
 kndo used-by src/client.ts#Client.send
 kndo trace src/index.ts#main src/db.ts#Pool.query
@@ -88,13 +89,14 @@ kndo impact src/client.ts#Client
 
 | Command | What it does |
 |---|---|
-| `kndo init [PATH]` | Generate a clean `kndo.toml` (`--dry-run`, `--force`) |
-| `kndo packs [PATH]` | List built-in rule packs and local `.kndo/packs/*.toml` packs (`--detected`, `--format json`) |
+| `kndo init [PATH]` | Auto-detect rule packs and generate `kndo.toml` (`--dry-run`, `--force`) |
+| `kndo packs [PATH]` | Browse built-in rule packs and local `.kndo/packs/*.toml` packs, marking detected and active ones (`--detected`) |
 | `kndo packs inspect <ID>` | Inspect a built-in or local pack's DAG `extends` chain and rules summary |
-| `kndo check [PATH]` | Run all 15 checks (dead code, cycles, dependencies, duplicates, coverage, and declarative graph assertions) with `text`, `json`, or `sarif` output |
-| `kndo fix [PATH]` | Deterministically fix findings (`--dry-run`, `-i`, `--cascade`, `--unsafe`, `--since`, `--pack`) |
-| `kndo health [PATH]` | Summary of files, symbols, dead code, cycles, and resolution accuracy |
+| `kndo check [PATH]` | Run all 15 checks (dead code, cycles, dependencies, duplicates, coverage, and declarative graph assertions); default when running `kndo`; `--format sarif` for code scanning |
+| `kndo fix [PATH]` | Deterministically fix findings (`--dry-run`, `-i`, `--cascade`, `--unsafe`, `--since`, `--pack`, `--no-delete-files`) |
+| `kndo health [PATH]` | Summary of files, symbols, dead code, cycles, and per-language resolution accuracy |
 | `kndo baseline [PATH]` | Snapshot current findings to `.kndo/baseline.json` for gradual adoption |
+| `kndo explore [PATH]` | Interactive full-screen code-graph and findings TUI browser |
 | `kndo find <QUERY>` | Search files and symbols (`--kind`, `--limit`) |
 | `kndo describe <SEL>` | Inspect one file or symbol (`path`, `path#name`, `path#Owner.name`) |
 | `kndo uses <SEL>` | Direct outgoing dependencies of a file or symbol |
@@ -102,7 +104,7 @@ kndo impact src/client.ts#Client
 | `kndo trace <A> <B>` | Shortest dependency path between two files or symbols |
 | `kndo impact <SEL>` | Transitive blast radius of changing or deleting a file or symbol |
 
-Full flag reference and recipes: **[docs/CLI.md](docs/CLI.md)**.
+All commands accept global `--full`, `--dig`, `--format text|json|markdown|html` (plus `sarif` on `check`), `--color auto|always|never`, and `--no-cache`. Full flag reference and recipes: **[docs/CLI.md](docs/CLI.md)**.
 
 ---
 

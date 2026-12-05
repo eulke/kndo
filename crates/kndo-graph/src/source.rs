@@ -163,6 +163,15 @@ impl FileSource for DiskSource {
     }
 
     fn read_file(&self, path: &ProjectPath) -> Result<Vec<u8>, GraphError> {
+        if !path.is_safe_relative() {
+            return Err(GraphError::Io {
+                path: path.to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "unsafe project-relative path",
+                ),
+            });
+        }
         let full = self.root.join(path.as_str());
         std::fs::read(&full).map_err(|source| GraphError::Io {
             path: path.to_string(),

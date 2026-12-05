@@ -301,8 +301,8 @@ forbid_calls = ["eval"]
         .expect("run kndo packs <dir>");
     assert!(packs_text.status.success());
     let text_str = String::from_utf8_lossy(&packs_text.stdout);
-    assert!(text_str.contains("team") && text_str.contains("[local]"));
-    assert!(text_str.contains("nextjs") && text_str.contains("[detected]"));
+    assert!(text_str.contains("team") && text_str.contains("local, active"));
+    assert!(text_str.contains("nextjs") && text_str.contains("detected, active"));
 
     let packs_detected = Command::new(kndo_bin())
         .args(["packs", "--detected", "--format", "json"])
@@ -335,7 +335,7 @@ forbid_calls = ["eval"]
         String::from_utf8_lossy(&inspect_next.stderr)
     );
     let next_str = String::from_utf8_lossy(&inspect_next.stdout);
-    assert!(next_str.contains("extends_chain: react -> nextjs"));
+    assert!(next_str.contains("react -> nextjs"), "{next_str}");
 
     let inspect_team_json = Command::new(kndo_bin())
         .args(["packs", "inspect", "team", "--format", "json", "--path"])

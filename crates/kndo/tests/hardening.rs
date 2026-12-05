@@ -494,3 +494,140 @@ fn git_since_filtering_and_fail_on_thresholds_work() {
         Some(Severity::Info)
     ));
 }
+
+#[test]
+fn apply_selected_fixes_rejects_parent_traversal_and_symlink_escape() {
+    use kndo::{FileOp, FindingId, Fix, FixSafety, Span, Subject, TextEdit};
+
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.txt");
+    std::fs::write(&secret, b"keep").unwrap();
+
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"containment","private":true,"main":"src/index.ts"}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("src/index.ts"), "export function main() {}\n").unwrap();
+    // Same-named file inside root must NOT be aliased by `../secret.txt`.
+    std::fs::write(root.join("secret.txt"), b"inside-keep").unwrap();
+
+    // 1. Direct `..` in `ProjectPath::new` is rejected (normalized to empty) and not aliased.
+    assert_eq!(ProjectPath::new("../secret.txt").as_str(), "");
+    assert_eq!(ProjectPath::new("src/../../secret.txt").as_str(), "");
+    assert_eq!(ProjectPath::new("src/../lib.rs").as_str(), "lib.rs");
+
+    // 2. Deserialized `Fix` bypassing `ProjectPath::new` with `../secret.txt` (Edit + DeleteFile).
+    let raw_edit_fix: Fix = serde_json::from_value(serde_json::json!({
+        "finding_id": FindingId::derive(Check::Unused, None, &Subject::File { path: ProjectPath::new("src/index.ts") }),
+        "check": "unused",
+        "title": "traversal edit",
+        "safety": "safe",
+        "ops": [{
+            "kind": "edit",
+            "path": "../secret.txt",
+            "span": { "start": 0, "end": 4 },
+            "replacement": "pwned"
+        }]
+    }))
+    .unwrap();
+    let raw_del_fix: Fix = serde_json::from_value(serde_json::json!({
+        "finding_id": FindingId::derive(Check::Unused, None, &Subject::File { path: ProjectPath::new("src/index.ts") }),
+        "check": "unused",
+        "title": "traversal delete",
+        "safety": "safe",
+        "ops": [{
+            "kind": "delete-file",
+            "path": "../secret.txt"
+        }]
+    }))
+    .unwrap();
+
+    let ws = Kndo::builder()
+        .source(DiskSource::new(root).unwrap())
+        .no_cache()
+        .build()
+        .unwrap();
+
+    let trav_outcome = ws
+        .apply_selected_fixes(&[raw_edit_fix, raw_del_fix], false)
+        .unwrap();
+    assert!(trav_outcome.applied.is_empty(), "{trav_outcome:?}");
+    assert_eq!(trav_outcome.skipped.len(), 2, "{trav_outcome:?}");
+    assert_eq!(std::fs::read(&secret).unwrap(), b"keep");
+    assert_eq!(
+        std::fs::read(root.join("secret.txt")).unwrap(),
+        b"inside-keep"
+    );
+
+    // 3. Symlink file and symlink parent directory inside workspace pointing outside.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        symlink(&secret, root.join("src/link_file.ts")).unwrap();
+        symlink(outside.path(), root.join("src/link_dir")).unwrap();
+
+        let ws_sym = Kndo::builder()
+            .source(DiskSource::new(root).unwrap())
+            .no_cache()
+            .build()
+            .unwrap();
+
+        let mk_edit = |rel: &str| Fix {
+            finding_id: FindingId::derive(
+                Check::Unused,
+                None,
+                &Subject::File {
+                    path: ProjectPath::new(rel),
+                },
+            ),
+            check: Check::Unused,
+            title: format!("edit {rel}"),
+            safety: FixSafety::Safe,
+            ops: vec![FileOp::Edit(TextEdit {
+                path: ProjectPath::new(rel),
+                span: Span::new(0, 4),
+                replacement: "pwned".to_string(),
+            })],
+        };
+        let mk_del = |rel: &str| Fix {
+            finding_id: FindingId::derive(
+                Check::Unused,
+                None,
+                &Subject::File {
+                    path: ProjectPath::new(rel),
+                },
+            ),
+            check: Check::Unused,
+            title: format!("del {rel}"),
+            safety: FixSafety::Safe,
+            ops: vec![FileOp::DeleteFile {
+                path: ProjectPath::new(rel),
+            }],
+        };
+
+        let sym_fixes = vec![
+            mk_edit("src/link_file.ts"),
+            mk_del("src/link_file.ts"),
+            mk_edit("src/link_dir/secret.txt"),
+            mk_del("src/link_dir/secret.txt"),
+        ];
+        let sym_outcome = ws_sym.apply_selected_fixes(&sym_fixes, false).unwrap();
+        assert!(sym_outcome.applied.is_empty(), "{sym_outcome:?}");
+        assert_eq!(sym_outcome.skipped.len(), 4, "{sym_outcome:?}");
+        assert!(
+            sym_outcome
+                .skipped
+                .iter()
+                .all(|s| s.reason.contains("symlink")),
+            "{:?}",
+            sym_outcome.skipped
+        );
+        assert_eq!(std::fs::read(&secret).unwrap(), b"keep");
+        assert!(root.join("src/link_file.ts").symlink_metadata().is_ok());
+    }
+}

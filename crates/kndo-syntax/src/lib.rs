@@ -596,6 +596,16 @@ pub trait ManifestReader: Send + Sync {
     ) -> Option<TextEdit> {
         None
     }
+
+    /// Validate post-edit syntax of a claimed manifest file (for example JSON or TOML parsing).
+    /// Returns `None` if no structural syntax check applies to `path`.
+    fn validate_manifest(
+        &self,
+        _path: &ProjectPath,
+        _content: &[u8],
+    ) -> Option<Result<&'static str, String>> {
+        None
+    }
 }
 
 fn count_tree_errors(root: Node<'_>) -> usize {

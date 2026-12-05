@@ -11,7 +11,7 @@ pub mod format;
 
 pub use config::{ProjectConfig, parse_project_config, parse_rule_pack};
 #[cfg(feature = "analyze")]
-pub use fix::FixOptions;
+pub use fix::{FixOptions, FixPreview, FixVerification};
 #[cfg(feature = "analyze")]
 pub use kndo_analyze as analyze;
 pub use kndo_graph::{
@@ -400,6 +400,11 @@ impl Workspace {
         self.root_dir.as_deref()
     }
 
+    /// Read raw source bytes for a project-relative path through this workspace's `FileSource`.
+    pub fn read_source(&self, path: &ProjectPath) -> Result<Vec<u8>, KndoError> {
+        self.source.read_file(path).map_err(KndoError::from)
+    }
+
     /// All resolved active `RulePack` packs (parents before children, deduped).
     pub fn active_packs(&self) -> &[RulePack] {
         &self.resolved_packs
@@ -580,6 +585,16 @@ impl Workspace {
         fix::plan_fixes(self, opts)
     }
 
+    /// Plan deterministic autofixes eligible under `opts` for an already-computed `report`.
+    #[cfg(feature = "analyze")]
+    pub fn plan_fixes_for_report(
+        &self,
+        report: &Report,
+        opts: &FixOptions,
+    ) -> Result<Vec<Fix>, KndoError> {
+        fix::plan_fixes_for_report(self, report, opts)
+    }
+
     /// Apply deterministic autofixes (`dry_run = true` previews unified diff without disk writes).
     /// Supports fixed-point `--cascade` cleanup and Tree-sitter post-edit syntax verification.
     #[cfg(feature = "analyze")]
@@ -601,6 +616,30 @@ impl Workspace {
     #[cfg(feature = "analyze")]
     pub fn preview_single_fix(&self, f: &Fix) -> Result<String, KndoError> {
         fix::preview_single_fix(self, f)
+    }
+
+    /// Inspect one planned `Fix`, returning its primary before/after hunk,
+    /// genuine syntax/manifest verification metadata, and unified diff.
+    #[cfg(feature = "analyze")]
+    pub fn inspect_fix(&self, f: &Fix) -> Result<FixPreview, KndoError> {
+        fix::inspect_single_fix(self, f)
+    }
+
+    /// Validate raw bytes for a claimed manifest path using registered `ManifestReader`s.
+    #[cfg(feature = "analyze")]
+    pub fn validate_manifest_bytes(
+        &self,
+        path: &ProjectPath,
+        content: &[u8],
+    ) -> Option<Result<&'static str, String>> {
+        fix::manifest_reader_for_path(self, path)?.validate_manifest(path, content)
+    }
+
+    /// Re-open this disk-backed workspace preserving cache config and rule packs.
+    #[cfg(feature = "analyze")]
+    pub fn reopen_after_edits(&self) -> Result<Workspace, KndoError> {
+        let root = self.root_dir().ok_or(KndoError::NoDiskRoot)?;
+        fix::rebuild_disk_workspace(root, self)
     }
 }
 
