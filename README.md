@@ -61,8 +61,12 @@ kndo init .
 **2. Analyze your repository**
 
 ```sh
-kndo check .
+kndo check .              # a verdict, then findings grouped by what they ask of you
+kndo check . --full       # every finding with its source, its fix or why there is none, and its id
+kndo check . --dig        # plus how the graph resolved
 ```
+
+The first line says whether the run `failed` against `--fail-on` or `finished`, and how many findings reached it. Findings follow in four piles: `fix now` (a safe fix exists), `review` (warnings with no safe fix), `one cause` (many findings with one outside cause, such as an import that never resolves), and `noted` (info that asks for nothing). Each summarized pile ends with the command that opens it. See [docs/CLI.md](docs/CLI.md#kndo-check-path).
 
 **3. Preview and apply safe deterministic fixes**
 

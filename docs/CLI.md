@@ -47,10 +47,24 @@ kndo packs inspect nextjs --format json
 
 Runs static analysis checks and renders findings (`text`, `json`, `markdown`, `html`, or SARIF v2.1.0 with `sarif`).
 
-- **Default (`Glance`)**: resolution bar, errors/warnings, and top 5 info findings.
-- **`--full`**: `Problem` blocks with source snippets (`-->`/`^^^`), fix hints, and the complete `info` list.
-- **`--dig`**: `graph & resolution` summary and stable 16-char finding IDs for baselines and inline suppressions.
-- **`--only cyclic` (or `--only cycle`)**: flowchart diagram (`-->` load-time, `-.->` type-only edge) and edge breakdown (`--full` adds snippets; `--dig` adds resolution telemetry and IDs).
+The first line is the verdict: `failed` when findings reach `--fail-on` (exit `1`), `finished` otherwise, with the count measured against that threshold, the run time, and the cache state. The line under it says how much of the graph resolved, over how many files and symbols. A run without findings prints those two lines and nothing else.
+
+Findings follow in four piles, sorted by what they ask of you. A pile with nothing in it is left out.
+
+| Pile | Holds | Default view |
+|---|---|---|
+| `fix now` | findings with a safe fix | one row per check with the lines its fixes add and remove, then `kndo fix --dry-run <path>` |
+| `review` | warnings and errors without a safe fix | every finding, two lines each |
+| `one cause` | findings that name the same outside thing (an import, a package), at least two of them | the cause once, its first place and source line, where the rest sit, then `kndo check <path> --only <check>` |
+| `noted` | info findings that ask for nothing | one row per check with where they sit, then `kndo check <path> --only <checks>` |
+
+A finding always reads as two lines: the message, then `path:line`, the owner (`› Type`) when it has one, the check, the confidence, and `safe fix`/`unsafe fix` when kndo planned one. Every command the page prints repeats the path and the flags you passed.
+
+- **`--only <checks>`**: every finding of those checks as two-line rows, under the same piles.
+- **`--full`**: every pile opened. Warnings and errors show their source (`-->`/`^^^`), then `used by` and `uses` (with the `kndo used-by`/`kndo uses` command), the `fix` or why there is `no fix`, how to `keep it` with an inline `kndo-ignore` comment, and the stable `id`. A `one cause` group shows its source once and then one `path:line` per finding. Info findings stay two-line rows; a duplicate's message says where the other body is.
+- **`--dig`**: everything `--full` prints, plus the `graph & resolution` section (files, packs, references, resolved) and the id on every row.
+- **`--only cyclic` (or `--only cycle`)**: flowchart diagram (`-->` load-time, `-.->` type-only edge) and edge breakdown (`--full` opens the findings as above; `--dig` adds resolution telemetry).
+- **`--diff` and `--baseline`**: added findings as the same two-line rows (`--dig` adds ids), and the ids of fixed findings.
 
 ```sh
 kndo check .
