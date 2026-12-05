@@ -35,8 +35,19 @@ impl Language for JavaLanguage {
         "java"
     }
 
+    fn name(&self) -> &'static str {
+        "Java"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["java"]
+    }
+
+    fn comment(&self) -> Option<kndo_syntax::Comment> {
+        Some(kndo_syntax::Comment {
+            opens: "//",
+            closes: None,
+        })
     }
 
     fn grammar_for(&self, _path: &ProjectPath) -> tree_sitter::Language {

@@ -39,8 +39,19 @@ impl Language for RustLanguage {
         "rust"
     }
 
+    fn name(&self) -> &'static str {
+        "Rust"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["rs"]
+    }
+
+    fn comment(&self) -> Option<kndo_syntax::Comment> {
+        Some(kndo_syntax::Comment {
+            opens: "//",
+            closes: None,
+        })
     }
 
     fn grammar_for(&self, _path: &ProjectPath) -> tree_sitter::Language {

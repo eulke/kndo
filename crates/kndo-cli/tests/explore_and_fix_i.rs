@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -138,12 +140,23 @@ fn fix_flags_cascade_unsafe_dry_run_no_delete_files_and_formats() {
     let dry_unsafe = run_kndo(
         root,
         &["fix", ".", "--unsafe", "--dry-run", "--color", "never"],
-        &[("COLUMNS", "140")],
+        &[("COLUMNS", "140"), ("LC_ALL", "en_US.UTF-8")],
     );
     assert!(dry_unsafe.status.success());
     let dry_text = String::from_utf8_lossy(&dry_unsafe.stdout);
-    assert!(dry_text.contains("planned"), "{dry_text}");
-    assert!(dry_text.contains("JSON valid"), "{dry_text}");
+    let dry_said = dry_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        dry_said.contains("dry run · 4 fixes (1 unsafe) in 3 files · nothing written"),
+        "{dry_text}"
+    );
+    assert!(
+        dry_said.contains("1 manifest edit is JSON valid"),
+        "{dry_text}"
+    );
+    assert!(
+        dry_text.contains("remove · 1 unused-dependency · unsafe"),
+        "{dry_text}"
+    );
     assert!(
         fs::read_to_string(root.join("package.json"))
             .expect("read pkg")
@@ -155,7 +168,7 @@ fn fix_flags_cascade_unsafe_dry_run_no_delete_files_and_formats() {
         let out = run_kndo(root, &["fix", ".", "--dry-run", "--format", fmt], &[]);
         assert!(out.status.success(), "fix --format {fmt} failed");
         let s = String::from_utf8_lossy(&out.stdout);
-        assert!(s.contains("changed files"), "{fmt}: {s}");
+        assert!(s.contains("remove · 3 unused"), "{fmt}: {s}");
     }
 
     // `--no-delete-files` keeps `src/orphan.ts` on disk while still applying safe symbol fixes
@@ -169,12 +182,18 @@ fn fix_flags_cascade_unsafe_dry_run_no_delete_files_and_formats() {
             "--color",
             "never",
         ],
-        &[],
+        &[("LC_ALL", "en_US.UTF-8")],
     );
     assert!(no_del.status.success());
     let no_del_text = String::from_utf8_lossy(&no_del.stdout);
-    assert!(no_del_text.contains("applied"), "{no_del_text}");
-    assert!(no_del_text.contains("requires --unsafe"), "{no_del_text}");
+    assert!(
+        no_del_text.contains("2 fixes written in 1 file"),
+        "{no_del_text}"
+    );
+    assert!(
+        no_del_text.contains("see the 1 unsafe fix left out"),
+        "{no_del_text}"
+    );
     assert!(
         no_del_text.contains("kndo fix --unsafe --dry-run"),
         "{no_del_text}"
@@ -396,10 +415,19 @@ fn pty_kndo_fix_interactive_applies_y_and_stops_on_q() {
     );
     let out = String::from_utf8_lossy(&raw);
     assert!(out.contains("needs you"), "{out}");
-    assert!(out.contains("tree-sitter-typescript: 0 errors"), "{out}");
-    assert!(out.contains("applied 1 safe fix"), "{out}");
-    assert!(out.contains("2 skipped"), "{out}");
-    assert!(out.contains("(skipped)"), "{out}");
+    assert!(
+        out.contains("function `secondUnused` is never used"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "the file parses with 0 syntax errors after the edit (tree-sitter-typescript)"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("leave it and go to fix 2 of 2"), "{out}");
+    assert!(out.contains("1 fix written in 1 file"), "{out}");
+    assert!(out.contains("skipped by you · 1 fix"), "{out}");
 }
 
 #[cfg(unix)]
@@ -516,13 +544,21 @@ export function publicCaller(): number {
         pkg_after.contains("left-pad"),
         "expected Unsafe fix on package.json to be skipped on `q`; package.json={pkg_after}"
     );
-    assert!(out.contains("applied 2 fixes"), "{out}");
-    assert!(out.contains("1 skipped by user"), "{out}");
+    assert!(out.contains("2 fixes written in 2 files"), "{out}");
+    assert!(out.contains("skipped by you · 1 fix"), "{out}");
     assert!(out.contains("package.json"), "{out}");
 }
 
 #[test]
-fn fix_dry_run_preserves_manifest_validation_labels_at_80_columns() {
+fn fix_dry_run_says_each_manifest_edit_stays_valid_at_80_columns() {
+    // The verification line wraps at 80 columns, so read it as words.
+    let said = |stdout: &[u8]| {
+        String::from_utf8_lossy(stdout)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
     // npm `package.json` -> `JSON valid` at COLUMNS=80
     let npm_dir = create_fixable_repo();
     let npm_out = run_kndo(
@@ -531,14 +567,14 @@ fn fix_dry_run_preserves_manifest_validation_labels_at_80_columns() {
         &[("COLUMNS", "80")],
     );
     assert!(npm_out.status.success());
-    let npm_stdout = String::from_utf8_lossy(&npm_out.stdout);
-    let pkg_line = npm_stdout
-        .lines()
-        .find(|l| l.contains("package.json"))
-        .expect("package.json row");
+    let npm_said = said(&npm_out.stdout);
     assert!(
-        pkg_line.contains("JSON valid"),
-        "expected JSON valid at 80 cols: {pkg_line}"
+        npm_said.contains("1 manifest edit is JSON valid"),
+        "expected JSON valid at 80 cols: {npm_said}"
+    );
+    assert!(
+        npm_said.contains("package.json dependency `left-pad`"),
+        "expected the manifest fix named: {npm_said}"
     );
 
     // Cargo `Cargo.toml` -> `TOML valid` at COLUMNS=80
@@ -565,14 +601,14 @@ unused_crate = "0.1.0"
         &[("COLUMNS", "80")],
     );
     assert!(cargo_out.status.success());
-    let cargo_stdout = String::from_utf8_lossy(&cargo_out.stdout);
-    let cargo_line = cargo_stdout
-        .lines()
-        .find(|l| l.contains("Cargo.toml"))
-        .expect("Cargo.toml row");
+    let cargo_said = said(&cargo_out.stdout);
     assert!(
-        cargo_line.contains("TOML valid"),
-        "expected TOML valid at 80 cols: {cargo_line}"
+        cargo_said.contains("the manifest edit is TOML valid"),
+        "expected TOML valid at 80 cols: {cargo_said}"
+    );
+    assert!(
+        cargo_said.contains("Cargo.toml dependency `unused_crate`"),
+        "expected the manifest fix named: {cargo_said}"
     );
 }
 
@@ -1025,4 +1061,373 @@ fn pty_kndo_explore_osc_st_followed_by_q_and_bel_exits_0_promptly() {
     assert!(out.contains("\x1b[?1049h"), "missing alt-screen enter");
     assert!(out.contains("\x1b[?1049l"), "missing alt-screen leave");
     assert!(out.contains("\x1b[?25h"), "missing show-cursor restore");
+}
+
+/// A repo whose `kndo check` fills every pile of the triage queue: two unused
+/// functions with a safe fix (fix now), an unused dependency (review), one
+/// unresolved import in two test files (one cause), a test-only function
+/// (noted).
+#[cfg(unix)]
+fn create_triage_repo() -> TempDir {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    let files = [
+        (
+            "package.json",
+            r#"{ "name": "triage-demo", "private": true, "workspaces": ["app", "e2e"] }"#,
+        ),
+        (
+            "app/package.json",
+            r#"{ "name": "app", "version": "1.0.0", "main": "src/main.ts", "dependencies": { "left-pad": "^1.3.0" } }"#,
+        ),
+        (
+            "app/src/main.ts",
+            "import { roundCents } from \"./calc\";\n\nexport function run(): number {\n  return roundCents(1.5);\n}\n",
+        ),
+        (
+            "app/src/calc.ts",
+            "export function roundCents(n: number): number {\n  return Math.round(n * 100) / 100;\n}\n\nexport function unusedHelper(): number {\n  return 42;\n}\n\nexport function secondUnused(): number {\n  return 7;\n}\n\nexport function onlyForTests(): number {\n  return 3;\n}\n",
+        ),
+        (
+            "app/src/calc.test.ts",
+            "import { onlyForTests } from \"./calc\";\n\ntest(\"only for tests\", () => {\n  expect(onlyForTests()).toBe(3);\n});\n",
+        ),
+        (
+            "e2e/package.json",
+            r#"{ "name": "e2e", "version": "1.0.0", "private": true }"#,
+        ),
+        (
+            "e2e/a.test.ts",
+            "import { gone } from \"./fixtures\";\n\ntest(\"a\", () => {\n  expect(gone()).toBe(1);\n});\n",
+        ),
+        (
+            "e2e/b.test.ts",
+            "import { gone } from \"./fixtures\";\n\ntest(\"b\", () => {\n  expect(gone()).toBe(2);\n});\n",
+        ),
+    ];
+    for (path, text) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, text).expect("write fixture");
+    }
+    dir
+}
+
+/// Every source file under `root`, by path, to show what a session wrote.
+#[cfg(unix)]
+fn sources(root: &Path) -> std::collections::BTreeMap<String, String> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            if path.file_name().is_some_and(|n| n == ".kndo") {
+                continue;
+            }
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let name = path.strip_prefix(root).expect("under root");
+                found.insert(
+                    name.display().to_string(),
+                    fs::read_to_string(&path).expect("read source"),
+                );
+            }
+        }
+    }
+    found
+}
+
+/// Run `kndo explore .` in a pty and press each key once the screen is
+/// still. Returns the exit code and the screen as the reader saw it just
+/// before each key, so a test reads text, not escape codes.
+#[cfg(unix)]
+fn explore_in_pty(cwd: &Path, cols: u16, rows: u16, keys: &[&str]) -> (i32, Vec<String>) {
+    let keys_hex: Vec<String> = keys
+        .iter()
+        .map(|k| k.bytes().map(|b| format!("{b:02x}")).collect())
+        .collect();
+    let py = r#"
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+exe, cwd, cols, rows = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+keys = [bytes.fromhex(k) for k in sys.argv[5].split(",") if k]
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+env["LC_ALL"] = "en_US.UTF-8"
+
+def child_setup():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+proc = subprocess.Popen(
+    [exe, "explore", "."], cwd=cwd, stdin=slave, stdout=slave, stderr=slave,
+    env=env, preexec_fn=child_setup, close_fds=True,
+)
+os.close(slave)
+os.set_blocking(master, False)
+END = b"\x1b[?2026l"
+buf = bytearray()
+
+def read_until_quiet(quiet):
+    deadline = time.monotonic() + quiet
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master], [], [], 0.02)
+        if not r:
+            continue
+        try:
+            data = os.read(master, 65536)
+        except OSError:
+            return
+        if not data:
+            return
+        buf.extend(data)
+        deadline = time.monotonic() + quiet
+
+def settle(since):
+    start = time.monotonic()
+    while END not in buf[since:] and time.monotonic() - start < 10 and proc.poll() is None:
+        read_until_quiet(0.05)
+    read_until_quiet(0.25)
+
+offsets = []
+since = 0
+for key in keys:
+    settle(since)
+    offsets.append(len(buf))
+    since = len(buf)
+    os.write(master, key)
+
+code = None
+deadline = time.monotonic() + 15.0
+while time.monotonic() < deadline:
+    read_until_quiet(0.05)
+    code = proc.poll()
+    if code is not None:
+        break
+read_until_quiet(0.05)
+os.close(master)
+if code is None:
+    proc.kill()
+    proc.wait()
+    code = 99
+sys.stderr.write(",".join(str(o) for o in offsets))
+sys.stdout.buffer.write(buf)
+sys.exit(code)
+"#;
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .arg(bin())
+        .arg(cwd)
+        .arg(cols.to_string())
+        .arg(rows.to_string())
+        .arg(keys_hex.join(","))
+        .output()
+        .expect("spawn python3 pty helper");
+    let offsets = String::from_utf8_lossy(&out.stderr).to_string();
+    let screens = offsets
+        .split(',')
+        .filter(|o| !o.is_empty())
+        .map(|o| {
+            let upto: usize = o.parse().expect("offset");
+            surco_test::replay_frames(cols, rows, &out.stdout[..upto])
+                .expect("replay")
+                .last()
+                .map(|screen| screen.rows.join("\n"))
+                .unwrap_or_default()
+        })
+        .collect();
+    (out.status.code().unwrap_or(-1), screens)
+}
+
+/// Where `needle` first shows on `screen`, failing with the screen.
+#[cfg(unix)]
+fn at(screen: &str, needle: &str) -> usize {
+    screen
+        .find(needle)
+        .unwrap_or_else(|| panic!("no `{needle}` on the screen:\n{screen}"))
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_kndo_explore_lists_the_piles_in_order_and_every_view_under_headings() {
+    let dir = create_triage_repo();
+    let root = dir.path();
+    let before = sources(root);
+
+    let (code, screens) = explore_in_pty(root, 120, 40, &["j", "2", "3", "q"]);
+    assert_eq!(code, 0, "explore left with {code}");
+    let [triage, moved, files, symbols] = screens.as_slice() else {
+        panic!("expected four screens, got {screens:?}");
+    };
+
+    // The queue: four piles, review first, and more than one row each.
+    assert!(triage.contains("kndo › triage-demo › triage"), "{triage}");
+    let piles = [
+        at(triage, "review · 1"),
+        at(triage, "fix now · 2"),
+        at(triage, "one cause · 2"),
+        at(triage, "noted · 1"),
+    ];
+    assert!(piles.is_sorted(), "piles out of order:\n{triage}");
+    for row in [
+        "left-pad",
+        "unusedHelper",
+        "secondUnused",
+        "`./fixtures`  2 test files",
+    ] {
+        at(triage, row);
+    }
+    at(triage, "review 1 of 1");
+    at(moved, "fix now 1 of 2");
+
+    // Files sit under their directory, symbols under their file.
+    assert!(files.contains("› files"), "{files}");
+    assert!(at(files, "app/src") < at(files, "calc.ts"), "{files}");
+    at(files, "main.ts");
+    at(files, "e2e");
+    assert!(symbols.contains("› symbols"), "{symbols}");
+    let calc = at(symbols, "app/src/calc.ts");
+    assert!(calc < at(symbols, "roundCents"), "{symbols}");
+    assert!(calc < at(symbols, "unusedHelper"), "{symbols}");
+
+    assert_eq!(sources(root), before, "moving through explore wrote a file");
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_kndo_explore_at_80_columns_opens_the_finding_under_its_row() {
+    let dir = create_triage_repo();
+    let root = dir.path();
+
+    let (code, screens) = explore_in_pty(root, 80, 30, &["/", "unusedHelper\r", "\r", "q"]);
+    assert_eq!(code, 0, "explore left with {code}");
+    let [_, _, closed, opened] = screens.as_slice() else {
+        panic!("expected four screens, got {screens:?}");
+    };
+
+    // One pane: the list alone until enter opens the pointed finding.
+    assert!(
+        !closed.contains("│"),
+        "one pane below the side width:\n{closed}"
+    );
+    assert!(!closed.contains("--> app/src/calc.ts"), "{closed}");
+    at(closed, "enter open");
+    let row = at(opened, "▸");
+    assert!(row < at(opened, "--> app/src/calc.ts:5"), "{opened}");
+    assert!(row < at(opened, "export function unusedHelper"), "{opened}");
+    at(opened, "enter close");
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_kndo_explore_f_writes_the_fix_and_the_queue_updates() {
+    let dir = create_triage_repo();
+    let root = dir.path();
+
+    let (code, screens) = explore_in_pty(
+        root,
+        120,
+        40,
+        &["/", "unusedHelper\r", "f", "y", "\x1b", "q"],
+    );
+    assert_eq!(code, 0, "explore left with {code}");
+    let [_, _, pointed, card, written, unfiltered] = screens.as_slice() else {
+        panic!("expected six screens, got {screens:?}");
+    };
+
+    at(pointed, "fix now 1 of 1");
+    // The card `kndo fix -i` shows, at the foot of the page.
+    at(card, "function `unusedHelper` is never used");
+    at(card, "the file parses with 0 syntax errors after the edit");
+    at(
+        written,
+        "5 findings left · remove unused function `unusedHelper` · written to app/src/calc.ts",
+    );
+    at(unfiltered, "fix now · 1");
+
+    let calc = fs::read_to_string(root.join("app/src/calc.ts")).expect("read calc.ts");
+    assert!(!calc.contains("unusedHelper"), "{calc}");
+    assert!(calc.contains("secondUnused"), "{calc}");
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_kndo_explore_s_writes_the_keep_comment_and_the_finding_leaves_the_report() {
+    let dir = create_triage_repo();
+    let root = dir.path();
+
+    let (code, screens) = explore_in_pty(
+        root,
+        120,
+        40,
+        &[
+            "/",
+            "unusedHelper\r",
+            "s",
+            "kept for the demo",
+            "\r",
+            "\x1b",
+            "q",
+        ],
+    );
+    assert_eq!(code, 0, "explore left with {code}");
+    let [_, _, _, asked, typed, kept, unfiltered] = screens.as_slice() else {
+        panic!("expected seven screens, got {screens:?}");
+    };
+
+    at(
+        asked,
+        "kndo writes `// kndo-ignore: unused -- <reason>` above line 5 of app/src/calc.ts",
+    );
+    at(typed, "│ kept for the demo");
+    at(
+        kept,
+        "kept with `// kndo-ignore: unused -- kept for the demo` above app/src/calc.ts:5",
+    );
+    at(unfiltered, "fix now · 1");
+
+    let calc = fs::read_to_string(root.join("app/src/calc.ts")).expect("read calc.ts");
+    assert!(
+        calc.contains(
+            "\n// kndo-ignore: unused -- kept for the demo\nexport function unusedHelper(): number {\n"
+        ),
+        "{calc}"
+    );
+    let report = run_kndo(root, &["check", ".", "--format", "json"], &[]);
+    let report = String::from_utf8_lossy(&report.stdout);
+    assert!(!report.contains("unusedHelper"), "{report}");
+    assert!(report.contains("secondUnused"), "{report}");
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_kndo_explore_s_with_an_empty_reason_or_esc_writes_nothing() {
+    let dir = create_triage_repo();
+    let root = dir.path();
+    let before = sources(root);
+
+    let (code, screens) = explore_in_pty(
+        root,
+        120,
+        40,
+        &["/", "unusedHelper\r", "s", "\r", "s", "why", "\x1b", "q"],
+    );
+    assert_eq!(code, 0, "explore left with {code}");
+    let [.., emptied, _, _, escaped] = screens.as_slice() else {
+        panic!("expected eight screens, got {screens:?}");
+    };
+
+    at(emptied, "nothing written · a keep needs a reason");
+    at(escaped, "nothing written");
+    assert!(!escaped.contains("reason:"), "{escaped}");
+    assert_eq!(
+        sources(root),
+        before,
+        "a keep without a reason wrote a file"
+    );
 }

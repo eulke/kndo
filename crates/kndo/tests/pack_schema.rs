@@ -1,5 +1,6 @@
 //! Integration tests for M1 `RulePack` TOML deserialization, `FindingId::derive`,
 //! `FileRole`, `ApiSurface`, and `Check` graph assertion variants.
+#![cfg(test)]
 
 use kndo_model::{
     ApiSurface, CallMatcher, Check, ConfigEmitKind, ConfigExtractorKind, DetectKeyword, DetectSpec,

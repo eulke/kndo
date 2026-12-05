@@ -8,20 +8,29 @@ pub mod config;
 #[cfg(feature = "analyze")]
 pub mod fix;
 pub mod format;
+#[cfg(feature = "analyze")]
+pub mod keep;
+#[cfg(feature = "analyze")]
+pub mod triage;
 
 pub use config::{ProjectConfig, parse_project_config, parse_rule_pack};
 #[cfg(feature = "analyze")]
-pub use fix::{FixOptions, FixPreview, FixVerification};
+pub use fix::{FixOptions, FixPreview, FixVerification, LineDelta, certain_enough_to_edit};
+#[cfg(feature = "analyze")]
+pub use keep::{Keep, KeepRefused};
 #[cfg(feature = "analyze")]
 pub use kndo_analyze as analyze;
 pub use kndo_graph::{
     CacheConfig, CacheKey, CacheStats, CachedFile, CodeGraph, DiskIrCache, DiskSource, EdgeView,
-    FileSource, GitSource, GraphBuilder, GraphError, ImpactResult, IrCache, MemoryIrCache,
-    MemorySource, NodeDescription, NodeRef, PackResolveInput, PackResolver, SearchHit,
+    FileSource, GitSource, GraphBuilder, GraphError, ImpactResult, IrCache, Link, Links,
+    MemoryIrCache, MemorySource, NodeDescription, NodeRef, PackResolveInput, PackResolver,
+    SearchHit,
 };
 pub use kndo_languages::rule_packs;
 pub use kndo_model::*;
 pub use kndo_syntax::{Language, ManifestReader};
+#[cfg(feature = "analyze")]
+pub use triage::{Group, Pile, PlannedFix, Triage};
 
 use smol_str::SmolStr;
 use std::collections::HashSet;
@@ -362,6 +371,17 @@ impl PackResolver for KndoPackResolver<'_> {
     }
 }
 
+/// How the references in one language's files resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageResolution {
+    /// The language's name as people write it ([`Language::name`]).
+    pub language: SmolStr,
+    /// The files it reads, generated ones included.
+    pub files: u64,
+    /// Its references, counted as [`CodeGraph::stats`] counts them.
+    pub resolution: ResolutionStats,
+}
+
 /// An analyzed project workspace holding its resolved `CodeGraph` and configuration.
 ///
 /// Serves both navigation queries (`find`, `describe`, `uses`, `used_by`, `trace`, `impact`)
@@ -372,7 +392,6 @@ pub struct Workspace {
     ext_anchors: Vec<PathBuf>,
     #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
     pub(crate) source: Box<dyn FileSource>,
-    #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
     pub(crate) languages: Vec<Box<dyn Language>>,
     #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
     pub(crate) manifest_readers: Vec<Box<dyn ManifestReader>>,
@@ -491,12 +510,63 @@ impl Workspace {
         self.graph.used_by(selector)
     }
 
+    /// What `selector` refers to directly, told by file and symbol
+    /// ([`CodeGraph::links_from`]).
+    pub fn links_from(&self, selector: &str) -> Option<Links> {
+        self.graph.links_from(selector)
+    }
+
+    /// What refers directly to `selector`, told by file and symbol
+    /// ([`CodeGraph::links_to`]).
+    pub fn links_to(&self, selector: &str) -> Option<Links> {
+        self.graph.links_to(selector)
+    }
+
     pub fn trace(&self, from: &str, to: &str) -> Option<Vec<String>> {
         self.graph.trace(from, to)
     }
 
     pub fn impact(&self, selector: &str) -> Option<ImpactResult> {
         self.graph.impact(selector)
+    }
+
+    /// How the references in each language's files resolved, counted as
+    /// [`CodeGraph::stats`] counts them all: the language with the most files
+    /// first, then the one with more references resolved, then by name.
+    pub fn resolution_by_language(&self) -> Vec<LanguageResolution> {
+        let mut by_language: Vec<LanguageResolution> = Vec::new();
+        for file in &self.graph.files {
+            let language = self
+                .languages
+                .iter()
+                .find(|language| language.id() == file.ir.language)
+                .map_or(file.ir.language.clone(), |language| {
+                    SmolStr::new_static(language.name())
+                });
+            let resolution = ResolutionStats::of_file(&file.ir, &file.ref_resolutions);
+            if let Some(seen) = by_language
+                .iter_mut()
+                .find(|seen| seen.language == language)
+            {
+                seen.files += 1;
+                seen.resolution.add(&resolution);
+            } else {
+                by_language.push(LanguageResolution {
+                    language,
+                    files: 1,
+                    resolution,
+                });
+            }
+        }
+        let resolved = |r: &ResolutionStats| r.resolved_project + r.resolved_external;
+        by_language.sort_by(|a, b| {
+            (b.files, resolved(&b.resolution), &a.language).cmp(&(
+                a.files,
+                resolved(&a.resolution),
+                &b.language,
+            ))
+        });
+        by_language
     }
 
     // --- Analyses (behind `analyze` feature, enabled by default) ---
@@ -595,6 +665,21 @@ impl Workspace {
         fix::plan_fixes_for_report(self, report, opts)
     }
 
+    /// Sort the findings of `report` into piles by what they ask of a reader,
+    /// given the `fixes` planned for them (see [`triage`]).
+    #[cfg(feature = "analyze")]
+    pub fn triage(&self, report: &Report, fixes: Vec<Fix>) -> Triage {
+        let mut source_cache = std::collections::HashMap::new();
+        let planned = fixes
+            .into_iter()
+            .map(|fix| PlannedFix {
+                lines: fix::line_delta(self, &fix, &mut source_cache),
+                fix,
+            })
+            .collect();
+        Triage::new(report, planned)
+    }
+
     /// Apply deterministic autofixes (`dry_run = true` previews unified diff without disk writes).
     /// Supports fixed-point `--cascade` cleanup and Tree-sitter post-edit syntax verification.
     #[cfg(feature = "analyze")]
@@ -625,6 +710,16 @@ impl Workspace {
         fix::inspect_single_fix(self, f)
     }
 
+    /// The syntax errors the grammar that reads `path` finds in the file as
+    /// it stands now, with that grammar's language id. `None` when no
+    /// grammar reads the file or it cannot be read.
+    #[cfg(feature = "analyze")]
+    pub fn syntax_errors(&self, path: &ProjectPath) -> Option<(&'static str, usize)> {
+        let language = fix::language_for_path(self, path)?;
+        let source = self.source.read_file(path).ok()?;
+        Some((language.id(), language.count_syntax_errors(path, &source)?))
+    }
+
     /// Validate raw bytes for a claimed manifest path using registered `ManifestReader`s.
     #[cfg(feature = "analyze")]
     pub fn validate_manifest_bytes(
@@ -633,6 +728,21 @@ impl Workspace {
         content: &[u8],
     ) -> Option<Result<&'static str, String>> {
         fix::manifest_reader_for_path(self, path)?.validate_manifest(path, content)
+    }
+
+    /// Where the inline `kndo-ignore` comment that keeps `finding` goes, or
+    /// why there is no line for one (see [`keep`]).
+    #[cfg(feature = "analyze")]
+    pub fn keep_at(&self, finding: &Finding) -> Result<Keep, KeepRefused> {
+        keep::keep_at(self, finding)
+    }
+
+    /// Write the comment `at` describes, with `reason` after its check. The
+    /// edited file is parsed again first, and nothing is written when it
+    /// fails a check (see [`keep`]).
+    #[cfg(feature = "analyze")]
+    pub fn keep(&self, at: &Keep, reason: &str) -> Result<FixOutcome, KeepRefused> {
+        keep::keep(self, at, reason)
     }
 
     /// Re-open this disk-backed workspace preserving cache config and rule packs.

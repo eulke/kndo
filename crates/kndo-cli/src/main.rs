@@ -6,11 +6,10 @@ mod views;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use kndo::analyze::{Baseline, CheckOptions, CoverageMap};
 use kndo::{
-    CacheConfig, Check, Confidence, DiskSource, Finding, FindingId, Fix, FixOptions, FixOutcome,
-    FixSafety, FixVerification, GitSource, Kndo, ProjectPath, RulePack, Severity, Workspace,
-    format, rule_packs,
+    CacheConfig, Check, Confidence, DiskSource, FindingId, Fix, FixOptions, FixOutcome, FixSafety,
+    GitSource, Kndo, ProjectPath, RulePack, Severity, Workspace, format, rule_packs,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -150,7 +149,7 @@ enum Command {
     Fix {
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Preview planned fixes and unified diff without modifying any files
+        /// Name every planned fix without modifying any files (`--full` adds the whole unified diff)
         #[arg(long)]
         dry_run: bool,
         /// Include opt-in unsafe fixes (manifest dependency removal, fields/variants, Go renames, private-type promotion)
@@ -407,33 +406,27 @@ fn is_top_level_help(args: &[String]) -> bool {
 fn scan_help_output_flags(args: &[String]) -> (OutputFormat, ColorWhen) {
     let mut fmt = OutputFormat::Text;
     let mut color = ColorWhen::Auto;
-    let mut i = 1usize;
-    while i < args.len() {
-        let arg = args[i].as_str();
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
         if let Some(val) = arg.strip_prefix("--format=") {
             if let Ok(parsed) = OutputFormat::from_str(val, true) {
                 fmt = parsed;
             }
         } else if arg == "--format"
-            && let Some(val) = args.get(i + 1)
+            && let Some(val) = rest.next()
+            && let Ok(parsed) = OutputFormat::from_str(val, true)
         {
-            if let Ok(parsed) = OutputFormat::from_str(val, true) {
-                fmt = parsed;
-            }
-            i += 1;
+            fmt = parsed;
         } else if let Some(val) = arg.strip_prefix("--color=") {
             if let Ok(parsed) = ColorWhen::from_str(val, true) {
                 color = parsed;
             }
         } else if arg == "--color"
-            && let Some(val) = args.get(i + 1)
+            && let Some(val) = rest.next()
+            && let Ok(parsed) = ColorWhen::from_str(val, true)
         {
-            if let Ok(parsed) = ColorWhen::from_str(val, true) {
-                color = parsed;
-            }
-            i += 1;
+            color = parsed;
         }
-        i += 1;
     }
     // Help has no SARIF form; `--format sarif --help` reads the text help.
     if fmt == OutputFormat::Sarif {
@@ -608,7 +601,7 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                             &ws,
                             &d,
                             &format!("diff {base_ref}"),
-                            t0.elapsed().as_millis(),
+                            t0.elapsed(),
                             ctx.depth,
                         );
                         emit_doc(&doc, ctx.format, ctx.color, "kndo check --diff")?;
@@ -624,13 +617,8 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                     OutputFormat::Json => write_json(serde_json::to_string_pretty(&d))?,
                     OutputFormat::Sarif => write_stdout_line(&format::render_diff_sarif(&d))?,
                     _ => {
-                        let doc = views::check::diff_doc(
-                            &ws,
-                            &d,
-                            "baseline",
-                            t0.elapsed().as_millis(),
-                            ctx.depth,
-                        );
+                        let doc =
+                            views::check::diff_doc(&ws, &d, "baseline", t0.elapsed(), ctx.depth);
                         emit_doc(&doc, ctx.format, ctx.color, "kndo check --baseline")?;
                     }
                 }
@@ -652,15 +640,26 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                 OutputFormat::Json => write_json(serde_json::to_string_pretty(&report))?,
                 OutputFormat::Sarif => write_stdout_line(&format::render_report_sarif(&report))?,
                 _ => {
+                    let rerun = check_rerun(CheckRerun {
+                        path: &path,
+                        only: parse_only(only.as_deref())?,
+                        packs: &packs,
+                        min_confidence: min_conf,
+                        since: since.as_deref(),
+                        staged,
+                        coverage: &coverage,
+                        crap_threshold,
+                    });
                     let doc = views::check::check_doc(views::check::CheckViewCtx {
                         ws: &ws,
                         report: &report,
                         depth: ctx.depth,
-                        elapsed_ms: t0.elapsed().as_millis(),
+                        elapsed: t0.elapsed(),
                         no_cache: ctx.no_cache,
                         min_confidence: min_conf,
-                        only: only.as_deref(),
+                        fail_on: fail_sev,
                         check_options: &view_check_opts,
+                        rerun: &rerun,
                     });
                     emit_doc(&doc, ctx.format, ctx.color, "kndo check")?;
                 }
@@ -680,191 +679,153 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
             packs,
         } => {
             let t0 = Instant::now();
-            let check_opts = parse_check_options(only.as_deref())?;
+            let check_options = parse_check_options(only.as_deref())?;
             let cli_packs = load_cli_packs(&packs)?;
             let mut ws = open_workspace_with_packs(&path, ctx.no_cache, cli_packs)?;
-            let only_paths = if let Some(ref since_ref) = since {
-                let root = ws
-                    .root_dir()
-                    .ok_or_else(|| "--since requires a disk-backed git repository".to_string())?;
-                Some(kndo::git_changed_files(root, since_ref).map_err(|e| e.to_string())?)
-            } else {
-                None
+            let only_paths = match since {
+                Some(ref since_ref) => {
+                    let root = ws.root_dir().ok_or_else(|| {
+                        "--since requires a disk-backed git repository".to_string()
+                    })?;
+                    Some(kndo::git_changed_files(root, since_ref).map_err(|e| e.to_string())?)
+                }
+                None => None,
             };
-            let min_conf = min_confidence.into_confidence();
-            let fix_opts = FixOptions {
-                check_options: clone_check_options(&check_opts),
-                min_confidence: min_conf,
+            let planning = Planning {
+                check_options,
+                min_confidence: min_confidence.into_confidence(),
+                only_paths,
                 include_unsafe,
                 delete_files: !no_delete_files,
-                cascade,
-                max_iterations: 10,
-                only_paths: only_paths.clone(),
             };
 
-            let PlannedFixSplit {
-                eligible: planned,
-                mut gated_unsafe,
-                finding_by_id,
-            } = plan_fix_split(
-                &ws,
-                &check_opts,
-                min_conf,
-                only_paths.as_ref(),
+            let rerun = fix_rerun(FixRerun {
+                path: &path,
+                only: parse_only(only.as_deref())?,
+                packs: &packs,
+                min_confidence: planning.min_confidence,
+                since: since.as_deref(),
                 include_unsafe,
-                !no_delete_files,
-            )?;
+                no_delete_files,
+            });
+            let page = ctx.format != OutputFormat::Json;
 
+            let mut plan = planning.plan(&ws)?;
+            let before = plan.report.clone();
+            let before_triage = plan.triage(&ws);
+            let gated = views::fix::Fixing::listed(&ws, &before, &before_triage, |fix| {
+                !planning.allows(fix)
+            });
+            let mut fixed: Vec<views::fix::Fixing> = Vec::new();
+            let mut host = interactive.then(|| CrosstermHost::detect().with_color(ctx.color));
+            let mut outcome = FixOutcome::default();
             let mut user_skipped: Vec<(ProjectPath, String)> = Vec::new();
-            let outcome = if interactive {
-                if planned.is_empty() {
-                    ws.apply_selected_fixes(&[], dry_run)
-                        .map_err(|e| e.to_string())?
-                } else {
-                    let items = build_interactive_items(&ws, &planned, &finding_by_id)?;
-                    let mut host = CrosstermHost::detect().with_color(ctx.color);
-                    let review = views::fix::review_fixes_interactively(&mut host, &items)?;
-                    if review.cancelled {
-                        match ctx.format {
-                            OutputFormat::Json => {
-                                let empty = FixOutcome {
-                                    dry_run: true,
-                                    iterations: 1,
-                                    ..FixOutcome::default()
-                                };
-                                write_json(serde_json::to_string_pretty(&empty))?;
-                            }
-                            _ => {
-                                let doc = Doc::new().with(surco_core::components::Noted::new(
-                                    surco_core::Mark::Caution,
-                                    "cancelled interactive fix review; no files modified",
-                                ));
-                                emit_doc(&doc, ctx.format, ctx.color, "kndo fix")?;
-                            }
-                        }
-                        return Ok(false);
-                    }
-                    user_skipped.extend(review.user_skipped);
-                    let mut outcome = ws
-                        .apply_selected_fixes(&review.chosen, dry_run)
-                        .map_err(|e| e.to_string())?;
-
-                    if cascade && !dry_run && !review.quit_early && !review.chosen.is_empty() {
-                        let mut all_modified: BTreeSet<ProjectPath> =
-                            outcome.files_modified.iter().cloned().collect();
-                        let mut all_deleted: BTreeSet<ProjectPath> =
-                            outcome.files_deleted.iter().cloned().collect();
-                        for iter in 2..=fix_opts.max_iterations {
-                            ws = ws.reopen_after_edits().map_err(|e| e.to_string())?;
-                            let PlannedFixSplit {
-                                eligible: next_planned,
-                                gated_unsafe: next_gated,
-                                finding_by_id: next_findings,
-                            } = plan_fix_split(
-                                &ws,
-                                &check_opts,
-                                min_conf,
-                                only_paths.as_ref(),
-                                include_unsafe,
-                                !no_delete_files,
-                            )?;
-                            gated_unsafe = next_gated;
-                            if next_planned.is_empty() {
-                                break;
-                            }
-                            let next_items =
-                                build_interactive_items(&ws, &next_planned, &next_findings)?;
-                            let next_review =
-                                views::fix::review_fixes_interactively(&mut host, &next_items)?;
-                            if next_review.cancelled {
-                                for f in &next_planned {
-                                    let p = f
-                                        .ops
-                                        .first()
-                                        .map(|op| op.path().clone())
-                                        .unwrap_or_else(|| ProjectPath::new(""));
-                                    user_skipped.push((p, f.title.clone()));
-                                }
-                                break;
-                            }
-                            user_skipped.extend(next_review.user_skipped);
-                            if next_review.chosen.is_empty() {
-                                break;
-                            }
-                            let round = ws
-                                .apply_selected_fixes(&next_review.chosen, false)
-                                .map_err(|e| e.to_string())?;
-                            outcome.iterations = iter;
-                            outcome.applied.extend(round.applied);
-                            outcome.skipped.extend(round.skipped);
-                            for p in round.files_modified {
-                                all_modified.insert(p);
-                            }
-                            for p in round.files_deleted {
-                                all_modified.remove(&p);
-                                all_deleted.insert(p);
-                            }
-                            if !round.unified_diff.is_empty() {
-                                if !outcome.unified_diff.is_empty()
-                                    && !outcome.unified_diff.ends_with('\n')
-                                {
-                                    outcome.unified_diff.push('\n');
-                                }
-                                outcome.unified_diff.push_str(&round.unified_diff);
-                            }
-                            if next_review.quit_early {
-                                break;
-                            }
-                        }
-                        outcome.files_modified = all_modified.into_iter().collect();
-                        outcome.files_deleted = all_deleted.into_iter().collect();
-                    }
-                    outcome
-                }
-            } else if cascade && !dry_run {
-                let outcome = ws
-                    .apply_fixes(&fix_opts, false)
-                    .map_err(|e| e.to_string())?;
-                if !include_unsafe
-                    && !outcome.applied.is_empty()
-                    && ctx.format != OutputFormat::Json
-                {
+            // Whether `plan` was made from the project as it stands on disk.
+            let mut fresh = true;
+            for round in 1..=MAX_FIX_ROUNDS {
+                let mut round_triage = None;
+                if round > 1 {
                     ws = ws.reopen_after_edits().map_err(|e| e.to_string())?;
-                    let split = plan_fix_split(
-                        &ws,
-                        &check_opts,
-                        min_conf,
-                        only_paths.as_ref(),
-                        false,
-                        !no_delete_files,
-                    )?;
-                    gated_unsafe = split.gated_unsafe;
+                    plan = planning.plan(&ws)?;
+                    fresh = true;
+                    if plan.eligible.is_empty() {
+                        break;
+                    }
+                    if page {
+                        round_triage = Some(plan.triage(&ws));
+                    }
                 }
-                outcome
-            } else {
-                ws.apply_selected_fixes(&planned, dry_run)
-                    .map_err(|e| e.to_string())?
-            };
-
-            match ctx.format {
-                OutputFormat::Json => write_json(serde_json::to_string_pretty(&outcome))?,
-                _ => {
-                    let manifest_labels = collect_manifest_labels(&ws, &outcome);
-                    let summary_ctx = views::fix::FixSummaryCtx {
-                        include_unsafe,
-                        gated_unsafe,
-                        user_skipped,
-                        manifest_labels,
-                    };
-                    let doc = views::fix::fix_outcome_doc_with_ctx(
-                        &outcome,
-                        t0.elapsed().as_millis(),
-                        ctx.depth,
-                        &summary_ctx,
-                    );
-                    emit_doc(&doc, ctx.format, ctx.color, "kndo fix")?;
+                let mut quit_early = false;
+                let chosen = match host.as_mut() {
+                    None => plan.eligible.clone(),
+                    Some(host) => {
+                        let proposals =
+                            views::fix::Proposal::each(&ws, &plan.report, &plan.eligible)?;
+                        let review = views::fix::review_fixes_interactively(host, &proposals)?;
+                        if review.cancelled && round == 1 {
+                            emit_fix_cancelled(ctx)?;
+                            return Ok(false);
+                        }
+                        if review.cancelled {
+                            user_skipped.extend(
+                                plan.eligible
+                                    .iter()
+                                    .map(|fix| (fix_path(fix), fix.title.clone())),
+                            );
+                            break;
+                        }
+                        user_skipped.extend(review.user_skipped);
+                        quit_early = review.quit_early;
+                        review.chosen
+                    }
+                };
+                let written = ws
+                    .apply_selected_fixes(&chosen, dry_run)
+                    .map_err(|e| e.to_string())?;
+                if page {
+                    let applied: HashSet<&FindingId> =
+                        written.applied.iter().map(|fix| &fix.finding_id).collect();
+                    let triage = round_triage.as_ref().unwrap_or(&before_triage);
+                    fixed.extend(views::fix::Fixing::listed(
+                        &ws,
+                        &plan.report,
+                        triage,
+                        |fix| applied.contains(&fix.finding_id),
+                    ));
+                }
+                fresh &= dry_run || written.applied.is_empty();
+                let wrote = match round {
+                    1 => {
+                        outcome = written;
+                        !outcome.applied.is_empty()
+                    }
+                    _ => outcome.absorb(written, round),
+                };
+                if dry_run || !cascade || quit_early || !wrote {
+                    break;
                 }
             }
+
+            if !page {
+                write_json(serde_json::to_string_pretty(&outcome))?;
+                return Ok(false);
+            }
+            let (parsed, left) = match dry_run {
+                true => (views::fix::Parsed::planned(&ws, &outcome.applied), None),
+                false => {
+                    if !fresh {
+                        ws = ws.reopen_after_edits().map_err(|e| e.to_string())?;
+                        plan = planning.plan(&ws)?;
+                    }
+                    let left = views::fix::Left {
+                        triage: plan.triage(&ws),
+                        report: plan.report,
+                    };
+                    (
+                        views::fix::Parsed::written(&ws, &outcome.applied),
+                        Some(left),
+                    )
+                }
+            };
+            let doc = views::fix::fix_doc(&views::fix::FixViewCtx {
+                name: views::workspace_name(&ws),
+                before: &before,
+                before_triage: &before_triage,
+                fixed: &fixed,
+                gated: &gated,
+                outcome: &outcome,
+                parsed: &parsed,
+                user_skipped: &user_skipped,
+                left: left.as_ref(),
+                cascade,
+                in_git: ws
+                    .root_dir()
+                    .is_some_and(|root| root.ancestors().any(|dir| dir.join(".git").exists())),
+                depth: ctx.depth,
+                elapsed: t0.elapsed(),
+                rerun: &rerun,
+            });
+            emit_doc(&doc, ctx.format, ctx.color, "kndo fix")?;
             Ok(false)
         }
         Command::Init {
@@ -973,11 +934,18 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
         }
         Command::Health { path } => {
             let ws = open_workspace(&path, ctx.no_cache)?;
-            let health = ws.health();
-            match ctx.format {
-                OutputFormat::Json => write_json(serde_json::to_string_pretty(&health))?,
-                _ => {
-                    let doc = views::health::health_doc(&ws, &health, ctx.depth);
+            match (ctx.format, ctx.format.as_doc_surface()) {
+                (OutputFormat::Json, _) => write_json(serde_json::to_string_pretty(&ws.health()))?,
+                (_, None) => {}
+                (_, Some(surface)) => {
+                    let report = ws.check(CheckOptions::default());
+                    let doc = views::health::health_doc(views::health::HealthViewCtx {
+                        ws: &ws,
+                        report: &report,
+                        depth: ctx.depth,
+                        rerun: &views::check::Rerun::new(&path),
+                        glyphs: views::glyphs(surface, ctx.color),
+                    });
                     emit_doc(&doc, ctx.format, ctx.color, "kndo health")?;
                 }
             }
@@ -1018,7 +986,13 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
             match ctx.format {
                 OutputFormat::Json => write_json(serde_json::to_string_pretty(&hits))?,
                 _ => {
-                    let doc = views::misc::find_doc(&query, &hits);
+                    let doc = views::graph::find_doc(views::graph::FindViewCtx {
+                        query: &query,
+                        kind: kind.as_deref(),
+                        limit,
+                        hits: &hits,
+                        rerun: &views::check::Rerun::new(&root),
+                    });
                     emit_doc(&doc, ctx.format, ctx.color, "kndo find")?;
                 }
             }
@@ -1032,7 +1006,7 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
             match ctx.format {
                 OutputFormat::Json => write_json(serde_json::to_string_pretty(&desc))?,
                 _ => {
-                    let doc = views::misc::describe_doc(&desc);
+                    let doc = views::graph::describe_doc(&desc);
                     emit_doc(&doc, ctx.format, ctx.color, "kndo describe")?;
                 }
             }
@@ -1040,13 +1014,16 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
         }
         Command::Uses { selector, root } => {
             let ws = open_workspace(&root, ctx.no_cache)?;
-            let edges = ws
-                .uses(&selector)
-                .ok_or_else(|| format!("not found: {selector}"))?;
+            let not_found = || format!("not found: {selector}");
             match ctx.format {
-                OutputFormat::Json => write_json(serde_json::to_string_pretty(&edges))?,
+                OutputFormat::Json => {
+                    let edges = ws.uses(&selector).ok_or_else(not_found)?;
+                    write_json(serde_json::to_string_pretty(&edges))?;
+                }
                 _ => {
-                    let doc = views::misc::edges_doc(&selector, &edges, false);
+                    let links = ws.links_from(&selector).ok_or_else(not_found)?;
+                    let doc =
+                        views::graph::links_doc(&links, views::graph::Toward::Uses, ctx.depth);
                     emit_doc(&doc, ctx.format, ctx.color, "kndo uses")?;
                 }
             }
@@ -1054,13 +1031,16 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
         }
         Command::UsedBy { selector, root } => {
             let ws = open_workspace(&root, ctx.no_cache)?;
-            let edges = ws
-                .used_by(&selector)
-                .ok_or_else(|| format!("not found: {selector}"))?;
+            let not_found = || format!("not found: {selector}");
             match ctx.format {
-                OutputFormat::Json => write_json(serde_json::to_string_pretty(&edges))?,
+                OutputFormat::Json => {
+                    let edges = ws.used_by(&selector).ok_or_else(not_found)?;
+                    write_json(serde_json::to_string_pretty(&edges))?;
+                }
                 _ => {
-                    let doc = views::misc::edges_doc(&selector, &edges, true);
+                    let links = ws.links_to(&selector).ok_or_else(not_found)?;
+                    let doc =
+                        views::graph::links_doc(&links, views::graph::Toward::UsedBy, ctx.depth);
                     emit_doc(&doc, ctx.format, ctx.color, "kndo used-by")?;
                 }
             }
@@ -1108,106 +1088,97 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
     }
 }
 
-struct PlannedFixSplit {
-    eligible: Vec<Fix>,
-    gated_unsafe: Vec<Fix>,
-    finding_by_id: HashMap<FindingId, Finding>,
-}
+/// The most rounds `kndo fix --cascade` writes before it stops.
+const MAX_FIX_ROUNDS: u32 = 10;
 
-fn plan_fix_split(
-    ws: &Workspace,
-    check_opts: &CheckOptions,
+/// The flags that decide which fixes `kndo fix` plans.
+struct Planning {
+    check_options: CheckOptions,
     min_confidence: Confidence,
-    only_paths: Option<&HashSet<ProjectPath>>,
+    only_paths: Option<HashSet<ProjectPath>>,
     include_unsafe: bool,
     delete_files: bool,
-) -> Result<PlannedFixSplit, String> {
-    let mut report = ws.check(clone_check_options(check_opts));
-    kndo::filter_report_by_confidence(&mut report, min_confidence);
-    if let Some(paths) = only_paths {
-        kndo::filter_report_by_paths(&mut report, paths);
-    }
-    let all_opts = FixOptions {
-        check_options: clone_check_options(check_opts),
-        min_confidence,
-        include_unsafe: true,
-        delete_files,
-        cascade: false,
-        max_iterations: 1,
-        only_paths: only_paths.cloned(),
-    };
-    let all_fixes = ws
-        .plan_fixes_for_report(&report, &all_opts)
-        .map_err(|e| e.to_string())?;
-    let finding_by_id: HashMap<FindingId, Finding> = report
-        .findings
-        .into_iter()
-        .map(|f| (f.id.clone(), f))
-        .collect();
-    let mut eligible = Vec::new();
-    let mut gated_unsafe = Vec::new();
-    for fix in all_fixes {
-        if fix.safety == FixSafety::Safe || include_unsafe {
-            eligible.push(fix);
-        } else {
-            gated_unsafe.push(fix);
-        }
-    }
-    Ok(PlannedFixSplit {
-        eligible,
-        gated_unsafe,
-        finding_by_id,
-    })
 }
 
-fn build_interactive_items(
-    ws: &Workspace,
-    planned: &[Fix],
-    finding_by_id: &HashMap<FindingId, Finding>,
-) -> Result<Vec<(Fix, surco_cli::interact::DiffFix)>, String> {
-    let total = planned.len();
-    let mut items = Vec::with_capacity(total);
-    for (idx, fix) in planned.iter().enumerate() {
-        let preview = ws.inspect_fix(fix).map_err(|e| e.to_string())?;
-        let df = views::fix::build_diff_fix(
-            idx,
-            total,
-            fix,
-            &preview,
-            finding_by_id.get(&fix.finding_id),
-        );
-        items.push((fix.clone(), df));
-    }
-    Ok(items)
+/// One round of `kndo fix`: the findings it read, the fixes this run may
+/// write, and the unsafe fixes it leaves out without `--unsafe`.
+struct Plan {
+    report: kndo::Report,
+    eligible: Vec<Fix>,
+    gated_unsafe: Vec<Fix>,
 }
 
-fn collect_manifest_labels(
-    ws: &Workspace,
-    outcome: &FixOutcome,
-) -> BTreeMap<ProjectPath, &'static str> {
-    let mut labels = BTreeMap::new();
-    if outcome.dry_run {
-        for fix in &outcome.applied {
-            if let Ok(preview) = ws.inspect_fix(fix)
-                && let FixVerification::ManifestValid { label } = preview.verification
-                && outcome.files_modified.contains(&preview.path)
-            {
-                labels.insert(preview.path, label);
-            }
-        }
-        return labels;
+impl Planning {
+    /// Whether this run may write `fix`: every safe fix, and unsafe ones
+    /// only with `--unsafe`.
+    fn allows(&self, fix: &Fix) -> bool {
+        fix.safety == FixSafety::Safe || self.include_unsafe
     }
-    let Some(root) = ws.root_dir() else {
-        return labels;
-    };
-    for path in &outcome.files_modified {
-        if let Ok(bytes) = std::fs::read(root.join(path.as_str()))
-            && let Some(Ok(label)) = ws.validate_manifest_bytes(path, &bytes)
-        {
-            labels.insert(path.clone(), label);
+
+    fn plan(&self, ws: &Workspace) -> Result<Plan, String> {
+        let mut report = ws.check(clone_check_options(&self.check_options));
+        kndo::filter_report_by_confidence(&mut report, self.min_confidence);
+        if let Some(paths) = &self.only_paths {
+            kndo::filter_report_by_paths(&mut report, paths);
+        }
+        let every_fix = FixOptions {
+            check_options: clone_check_options(&self.check_options),
+            min_confidence: self.min_confidence,
+            include_unsafe: true,
+            delete_files: self.delete_files,
+            cascade: false,
+            max_iterations: 1,
+            only_paths: self.only_paths.clone(),
+        };
+        let (eligible, gated_unsafe) = ws
+            .plan_fixes_for_report(&report, &every_fix)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .partition(|fix| self.allows(fix));
+        Ok(Plan {
+            report,
+            eligible,
+            gated_unsafe,
+        })
+    }
+}
+
+impl Plan {
+    /// The findings of this round in their piles, with the lines each fix
+    /// planned, written or not, would change. Read before anything is
+    /// written, since it reads the files as they stand.
+    fn triage(&self, ws: &Workspace) -> kndo::Triage {
+        let fixes = self.eligible.iter().chain(&self.gated_unsafe).cloned();
+        ws.triage(&self.report, fixes.collect())
+    }
+}
+
+/// The file a fix edits first, which names it to the reader.
+fn fix_path(fix: &Fix) -> ProjectPath {
+    fix.ops
+        .first()
+        .map(|op| op.path().clone())
+        .unwrap_or_else(|| ProjectPath::new(""))
+}
+
+fn emit_fix_cancelled(ctx: &RunCtx) -> Result<(), String> {
+    match ctx.format {
+        OutputFormat::Json => {
+            let empty = FixOutcome {
+                dry_run: true,
+                iterations: 1,
+                ..FixOutcome::default()
+            };
+            write_json(serde_json::to_string_pretty(&empty))
+        }
+        _ => {
+            let doc = Doc::new().with(surco_core::components::Noted::new(
+                surco_core::Mark::Caution,
+                "cancelled interactive fix review; no files modified",
+            ));
+            emit_doc(&doc, ctx.format, ctx.color, "kndo fix")
         }
     }
-    labels
 }
 
 fn clone_check_options(opts: &CheckOptions) -> CheckOptions {
@@ -1292,8 +1263,16 @@ fn render_init_toml(detected: &[&str]) -> String {
 }
 
 fn parse_check_options(only: Option<&str>) -> Result<CheckOptions, String> {
+    match only {
+        Some(_) => Ok(CheckOptions::only(parse_only(only)?)),
+        None => Ok(CheckOptions::default()),
+    }
+}
+
+/// The checks `--only` names, in the order typed (`cycle` reads as `cyclic`).
+fn parse_only(only: Option<&str>) -> Result<Vec<Check>, String> {
     let Some(raw) = only else {
-        return Ok(CheckOptions::default());
+        return Ok(Vec::new());
     };
     let mut selected = Vec::new();
     for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -1308,5 +1287,83 @@ fn parse_check_options(only: Option<&str>) -> Result<CheckOptions, String> {
             .ok_or_else(|| format!("unknown check `{part}`"))?;
         selected.push(check);
     }
-    Ok(CheckOptions::only(selected))
+    Ok(selected)
+}
+
+/// The `kndo fix` flags a page repeats in the commands it prints.
+struct FixRerun<'a> {
+    path: &'a std::path::Path,
+    only: Vec<Check>,
+    packs: &'a [String],
+    min_confidence: Confidence,
+    since: Option<&'a str>,
+    include_unsafe: bool,
+    no_delete_files: bool,
+}
+
+/// How to run `kndo fix` and `kndo check` again on what this fix run saw.
+fn fix_rerun(ran: FixRerun<'_>) -> views::check::Rerun {
+    let mut rerun = check_rerun(CheckRerun {
+        path: ran.path,
+        only: ran.only,
+        packs: ran.packs,
+        min_confidence: ran.min_confidence,
+        since: ran.since,
+        staged: false,
+        coverage: &[],
+        crap_threshold: None,
+    });
+    if ran.include_unsafe {
+        rerun.fix_flags.push("--unsafe".to_string());
+    }
+    if ran.no_delete_files {
+        rerun.fix_flags.push("--no-delete-files".to_string());
+    }
+    rerun
+}
+
+/// The `kndo check` flags a page repeats in the commands it prints.
+struct CheckRerun<'a> {
+    path: &'a std::path::Path,
+    only: Vec<Check>,
+    packs: &'a [String],
+    min_confidence: Confidence,
+    since: Option<&'a str>,
+    staged: bool,
+    coverage: &'a [PathBuf],
+    crap_threshold: Option<f64>,
+}
+
+/// How to run `kndo check` and `kndo fix` again on what this run saw: the
+/// flags that change which findings come back, and the subset `fix` takes.
+fn check_rerun(ran: CheckRerun<'_>) -> views::check::Rerun {
+    use views::check::shell_word;
+    let mut shared: Vec<String> = ran
+        .packs
+        .iter()
+        .map(|pack| format!("--pack {}", shell_word(pack)))
+        .collect();
+    if ran.min_confidence != Confidence::Possible {
+        shared.push(format!("--min-confidence {}", ran.min_confidence.as_str()));
+    }
+    if let Some(since) = ran.since {
+        shared.push(format!("--since {}", shell_word(since)));
+    }
+    let mut check_flags = shared.clone();
+    if ran.staged {
+        check_flags.push("--staged".to_string());
+    }
+    check_flags.extend(
+        ran.coverage
+            .iter()
+            .map(|path| format!("--coverage {}", shell_word(&path.to_string_lossy()))),
+    );
+    if let Some(threshold) = ran.crap_threshold {
+        check_flags.push(format!("--crap-threshold {threshold}"));
+    }
+    let mut rerun = views::check::Rerun::new(ran.path);
+    rerun.only = ran.only;
+    rerun.check_flags = check_flags;
+    rerun.fix_flags = shared;
+    rerun
 }

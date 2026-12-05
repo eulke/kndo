@@ -43,8 +43,19 @@ impl Language for TypeScriptLanguage {
         "typescript"
     }
 
+    fn name(&self) -> &'static str {
+        "TypeScript"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]
+    }
+
+    fn comment(&self) -> Option<kndo_syntax::Comment> {
+        Some(kndo_syntax::Comment {
+            opens: "//",
+            closes: None,
+        })
     }
 
     fn grammar_for(&self, path: &ProjectPath) -> tree_sitter::Language {

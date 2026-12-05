@@ -34,8 +34,19 @@ impl Language for CssLanguage {
         "css"
     }
 
+    fn name(&self) -> &'static str {
+        "CSS"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["css"]
+    }
+
+    fn comment(&self) -> Option<kndo_syntax::Comment> {
+        Some(kndo_syntax::Comment {
+            opens: "/*",
+            closes: Some("*/"),
+        })
     }
 
     fn grammar_for(&self, _path: &ProjectPath) -> tree_sitter::Language {

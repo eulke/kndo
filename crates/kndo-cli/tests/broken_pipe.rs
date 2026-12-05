@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use std::io::Read;
 use std::process::{Command, Stdio};
 

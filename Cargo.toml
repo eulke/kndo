@@ -18,6 +18,19 @@ license = "Apache-2.0"
 rust-version = "1.98"
 publish = false
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+exit = "deny"
+dbg_macro = "deny"
+
 [workspace.dependencies]
 bitflags = { version = "2", features = ["serde"] }
 blake3 = "1"

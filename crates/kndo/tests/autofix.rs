@@ -1,9 +1,10 @@
 //! End-to-end tests for deterministic autofixing, syntax guard, and fixed-point cascade.
+#![cfg(test)]
 
 use kndo::analyze::CheckOptions;
 use kndo::{
-    Check, DiskSource, FileOp, FindingId, Fix, FixOptions, FixSafety, Kndo, ProjectPath, Span,
-    Subject, TextEdit,
+    Check, DiskSource, FileOp, FindingId, Fix, FixOptions, FixSafety, Kndo, LineDelta, Pile,
+    ProjectPath, Span, Subject, TextEdit,
 };
 
 #[test]
@@ -575,5 +576,335 @@ fn syntax_guard_rejects_broken_edit_and_preserves_file_intact() {
     assert_eq!(
         on_disk, original,
         "disk file must remain untouched on syntax guard rejection"
+    );
+}
+
+#[test]
+fn triage_puts_safe_fixes_in_fix_now_with_the_lines_each_check_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"ts-triage","private":true,"main":"src/index.ts"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/index.ts"),
+        "import { runA } from './a';\nexport function main() { return runA(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/a.ts"),
+        r#"export function localHelper(): number {
+  return 7;
+}
+
+/** Dead doc comment that goes with deadFn. */
+export function deadFn(): number {
+  return 999;
+}
+
+export function runA(): number {
+  return localHelper();
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/orphan.ts"),
+        "export function neverImported() { return 0; }\n",
+    )
+    .unwrap();
+
+    let ws = Kndo::builder()
+        .source(DiskSource::new(dir.path()).unwrap())
+        .no_cache()
+        .build()
+        .unwrap();
+    let report = ws.check(CheckOptions::default());
+    let fixes = ws
+        .plan_fixes_for_report(&report, &FixOptions::default())
+        .unwrap();
+
+    let triage = ws.triage(&report, fixes);
+
+    let fix_now: Vec<(Check, usize, LineDelta)> = triage
+        .pile(Pile::FixNow)
+        .map(|group| (group.check, group.findings.len(), triage.lines(group)))
+        .collect();
+    // `deadFn` goes with its doc comment and one of the two blank lines around
+    // it (5 lines), `orphan.ts` with its 1 line; `export` comes off `localHelper`.
+    assert_eq!(
+        fix_now,
+        vec![
+            (
+                Check::Unused,
+                2,
+                LineDelta {
+                    added: 0,
+                    removed: 6
+                }
+            ),
+            (
+                Check::InternalOnly,
+                1,
+                LineDelta {
+                    added: 1,
+                    removed: 1
+                }
+            ),
+        ]
+    );
+    let total: usize = Pile::ALL.iter().map(|&pile| triage.count(pile)).sum();
+    assert_eq!(total, report.findings.len());
+}
+
+/// A TypeScript project with an unused method in a class, an unused
+/// dependency and a stylesheet, for the keep tests.
+fn keep_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"keep","private":true,"main":"src/index.ts","dependencies":{"left-pad":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/index.ts"),
+        "import { Shape } from './shape';\nexport function main() { return new Shape().area(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/shape.ts"),
+        "export class Shape {\n  area(): number {\n    return 1;\n  }\n\n  \
+         perimeter(): number {\n    return 4;\n  }\n}\n\n\
+         export const banner = `\nkept text\n`;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/look.css"),
+        "/* a note\n   that spans lines */\n.card { color: red; }\n",
+    )
+    .unwrap();
+    dir
+}
+
+fn open(dir: &std::path::Path) -> kndo::Workspace {
+    Kndo::builder()
+        .source(DiskSource::new(dir).unwrap())
+        .no_cache()
+        .build()
+        .unwrap()
+}
+
+/// A finding kndo did not raise, on `path` at `line`, to test where a keep
+/// comment would land.
+fn finding_at(path: &str, line: u32) -> kndo::Finding {
+    kndo::Finding::new(
+        Check::Unused,
+        kndo::Severity::Warning,
+        kndo::Confidence::Probable,
+        Subject::File {
+            path: ProjectPath::new(path),
+        },
+        Some(kndo::LineSpan::new(line, line)),
+        "made up",
+    )
+}
+
+#[test]
+fn keep_writes_the_comment_above_the_finding_and_the_finding_leaves_the_report() {
+    let dir = keep_repo();
+    let ws = open(dir.path());
+    let report = ws.check(CheckOptions::default());
+    let perimeter = report
+        .findings
+        .iter()
+        .find(|f| f.check == Check::Unused && f.message.contains("perimeter"))
+        .expect("`perimeter` is reported unused");
+
+    let at = ws.keep_at(perimeter).unwrap();
+    assert_eq!((at.path().as_str(), at.line()), ("src/shape.ts", 6));
+    assert_eq!(
+        at.comment("kept for the plugin API"),
+        "// kndo-ignore: unused -- kept for the plugin API"
+    );
+    let outcome = ws.keep(&at, "  kept for the plugin API ").unwrap();
+    assert_eq!(
+        outcome.files_modified,
+        vec![ProjectPath::new("src/shape.ts")]
+    );
+
+    let written = std::fs::read_to_string(dir.path().join("src/shape.ts")).unwrap();
+    assert!(
+        written.contains(
+            "  }\n\n  // kndo-ignore: unused -- kept for the plugin API\n  perimeter(): number {"
+        ),
+        "the comment sits on its own line above the method, indented like it:\n{written}"
+    );
+    let after = ws
+        .reopen_after_edits()
+        .unwrap()
+        .check(CheckOptions::default());
+    assert!(
+        after.findings.iter().all(|f| f.id != perimeter.id),
+        "the kept finding leaves the report"
+    );
+    assert_eq!(after.findings.len(), report.findings.len() - 1);
+}
+
+#[test]
+fn keep_refuses_a_finding_with_no_line_and_writes_nothing() {
+    let dir = keep_repo();
+    let ws = open(dir.path());
+    let report = ws.check(CheckOptions::default());
+    let dependency = report
+        .findings
+        .iter()
+        .find(|f| matches!(f.subject, Subject::Dependency { .. }))
+        .expect("`left-pad` is reported unused");
+    assert_eq!(ws.keep_at(dependency), Err(kndo::KeepRefused::NoLine));
+
+    let mut whole_file = finding_at("src/shape.ts", 1);
+    whole_file.lines = None;
+    assert_eq!(ws.keep_at(&whole_file), Err(kndo::KeepRefused::NoLine));
+    assert_eq!(
+        ws.keep_at(&finding_at("README.md", 1)),
+        Err(kndo::KeepRefused::NoComment {
+            path: ProjectPath::new("README.md")
+        })
+    );
+}
+
+#[test]
+fn keep_refuses_an_empty_or_multi_line_reason_and_writes_nothing() {
+    let dir = keep_repo();
+    let ws = open(dir.path());
+    let before = std::fs::read_to_string(dir.path().join("src/shape.ts")).unwrap();
+    let at = ws.keep_at(&finding_at("src/shape.ts", 6)).unwrap();
+    for reason in ["", "   ", "first line\nsecond line"] {
+        assert!(
+            matches!(ws.keep(&at, reason), Err(kndo::KeepRefused::Reason(_))),
+            "reason {reason:?} is refused"
+        );
+    }
+    let css = ws.keep_at(&finding_at("src/look.css", 3)).unwrap();
+    assert_eq!(
+        ws.keep(&css, "ends */ early").unwrap_err().to_string(),
+        "a reason cannot hold `*/`, which ends the comment"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/shape.ts")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn keep_refuses_an_edit_that_does_not_parse_clean_or_lands_in_a_string() {
+    let dir = keep_repo();
+    let ws = open(dir.path());
+    let css_before = std::fs::read_to_string(dir.path().join("src/look.css")).unwrap();
+    let ts_before = std::fs::read_to_string(dir.path().join("src/shape.ts")).unwrap();
+
+    // Line 2 sits inside a block comment: the new comment's `*/` ends it
+    // early and leaves the rest of the note as broken CSS.
+    let inside_note = ws.keep_at(&finding_at("src/look.css", 2)).unwrap();
+    let refused = ws.keep(&inside_note, "kept").unwrap_err();
+    assert!(
+        matches!(&refused, kndo::KeepRefused::Unverified(why) if why.contains("syntax guard")),
+        "expected the syntax guard to refuse, got {refused}"
+    );
+
+    // Line 13 sits inside a template string: a comment there changes the text.
+    let inside_string = ws.keep_at(&finding_at("src/shape.ts", 13)).unwrap();
+    let refused = ws.keep(&inside_string, "kept").unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "line 13 of `src/shape.ts` is inside code or a string, where a comment would change it"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/look.css")).unwrap(),
+        css_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/shape.ts")).unwrap(),
+        ts_before
+    );
+}
+
+#[test]
+fn keep_goes_after_a_byte_order_mark_and_ends_its_line_as_the_file_does() {
+    let dir = keep_repo();
+    std::fs::write(
+        dir.path().join("src/marked.ts"),
+        "\u{feff}export const a = 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/crlf.ts"),
+        "export const a = 1;\r\nexport const b = 2",
+    )
+    .unwrap();
+    let ws = open(dir.path());
+
+    let first_line = ws.keep_at(&finding_at("src/marked.ts", 1)).unwrap();
+    ws.keep(&first_line, "kept").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/marked.ts")).unwrap(),
+        "\u{feff}// kndo-ignore: unused -- kept\nexport const a = 1;\n",
+        "the mark stays the first thing in the file"
+    );
+
+    let last_line = ws.keep_at(&finding_at("src/crlf.ts", 2)).unwrap();
+    ws.keep(&last_line, "kept").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/crlf.ts")).unwrap(),
+        "export const a = 1;\r\n// kndo-ignore: unused -- kept\r\nexport const b = 2",
+        "a last line with no ending takes the ending the file uses"
+    );
+}
+
+#[test]
+fn keep_refuses_a_line_under_an_older_keep_and_a_language_it_cannot_check() {
+    let dir = keep_repo();
+    let kept = "// kndo-ignore: duplicate -- on purpose\nexport function twin() {}\n";
+    std::fs::write(dir.path().join("src/kept.ts"), kept).unwrap();
+    std::fs::write(dir.path().join("src/page.html"), "<p>hello</p>\n").unwrap();
+    let ws = open(dir.path());
+
+    let refused = ws.keep_at(&finding_at("src/kept.ts", 2)).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "line 1 already holds a `kndo-ignore` comment: add `unused` to its list"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/kept.ts")).unwrap(),
+        kept
+    );
+    assert_eq!(
+        ws.keep_at(&finding_at("src/page.html", 1)),
+        Err(kndo::KeepRefused::NoComment {
+            path: ProjectPath::new("src/page.html")
+        })
+    );
+}
+
+#[test]
+fn keep_refuses_a_line_inside_markup_the_first_grammar_cannot_read() {
+    let dir = keep_repo();
+    let view = "export const View = () => (\n  <p>\n    hello\n  </p>\n);\n";
+    std::fs::write(dir.path().join("src/view.js"), view).unwrap();
+    let ws = open(dir.path());
+
+    let inside_markup = ws.keep_at(&finding_at("src/view.js", 3)).unwrap();
+    let refused = ws.keep(&inside_markup, "kept").unwrap_err();
+    assert!(
+        matches!(refused, kndo::KeepRefused::Unverified(_)),
+        "a comment among the children of an element would be drawn as text, got {refused}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/view.js")).unwrap(),
+        view
     );
 }

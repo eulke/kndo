@@ -6,7 +6,7 @@ It builds one real cross-file `SymbolId -> SymbolId` graph across your codebase 
 
 - **Real resolution, not name-guessing.** Every reference resolves to `Project`, `External`, or `Ambiguous`. When syntax is ambiguous, `kndo` degrades gracefully instead of reporting false positives.
 - **Deterministic & fast.** An incremental content-addressed IR cache (`.kndo/cache/ir-v1.bin`) makes warm runs take **12–90 ms** on typical repositories while staying byte-identical to `--no-cache`.
-- **Safe deterministic autofixes.** `kndo fix` previews unified diffs (`--dry-run`), separates `Safe` vs opt-in `--unsafe` edits, supports fixed-point `--cascade` cleanup, and re-parses every modified file with Tree-sitter before writing so it never leaves broken syntax on disk.
+- **Safe deterministic autofixes.** `kndo fix` names every fix it plans (`--dry-run`), separates `Safe` vs opt-in `--unsafe` edits, re-parses every modified file with Tree-sitter before writing so it never leaves broken syntax on disk, and after writing says which findings the fixes left behind, for fixed-point `--cascade` cleanup.
 - **Runs anywhere.** Ships as a single static CLI (`kndo`), a live-reloading stdio MCP server (`kndo-mcp`), and an embeddable Rust library (`kndo`) with zero daemon and zero cloud account.
 
 ---
@@ -61,22 +61,26 @@ kndo init .
 **2. Analyze your repository**
 
 ```sh
-kndo check .
+kndo check .              # a verdict, then findings grouped by what they ask of you
+kndo check . --full       # every finding with its source, its fix or why there is none, and its id
+kndo check . --dig        # plus how the graph resolved
 ```
+
+The first line says whether the run `failed` against `--fail-on` or `finished`, and how many findings reached it. Findings follow in four piles: `fix now` (a safe fix exists), `review` (warnings with no safe fix), `one cause` (many findings with one outside cause, such as an import that never resolves), and `noted` (info that asks for nothing). Each summarized pile ends with the command that opens it. See [docs/CLI.md](docs/CLI.md#kndo-check-path).
 
 **3. Preview and apply safe deterministic fixes**
 
 ```sh
-kndo fix . --dry-run      # inspect exact unified diffs without touching disk
-kndo fix .                # apply Safe fixes with Tree-sitter syntax verification
-kndo fix . -i             # review each fix in an interactive DiffReviewer card (y/n/a/q or Esc)
+kndo fix . --dry-run      # every planned fix, named and grouped by check, without touching disk
+kndo fix .                # write Safe fixes with Tree-sitter syntax verification, then see what is left
+kndo fix . -i             # decide each fix on a card (y/n/a/q or Esc)
 kndo fix . --cascade      # clean newly orphaned code until fixed point
 ```
 
 **4. Navigate your codebase from the same graph**
 
 ```sh
-kndo explore .                              # interactive full-screen code-graph & findings TUI
+kndo explore .                              # work through the findings: f fixes, s keeps with a reason
 kndo find Client --kind type
 kndo used-by src/client.ts#Client.send
 kndo trace src/index.ts#main src/db.ts#Pool.query
@@ -94,13 +98,13 @@ kndo impact src/client.ts#Client
 | `kndo packs inspect <ID>` | Inspect a built-in or local pack's DAG `extends` chain and rules summary |
 | `kndo check [PATH]` | Run all 15 checks (dead code, cycles, dependencies, duplicates, coverage, and declarative graph assertions); default when running `kndo`; `--format sarif` for code scanning |
 | `kndo fix [PATH]` | Deterministically fix findings (`--dry-run`, `-i`, `--cascade`, `--unsafe`, `--since`, `--pack`, `--no-delete-files`) |
-| `kndo health [PATH]` | Summary of files, symbols, dead code, cycles, and per-language resolution accuracy |
+| `kndo health [PATH]` | How far references resolved, by kind and by language, and what there is to clean |
 | `kndo baseline [PATH]` | Snapshot current findings to `.kndo/baseline.json` for gradual adoption |
-| `kndo explore [PATH]` | Interactive full-screen code-graph and findings TUI browser |
-| `kndo find <QUERY>` | Search files and symbols (`--kind`, `--limit`) |
+| `kndo explore [PATH]` | Work through the findings as a queue (`review`, `fix now`, `one cause`, `noted`): `f` writes a fix, `s` keeps a finding with a reason; files and symbols views |
+| `kndo find <QUERY>` | Search files and symbols by name: kind, name and `path:line` per match (`--kind`, `--limit`) |
 | `kndo describe <SEL>` | Inspect one file or symbol (`path`, `path#name`, `path#Owner.name`) |
-| `kndo uses <SEL>` | Direct outgoing dependencies of a file or symbol |
-| `kndo used-by <SEL>` | Direct incoming callers/references to a file or symbol |
+| `kndo uses <SEL>` | Direct dependencies of a file or symbol, grouped by file |
+| `kndo used-by <SEL>` | Direct references to a file or symbol, grouped by referring file, with tests counted apart (`--full` for every line) |
 | `kndo trace <A> <B>` | Shortest dependency path between two files or symbols |
 | `kndo impact <SEL>` | Transitive blast radius of changing or deleting a file or symbol |
 
@@ -220,6 +224,8 @@ export function keptForReflection() {}
 // kndo-ignore: *
 function suppressAllChecksOnNextLine() {}
 ```
+
+- `kndo explore` writes this comment for you: point at a finding, press `s`, and give a one-line reason.
 
 ---
 

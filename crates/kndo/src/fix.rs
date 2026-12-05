@@ -9,10 +9,11 @@ use crate::{
     CacheConfig, DiskSource, Kndo, KndoError, Workspace, filter_report_by_confidence,
     filter_report_by_paths,
 };
+use kndo_graph::GraphFile;
 use kndo_model::{
     Check, Confidence, DeclIdx, FileOp, Finding, Fix, FixOutcome, FixSafety, ImportResolution,
-    ImportTiming, ProjectPath, RefKind, Report, Resolution, SkippedFix, Span, Subject, SymbolId,
-    TextEdit, Visibility,
+    ImportTiming, ProjectPath, RefKind, Report, Resolution, SkippedFix, Span, Subject, Symbol,
+    SymbolId, TextEdit, Visibility,
 };
 use kndo_syntax::{ImportFixRequest, Language, ManifestReader, SymbolFixRequest};
 use smol_str::SmolStr;
@@ -64,6 +65,13 @@ pub fn plan_fixes(ws: &Workspace, opts: &FixOptions) -> Result<Vec<Fix>, KndoErr
     plan_fixes_for_report(ws, &report, opts)
 }
 
+/// Whether kndo may edit for `finding` at its confidence: it removes code only
+/// when it is certain nothing reaches it, so a probable or possible `unused`
+/// finding gets no fix however it is planned.
+pub fn certain_enough_to_edit(finding: &Finding) -> bool {
+    finding.check != Check::Unused || finding.confidence == Confidence::Certain
+}
+
 /// Plan deterministic fixes eligible under `opts` for an already-computed `report`
 /// without modifying any files or re-running `ws.check()`.
 pub fn plan_fixes_for_report(
@@ -90,7 +98,7 @@ pub fn plan_fixes_for_report(
                     nth,
                 },
             ) => {
-                if finding.confidence != Confidence::Certain {
+                if !certain_enough_to_edit(finding) {
                     None
                 } else {
                     plan_symbol_fix(
@@ -186,41 +194,17 @@ pub fn apply_fixes(
     }
 
     let root = ws.root_dir().ok_or(KndoError::NoDiskRoot)?;
-    let max_iter = opts.max_iterations.max(1);
-    let mut all_modified: BTreeSet<ProjectPath> = outcome.files_modified.iter().cloned().collect();
-    let mut all_deleted: BTreeSet<ProjectPath> = outcome.files_deleted.iter().cloned().collect();
-
-    for iter in 2..=max_iter {
+    for iter in 2..=opts.max_iterations.max(1) {
         let next_ws = rebuild_disk_workspace(root, ws)?;
         let next_fixes = plan_fixes(&next_ws, opts)?;
         if next_fixes.is_empty() {
             break;
         }
         let round = apply_selected_fixes(&next_ws, &next_fixes, false)?;
-        if round.applied.is_empty() {
-            outcome.skipped.extend(round.skipped);
+        if !outcome.absorb(round, iter) {
             break;
         }
-        outcome.iterations = iter;
-        outcome.applied.extend(round.applied);
-        outcome.skipped.extend(round.skipped);
-        for p in round.files_modified {
-            all_modified.insert(p);
-        }
-        for p in round.files_deleted {
-            all_modified.remove(&p);
-            all_deleted.insert(p);
-        }
-        if !round.unified_diff.is_empty() {
-            if !outcome.unified_diff.is_empty() && !outcome.unified_diff.ends_with('\n') {
-                outcome.unified_diff.push('\n');
-            }
-            outcome.unified_diff.push_str(&round.unified_diff);
-        }
     }
-
-    outcome.files_modified = all_modified.into_iter().collect();
-    outcome.files_deleted = all_deleted.into_iter().collect();
     Ok(outcome)
 }
 
@@ -251,8 +235,8 @@ pub fn apply_selected_fixes(
 
     // 1. Validate path containment and collect scheduled file deletions first.
     let mut delete_paths: BTreeSet<ProjectPath> = BTreeSet::new();
-    let mut active_fix_indices: Vec<usize> = Vec::new();
-    for (idx, fix) in fixes.iter().enumerate() {
+    let mut active_fixes: Vec<&Fix> = Vec::new();
+    for fix in fixes {
         let mut path_err: Option<String> = None;
         for op in &fix.ops {
             let p = op.path();
@@ -287,7 +271,7 @@ pub fn apply_selected_fixes(
         if is_delete_only {
             outcome.applied.push(fix.clone());
         } else {
-            active_fix_indices.push(idx);
+            active_fixes.push(fix);
         }
     }
 
@@ -298,8 +282,7 @@ pub fn apply_selected_fixes(
     let mut used_spans_by_file: HashMap<ProjectPath, Vec<Span>> = HashMap::new();
     let mut accepted_edits_by_file: BTreeMap<ProjectPath, Vec<TextEdit>> = BTreeMap::new();
 
-    for idx in active_fix_indices {
-        let fix = &fixes[idx];
+    for fix in active_fixes {
         // Skip edits touching a file already being deleted.
         if fix
             .ops
@@ -322,18 +305,21 @@ pub fn apply_selected_fixes(
                 continue;
             };
             // Ensure original bytes are loaded.
-            if !orig_buffers.contains_key(&edit.path) {
-                let Ok(bytes) = ws.source.read_file(&edit.path) else {
-                    overlap_reason = Some(format!("failed to read `{}`", edit.path));
-                    break;
-                };
-                let lang = language_for_path(ws, &edit.path);
-                let errs = lang.and_then(|l| l.count_syntax_errors(&edit.path, &bytes));
-                orig_error_counts.insert(edit.path.clone(), errs);
-                orig_buffers.insert(edit.path.clone(), bytes.clone());
-                file_buffers.insert(edit.path.clone(), bytes);
-            }
-            let orig_len = orig_buffers[&edit.path].len() as u32;
+            let orig_len = match orig_buffers.get(&edit.path) {
+                Some(orig) => orig.len(),
+                None => {
+                    let Ok(bytes) = ws.source.read_file(&edit.path) else {
+                        overlap_reason = Some(format!("failed to read `{}`", edit.path));
+                        break;
+                    };
+                    let lang = language_for_path(ws, &edit.path);
+                    let errs = lang.and_then(|l| l.count_syntax_errors(&edit.path, &bytes));
+                    orig_error_counts.insert(edit.path.clone(), errs);
+                    let len = bytes.len();
+                    orig_buffers.insert(edit.path.clone(), bytes);
+                    len
+                }
+            } as u32;
             if edit.span.start > edit.span.end || edit.span.end > orig_len {
                 overlap_reason = Some(format!("span out of bounds in `{}`", edit.path));
                 break;
@@ -374,8 +360,10 @@ pub fn apply_selected_fixes(
                 .cloned()
                 .unwrap_or_default();
             combined.extend(new_edits.iter().cloned());
-            let orig = &orig_buffers[path];
-            let Some(after) = apply_edits_to_bytes(orig, &combined) else {
+            let Some(after) = orig_buffers
+                .get(path)
+                .and_then(|orig| apply_edits_to_bytes(orig, &combined))
+            else {
                 syntax_err_reason = Some(format!("invalid byte boundary in `{path}`"));
                 break;
             };
@@ -427,16 +415,17 @@ pub fn apply_selected_fixes(
 
     // 3. Build unified diff for all modified & deleted files.
     let mut diff_out = String::new();
-    for (path, after) in &file_buffers {
+    let mut writes: Vec<(&ProjectPath, &[u8])> = Vec::new();
+    for (path, before) in &orig_buffers {
         if delete_paths.contains(path) {
             continue;
         }
-        let before = &orig_buffers[path];
-        if before == after {
+        let Some(after) = file_buffers.get(path).filter(|after| *after != before) else {
             continue;
-        }
+        };
         outcome.files_modified.push(path.clone());
         diff_out.push_str(&render_unified_diff(path, before, after));
+        writes.push((path, after));
     }
     for path in &delete_paths {
         outcome.files_deleted.push(path.clone());
@@ -448,14 +437,14 @@ pub fn apply_selected_fixes(
     // 4. Write atomically to disk if not dry_run (re-verifying containment right before IO).
     if !dry_run {
         let root = ws.root_dir().ok_or(KndoError::NoDiskRoot)?;
-        for path in &outcome.files_modified {
+        for (path, after) in writes {
             let abs = verify_contained_disk_path(root, path).map_err(|reason| {
                 KndoError::Io(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     reason,
                 ))
             })?;
-            atomic_write(&abs, &file_buffers[path])?;
+            atomic_write(&abs, after)?;
         }
         for path in &outcome.files_deleted {
             let abs = verify_contained_disk_path(root, path).map_err(|reason| {
@@ -569,6 +558,75 @@ pub struct FixPreview {
     pub edits_count: usize,
     pub verification: FixVerification,
     pub unified_diff: String,
+}
+
+/// Lines a change adds and removes, counted the way a unified diff counts them:
+/// a line edited in place is one removed and one added.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LineDelta {
+    pub added: usize,
+    pub removed: usize,
+}
+
+impl std::ops::Add for LineDelta {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            added: self.added + other.added,
+            removed: self.removed + other.removed,
+        }
+    }
+}
+
+impl std::iter::Sum for LineDelta {
+    fn sum<I: Iterator<Item = Self>>(deltas: I) -> Self {
+        deltas.fold(Self::default(), std::ops::Add::add)
+    }
+}
+
+/// Lines `fix` would add and remove if written, without touching disk.
+/// Reads each touched file once through `source_cache`.
+pub(crate) fn line_delta(
+    ws: &Workspace,
+    fix: &Fix,
+    source_cache: &mut HashMap<ProjectPath, Vec<u8>>,
+) -> LineDelta {
+    let mut edits_by_file: BTreeMap<&ProjectPath, Vec<TextEdit>> = BTreeMap::new();
+    let mut delta = LineDelta::default();
+    for op in &fix.ops {
+        match op {
+            FileOp::Edit(edit) => edits_by_file
+                .entry(&edit.path)
+                .or_default()
+                .push(edit.clone()),
+            FileOp::DeleteFile { path } => {
+                if let Some(before) = read_cached(ws, path, source_cache) {
+                    delta.removed += String::from_utf8_lossy(before).lines().count();
+                }
+            }
+        }
+    }
+    for (path, edits) in edits_by_file {
+        let Some(before) = read_cached(ws, path, source_cache) else {
+            continue;
+        };
+        let Some(after) = apply_edits_to_bytes(before, &edits) else {
+            continue;
+        };
+        let old_text = String::from_utf8_lossy(before);
+        let new_text = String::from_utf8_lossy(&after);
+        let old_lines: Vec<&str> = old_text.lines().collect();
+        let new_lines: Vec<&str> = new_text.lines().collect();
+        for op in lcs_diff(&old_lines, &new_lines) {
+            match op {
+                DiffOp::Equal(_) => {}
+                DiffOp::Delete(_) => delta.removed += 1,
+                DiffOp::Insert(_) => delta.added += 1,
+            }
+        }
+    }
+    delta
 }
 
 const MAX_DELETE_PREVIEW_LINES: usize = 12;
@@ -753,25 +811,24 @@ fn extract_preview_hunk(
         return (Some(1), 1, None, preview);
     };
 
-    let mut run_end = first_diff;
-    while run_end < ops.len() && !matches!(ops[run_end], DiffOp::Equal(_)) {
-        run_end += 1;
-    }
+    let run: Vec<&DiffOp> = ops
+        .iter()
+        .skip(first_diff)
+        .take_while(|op| !matches!(op, DiffOp::Equal(_)))
+        .collect();
+    let run_end = first_diff + run.len();
 
-    let has_insert = ops[first_diff..run_end]
-        .iter()
-        .any(|op| matches!(op, DiffOp::Insert(_)));
-    let has_delete = ops[first_diff..run_end]
-        .iter()
-        .any(|op| matches!(op, DiffOp::Delete(_)));
+    let has_insert = run.iter().any(|op| matches!(op, DiffOp::Insert(_)));
+    let has_delete = run.iter().any(|op| matches!(op, DiffOp::Delete(_)));
 
-    let first_changed_line = 1 + ops[..first_diff]
+    let first_changed_line = 1 + ops
         .iter()
+        .take(first_diff)
         .filter(|op| !matches!(op, DiffOp::Insert(_)))
         .count();
 
     if has_delete && !has_insert {
-        let del_lines: Vec<&str> = ops[first_diff..run_end]
+        let del_lines: Vec<&str> = run
             .iter()
             .filter_map(|op| match op {
                 DiffOp::Delete(l) => Some(*l),
@@ -788,14 +845,15 @@ fn extract_preview_hunk(
     }
 
     let hunk_start = first_diff.saturating_sub(1);
-    let hunk_end = (run_end + 1).min(ops.len());
-    let start_line = 1 + ops[..hunk_start]
+    let hunk = ops.iter().take(run_end + 1).skip(hunk_start);
+    let start_line = 1 + ops
         .iter()
+        .take(hunk_start)
         .filter(|op| !matches!(op, DiffOp::Insert(_)))
         .count();
 
-    let before_hunk = ops[hunk_start..hunk_end]
-        .iter()
+    let before_hunk = hunk
+        .clone()
         .filter_map(|op| match op {
             DiffOp::Equal(l) | DiffOp::Delete(l) => Some(*l),
             DiffOp::Insert(_) => None,
@@ -803,8 +861,7 @@ fn extract_preview_hunk(
         .take(MAX_EDIT_PREVIEW_LINES)
         .collect::<Vec<_>>()
         .join("\n");
-    let after_hunk = ops[hunk_start..hunk_end]
-        .iter()
+    let after_hunk = hunk
         .filter_map(|op| match op {
             DiffOp::Equal(l) | DiffOp::Insert(l) => Some(*l),
             DiffOp::Delete(_) => None,
@@ -829,7 +886,7 @@ fn plan_delete_file(
     path: &ProjectPath,
     allow_delete: bool,
 ) -> Option<Fix> {
-    if !allow_delete || finding.confidence != Confidence::Certain {
+    if !allow_delete || !certain_enough_to_edit(finding) {
         return None;
     }
     let f = ws.graph.file_by_path(path)?;
@@ -856,13 +913,10 @@ fn plan_symbol_fix(
     target_visibility: Option<Visibility>,
     source_cache: &mut HashMap<ProjectPath, Vec<u8>>,
 ) -> Option<Fix> {
-    let (file_id, sym_idx) = find_symbol(ws, path, owner, name, nth)?;
-    let file = ws.graph.file(file_id);
-    let sym = &file.ir.symbols[sym_idx];
+    let (file, sid, sym) = find_symbol(ws, path, owner, name, nth)?;
     let lang = language_for_path(ws, path)?;
     let source = read_cached(ws, path, source_cache)?;
 
-    let sid = SymbolId::new(file_id, DeclIdx(sym_idx as u32));
     let incoming_ref_spans: Vec<(ProjectPath, Span)> = ws
         .graph
         .incoming_for(sid)
@@ -890,12 +944,11 @@ fn infer_internal_target_visibility(
     name: &str,
     nth: u32,
 ) -> Visibility {
-    let Some((file_id, sym_idx)) = find_symbol(ws, path, owner, name, nth) else {
+    let Some((_, sid, _)) = find_symbol(ws, path, owner, name, nth) else {
         return Visibility::Unit;
     };
-    let sid = SymbolId::new(file_id, DeclIdx(sym_idx as u32));
     let incoming = ws.graph.incoming_for(sid);
-    if !incoming.is_empty() && incoming.iter().all(|e| e.from_file == file_id) {
+    if !incoming.is_empty() && incoming.iter().all(|e| e.from_file == sid.file) {
         Visibility::File
     } else {
         Visibility::Unit
@@ -913,9 +966,7 @@ fn plan_private_type_leak_fix(
     promoted_types: &mut HashSet<(ProjectPath, SmolStr)>,
     source_cache: &mut HashMap<ProjectPath, Vec<u8>>,
 ) -> Option<Fix> {
-    let (file_id, sym_idx) = find_symbol(ws, path, owner, name, nth)?;
-    let file = ws.graph.file(file_id);
-    let callable = &file.ir.symbols[sym_idx];
+    let (file, _, callable) = find_symbol(ws, path, owner, name, nth)?;
 
     // Collect private type names leaked in the callable's return type or parameters.
     let mut leaked_names: Vec<&str> = Vec::new();
@@ -970,9 +1021,7 @@ fn plan_cycle_type_import_fix(
     if cycle_files.len() < 2 {
         return None;
     }
-    for i in 0..cycle_files.len() {
-        let from_path = &cycle_files[i];
-        let to_path = &cycle_files[(i + 1) % cycle_files.len()];
+    for (from_path, to_path) in cycle_files.iter().zip(cycle_files.iter().cycle().skip(1)) {
         let Some(from_file) = ws.graph.file_by_path(from_path) else {
             continue;
         };
@@ -1081,13 +1130,13 @@ fn plan_remove_dep_fix(
 
 // --- Internal helpers ---
 
-fn find_symbol(
-    ws: &Workspace,
+fn find_symbol<'a>(
+    ws: &'a Workspace,
     path: &ProjectPath,
     owner: Option<&str>,
     name: &str,
     nth: u32,
-) -> Option<(kndo_model::FileId, usize)> {
+) -> Option<(&'a GraphFile, SymbolId, &'a Symbol)> {
     let f = ws.graph.file_by_path(path)?;
     let mut seen = 0u32;
     for (i, sym) in f.ir.symbols.iter().enumerate() {
@@ -1103,14 +1152,17 @@ fn find_symbol(
             continue;
         }
         if seen == nth {
-            return Some((f.id, i));
+            return Some((f, sid, sym));
         }
         seen += 1;
     }
     None
 }
 
-fn language_for_path<'a>(ws: &'a Workspace, path: &ProjectPath) -> Option<&'a dyn Language> {
+pub(crate) fn language_for_path<'a>(
+    ws: &'a Workspace,
+    path: &ProjectPath,
+) -> Option<&'a dyn Language> {
     let ext = path.extension()?;
     ws.languages
         .iter()
@@ -1217,16 +1269,16 @@ fn render_unified_diff(path: &ProjectPath, before: &[u8], after: &[u8]) -> Strin
     let mut out = format!("--- a/{path}\n+++ b/{path}\n");
     let ops = lcs_diff(&old_lines, &new_lines);
     let mut i = 0;
-    while i < ops.len() {
-        if matches!(ops[i], DiffOp::Equal(_)) {
+    while let Some(op) = ops.get(i) {
+        if matches!(op, DiffOp::Equal(_)) {
             i += 1;
             continue;
         }
         let hunk_start = i.saturating_sub(2);
         let mut hunk_end = i;
         let mut eq_run = 0;
-        while hunk_end < ops.len() {
-            if matches!(ops[hunk_end], DiffOp::Equal(_)) {
+        while let Some(op) = ops.get(hunk_end) {
+            if matches!(op, DiffOp::Equal(_)) {
                 eq_run += 1;
                 if eq_run > 4 {
                     hunk_end -= 2;
@@ -1238,30 +1290,28 @@ fn render_unified_diff(path: &ProjectPath, before: &[u8], after: &[u8]) -> Strin
             hunk_end += 1;
         }
         let hunk_end = hunk_end.min(ops.len());
+        let head = ops.iter().take(hunk_start);
+        let hunk = ops.iter().take(hunk_end).skip(hunk_start);
 
-        let old_start = ops[..hunk_start]
-            .iter()
+        let old_start = head
+            .clone()
             .filter(|op| !matches!(op, DiffOp::Insert(_)))
             .count()
             + 1;
-        let new_start = ops[..hunk_start]
-            .iter()
-            .filter(|op| !matches!(op, DiffOp::Delete(_)))
-            .count()
-            + 1;
-        let old_cnt = ops[hunk_start..hunk_end]
-            .iter()
+        let new_start = head.filter(|op| !matches!(op, DiffOp::Delete(_))).count() + 1;
+        let old_cnt = hunk
+            .clone()
             .filter(|op| !matches!(op, DiffOp::Insert(_)))
             .count();
-        let new_cnt = ops[hunk_start..hunk_end]
-            .iter()
+        let new_cnt = hunk
+            .clone()
             .filter(|op| !matches!(op, DiffOp::Delete(_)))
             .count();
 
         out.push_str(&format!(
             "@@ -{old_start},{old_cnt} +{new_start},{new_cnt} @@\n"
         ));
-        for op in &ops[hunk_start..hunk_end] {
+        for op in hunk {
             match op {
                 DiffOp::Equal(l) => {
                     out.push(' ');
@@ -1308,24 +1358,22 @@ enum DiffOp<'a> {
 }
 
 fn lcs_diff<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<DiffOp<'a>> {
+    let mut ops = Vec::with_capacity(a.len() + b.len());
+
     // Trim common prefix & suffix for O(changed^2) fast diffing on large files.
-    let mut pre = 0;
-    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
-        pre += 1;
+    let (mut ma, mut mb) = (a, b);
+    while let ([x, a_rest @ ..], [y, b_rest @ ..]) = (ma, mb)
+        && x == y
+    {
+        ops.push(DiffOp::Equal(x));
+        (ma, mb) = (a_rest, b_rest);
     }
     let mut suf = 0;
-    while suf < (a.len() - pre)
-        && suf < (b.len() - pre)
-        && a[a.len() - 1 - suf] == b[b.len() - 1 - suf]
+    while let ([a_rest @ .., x], [b_rest @ .., y]) = (ma, mb)
+        && x == y
     {
         suf += 1;
-    }
-    let ma = &a[pre..a.len() - suf];
-    let mb = &b[pre..b.len() - suf];
-
-    let mut ops = Vec::with_capacity(a.len() + b.len());
-    for &l in &a[..pre] {
-        ops.push(DiffOp::Equal(l));
+        (ma, mb) = (a_rest, b_rest);
     }
 
     if ma.len() * mb.len() > 250_000 {
@@ -1337,44 +1385,54 @@ fn lcs_diff<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<DiffOp<'a>> {
             ops.push(DiffOp::Insert(l));
         }
     } else {
-        let n = ma.len();
-        let m = mb.len();
-        let mut dp = vec![vec![0u32; m + 1]; n + 1];
-        for i in (0..n).rev() {
-            for j in (0..m).rev() {
-                dp[i][j] = if ma[i] == mb[j] {
-                    dp[i + 1][j + 1] + 1
-                } else {
-                    dp[i + 1][j].max(dp[i][j + 1])
-                };
-            }
-        }
-        let (mut i, mut j) = (0, 0);
-        while i < n && j < m {
-            if ma[i] == mb[j] {
-                ops.push(DiffOp::Equal(ma[i]));
-                i += 1;
-                j += 1;
-            } else if dp[i + 1][j] >= dp[i][j + 1] {
-                ops.push(DiffOp::Delete(ma[i]));
-                i += 1;
+        lcs_middle(ma, mb, &mut ops);
+    }
+
+    for &l in a.iter().skip(a.len() - suf) {
+        ops.push(DiffOp::Equal(l));
+    }
+    ops
+}
+
+/// The longest common subsequence of `ma` and `mb`, pushed onto `ops` as
+/// equal, deleted and inserted lines.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "`dp` is (n + 1) x (m + 1) and every loop keeps `i < n` and `j < m`, so each index into `dp`, `ma` and `mb` is in range"
+)]
+fn lcs_middle<'a>(ma: &[&'a str], mb: &[&'a str], ops: &mut Vec<DiffOp<'a>>) {
+    let n = ma.len();
+    let m = mb.len();
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if ma[i] == mb[j] {
+                dp[i + 1][j + 1] + 1
             } else {
-                ops.push(DiffOp::Insert(mb[j]));
-                j += 1;
-            }
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
         }
-        while i < n {
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if ma[i] == mb[j] {
+            ops.push(DiffOp::Equal(ma[i]));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
             ops.push(DiffOp::Delete(ma[i]));
             i += 1;
-        }
-        while j < m {
+        } else {
             ops.push(DiffOp::Insert(mb[j]));
             j += 1;
         }
     }
-
-    for &l in &a[a.len() - suf..] {
-        ops.push(DiffOp::Equal(l));
+    while i < n {
+        ops.push(DiffOp::Delete(ma[i]));
+        i += 1;
     }
-    ops
+    while j < m {
+        ops.push(DiffOp::Insert(mb[j]));
+        j += 1;
+    }
 }

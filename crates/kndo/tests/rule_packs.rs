@@ -2,6 +2,7 @@
 //! `kndo-ignore` comma-separated & `rule_id` matching, `Baseline`/`DiffReport`,
 //! `format.rs` `rule_id` rendering, `filter_report_by_paths` (`Subject::Dir`), and
 //! warm `.kndo/cache/ir-v1.bin` byte-identity.
+#![cfg(test)]
 
 use kndo::analyze::{Baseline, CheckOptions, diff_baseline, diff_reports};
 use kndo::format::{render_diff_compact, render_report_compact};

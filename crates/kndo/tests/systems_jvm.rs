@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use kndo::analyze::CheckOptions;
 use kndo::{Check, FileRole, Kndo};
 

@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use kndo::analyze::{self, CheckOptions};
 use kndo::{Check, Kndo, Subject};
 
@@ -407,6 +409,89 @@ impl Client {
     assert!(report.findings.iter().any(|f| {
         f.check == Check::UnusedDependency && f.subject.render().contains("unused_crate")
     }));
+}
+
+#[test]
+fn links_tell_each_reference_by_file_symbol_line_and_test() {
+    let ws = Kndo::from_memory([
+        (
+            "Cargo.toml",
+            b"[package]\nname = \"demo\"\npublish = false\n".as_slice(),
+        ),
+        (
+            "src/lib.rs",
+            b"pub mod client;\n\npub fn connect() -> client::Client {\n    client::Client::new()\n}\n"
+                .as_slice(),
+        ),
+        (
+            "src/client.rs",
+            b"pub struct Client;\n\nimpl Client {\n    pub fn new() -> Client {\n        Client\n    }\n}\n"
+                .as_slice(),
+        ),
+        (
+            "tests/client.rs",
+            b"use demo::client::Client;\n\n#[test]\nfn builds() {\n    let _ = Client::new();\n}\n"
+                .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let to_new = ws.links_to("src/client.rs#Client.new").expect("Client.new");
+    assert_eq!(to_new.node, "src/client.rs#Client.new");
+    assert_eq!(to_new.file.as_str(), "src/client.rs");
+    let mut told: Vec<(String, Option<String>, Option<u32>, bool)> = to_new
+        .links
+        .iter()
+        .map(|l| (l.file.to_string(), l.symbol.clone(), l.line, l.in_test))
+        .collect();
+    told.sort();
+    assert_eq!(
+        told,
+        [
+            ("src/lib.rs".into(), Some("connect".into()), Some(4), false),
+            (
+                "tests/client.rs".into(),
+                Some("builds".into()),
+                Some(5),
+                true
+            ),
+        ]
+    );
+
+    // `used_by` and `uses` list the same links as selectors.
+    let used_by: Vec<String> = ws
+        .used_by("src/client.rs#Client.new")
+        .expect("Client.new")
+        .into_iter()
+        .map(|e| format!("{}:{}", e.from, e.line))
+        .collect();
+    let linked: Vec<String> = to_new
+        .links
+        .iter()
+        .map(|l| format!("{}:{}", l.selector(), l.line.unwrap_or(1)))
+        .collect();
+    assert_eq!(used_by, linked);
+
+    let from_connect = ws.links_from("src/lib.rs#connect").expect("connect");
+    let symbols: Vec<_> = from_connect
+        .links
+        .iter()
+        .map(|l| (l.file.as_str(), l.symbol.as_deref()))
+        .collect();
+    assert!(
+        symbols.contains(&("src/client.rs", Some("Client.new"))),
+        "{symbols:?}"
+    );
+
+    // A file's links are its imports, with no line.
+    let importers = ws.links_to("src/client.rs").expect("client.rs");
+    assert!(!importers.links.is_empty());
+    assert!(
+        importers
+            .links
+            .iter()
+            .all(|l| l.symbol.is_none() && l.line.is_none())
+    );
 }
 
 #[test]
@@ -947,6 +1032,20 @@ fn html_css_and_ts_cross_language_graph_and_dead_styles() {
         || s.ends_with("#--brand")
         || s.ends_with("#fadeIn")
         || s == "src/main.ts"));
+
+    // Each language by the name people write, most files first, and the
+    // languages together count every reference the graph counts.
+    let languages = ws.resolution_by_language();
+    let named: Vec<(&str, u64)> = languages
+        .iter()
+        .map(|l| (l.language.as_str(), l.files))
+        .collect();
+    assert_eq!(named, [("CSS", 3), ("TypeScript", 1), ("HTML", 1)]);
+    let mut total = kndo::ResolutionStats::default();
+    for language in &languages {
+        total.add(&language.resolution);
+    }
+    assert_eq!(total, ws.health().resolution);
 }
 
 #[test]

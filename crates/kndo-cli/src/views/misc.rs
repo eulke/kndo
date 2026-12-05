@@ -1,16 +1,15 @@
-//! Surco `Doc` views for `init`, `packs`, `baseline`, `find`, `describe`, `uses`, `used-by`.
+//! Surco `Doc` views for `init`, `packs` and `baseline`.
 
 use crate::views::counted;
 use kndo::format::format_detect_spec;
 use kndo::rule_packs::{self, LoadedLocalPack, PackInspect, PackSummary};
-use kndo::{EdgeView, NodeDescription, SearchHit};
 use std::collections::HashSet;
 use std::path::Path;
 use surco_core::components::{
-    Cell, Check as SurcoCheck, Checklist, Column, Fields, Found, Headline, Holds, Labelled, Marked,
-    Next, Noted, Row, Table,
+    Cell, Check as SurcoCheck, Checklist, Column, Fields, Found, Headline, Holds, Next, Noted, Row,
+    Table,
 };
-use surco_core::{Block, Depth, Doc, Line, Mark};
+use surco_core::{Block, Depth, Doc, Mark};
 use surco_tokens::Tone;
 
 /// Build the Surco `Doc` for `kndo init`, explaining each detected pack by its `[pack.detect]` spec.
@@ -317,133 +316,4 @@ pub fn baseline_doc(saved: &Path, finding_count: usize) -> Doc {
             "kndo check --baseline",
             "compare future edits against this baseline",
         ))
-}
-
-/// Build the Surco `Doc` for `kndo find`.
-pub fn find_doc(query: &str, hits: &[SearchHit]) -> Doc {
-    let headline = Headline::done(format!("{} for \"{query}\"", counted(hits.len(), "match")));
-    let doc = Doc::new().with(headline);
-
-    if hits.is_empty() {
-        return doc.with(Noted::new(Mark::Absent, "no matches"));
-    }
-
-    let mut table = Table::new(vec![
-        Column::new("selector", Holds::Words),
-        Column::new("kind", Holds::Words),
-        Column::new("lines", Holds::Rest),
-    ]);
-
-    for h in hits {
-        let lines_str = match h.lines {
-            Some(l) => format!("L{}-{}", l.start, l.end),
-            None => String::new(),
-        };
-        table = table.row(Row::new(vec![
-            Cell::toned(Tone::Strong, h.selector.as_str()),
-            Cell::toned(Tone::Muted, h.kind.as_str()),
-            Cell::toned(Tone::Muted, lines_str),
-        ]));
-    }
-
-    let next = Next::one(
-        format!("kndo describe {}", hits[0].selector),
-        "inspect visibility, lines & edges",
-    );
-    doc.with(table).with(next)
-}
-
-/// Build the Surco `Doc` for `kndo describe`.
-pub fn describe_doc(desc: &NodeDescription) -> Doc {
-    let mut headline = Headline::running(desc.selector.as_str()).fact(desc.kind.as_str());
-    if let Some(vis) = desc.visibility {
-        headline = headline.fact(vis.as_str());
-    }
-    if let Some(l) = desc.lines {
-        headline = headline.fact(format!("L{}-{}", l.start, l.end));
-    }
-
-    let mut details = Labelled::new()
-        .row(
-            Line::new().push(Tone::Muted, "uses"),
-            Some(desc.uses_count.to_string()),
-        )
-        .row(
-            Line::new().push(Tone::Muted, "used by"),
-            Some(desc.used_by_count.to_string()),
-        );
-    if !desc.supertypes.is_empty() {
-        details = details.row(
-            Line::new().push(Tone::Muted, "supertypes"),
-            Some(desc.supertypes.join(", ")),
-        );
-    }
-
-    let mut doc = Doc::new().with(headline).with(details);
-    if !desc.members.is_empty() {
-        doc = doc
-            .with(Block::Heading(format!("members ({})", desc.members.len())))
-            .with(Marked::new(Mark::Absent, desc.members.clone()));
-    }
-
-    let next = Next::new()
-        .step(
-            format!("kndo uses {}", desc.selector),
-            "list direct outgoing dependencies",
-        )
-        .step(
-            format!("kndo used-by {}", desc.selector),
-            "list direct incoming references",
-        )
-        .step(
-            format!("kndo impact {}", desc.selector),
-            "compute transitive blast radius",
-        );
-
-    doc.with(next)
-}
-
-/// Build the Surco `Doc` for `kndo uses` or `kndo used-by`.
-pub fn edges_doc(selector: &str, edges: &[EdgeView], incoming: bool) -> Doc {
-    let unit_word = if incoming { "caller" } else { "dependency" };
-    let headline = Headline::running(selector).fact(counted(edges.len(), unit_word));
-
-    let doc = Doc::new().with(headline);
-
-    if edges.is_empty() {
-        return doc.with(Noted::new(Mark::Absent, "none"));
-    }
-
-    let mut table = Table::new(vec![
-        Column::new("from", Holds::Words),
-        Column::new("to", Holds::Words),
-        Column::new("line", Holds::Rest),
-    ]);
-
-    for e in edges {
-        table = table.row(Row::new(vec![
-            Cell::plain(e.from.as_str()),
-            Cell::toned(Tone::Strong, e.to.as_str()),
-            Cell::toned(Tone::Muted, format!("L{}", e.line)),
-        ]));
-    }
-
-    let next = if incoming {
-        Next::one(
-            format!("kndo impact {selector}"),
-            "compute transitive blast radius",
-        )
-    } else if let Some(first) = edges.first() {
-        Next::one(
-            format!("kndo trace {selector} {}", first.to),
-            "trace shortest path to first dependency",
-        )
-    } else {
-        Next::one(
-            format!("kndo describe {selector}"),
-            "inspect visibility, lines & edges",
-        )
-    };
-
-    doc.with(table).with(next)
 }
