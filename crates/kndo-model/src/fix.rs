@@ -76,12 +76,12 @@ pub struct SkippedFix {
     pub reason: String,
 }
 
-/// Result of planning or applying fixes across one or more cascade iterations.
+/// Result of planning or applying fixes: what was written, skipped, or
+/// covered by a removal written with it, the files touched, and the diff.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FixOutcome {
     pub dry_run: bool,
-    pub iterations: u32,
     pub applied: Vec<Fix>,
     pub skipped: Vec<SkippedFix>,
     /// Fixes not written because a removal written with them takes their
@@ -91,39 +91,4 @@ pub struct FixOutcome {
     pub files_modified: Vec<ProjectPath>,
     pub files_deleted: Vec<ProjectPath>,
     pub unified_diff: String,
-}
-
-impl FixOutcome {
-    /// Merges `round`, the outcome of cascade iteration `iteration` written
-    /// after this one: its fixes, its skips, the files it touched (a file it
-    /// deleted is no longer counted as modified) and its diff. A round that
-    /// wrote nothing adds only its skips and leaves `iterations` alone.
-    /// Returns whether the round wrote anything, so a cascade knows to stop.
-    pub fn merge_round(&mut self, round: FixOutcome, iteration: u32) -> bool {
-        self.skipped.extend(round.skipped);
-        self.covered.extend(round.covered);
-        if round.applied.is_empty() {
-            return false;
-        }
-        self.iterations = iteration;
-        self.applied.extend(round.applied);
-        let mut modified: std::collections::BTreeSet<ProjectPath> =
-            self.files_modified.drain(..).collect();
-        let mut deleted: std::collections::BTreeSet<ProjectPath> =
-            self.files_deleted.drain(..).collect();
-        modified.extend(round.files_modified);
-        for path in round.files_deleted {
-            modified.remove(&path);
-            deleted.insert(path);
-        }
-        self.files_modified = modified.into_iter().collect();
-        self.files_deleted = deleted.into_iter().collect();
-        if !round.unified_diff.is_empty() {
-            if !self.unified_diff.is_empty() && !self.unified_diff.ends_with('\n') {
-                self.unified_diff.push('\n');
-            }
-            self.unified_diff.push_str(&round.unified_diff);
-        }
-        true
-    }
 }

@@ -40,7 +40,7 @@ If `kndo-mcp` is installed to `~/.local/bin` and your GUI editor doesn't inherit
 |---|---|---|
 | `check` | `path?`, `only?`, `min_confidence?`, `since?` | Run static analysis checks (supports all 15 checks including `boundary`, `metric`, `pattern`, emitting `{check}/{rule_id}`) |
 | `plan_fixes` | `path?`, `include_unsafe?`, `delete_files?`, `only?`, `since?`, `min_confidence?` | Preview deterministic fixes and unified diff without touching disk |
-| `apply_fixes` | `path?`, `include_unsafe?`, `cascade?`, `delete_files?`, `only?`, `since?`, `min_confidence?` | Apply deterministic fixes with Tree-sitter syntax guard and optional fixed-point cascade |
+| `apply_fixes` | `path?`, `include_unsafe?`, `delete_files?`, `only?`, `since?`, `min_confidence?` | Apply the deterministic fixes planned from one analysis, each with the Tree-sitter syntax guard and only with the fixes it depends on |
 | `packs` | `path?` | List built-in rule pack catalog and local `.kndo/packs/*.toml` packs with `[detected]` / `[active]` / `[local]` status |
 | `packs_inspect` | `id`, `path?` | Inspect a built-in or local rule pack (DAG inheritance chain, origin, and rules summary) |
 | `health` | `path?` | File/symbol counts, dead-code totals, cycles, and resolution accuracy |
@@ -58,4 +58,4 @@ If `kndo-mcp` is installed to `~/.local/bin` and your GUI editor doesn't inherit
 1. **Before refactoring or deleting a symbol:** call `used_by` and `impact` to see every caller and transitively affected file without grepping blindly.
 2. **After implementing a feature:** call `check` with `since: "main"` and `min_confidence: "probable"` (or `only: "boundary,metric,pattern"` for architecture checks) to verify you introduced zero dead code, cycles, phantom dependencies, or rule violations.
 3. **Inspecting project conventions:** call `packs` and `packs_inspect` to discover which built-in and `.kndo/packs/*.toml` rules are active before adding new modules.
-4. **Cleaning up dead code safely:** call `plan_fixes` to review the exact unified diff, then call `apply_fixes` (with `cascade: true` if desired) — `kndo-mcp` verifies syntax with Tree-sitter and invalidates its workspace cache automatically.
+4. **Cleaning up dead code safely:** call `plan_fixes` to review the exact unified diff, then call `apply_fixes` — `kndo-mcp` verifies syntax with Tree-sitter and invalidates its workspace cache automatically.

@@ -684,8 +684,8 @@ impl Workspace {
         Triage::new(report, planned)
     }
 
-    /// Apply deterministic autofixes (`dry_run = true` previews unified diff without disk writes).
-    /// Supports fixed-point `--cascade` cleanup and Tree-sitter post-edit syntax verification.
+    /// Apply deterministic autofixes planned from one analysis (`dry_run = true` previews the
+    /// unified diff without disk writes), each verified by the Tree-sitter syntax guard.
     #[cfg(feature = "analyze")]
     pub fn apply_fixes(&self, opts: &FixOptions, dry_run: bool) -> Result<FixOutcome, KndoError> {
         fix::apply_fixes(self, opts, dry_run)

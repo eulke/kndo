@@ -223,8 +223,6 @@ pub(crate) fn all_fixes_options(
         min_confidence,
         include_unsafe: true,
         delete_files: true,
-        cascade: false,
-        max_iterations: 1,
         only_paths: None,
     }
 }

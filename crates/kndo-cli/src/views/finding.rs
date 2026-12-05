@@ -256,49 +256,6 @@ pub fn fix_verb(check: Check) -> &'static str {
     }
 }
 
-/// Where new findings sit, said from the fixes of `check` written in their
-/// file, named by `names`, `count` of them.
-pub fn new_findings_origin(check: Check, names: &str, count: usize) -> String {
-    match check {
-        Check::Unused | Check::UnusedDependency => format!(
-            "in the file {names} {} removed from",
-            plural(count, "was", "were")
-        ),
-        Check::InternalOnly
-        | Check::PrivateTypeLeak
-        | Check::Cyclic
-        | Check::TestOnly
-        | Check::UndeclaredDependency
-        | Check::UnresolvedImport
-        | Check::VersionSkew
-        | Check::Duplicate
-        | Check::Untested
-        | Check::Crap
-        | Check::Boundary
-        | Check::Metric
-        | Check::Pattern => format!("in the file kndo edited for {names}"),
-    }
-}
-
-/// What `kndo fix --cascade` would do with `count` new safe fixes, all of
-/// `check` when it is `Some`.
-pub fn cascade_hint(check: Option<Check>, count: usize) -> String {
-    let (those, they) = match count {
-        1 => ("that one".to_string(), "it"),
-        n => (format!("those {n}"), "they"),
-    };
-    match check {
-        Some(Check::Unused) => {
-            let leave = plural(count, "leaves", "leave");
-            format!("remove {those} and whatever {they} {leave} without a caller")
-        }
-        _ => format!(
-            "write {those} and whatever {they} {}",
-            plural(count, "leads to", "lead to")
-        ),
-    }
-}
-
 /// The name a finding is about: a symbol's name, a file's path, an import's
 /// specifier, a package.
 pub fn name_of(f: &Finding) -> String {

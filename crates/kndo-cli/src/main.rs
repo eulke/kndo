@@ -155,9 +155,6 @@ enum Command {
         /// Include opt-in unsafe fixes (manifest dependency removal, fields/variants, Go renames, private-type promotion)
         #[arg(long = "unsafe")]
         include_unsafe: bool,
-        /// Re-run analysis iteratively until fixed point to clean newly orphaned code/files
-        #[arg(long)]
-        cascade: bool,
         /// Do not delete completely unreachable files (only edit existing files)
         #[arg(long)]
         no_delete_files: bool,
@@ -670,7 +667,6 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
             path,
             dry_run,
             include_unsafe,
-            cascade,
             no_delete_files,
             interactive,
             since,
@@ -681,7 +677,7 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
             let t0 = Instant::now();
             let check_options = parse_check_options(only.as_deref())?;
             let cli_packs = load_cli_packs(&packs)?;
-            let mut ws = open_workspace_with_packs(&path, ctx.no_cache, cli_packs)?;
+            let ws = open_workspace_with_packs(&path, ctx.no_cache, cli_packs)?;
             let only_paths = match since {
                 Some(ref since_ref) => {
                     let root = ws.root_dir().ok_or_else(|| {
@@ -710,130 +706,73 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
             });
             let page = ctx.format != OutputFormat::Json;
 
-            let mut fix_round = plan_options.plan_round(&ws)?;
-            let initial_report = fix_round.report.clone();
-            let initial_triage = fix_round.triage(&ws);
+            let plan = plan_options.plan(&ws)?;
+            let triage = plan.triage(&ws);
             let gated_unsafe =
-                views::fix::FixEntry::from_triage(&ws, &initial_report, &initial_triage, |fix| {
+                views::fix::FixEntry::from_triage(&ws, &plan.report, &triage, |fix| {
                     !plan_options.allows(fix)
                 });
-            let mut fixes: Vec<views::fix::FixEntry> = Vec::new();
-            let mut host = interactive.then(|| CrosstermHost::detect().with_color(ctx.color));
-            let mut outcome = FixOutcome::default();
             let mut user_skipped: Vec<(ProjectPath, String)> = Vec::new();
-            // Whether `fix_round` was made from the project as it stands on disk.
-            let mut fresh = true;
-            for round in 1..=MAX_FIX_ROUNDS {
-                let mut round_triage = None;
-                if round > 1 {
-                    ws = ws.reopen_after_edits().map_err(|e| e.to_string())?;
-                    fix_round = plan_options.plan_round(&ws)?;
-                    fresh = true;
-                    if fix_round.eligible.is_empty() {
-                        break;
-                    }
-                    if page {
-                        round_triage = Some(fix_round.triage(&ws));
-                    }
-                }
-                let mut quit_early = false;
-                let mut unasked = Vec::new();
-                let chosen = match host.as_mut() {
-                    None => fix_round.eligible.clone(),
-                    Some(host) => {
-                        let proposals = views::fix::Proposal::from_fixes(
-                            &ws,
-                            &fix_round.report,
-                            &fix_round.eligible,
-                        )?;
-                        let review = views::fix::review_fixes_interactively(
-                            host,
-                            &ws,
-                            &fix_round.report.findings,
-                            &proposals,
-                        )?;
-                        if review.cancelled && round == 1 {
-                            emit_fix_cancelled(ctx)?;
-                            return Ok(false);
-                        }
-                        if review.cancelled {
-                            user_skipped.extend(
-                                fix_round
-                                    .eligible
-                                    .iter()
-                                    .map(|fix| (fix_path(fix), fix.title.clone())),
-                            );
-                            break;
-                        }
-                        user_skipped.extend(review.user_skipped);
-                        quit_early = review.quit_early;
-                        unasked = review.skipped;
-                        review.chosen
-                    }
-                };
-                let mut written = ws
-                    .apply_selected_fixes(&fix_round.report.findings, &chosen, dry_run)
-                    .map_err(|e| e.to_string())?;
-                written.skipped.extend(unasked);
-                if page {
-                    let applied: HashSet<&FindingId> =
-                        written.applied.iter().map(|fix| &fix.finding_id).collect();
-                    let triage = round_triage.as_ref().unwrap_or(&initial_triage);
-                    fixes.extend(views::fix::FixEntry::from_triage(
+            let mut unasked = Vec::new();
+            let chosen = match interactive {
+                false => plan.eligible.clone(),
+                true => {
+                    let mut host = CrosstermHost::detect().with_color(ctx.color);
+                    let proposals =
+                        views::fix::Proposal::from_fixes(&ws, &plan.report, &plan.eligible)?;
+                    let review = views::fix::review_fixes_interactively(
+                        &mut host,
                         &ws,
-                        &fix_round.report,
-                        triage,
-                        |fix| applied.contains(&fix.finding_id),
-                    ));
-                }
-                fresh &= dry_run || written.applied.is_empty();
-                let wrote = match round {
-                    1 => {
-                        outcome = written;
-                        !outcome.applied.is_empty()
+                        &plan.report.findings,
+                        &proposals,
+                    )?;
+                    if review.cancelled {
+                        emit_fix_cancelled(ctx)?;
+                        return Ok(false);
                     }
-                    _ => outcome.merge_round(written, round),
-                };
-                if dry_run || !cascade || quit_early || !wrote {
-                    break;
+                    user_skipped = review.user_skipped;
+                    unasked = review.skipped;
+                    review.chosen
                 }
-            }
+            };
+            let mut outcome = ws
+                .apply_selected_fixes(&plan.report.findings, &chosen, dry_run)
+                .map_err(|e| e.to_string())?;
+            outcome.skipped.extend(unasked);
 
             if !page {
                 write_json(serde_json::to_string_pretty(&outcome))?;
                 return Ok(false);
             }
-            let (syntax_guard, reanalysis) = match dry_run {
+            let applied: HashSet<&FindingId> =
+                outcome.applied.iter().map(|fix| &fix.finding_id).collect();
+            let fixes = views::fix::FixEntry::from_triage(&ws, &plan.report, &triage, |fix| {
+                applied.contains(&fix.finding_id)
+            });
+            let (syntax_guard, remaining) = match dry_run {
                 true => (
                     views::fix::SyntaxGuardSummary::planned(&ws, &outcome.applied),
                     None,
                 ),
-                false => {
-                    if !fresh {
-                        ws = ws.reopen_after_edits().map_err(|e| e.to_string())?;
-                        fix_round = plan_options.plan_round(&ws)?;
-                    }
-                    let reanalysis = views::fix::Reanalysis {
-                        triage: fix_round.triage(&ws),
-                        report: fix_round.report,
-                    };
-                    (
-                        views::fix::SyntaxGuardSummary::written(&ws, &outcome.applied),
-                        Some(reanalysis),
-                    )
-                }
+                false => (
+                    views::fix::SyntaxGuardSummary::written(&ws, &outcome.applied),
+                    Some(kndo::remaining_findings(
+                        &ws,
+                        &plan.report.findings,
+                        &outcome.applied,
+                    )),
+                ),
             };
             let doc = views::fix::fix_doc(&views::fix::FixViewCtx {
                 name: views::workspace_name(&ws),
-                initial_report: &initial_report,
-                initial_triage: &initial_triage,
+                report: &plan.report,
+                triage: &triage,
                 fixes: &fixes,
                 gated_unsafe: &gated_unsafe,
                 outcome: &outcome,
                 syntax_guard: &syntax_guard,
                 user_skipped: &user_skipped,
-                reanalysis: reanalysis.as_ref(),
-                cascade,
+                remaining: remaining.as_deref(),
                 in_git: ws
                     .root_dir()
                     .is_some_and(|root| root.ancestors().any(|dir| dir.join(".git").exists())),
@@ -1110,9 +1049,6 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
     }
 }
 
-/// The most rounds `kndo fix --cascade` writes before it stops.
-const MAX_FIX_ROUNDS: u32 = 10;
-
 /// The flags that decide which fixes `kndo fix` plans.
 struct FixPlanOptions {
     check_options: CheckOptions,
@@ -1122,9 +1058,10 @@ struct FixPlanOptions {
     delete_files: bool,
 }
 
-/// One round of `kndo fix`: the findings it read, the fixes this run may
-/// write, and the unsafe fixes it leaves out without `--unsafe`.
-struct FixRound {
+/// What `kndo fix` plans from one analysis: the findings it read, the fixes
+/// this run may write, and the unsafe fixes it leaves out without
+/// `--unsafe`.
+struct FixPlan {
     report: kndo::Report,
     eligible: Vec<Fix>,
     gated_unsafe: Vec<Fix>,
@@ -1137,7 +1074,7 @@ impl FixPlanOptions {
         fix.safety == FixSafety::Safe || self.include_unsafe
     }
 
-    fn plan_round(&self, ws: &Workspace) -> Result<FixRound, String> {
+    fn plan(&self, ws: &Workspace) -> Result<FixPlan, String> {
         let mut report = ws.check(clone_check_options(&self.check_options));
         kndo::filter_report_by_confidence(&mut report, self.min_confidence);
         if let Some(paths) = &self.only_paths {
@@ -1148,8 +1085,6 @@ impl FixPlanOptions {
             min_confidence: self.min_confidence,
             include_unsafe: true,
             delete_files: self.delete_files,
-            cascade: false,
-            max_iterations: 1,
             only_paths: self.only_paths.clone(),
         };
         let (eligible, gated_unsafe) = ws
@@ -1157,7 +1092,7 @@ impl FixPlanOptions {
             .map_err(|e| e.to_string())?
             .into_iter()
             .partition(|fix| self.allows(fix));
-        Ok(FixRound {
+        Ok(FixPlan {
             report,
             eligible,
             gated_unsafe,
@@ -1165,22 +1100,14 @@ impl FixPlanOptions {
     }
 }
 
-impl FixRound {
-    /// The findings of this round in their piles, with the lines each fix
-    /// planned, written or not, would change. Read before anything is
-    /// written, since it reads the files as they stand.
+impl FixPlan {
+    /// The findings in their piles, with the lines each fix planned, written
+    /// or not, would change. Read before anything is written, since it reads
+    /// the files as they stand.
     fn triage(&self, ws: &Workspace) -> kndo::Triage {
         let fixes = self.eligible.iter().chain(&self.gated_unsafe).cloned();
         ws.triage(&self.report, fixes.collect())
     }
-}
-
-/// The file a fix edits first, which names it to the reader.
-fn fix_path(fix: &Fix) -> ProjectPath {
-    fix.ops
-        .first()
-        .map(|op| op.path().clone())
-        .unwrap_or_else(|| ProjectPath::new(""))
 }
 
 fn emit_fix_cancelled(ctx: &RunCtx) -> Result<(), String> {
@@ -1188,7 +1115,6 @@ fn emit_fix_cancelled(ctx: &RunCtx) -> Result<(), String> {
         OutputFormat::Json => {
             let empty = FixOutcome {
                 dry_run: true,
-                iterations: 1,
                 ..FixOutcome::default()
             };
             write_json(serde_json::to_string_pretty(&empty))

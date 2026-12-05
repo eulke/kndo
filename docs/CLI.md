@@ -100,15 +100,15 @@ kndo check . --coverage coverage/lcov.info --crap-threshold 25
 
 ### `kndo fix [PATH]`
 
-Deterministically fixes eligible findings with Tree-sitter and manifest verification. A dry run names every planned fix, grouped by check, and the findings it leaves alone with the reason. After writing, kndo analyses the project again and says what is left: how many findings remain and which are new. See [AUTOFIX.md](AUTOFIX.md#reading-the-page) for the page, safety tiers, `--cascade`, and the `-i` card.
+Deterministically fixes eligible findings with Tree-sitter and manifest verification. A dry run names every planned fix, grouped by check, and the findings it leaves alone with the reason. Every fix is planned from one analysis and written in one go. After writing, kndo says what is left, read from that same analysis: how many findings remain once the written fixes and the code they remove are gone. See [AUTOFIX.md](AUTOFIX.md#reading-the-page) for the page, safety tiers, and the `-i` card.
 
 ```sh
 kndo fix . --dry-run            # name every planned fix without writing (--full adds the whole diff)
 kndo fix .                      # write Safe fixes, then say what is left
 kndo fix . -i                   # decide each fix on a card
 kndo fix . --no-delete-files    # edit existing files without deleting unreachable files
-kndo fix . --cascade --since origin/main
-kndo fix . --unsafe --cascade --pack ./packs/team.toml
+kndo fix . --since origin/main
+kndo fix . --unsafe --pack ./packs/team.toml
 ```
 
 ### `kndo health [PATH]`

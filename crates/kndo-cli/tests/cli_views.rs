@@ -2278,7 +2278,7 @@ fn fix_keeps_an_unused_file_that_used_code_imports() {
     let dry_out = String::from_utf8_lossy(&dry.stdout);
     assert!(
         !dry_out.contains("what is left"),
-        "a dry run must not analyse again: {dry_out}"
+        "a dry run writes nothing, so nothing is left: {dry_out}"
     );
     assert!(dry_out.contains("no fix to write"), "{dry_out}");
 
@@ -2419,22 +2419,6 @@ fn fix_write_removes_an_unused_chain_in_one_round() {
         "{out}"
     );
     assert!(out.contains("what is left · no findings"), "{out}");
-}
-
-#[test]
-fn fix_cascade_says_its_rounds_and_offers_no_further_cascade() {
-    let dir = create_chained_unused_repo();
-    let root = dir.path();
-
-    let written = run_kndo(root, &["fix", ".", "--cascade", "--color", "never"], &[]);
-    assert!(written.status.success());
-    let out = String::from_utf8_lossy(&written.stdout);
-    let lib = fs::read_to_string(root.join("src/lib.ts")).expect("read lib.ts");
-    assert!(!lib.contains("onlyForDead"), "{lib}");
-
-    assert!(out.contains("2 fixes written in 1 file · 1 round"), "{out}");
-    assert!(out.contains("what is left · no findings"), "{out}");
-    assert!(!out.contains("--cascade"), "{out}");
 }
 
 /// A fix whose code a removal in the same run takes goes with it: the dry

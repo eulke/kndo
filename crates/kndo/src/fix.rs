@@ -4,9 +4,10 @@
 //! / `Language::propose_import_type_fix` and manifest edits to `ManifestReader::propose_remove_dep`,
 //! then verifies every modified file with Tree-sitter's syntax guard before touching disk.
 //!
-//! The planner writes a fix only together with fixes that remove the code of every finding
-//! its finding `depends_on`, so one round leaves no finding the report did not name and never
-//! removes what code that stays uses.
+//! A fix is planned and written only together with fixes that remove the code of every
+//! finding its finding `depends_on`, so the fixes planned from one analysis are written in one
+//! go, leave no finding that analysis did not name (`remaining_findings` says which stay), and
+//! never remove what code that stays uses.
 
 use crate::analyze::CheckOptions;
 use crate::analyze::unused_code::dependency_names;
@@ -40,11 +41,6 @@ pub struct FixOptions {
     pub include_unsafe: bool,
     /// Allow deleting completely unreachable files (`Check::Unused` on `Subject::File`).
     pub delete_files: bool,
-    /// Re-run analysis after applying fixes (reusing incremental IR cache) until fixed point
-    /// so newly orphaned code/files are cleaned in a single pass.
-    pub cascade: bool,
-    /// Safety cap for `--cascade` iterations (default: 10).
-    pub max_iterations: u32,
     /// Restrict fixes to findings touching these project-relative paths (e.g. `--since <ref>`).
     pub only_paths: Option<HashSet<ProjectPath>>,
 }
@@ -56,8 +52,6 @@ impl Default for FixOptions {
             min_confidence: Confidence::Possible,
             include_unsafe: false,
             delete_files: true,
-            cascade: false,
-            max_iterations: 10,
             only_paths: None,
         }
     }
@@ -551,35 +545,16 @@ pub fn remaining_findings(ws: &Workspace, findings: &[Finding], written: &[Fix])
         .collect()
 }
 
-/// Apply `opts` in either preview (`dry_run = true`) or write (`dry_run = false`) mode,
-/// supporting fixed-point `--cascade` cleanup backed by the incremental IR cache.
+/// Plan the fixes `opts` allows from one analysis and write them, or preview
+/// them when `dry_run` (see [`apply_selected_fixes`]).
 pub fn apply_fixes(
     ws: &Workspace,
     opts: &FixOptions,
     dry_run: bool,
 ) -> Result<FixOutcome, KndoError> {
     let report = planned_report(ws, opts);
-    let first_fixes = plan_fixes_for_report(ws, &report, opts)?;
-    let mut outcome = apply_selected_fixes(ws, &report.findings, &first_fixes, dry_run)?;
-
-    if dry_run || !opts.cascade || outcome.applied.is_empty() {
-        return Ok(outcome);
-    }
-
-    let root = ws.root_dir().ok_or(KndoError::NoDiskRoot)?;
-    for iter in 2..=opts.max_iterations.max(1) {
-        let next_ws = rebuild_disk_workspace(root, ws)?;
-        let next_report = planned_report(&next_ws, opts);
-        let next_fixes = plan_fixes_for_report(&next_ws, &next_report, opts)?;
-        if next_fixes.is_empty() {
-            break;
-        }
-        let round = apply_selected_fixes(&next_ws, &next_report.findings, &next_fixes, false)?;
-        if !outcome.merge_round(round, iter) {
-            break;
-        }
-    }
-    Ok(outcome)
+    let fixes = plan_fixes_for_report(ws, &report, opts)?;
+    apply_selected_fixes(ws, &report.findings, &fixes, dry_run)
 }
 
 /// Write `fixes`, planned from `findings`, or preview them when `dry_run`.
@@ -615,7 +590,6 @@ pub fn apply_selected_fixes(
         needing.extend(dropped);
     };
     outcome.dry_run = dry_run;
-    outcome.iterations = 1;
     outcome.skipped.extend(needing);
 
     let mut diff = String::new();

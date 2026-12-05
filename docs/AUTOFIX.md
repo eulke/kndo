@@ -26,16 +26,13 @@ kndo fix .
 # 3. Decide each fix on a card: the finding, where it is, the change, the guard's verdict
 kndo fix . -i
 
-# 4. Fixed-point cascade (re-runs via warm DiskIrCache to clean newly orphaned code/deps)
-kndo fix . --cascade
+# 4. Include Unsafe fixes (unused deps, fields/variants, Go renames, private-type promotion)
+kndo fix . --unsafe
 
-# 5. Include Unsafe fixes (unused deps, fields/variants, Go renames, private-type promotion)
-kndo fix . --unsafe --cascade
+# 5. Only fix files touched in your current PR
+kndo fix . --since origin/main
 
-# 6. Only fix files touched in your current PR
-kndo fix . --since origin/main --cascade
-
-# 7. Edit files in place without deleting whole unused files
+# 6. Edit files in place without deleting whole unused files
 kndo fix . --no-delete-files
 ```
 
@@ -51,17 +48,12 @@ A dry run opens with `◌ <project> · dry run · 40 safe fixes in 30 files · n
 - `left out` names the unsafe fixes a run without `--unsafe` does not write; `skipped` names the fixes kndo could not write, with the reason.
 - `next` gives the commands to write them, decide each one (`-i`), or read the whole diff (`--dry-run --full`), with your path and flags.
 
-After writing, the page opens with `✓ <project> · finished · 40 fixes written in 30 files`. kndo analyses the project again, and `what is left` says how many findings remain and names the new ones: findings whose id the analysis before the fixes did not hold, grouped by check and file, with whether they have a safe fix.
+After writing, the page opens with `✓ <project> · finished · 40 fixes written in 30 files`, and `what is left` says how many findings the fixes leave: the findings of the one analysis the fixes were planned from, minus those the written fixes answer and those whose code a written fix removes. kndo does not analyse the project again to say it; `kndo check` afterwards reports the same findings. A dry run writes nothing and has no `what is left`.
 
 ```text
 what is left · 273 findings: 86 warnings, 187 info
-  ▲ 5 new unused in the file `listed` was removed from
-    crates/surco/src/surface/terminal/pane/listed.rs · unused · certain · safe fix −106
-    `closed_up` `lists` `one_after_the_other` `windowed` `around_the_lists`
   the 4 `probable` unused and the 77 unresolved-import are as they were
 ```
-
-When new findings have a safe fix, `next` offers `kndo fix --cascade <path>`. After `--cascade`, the headline says how many rounds ran and nothing new is offered. `--dry-run` never analyses again.
 
 ---
 
@@ -77,10 +69,9 @@ When new findings have a safe fix, `next` offers `kndo fix --cascade <path>`. Af
 | `q` | Stop the review, write the fixes chosen so far (including trailing `Safe` fixes covered by an earlier `a`), and exit `0` |
 | `↑` / `↓` / `j` / `k` / `Tab` / `Shift-Tab` / `1`–`4` + `Enter` | Move between action rows and confirm the highlighted action |
 | `Esc` | Cancel the interactive session with **zero** files modified (exits `0`) |
-| `Ctrl-C` / EOF | Interrupt and exit `2` without applying that round |
+| `Ctrl-C` / EOF | Interrupt and exit `2` without writing anything |
 
 - **Non-TTY behavior:** when eligible fixes exist, `kndo fix -i` requires an interactive terminal and exits `2` otherwise (if `0` eligible fixes exist, it exits `0` without requiring a TTY).
-- **`--cascade -i`:** after applying a non-cancelled round, `kndo` re-opens the workspace and prompts for newly exposed fixes (up to 10 passes).
 
 ---
 
@@ -113,8 +104,6 @@ A finding that lists `depends_on` gets its fix written only together with a fix 
 
 ---
 
-## How `--cascade` Works
+## What One Run Leaves
 
-One analysis already reports what fixing it leaves behind: code and files only unused code uses or imports, dependencies only unused code imports, and types only an internal-only signature exposes, each listing in `depends_on` the findings it goes with. A round of fixes leaves no finding the first report did not name. A fix whose edits sit in code another fix of the same run removes goes with that code: it is not written and not skipped, and a dry run names it under `removed with the code they sit in` (`--format json` lists it under `covered`, with the code it sits in). Two removals that overlap, such as two neighbouring entries of a manifest, are written as one removal under the syntax guard. A fix can still be skipped, for example an edit that overlaps an edit that is no removal, or two removals the guard rejects once joined; its reason says to run `kndo fix` again.
-
-With `--cascade`, `kndo` re-opens the workspace using `.kndo/cache/ir-v1.bin` (~15–30 ms warm rebuild) and repeats until no more eligible fixes remain (capped at 10 iterations for safety).
+One analysis already reports what fixing it leaves behind: code and files only unused code uses or imports, dependencies only unused code imports, and types only an internal-only signature exposes, each listing in `depends_on` the findings it goes with. So `kndo fix` plans every fix from one analysis and writes them in one go, and what it writes leaves no finding that analysis did not name. A fix whose edits sit in code another fix of the same run removes goes with that code: it is not written and not skipped, and a dry run names it under `removed with the code they sit in` (`--format json` lists it under `covered`, with the code it sits in). Two removals that overlap, such as two neighbouring entries of a manifest, are written as one removal under the syntax guard. A fix can still be skipped, for example an edit that overlaps an edit that is no removal, or two removals the guard rejects once joined; its reason says to run `kndo fix` again.

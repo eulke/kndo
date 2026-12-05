@@ -176,12 +176,11 @@ pub fn render_fix_outcome_compact(outcome: &kndo_model::FixOutcome) -> String {
     };
     let _ = writeln!(
         out,
-        "kndo fix: {} {verb}, {} skipped | {} files modified, {} files deleted (iterations: {})",
+        "kndo fix: {} {verb}, {} skipped | {} files modified, {} files deleted",
         outcome.applied.len(),
         outcome.skipped.len(),
         outcome.files_modified.len(),
         outcome.files_deleted.len(),
-        outcome.iterations,
     );
     for f in &outcome.applied {
         let _ = writeln!(

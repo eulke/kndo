@@ -8,10 +8,10 @@
 //! the lines each fix changes, never the check. Findings kndo will not edit
 //! sit under `left alone` with the reason.
 //!
-//! After writing, kndo analyses the project again and says what is left:
-//! how many findings remain, and which are new, by finding id, against the
-//! analysis the fixes were planned from. A dry run never runs that second
-//! analysis.
+//! After writing, the page says what is left: the findings of the one
+//! analysis the fixes were planned from, minus those the written fixes
+//! answer or remove with their code (`remaining_findings`). kndo does not
+//! analyse the project again to say it.
 //!
 //! `kndo fix -i` asks about one fix at a time on a Surco card: the finding's
 //! message, where it is, the lines the edit changes, and what the syntax
@@ -21,8 +21,8 @@
 use crate::views::check::Rerun;
 use crate::views::counted;
 use crate::views::finding::{
-    RowLayout, UNCERTAIN, append_facts, cascade_hint, finding_row, fix_verb, indented_mark,
-    kind_and_name, name_of, new_findings_origin, path_of, place_of, plural, signed_delta,
+    RowLayout, UNCERTAIN, finding_row, fix_verb, kind_and_name, name_of, path_of, place_of, plural,
+    signed_delta,
 };
 use kndo::fix::RUN_AGAIN;
 use kndo::{
@@ -240,18 +240,12 @@ fn deletes_file(fix: &Fix) -> bool {
         .any(|op| matches!(op, FileOp::DeleteFile { .. }))
 }
 
-/// The project analysed again after the fixes were written.
-pub struct Reanalysis {
-    pub report: Report,
-    pub triage: Triage,
-}
-
 /// Everything the `kndo fix` page says.
 pub struct FixViewCtx<'a> {
     pub name: String,
-    /// The analysis the first round of fixes was planned from.
-    pub initial_report: &'a Report,
-    pub initial_triage: &'a Triage,
+    /// The analysis the fixes were planned from.
+    pub report: &'a Report,
+    pub triage: &'a Triage,
     /// The fixes the run wrote, or would write on a dry run, in triage order.
     pub fixes: &'a [FixEntry],
     /// Unsafe fixes left out because the run had no `--unsafe`.
@@ -260,9 +254,9 @@ pub struct FixViewCtx<'a> {
     pub syntax_guard: &'a SyntaxGuardSummary,
     /// Fixes the reader skipped in `kndo fix -i`: the file and the fix title.
     pub user_skipped: &'a [(ProjectPath, String)],
-    /// The second analysis; `None` on a dry run.
-    pub reanalysis: Option<&'a Reanalysis>,
-    pub cascade: bool,
+    /// The findings of `report` the written fixes leave; `None` on a dry
+    /// run.
+    pub remaining: Option<&'a [Finding]>,
     /// Whether the project sits in a git work tree, so `git diff` reads it.
     pub in_git: bool,
     pub depth: Depth,
@@ -301,7 +295,7 @@ pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
                 .iter()
                 .map(|covered| {
                     let finding = ctx
-                        .initial_report
+                        .report
                         .findings
                         .iter()
                         .find(|f| f.id == covered.finding_id);
@@ -328,12 +322,12 @@ pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
                 )))
                 .with(fix_table(&gated_unsafe));
         }
-        for (heading, names) in uncertain_groups(ctx.initial_report, ctx.initial_triage) {
+        for (heading, names) in uncertain_groups(ctx.report, ctx.triage) {
             doc = doc.with(Block::Heading(heading)).with(Prose(names));
         }
     }
-    if let Some(reanalysis) = ctx.reanalysis {
-        doc = append_reanalysis(doc, ctx, reanalysis);
+    if let Some(remaining) = ctx.remaining {
+        doc = append_remaining(doc, remaining);
     }
     if full && !outcome.unified_diff.trim().is_empty() {
         doc = doc
@@ -367,7 +361,7 @@ fn headline(ctx: &FixViewCtx<'_>) -> Headline {
         .filter(|fix| fix.safety == FixSafety::Unsafe)
         .count();
     let name = ctx.name.clone();
-    let mut headline = match (outcome.dry_run, fixes) {
+    let headline = match (outcome.dry_run, fixes) {
         (true, 0) => Headline::new(Mark::Absent, name, "dry run")
             .fact("no fix to write")
             .fact("nothing written"),
@@ -396,9 +390,6 @@ fn headline(ctx: &FixViewCtx<'_>) -> Headline {
             Headline::new(mark, name, "finished").fact(written)
         }
     };
-    if ctx.cascade && !outcome.dry_run {
-        headline = headline.fact(counted(outcome.iterations as usize, "round"));
-    }
     headline.edge(figures::latency(ctx.elapsed))
 }
 
@@ -595,10 +586,9 @@ fn uncertain_groups(report: &Report, triage: &Triage) -> Vec<(String, String)> {
         .collect()
 }
 
-/// What the second analysis found: how many findings remain, the new ones
-/// grouped by check and file, and the warnings that were there before.
-fn append_reanalysis(doc: Doc, ctx: &FixViewCtx<'_>, reanalysis: &Reanalysis) -> Doc {
-    let findings = &reanalysis.report.findings;
+/// What the written fixes leave: how many findings, and the warnings and
+/// errors among them, which were all there before.
+fn append_remaining(doc: Doc, findings: &[Finding]) -> Doc {
     let heading = match findings.len() {
         0 => "what is left · no findings".to_string(),
         n => format!(
@@ -607,20 +597,12 @@ fn append_reanalysis(doc: Doc, ctx: &FixViewCtx<'_>, reanalysis: &Reanalysis) ->
             severity_counts(findings)
         ),
     };
-    let initial_ids: HashSet<&FindingId> =
-        ctx.initial_report.findings.iter().map(|f| &f.id).collect();
-    let mut lines = Vec::new();
-    for group in new_groups(reanalysis, &initial_ids) {
-        lines.extend(group.lines(ctx, reanalysis).into_iter().flatten());
-    }
-    lines.extend(
-        unchanged_summary(findings, &initial_ids)
-            .map(|said| Line::new().plain(INDENT).push(Tone::Muted, said)),
-    );
     let doc = doc.with(Block::Heading(heading));
-    match lines.is_empty() {
-        true => doc,
-        false => doc.with(Block::Lines(lines)),
+    match unchanged_summary(findings) {
+        Some(said) => doc.with(Block::Lines(vec![
+            Line::new().plain(INDENT).push(Tone::Muted, said),
+        ])),
+        None => doc,
     }
 }
 
@@ -640,126 +622,12 @@ fn severity_counts(findings: &[Finding]) -> String {
     .join(", ")
 }
 
-/// New findings of one check in one file, at one confidence, sharing
-/// whether kndo has a fix for them.
-struct NewGroup {
-    check: Check,
-    place: String,
-    path: Option<ProjectPath>,
-    findings: Vec<usize>,
-}
-
-fn new_groups(reanalysis: &Reanalysis, initial_ids: &HashSet<&FindingId>) -> Vec<NewGroup> {
-    type Key = (Check, String, Confidence, Option<FixSafety>);
-    let mut groups: Vec<(Key, NewGroup)> = Vec::new();
-    for (at, finding) in reanalysis.report.findings.iter().enumerate() {
-        if initial_ids.contains(&finding.id) {
-            continue;
-        }
-        let path = path_of(&finding.subject).cloned();
-        let place = match &path {
-            Some(path) => path.to_string(),
-            None => place_of(finding),
-        };
-        let key: Key = (
-            finding.check,
-            place.clone(),
-            finding.confidence,
-            reanalysis.triage.fix(at).map(|planned| planned.fix.safety),
-        );
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, group)) => group.findings.push(at),
-            None => groups.push((
-                key,
-                NewGroup {
-                    check: finding.check,
-                    place,
-                    path,
-                    findings: vec![at],
-                },
-            )),
-        }
-    }
-    groups.into_iter().map(|(_, group)| group).collect()
-}
-
-impl NewGroup {
-    /// Three lines: how many are new and the fix that left them, where they
-    /// are with what kndo knows of them, and their names.
-    fn lines(&self, ctx: &FixViewCtx<'_>, reanalysis: &Reanalysis) -> Option<[Line; 3]> {
-        let members: Vec<&Finding> = self
-            .findings
-            .iter()
-            .filter_map(|&at| reanalysis.report.findings.get(at))
-            .collect();
-        let first = *members.first()?;
-        let mut said = format!("{} new {}", self.findings.len(), self.check.as_str());
-        let here: Vec<&FixEntry> = ctx
-            .fixes
-            .iter()
-            .filter(|fix| self.path.is_some() && fix.path() == self.path.as_ref())
-            .collect();
-        let same: Vec<&FixEntry> = here
-            .iter()
-            .copied()
-            .filter(|fix| fix.planned.fix.check == self.check)
-            .collect();
-        let by = match same.is_empty() {
-            true => here,
-            false => same,
-        };
-        if let Some(fix) = by.first() {
-            let names = match by.len() {
-                1 => format!("`{}`", name_of(&fix.finding)),
-                n => format!("`{}` and {} more", name_of(&fix.finding), n - 1),
-            };
-            said.push(' ');
-            said.push_str(&new_findings_origin(
-                fix.planned.fix.check,
-                &names,
-                by.len(),
-            ));
-        }
-        let planned: Vec<&PlannedFix> = self
-            .findings
-            .iter()
-            .filter_map(|&at| reanalysis.triage.fix(at))
-            .collect();
-        let fix = planned.first().map(|first| {
-            (
-                first.fix.safety,
-                planned.iter().map(|planned| planned.lines).sum(),
-            )
-        });
-        let place = append_facts(
-            Line::new().plain(INDENT).plain(INDENT).plain(&self.place),
-            &crate::views::finding_label(first),
-            first.confidence.as_str(),
-            fix,
-        );
-        let mut by_line = members.clone();
-        by_line.sort_by_key(|f| f.lines.map(|lines| lines.start));
-        let names: Vec<String> = by_line
-            .iter()
-            .map(|f| format!("`{}`", name_of(f)))
-            .collect();
-        Some([
-            indented_mark(first.severity).plain(said),
-            place,
-            Line::new()
-                .plain(INDENT)
-                .plain(INDENT)
-                .plain(names.join(" ")),
-        ])
-    }
-}
-
 /// The warnings and errors that were there before the fixes, per check:
 /// `the 4 `probable` unused and the 77 unresolved-import are as they were`.
-fn unchanged_summary(findings: &[Finding], initial_ids: &HashSet<&FindingId>) -> Option<String> {
+fn unchanged_summary(findings: &[Finding]) -> Option<String> {
     let mut groups: Vec<(Check, Vec<&Finding>)> = Vec::new();
     for finding in findings {
-        if finding.severity == Severity::Info || !initial_ids.contains(&finding.id) {
+        if finding.severity == Severity::Info {
             continue;
         }
         match groups.iter_mut().find(|(check, _)| *check == finding.check) {
@@ -802,7 +670,6 @@ fn next(ctx: &FixViewCtx<'_>) -> Next {
     let outcome = ctx.outcome;
     let fixes = outcome.applied.len();
     let mut next = Next::new();
-    let mut cascades = false;
     if outcome.dry_run && fixes > 0 {
         next.push(
             ctx.rerun.fix(""),
@@ -819,37 +686,14 @@ fn next(ctx: &FixViewCtx<'_>) -> Next {
             );
         }
     }
-    if let Some(reanalysis) = ctx.reanalysis {
-        let initial_ids: HashSet<&FindingId> =
-            ctx.initial_report.findings.iter().map(|f| &f.id).collect();
-        let fresh: Vec<&PlannedFix> = reanalysis
-            .report
-            .findings
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| !initial_ids.contains(&f.id))
-            .filter_map(|(at, _)| reanalysis.triage.fix(at))
-            .filter(|planned| planned.fix.safety == FixSafety::Safe)
-            .collect();
-        if let Some(first) = fresh.first()
-            && !ctx.cascade
-        {
-            let check = first.fix.check;
-            let one_check = fresh.iter().all(|planned| planned.fix.check == check);
-            next.push(
-                ctx.rerun.fix("--cascade"),
-                cascade_hint(one_check.then_some(check), fresh.len()),
-            );
-            cascades = true;
-        }
+    if let Some(remaining) = ctx.remaining {
         if ctx.in_git && fixes > 0 {
             next.push(ctx.rerun.git_diff(), "read what was written");
         }
-        let remain = reanalysis.report.findings.len();
-        if remain > 0 {
+        if !remaining.is_empty() {
             next.push(
                 ctx.rerun.check(&ctx.rerun.only, None),
-                format!("the {remain} that remain"),
+                format!("the {} that remain", remaining.len()),
             );
         }
     }
@@ -868,7 +712,7 @@ fn next(ctx: &FixViewCtx<'_>) -> Next {
         .iter()
         .filter(|skip| skip.reason.ends_with(RUN_AGAIN))
         .count();
-    if overlapped > 0 && !outcome.dry_run && !cascades {
+    if overlapped > 0 && !outcome.dry_run {
         next.push(
             ctx.rerun.fix(""),
             format!("write the {overlapped} that overlapped"),

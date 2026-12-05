@@ -132,7 +132,7 @@ fn fix_interactive_clean_repo_exits_0_without_tty() {
 }
 
 #[test]
-fn fix_flags_cascade_unsafe_dry_run_no_delete_files_and_formats() {
+fn fix_flags_unsafe_dry_run_no_delete_files_and_formats() {
     let dir = create_fixable_repo();
     let root = dir.path();
 
@@ -174,14 +174,7 @@ fn fix_flags_cascade_unsafe_dry_run_no_delete_files_and_formats() {
     // `--no-delete-files` keeps `src/orphan.ts` on disk while still applying safe symbol fixes
     let no_del = run_kndo(
         root,
-        &[
-            "fix",
-            ".",
-            "--no-delete-files",
-            "--cascade",
-            "--color",
-            "never",
-        ],
+        &["fix", ".", "--no-delete-files", "--color", "never"],
         &[("LC_ALL", "en_US.UTF-8")],
     );
     assert!(no_del.status.success());
@@ -206,7 +199,6 @@ fn fix_flags_cascade_unsafe_dry_run_no_delete_files_and_formats() {
     let val: serde_json::Value =
         serde_json::from_slice(&json_out.stdout).expect("valid FixOutcome JSON");
     assert!(val.get("dry_run").is_some());
-    assert!(val.get("iterations").is_some());
     assert!(val.get("applied").is_some());
     assert!(val.get("skipped").is_some());
     assert!(val.get("files_modified").is_some());

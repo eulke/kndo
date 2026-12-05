@@ -1,4 +1,4 @@
-//! End-to-end tests for deterministic autofixing, syntax guard, and fixed-point cascade.
+//! End-to-end tests for deterministic autofixing and the syntax guard.
 #![cfg(test)]
 
 use kndo::analyze::CheckOptions;
@@ -456,13 +456,13 @@ dependencies = [
 }
 
 #[test]
-fn cascade_cleans_dead_file_and_the_dependency_only_it_imports_in_one_round() {
+fn one_round_cleans_a_dead_file_and_the_dependency_only_it_imports() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     std::fs::write(
         dir.path().join("package.json"),
         r#"{
-  "name": "cascade",
+  "name": "one-round",
   "private": true,
   "main": "src/index.ts",
   "dependencies": {
@@ -495,7 +495,6 @@ fn cascade_cleans_dead_file_and_the_dependency_only_it_imports_in_one_round() {
         .apply_fixes(
             &FixOptions {
                 include_unsafe: true,
-                cascade: true,
                 check_options: CheckOptions::only([Check::Unused, Check::UnusedDependency]),
                 ..FixOptions::default()
             },
@@ -503,10 +502,8 @@ fn cascade_cleans_dead_file_and_the_dependency_only_it_imports_in_one_round() {
         )
         .unwrap();
 
-    assert_eq!(
-        outcome.iterations, 1,
-        "expected one round to clean everything"
-    );
+    assert_eq!(outcome.applied.len(), 2, "{outcome:?}");
+    assert!(outcome.skipped.is_empty(), "{outcome:?}");
     assert!(
         !dir.path().join("src/orphan.ts").exists(),
         "orphan.ts should be deleted"
