@@ -13,7 +13,7 @@ pub mod triage;
 
 pub use config::{ProjectConfig, parse_project_config, parse_rule_pack};
 #[cfg(feature = "analyze")]
-pub use fix::{FixOptions, FixPreview, FixVerification, LineDelta};
+pub use fix::{FixOptions, FixPreview, FixVerification, LineDelta, certain_enough_to_edit};
 #[cfg(feature = "analyze")]
 pub use kndo_analyze as analyze;
 pub use kndo_graph::{

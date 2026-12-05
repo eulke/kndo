@@ -64,6 +64,13 @@ pub fn plan_fixes(ws: &Workspace, opts: &FixOptions) -> Result<Vec<Fix>, KndoErr
     plan_fixes_for_report(ws, &report, opts)
 }
 
+/// Whether kndo may edit for `finding` at its confidence: it removes code only
+/// when it is certain nothing reaches it, so a probable or possible `unused`
+/// finding gets no fix however it is planned.
+pub fn certain_enough_to_edit(finding: &Finding) -> bool {
+    finding.check != Check::Unused || finding.confidence == Confidence::Certain
+}
+
 /// Plan deterministic fixes eligible under `opts` for an already-computed `report`
 /// without modifying any files or re-running `ws.check()`.
 pub fn plan_fixes_for_report(
@@ -90,7 +97,7 @@ pub fn plan_fixes_for_report(
                     nth,
                 },
             ) => {
-                if finding.confidence != Confidence::Certain {
+                if !certain_enough_to_edit(finding) {
                     None
                 } else {
                     plan_symbol_fix(
@@ -898,7 +905,7 @@ fn plan_delete_file(
     path: &ProjectPath,
     allow_delete: bool,
 ) -> Option<Fix> {
-    if !allow_delete || finding.confidence != Confidence::Certain {
+    if !allow_delete || !certain_enough_to_edit(finding) {
         return None;
     }
     let f = ws.graph.file_by_path(path)?;
