@@ -1,0 +1,221 @@
+//! A finding said the same way on every page: its two-line row, and what
+//! kndo says about each check.
+//!
+//! `kndo check` and `kndo fix` both list findings through [`finding_row`]
+//! and word a check through the phrases here, so a check reads the same on
+//! either page. A phrase about one check lives in one function below.
+
+use crate::views::finding_label;
+use kndo::{
+    Check, Finding, FixSafety, LineDelta, PlannedFix, ProjectPath, Severity, Subject,
+    certain_enough_to_edit,
+};
+use surco_core::figures;
+use surco_core::width::INDENT;
+use surco_core::{Glyphs, Line, Mark};
+use surco_tokens::Tone;
+
+/// A finding as two lines: what is wrong, then where it is, the check, how
+/// sure kndo is, and the fix it planned. Every listing of findings uses it.
+pub fn finding_row(f: &Finding, fix: Option<&PlannedFix>, with_id: bool) -> [Line; 2] {
+    let said = lead(f.severity).plain(f.message.as_str());
+    let mut place = Line::new().plain(INDENT).plain(INDENT).plain(place_of(f));
+    if let Some(owner) = owner_of(f) {
+        place = place.push(Tone::Muted, format!(" › {owner}"));
+    }
+    place = with_facts(
+        place,
+        &finding_label(f),
+        f.confidence.as_str(),
+        fix.map(|planned| (planned.fix.safety, planned.lines)),
+    );
+    if with_id {
+        place = place.push(Tone::Muted, format!(" · {}", f.id.as_str()));
+    }
+    [said, place]
+}
+
+/// `place` followed by what kndo knows about the finding (or findings) it
+/// names: the check, how sure kndo is, and the fix planned, if any.
+pub fn with_facts(
+    place: Line,
+    label: &str,
+    confidence: &str,
+    fix: Option<(FixSafety, LineDelta)>,
+) -> Line {
+    let place = place.push(Tone::Muted, format!(" · {label} · {confidence}"));
+    match fix {
+        Some((FixSafety::Safe, lines)) => {
+            let place = place.push(Tone::Muted, " · ").push(Tone::Done, "safe fix");
+            match signed(lines) {
+                delta if delta.is_empty() => place,
+                delta => place.push(Tone::Muted, format!(" {delta}")),
+            }
+        }
+        Some((FixSafety::Unsafe, _)) => place.push(Tone::Muted, " · unsafe fix"),
+        None => place,
+    }
+}
+
+/// A row's opening: the caution mark for a warning, the failed mark for an
+/// error, and the same width blank for info.
+pub fn lead(severity: Severity) -> Line {
+    let line = Line::new().plain(INDENT);
+    let mark = match severity {
+        Severity::Error => Mark::Failed,
+        Severity::Warning => Mark::Caution,
+        Severity::Info => return line.plain("  "),
+    };
+    line.push(mark.tone(), Glyphs::Unicode.mark(mark).to_string())
+        .plain(" ")
+}
+
+/// Where a finding is: `path:line`, a cycle's chain, or the unit it names.
+pub fn place_of(f: &Finding) -> String {
+    let line = f.lines.map(|l| format!(":{}", l.start)).unwrap_or_default();
+    match &f.subject {
+        Subject::Symbol { path, .. } | Subject::Import { path, .. } | Subject::File { path } => {
+            format!("{path}{line}")
+        }
+        Subject::Cycle { files } => crate::views::format_cycle_chain(files),
+        Subject::Dependency { unit, .. } => unit.to_string(),
+        Subject::Unit { .. } | Subject::Dir { .. } | Subject::Repo => f.subject.render(),
+    }
+}
+
+/// What holds a finding's subject inside its place: a method's type, a
+/// dependency's package.
+pub fn owner_of(f: &Finding) -> Option<&str> {
+    match &f.subject {
+        Subject::Symbol {
+            owner: Some(owner), ..
+        } => Some(owner.as_str()),
+        Subject::Dependency { package, .. } => Some(package.as_str()),
+        _ => None,
+    }
+}
+
+pub fn path_of(subject: &Subject) -> Option<&ProjectPath> {
+    match subject {
+        Subject::Symbol { path, .. } | Subject::Import { path, .. } | Subject::File { path } => {
+            Some(path)
+        }
+        Subject::Cycle { .. }
+        | Subject::Dependency { .. }
+        | Subject::Unit { .. }
+        | Subject::Dir { .. }
+        | Subject::Repo => None,
+    }
+}
+
+/// The severity every finding shares, if they share one.
+pub fn shared_severity(findings: &[&Finding]) -> Option<Severity> {
+    let first = findings.first()?.severity;
+    findings
+        .iter()
+        .all(|f| f.severity == first)
+        .then_some(first)
+}
+
+pub fn severity_noun(severity: Option<Severity>, count: usize) -> &'static str {
+    match severity {
+        Some(Severity::Error) => plural(count, "error", "errors"),
+        Some(Severity::Warning) => plural(count, "warning", "warnings"),
+        Some(Severity::Info) => plural(count, "info finding", "info findings"),
+        None => plural(count, "finding", "findings"),
+    }
+}
+
+pub fn plural(count: usize, one: &'static str, many: &'static str) -> &'static str {
+    match count {
+        1 => one,
+        _ => many,
+    }
+}
+
+/// Lines added and removed, signed: `+31 −31`, `−117`, or nothing.
+pub fn signed(delta: LineDelta) -> String {
+    figures::signed_lines(delta.added as u64, delta.removed as u64, Glyphs::Unicode)
+        .into_iter()
+        .filter(|said| !said.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn changed_lines(delta: LineDelta) -> String {
+    match signed(delta) {
+        said if said.is_empty() => said,
+        said => format!("{said} lines"),
+    }
+}
+
+/// Why kndo plans no fix for a finding.
+pub fn no_fix_said(f: &Finding) -> &'static str {
+    match certain_enough_to_edit(f) {
+        false => "kndo edits only what it is certain about",
+        true => "kndo has no edit for this finding",
+    }
+}
+
+/// What a check's safe fixes do, said for the fix now tally.
+pub fn fix_does(check: Check) -> &'static str {
+    match check {
+        Check::Unused => "remove code nothing uses",
+        Check::InternalOnly => "make exported items private to their file",
+        Check::PrivateTypeLeak => "make leaked private types public",
+        Check::Cyclic => "turn type-only cycle edges into type imports",
+        Check::UnusedDependency => "remove dependencies nothing imports",
+        Check::TestOnly
+        | Check::UndeclaredDependency
+        | Check::UnresolvedImport
+        | Check::VersionSkew
+        | Check::Duplicate
+        | Check::Untested
+        | Check::Crap
+        | Check::Boundary
+        | Check::Metric
+        | Check::Pattern => "apply the planned edit",
+    }
+}
+
+/// What a check finds, said for the noted tally.
+pub fn finds(check: Check) -> &'static str {
+    match check {
+        Check::Unused => "code nothing uses",
+        Check::InternalOnly => "exports only their own file uses",
+        Check::TestOnly => "code that only tests call",
+        Check::Cyclic => "import cycles between files",
+        Check::UnusedDependency => "dependencies nothing imports",
+        Check::UndeclaredDependency => "packages imported but not declared",
+        Check::UnresolvedImport => "imports kndo could not resolve",
+        Check::VersionSkew => "packages pinned at different versions",
+        Check::Duplicate => "identical function bodies",
+        Check::PrivateTypeLeak => "public signatures that expose private types",
+        Check::Untested => "live code no test covers",
+        Check::Crap => "complex code with little coverage",
+        Check::Boundary => "imports across a forbidden boundary",
+        Check::Metric => "graph metrics past their threshold",
+        Check::Pattern => "code that breaks a pattern rule",
+    }
+}
+
+/// The one cause a group of findings shares, said once for all of them.
+pub fn cause_said(check: Check, name: &str) -> String {
+    match check {
+        Check::UnresolvedImport => format!("import `{name}` could not be resolved"),
+        Check::UndeclaredDependency => format!("package `{name}` is imported but not declared"),
+        Check::UnusedDependency => format!("package `{name}` is declared but nothing imports it"),
+        Check::VersionSkew => format!("package `{name}` is pinned at different versions"),
+        Check::Unused
+        | Check::InternalOnly
+        | Check::TestOnly
+        | Check::Cyclic
+        | Check::Duplicate
+        | Check::PrivateTypeLeak
+        | Check::Untested
+        | Check::Crap
+        | Check::Boundary
+        | Check::Metric
+        | Check::Pattern => format!("{} on `{name}`", check.as_str()),
+    }
+}

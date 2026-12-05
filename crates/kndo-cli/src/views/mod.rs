@@ -1,6 +1,7 @@
 //! Surco `Doc` builders and multi-surface renderer (`text`, `markdown`, `html`).
 
 pub mod check;
+pub mod finding;
 pub mod fix;
 pub mod graph;
 pub mod health;

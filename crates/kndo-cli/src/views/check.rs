@@ -11,13 +11,17 @@
 //! shows up, `--diff` and `--baseline` included. `--only cyclic` keeps its
 //! diagram page.
 
+use crate::views::finding::{
+    cause_said, changed_lines, finding_row, finds, fix_does, lead, no_fix_said, owner_of, path_of,
+    place_of, plural, severity_noun, shared_severity, signed,
+};
 use crate::views::{cache_label, counted, finding_label, format_cycle_chain, workspace_name};
 use kndo::analyze::CheckOptions;
 use kndo::{
     Check, Confidence, DeclIdx, DiffReport, FileOp, FileRole, Finding, FindingId, Fix, FixOptions,
-    FixSafety, Group, ImportResolution, ImportShape, ImportTiming, LineDelta, NodeRef, Pile,
-    PlannedFix, ProjectPath, Receiver, RefKind, Report, Resolution, Severity, Span, Subject,
-    SymbolId, Triage, Workspace,
+    FixSafety, Group, ImportResolution, ImportShape, ImportTiming, NodeRef, Pile, PlannedFix,
+    ProjectPath, Receiver, RefKind, Report, Resolution, Severity, Span, Subject, SymbolId, Triage,
+    Workspace,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -29,7 +33,7 @@ use surco_core::components::{
 use surco_core::diagram::{Diagram, Direction, Flowchart, Node as DiagramNode, Stroke};
 use surco_core::figures;
 use surco_core::width::INDENT;
-use surco_core::{Block, Depth, Doc, Glyphs, Line, Mark};
+use surco_core::{Block, Depth, Doc, Line, Mark};
 use surco_tokens::{Syntax, Tone};
 
 /// Source files read for snippets, by path, so each is read once per page.
@@ -726,86 +730,6 @@ impl<'a> Page<'a> {
     }
 }
 
-/// A finding as two lines: what is wrong, then where it is, the check, how
-/// sure kndo is, and the fix it planned. Every listing of findings uses it.
-fn finding_row(f: &Finding, fix: Option<&PlannedFix>, with_id: bool) -> [Line; 2] {
-    let said = lead(f.severity).plain(f.message.as_str());
-    let mut place = Line::new().plain(INDENT).plain(INDENT).plain(place_of(f));
-    if let Some(owner) = owner_of(f) {
-        place = place.push(Tone::Muted, format!(" › {owner}"));
-    }
-    place = place.push(
-        Tone::Muted,
-        format!(" · {} · {}", finding_label(f), f.confidence.as_str()),
-    );
-    match fix {
-        Some(planned) if planned.fix.safety == FixSafety::Safe => {
-            place = place.push(Tone::Muted, " · ").push(Tone::Done, "safe fix");
-            let delta = signed(planned.lines);
-            if !delta.is_empty() {
-                place = place.push(Tone::Muted, format!(" {delta}"));
-            }
-        }
-        Some(_) => place = place.push(Tone::Muted, " · unsafe fix"),
-        None => {}
-    }
-    if with_id {
-        place = place.push(Tone::Muted, format!(" · {}", f.id.as_str()));
-    }
-    [said, place]
-}
-
-/// A row's opening: the caution mark for a warning, the failed mark for an
-/// error, and the same width blank for info.
-fn lead(severity: Severity) -> Line {
-    let line = Line::new().plain(INDENT);
-    let mark = match severity {
-        Severity::Error => Mark::Failed,
-        Severity::Warning => Mark::Caution,
-        Severity::Info => return line.plain("  "),
-    };
-    line.push(mark.tone(), Glyphs::Unicode.mark(mark).to_string())
-        .plain(" ")
-}
-
-/// Where a finding is: `path:line`, a cycle's chain, or the unit it names.
-fn place_of(f: &Finding) -> String {
-    let line = f.lines.map(|l| format!(":{}", l.start)).unwrap_or_default();
-    match &f.subject {
-        Subject::Symbol { path, .. } | Subject::Import { path, .. } | Subject::File { path } => {
-            format!("{path}{line}")
-        }
-        Subject::Cycle { files } => format_cycle_chain(files),
-        Subject::Dependency { unit, .. } => unit.to_string(),
-        Subject::Unit { .. } | Subject::Dir { .. } | Subject::Repo => f.subject.render(),
-    }
-}
-
-/// What holds a finding's subject inside its place: a method's type, a
-/// dependency's package.
-fn owner_of(f: &Finding) -> Option<&str> {
-    match &f.subject {
-        Subject::Symbol {
-            owner: Some(owner), ..
-        } => Some(owner.as_str()),
-        Subject::Dependency { package, .. } => Some(package.as_str()),
-        _ => None,
-    }
-}
-
-fn path_of(subject: &Subject) -> Option<&ProjectPath> {
-    match subject {
-        Subject::Symbol { path, .. } | Subject::Import { path, .. } | Subject::File { path } => {
-            Some(path)
-        }
-        Subject::Cycle { .. }
-        | Subject::Dependency { .. }
-        | Subject::Unit { .. }
-        | Subject::Dir { .. }
-        | Subject::Repo => None,
-    }
-}
-
 /// The source line a finding starts on, trimmed.
 fn source_line(ws: &Workspace, f: &Finding, sources: &mut Sources) -> Option<String> {
     let path = path_of(&f.subject)?;
@@ -902,117 +826,6 @@ fn symbol_of(
                 == owner
         })
         .nth(nth as usize)
-}
-
-fn no_fix_said(f: &Finding) -> &'static str {
-    match kndo::certain_enough_to_edit(f) {
-        false => "kndo edits only what it is certain about",
-        true => "kndo has no edit for this finding",
-    }
-}
-
-/// The severity every finding shares, if they share one.
-fn shared_severity(findings: &[&Finding]) -> Option<Severity> {
-    let first = findings.first()?.severity;
-    findings
-        .iter()
-        .all(|f| f.severity == first)
-        .then_some(first)
-}
-
-fn severity_noun(severity: Option<Severity>, count: usize) -> &'static str {
-    match severity {
-        Some(Severity::Error) => plural(count, "error", "errors"),
-        Some(Severity::Warning) => plural(count, "warning", "warnings"),
-        Some(Severity::Info) => plural(count, "info finding", "info findings"),
-        None => plural(count, "finding", "findings"),
-    }
-}
-
-fn plural(count: usize, one: &'static str, many: &'static str) -> &'static str {
-    match count {
-        1 => one,
-        _ => many,
-    }
-}
-
-/// Lines added and removed, signed: `+31 −31`, `−117`, or nothing.
-fn signed(delta: LineDelta) -> String {
-    figures::signed_lines(delta.added as u64, delta.removed as u64, Glyphs::Unicode)
-        .into_iter()
-        .filter(|said| !said.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn changed_lines(delta: LineDelta) -> String {
-    match signed(delta) {
-        said if said.is_empty() => said,
-        said => format!("{said} lines"),
-    }
-}
-
-/// What a check's safe fixes do, said for the fix now tally.
-fn fix_does(check: Check) -> &'static str {
-    match check {
-        Check::Unused => "remove code nothing uses",
-        Check::InternalOnly => "make exported items private to their file",
-        Check::PrivateTypeLeak => "make leaked private types public",
-        Check::Cyclic => "turn type-only cycle edges into type imports",
-        Check::UnusedDependency => "remove dependencies nothing imports",
-        Check::TestOnly
-        | Check::UndeclaredDependency
-        | Check::UnresolvedImport
-        | Check::VersionSkew
-        | Check::Duplicate
-        | Check::Untested
-        | Check::Crap
-        | Check::Boundary
-        | Check::Metric
-        | Check::Pattern => "apply the planned edit",
-    }
-}
-
-/// What a check finds, said for the noted tally.
-fn finds(check: Check) -> &'static str {
-    match check {
-        Check::Unused => "code nothing uses",
-        Check::InternalOnly => "exports only their own file uses",
-        Check::TestOnly => "code that only tests call",
-        Check::Cyclic => "import cycles between files",
-        Check::UnusedDependency => "dependencies nothing imports",
-        Check::UndeclaredDependency => "packages imported but not declared",
-        Check::UnresolvedImport => "imports kndo could not resolve",
-        Check::VersionSkew => "packages pinned at different versions",
-        Check::Duplicate => "identical function bodies",
-        Check::PrivateTypeLeak => "public signatures that expose private types",
-        Check::Untested => "live code no test covers",
-        Check::Crap => "complex code with little coverage",
-        Check::Boundary => "imports across a forbidden boundary",
-        Check::Metric => "graph metrics past their threshold",
-        Check::Pattern => "code that breaks a pattern rule",
-    }
-}
-
-/// The one cause a group of findings shares, said once for all of them.
-fn cause_said(check: Check, name: &str) -> String {
-    match check {
-        Check::UnresolvedImport => format!("import `{name}` could not be resolved"),
-        Check::UndeclaredDependency => format!("package `{name}` is imported but not declared"),
-        Check::UnusedDependency => format!("package `{name}` is declared but nothing imports it"),
-        Check::VersionSkew => format!("package `{name}` is pinned at different versions"),
-        Check::Unused
-        | Check::InternalOnly
-        | Check::TestOnly
-        | Check::Cyclic
-        | Check::Duplicate
-        | Check::PrivateTypeLeak
-        | Check::Untested
-        | Check::Crap
-        | Check::Boundary
-        | Check::Metric
-        | Check::Pattern => format!("{} on `{name}`", check.as_str()),
-    }
 }
 
 /// How the graph resolved, for `--dig`.
