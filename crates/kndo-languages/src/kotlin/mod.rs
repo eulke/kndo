@@ -35,6 +35,10 @@ impl Language for KotlinLanguage {
         "kotlin"
     }
 
+    fn name(&self) -> &'static str {
+        "Kotlin"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["kt", "kts"]
     }

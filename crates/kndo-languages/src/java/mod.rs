@@ -35,6 +35,10 @@ impl Language for JavaLanguage {
         "java"
     }
 
+    fn name(&self) -> &'static str {
+        "Java"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["java"]
     }

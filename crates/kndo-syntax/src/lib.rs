@@ -249,6 +249,9 @@ pub trait Language: Send + Sync {
     /// Stable lowercase identifier.
     fn id(&self) -> &'static str;
 
+    /// The language's name as people write it, for a page to show.
+    fn name(&self) -> &'static str;
+
     /// File extensions claimed by this language (without leading dot).
     fn extensions(&self) -> &'static [&'static str];
 

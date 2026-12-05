@@ -35,6 +35,10 @@ impl Language for PythonLanguage {
         "python"
     }
 
+    fn name(&self) -> &'static str {
+        "Python"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["py", "pyi"]
     }

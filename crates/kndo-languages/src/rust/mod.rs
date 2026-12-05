@@ -39,6 +39,10 @@ impl Language for RustLanguage {
         "rust"
     }
 
+    fn name(&self) -> &'static str {
+        "Rust"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["rs"]
     }

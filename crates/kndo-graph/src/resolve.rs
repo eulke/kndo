@@ -5202,6 +5202,9 @@ mod tests {
         fn id(&self) -> &'static str {
             self.id
         }
+        fn name(&self) -> &'static str {
+            self.id
+        }
         fn extensions(&self) -> &'static [&'static str] {
             &["mock"]
         }

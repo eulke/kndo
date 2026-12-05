@@ -34,6 +34,10 @@ impl Language for CssLanguage {
         "css"
     }
 
+    fn name(&self) -> &'static str {
+        "CSS"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["css"]
     }

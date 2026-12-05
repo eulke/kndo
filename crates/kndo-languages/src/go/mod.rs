@@ -36,6 +36,10 @@ impl Language for GoLanguage {
         "go"
     }
 
+    fn name(&self) -> &'static str {
+        "Go"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["go"]
     }

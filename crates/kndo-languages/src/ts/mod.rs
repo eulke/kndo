@@ -43,6 +43,10 @@ impl Language for TypeScriptLanguage {
         "typescript"
     }
 
+    fn name(&self) -> &'static str {
+        "TypeScript"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]
     }

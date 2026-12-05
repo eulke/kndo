@@ -38,6 +38,10 @@ impl Language for SwiftLanguage {
         "swift"
     }
 
+    fn name(&self) -> &'static str {
+        "Swift"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["swift"]
     }
