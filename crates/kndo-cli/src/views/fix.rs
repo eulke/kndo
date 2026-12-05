@@ -1151,7 +1151,6 @@ pub struct InteractiveReview {
     /// Fixes the review did not ask about, since a fix each needs was
     /// skipped, with what it needed.
     pub skipped: Vec<SkippedFix>,
-    pub quit_early: bool,
     pub cancelled: bool,
 }
 
@@ -1272,7 +1271,6 @@ pub fn review_fixes_interactively<H: PromptHost + ?Sized>(
                             .push((later.preview.path.clone(), later.fix.title.clone()));
                     }
                 }
-                review.quit_early = true;
                 break;
             }
         }
@@ -1717,9 +1715,17 @@ export function helperUsed(): number {
         let mut host_yq = MockHost::new(96, 26);
         host_yq.push_strokes([Stroke::Insert('y'), Stroke::Insert('q')]);
         let res_yq = review_fixes_interactively(&mut host_yq, &ws, &[], &items).expect("yq");
-        assert_eq!(res_yq.chosen.len(), 1);
-        assert_eq!(res_yq.user_skipped.len(), 2);
-        assert!(res_yq.quit_early);
+        let chosen: Vec<&str> = res_yq.chosen.iter().map(|f| f.title.as_str()).collect();
+        assert_eq!(chosen, [items[0].fix.title.as_str()]);
+        let skipped: Vec<&str> = res_yq
+            .user_skipped
+            .iter()
+            .map(|(_, t)| t.as_str())
+            .collect();
+        assert_eq!(
+            skipped,
+            [items[1].fix.title.as_str(), items[2].fix.title.as_str()]
+        );
 
         // `Esc` (`Stroke::Decline`) cancels with zero chosen
         let mut host_esc = MockHost::new(96, 26);
@@ -1819,7 +1825,6 @@ export function helperUsed(): number {
         })
         .expect("run a_q");
         let res_aq = run_aq.into_result().expect("a_q result");
-        assert!(res_aq.quit_early);
         assert!(!res_aq.cancelled);
         assert_eq!(res_aq.chosen.len(), 2);
         assert_eq!(res_aq.chosen[0].title, items[0].fix.title);
@@ -1832,9 +1837,17 @@ export function helperUsed(): number {
         let mut host_yq = MockHost::new(96, 26);
         host_yq.push_strokes([Stroke::Insert('y'), Stroke::Insert('q')]);
         let res_yq = review_fixes_interactively(&mut host_yq, &ws, &[], &items).expect("y then q");
-        assert!(res_yq.quit_early);
-        assert_eq!(res_yq.chosen.len(), 1);
-        assert_eq!(res_yq.user_skipped.len(), 2);
+        let chosen: Vec<&str> = res_yq.chosen.iter().map(|f| f.title.as_str()).collect();
+        assert_eq!(chosen, [items[0].fix.title.as_str()]);
+        let skipped: Vec<&str> = res_yq
+            .user_skipped
+            .iter()
+            .map(|(_, t)| t.as_str())
+            .collect();
+        assert_eq!(
+            skipped,
+            [items[1].fix.title.as_str(), items[2].fix.title.as_str()]
+        );
 
         // `a` on Safe[0], then `Esc` on Unsafe[1] -> cancelled, 0 chosen
         let mut host_a_esc = MockHost::new(96, 26);
