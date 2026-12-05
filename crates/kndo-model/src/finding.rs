@@ -293,6 +293,10 @@ pub struct Finding {
     pub rule_id: Option<SmolStr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack: Option<SmolStr>,
+    /// The `unused` findings this one holds only because of: what its subject
+    /// is used by is itself unused. Sorted, without repeats.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<FindingId>,
 }
 
 impl Finding {
@@ -315,6 +319,7 @@ impl Finding {
             message: message.into(),
             rule_id: None,
             pack: None,
+            depends_on: Vec::new(),
         }
     }
 
@@ -341,7 +346,19 @@ impl Finding {
             message: message.into(),
             rule_id: Some(rule_id),
             pack,
+            depends_on: Vec::new(),
         }
+    }
+
+    /// Records that this finding holds only while `dependencies` hold, so it is
+    /// never more confident than the least confident of them.
+    pub fn depend_on<'a>(&mut self, dependencies: impl IntoIterator<Item = &'a Finding>) {
+        for dependency in dependencies {
+            self.depends_on.push(dependency.id.clone());
+            self.confidence = self.confidence.max(dependency.confidence);
+        }
+        self.depends_on.sort();
+        self.depends_on.dedup();
     }
 }
 
@@ -421,4 +438,39 @@ pub enum RuleEffect {
     ToolingRoot,
     Witness,
     Exempt,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unused_symbol(name: &str, confidence: Confidence) -> Finding {
+        Finding::new(
+            Check::Unused,
+            Severity::Warning,
+            confidence,
+            Subject::Symbol {
+                path: ProjectPath::new("src/a.rs"),
+                owner: None,
+                name: SmolStr::new(name),
+                nth: 0,
+            },
+            None,
+            format!("function `{name}` is never used"),
+        )
+    }
+
+    #[test]
+    fn depend_on_keeps_ids_sorted_once_and_the_least_confidence() {
+        let a = unused_symbol("a", Confidence::Certain);
+        let b = unused_symbol("b", Confidence::Probable);
+        let mut finding = unused_symbol("c", Confidence::Certain);
+
+        finding.depend_on([&b, &a, &b]);
+
+        let mut expected = vec![a.id.clone(), b.id.clone()];
+        expected.sort();
+        assert_eq!(finding.depends_on, expected);
+        assert_eq!(finding.confidence, Confidence::Probable);
+    }
 }
