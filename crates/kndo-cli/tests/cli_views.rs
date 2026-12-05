@@ -2334,6 +2334,70 @@ fn fix_keeps_an_unused_file_that_used_code_imports() {
     );
 }
 
+/// `helper` is used only by unused code, but an import in used code names
+/// it: removing it would break that import, so it keeps its code and says
+/// why, while the unused code that used it goes.
+#[test]
+fn fix_keeps_an_unused_symbol_that_an_import_still_names() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    fs::write(
+        root.join("package.json"),
+        "{\"name\": \"names-demo\", \"private\": true, \"main\": \"src/main.ts\"}\n",
+    )
+    .expect("write package.json");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    for (path, text) in [
+        (
+            "src/main.ts",
+            "import { a } from \"./a\";\nimport { other } from \"./h\";\n\n\
+             export function run(): number {\n  return a() + other();\n}\n",
+        ),
+        (
+            "src/h.ts",
+            "export function helper(): number {\n  return 2;\n}\n\n\
+             export function other(): number {\n  return 3;\n}\n",
+        ),
+        (
+            "src/a.ts",
+            "import { helper } from \"./h\";\n\n\
+             export function a(): number {\n  return 1;\n}\n\n\
+             function old(): number {\n  return helper();\n}\n",
+        ),
+    ] {
+        fs::write(root.join(path), text).expect("write source");
+    }
+
+    let full = run_kndo(
+        root,
+        &[
+            "check",
+            ".",
+            "--full",
+            "--fail-on",
+            "none",
+            "--color",
+            "never",
+        ],
+        &[],
+    );
+    let full_out = String::from_utf8_lossy(&full.stdout);
+    assert!(
+        full_out
+            .lines()
+            .any(|l| l.trim_start().starts_with("no fix")
+                && l.contains("remove the import in `src/a.ts` first")),
+        "{full_out}"
+    );
+
+    let written = run_kndo(root, &["fix", ".", "--color", "never"], &[]);
+    assert!(written.status.success());
+    let h = fs::read_to_string(root.join("src/h.ts")).expect("read h.ts");
+    assert!(h.contains("function helper"), "{h}");
+    let a = fs::read_to_string(root.join("src/a.ts")).expect("read a.ts");
+    assert!(!a.contains("function old"), "{a}");
+}
+
 #[test]
 fn fix_write_removes_an_unused_chain_in_one_round() {
     let dir = create_chained_unused_repo();

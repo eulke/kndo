@@ -437,7 +437,7 @@ struct UnusedReexports<'a> {
 
 /// Adds the `unused` findings of the unused code an `internal-only` finding for
 /// `sid` relies on: code in another file that refers to it or to a member of
-/// it, re-exports it, or names it in an exported signature.
+/// it, imports or re-exports it, or names it in an exported signature.
 fn internal_only_dependencies<'a>(
     graph: &CodeGraph,
     unused: &'a UnusedCode,
@@ -453,6 +453,11 @@ fn internal_only_dependencies<'a>(
     {
         if e.from_file != sid.file {
             dependencies.extend(unused.finding_for(e.from_file, e.from_symbol));
+        }
+    }
+    for (file, import) in graph.imports_naming(sid) {
+        if file != sid.file {
+            dependencies.extend(unused.finding_at(graph, file, import.span));
         }
     }
     let sym = graph.symbol(sid);

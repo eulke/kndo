@@ -1,8 +1,8 @@
 use crate::cache::CacheStats;
 use kndo_model::{
-    DeclIdx, FileIR, FileId, ImportResolution, ImportTiming, LanguageSemantics, LineSpan,
-    ManifestIncomplete, ProjectPath, RefIdx, Resolution, ResolutionStats, Span, Symbol, SymbolId,
-    UnitId, UnitSpec,
+    DeclIdx, FileIR, FileId, Import, ImportResolution, ImportShape, ImportTiming,
+    LanguageSemantics, LineSpan, ManifestIncomplete, ProjectPath, RefIdx, Resolution,
+    ResolutionStats, Span, Symbol, SymbolId, UnitId, UnitSpec,
 };
 use smol_str::SmolStr;
 use std::collections::{BTreeMap, HashMap};
@@ -137,6 +137,54 @@ impl CodeGraph {
 
     pub fn outgoing_for(&self, id: SymbolId) -> &[ResolvedEdge] {
         self.outgoing_refs.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// The imports that bind or re-export `id` by name, each with the file it
+    /// sits in: an import resolving to `id`'s file whose binding names `id`,
+    /// or names a member only when no top-level symbol of that file has the
+    /// name, as an export lookup reads it.
+    pub fn imports_naming(&self, id: SymbolId) -> Vec<(FileId, &Import)> {
+        let Some(target) = self.files.get(id.file.index()) else {
+            return Vec::new();
+        };
+        let named = |s: &Symbol, name: &SmolStr| {
+            &s.name == name
+                || s.exported_as.as_ref() == Some(name)
+                || s.additional_exports.contains(name)
+        };
+        let top_level = |s: &Symbol| s.owner.is_none() && s.owner_type.is_none();
+        let symbol = self.symbol(id);
+        let names_it = |name: &SmolStr| {
+            named(symbol, name)
+                && (top_level(symbol)
+                    || !target
+                        .ir
+                        .symbols
+                        .iter()
+                        .any(|s| top_level(s) && named(s, name)))
+        };
+        let importers = self
+            .file_imported_by
+            .get(id.file.index())
+            .into_iter()
+            .flatten();
+        let mut found = Vec::new();
+        for &importer in importers.chain([&id.file]) {
+            let file = self.file(importer);
+            for (import, resolution) in file.ir.imports.iter().zip(&file.import_resolutions) {
+                let (ImportShape::Bindings(bindings) | ImportShape::Reexport(bindings)) =
+                    &import.shape
+                else {
+                    continue;
+                };
+                if matches!(resolution, ImportResolution::Files(targets) if targets.contains(&id.file))
+                    && bindings.iter().any(|b| names_it(&b.imported))
+                {
+                    found.push((importer, import));
+                }
+            }
+        }
+        found
     }
 }
 

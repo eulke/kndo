@@ -104,7 +104,9 @@ pub fn plan_fixes_for_report(
                     nth,
                 },
             ) => {
-                if !certain_enough_to_edit(finding) {
+                if !certain_enough_to_edit(finding)
+                    || !used_importers(ws, &report.findings, finding).is_empty()
+                {
                     None
                 } else {
                     plan_symbol_fix(
@@ -128,7 +130,9 @@ pub fn plan_fixes_for_report(
                     nth,
                 },
             ) => {
-                if !certain_enough_to_edit(finding) {
+                if !certain_enough_to_edit(finding)
+                    || !used_importers(ws, &report.findings, finding).is_empty()
+                {
                     None
                 } else {
                     let target_vis = infer_internal_target_visibility(
@@ -337,40 +341,63 @@ fn removes(ws: &Workspace, finding: &Finding, path: &ProjectPath, span: Span) ->
         }
 }
 
-/// The files that import the file `finding` reports from code that none of
-/// the findings it depends on removes: deleting the file breaks them.
+/// The files with an import that the fix for `finding` breaks, in code that
+/// none of the findings it depends on removes: an import of the file an
+/// `unused` finding deletes, one that names the symbol it removes, or one in
+/// another file that names the symbol an `internal-only` finding narrows.
 pub fn used_importers(ws: &Workspace, findings: &[Finding], finding: &Finding) -> Vec<ProjectPath> {
-    let Subject::File { path } = &finding.subject else {
-        return Vec::new();
+    let imports: Vec<(FileId, Span)> = match (finding.check, &finding.subject) {
+        (Check::Unused, Subject::File { path }) => {
+            let Some(file) = ws.graph.file_by_path(path) else {
+                return Vec::new();
+            };
+            let importers = ws.graph.file_imported_by.get(file.id.index());
+            importers
+                .into_iter()
+                .flatten()
+                .flat_map(|&importer| {
+                    let g = ws.graph.file(importer);
+                    g.ir.imports
+                        .iter()
+                        .zip(&g.import_resolutions)
+                        .filter(|(_, res)| {
+                            matches!(res, ImportResolution::Files(targets) if targets.contains(&file.id))
+                        })
+                        .map(move |(import, _)| (importer, import.span))
+                })
+                .collect()
+        }
+        (
+            Check::Unused | Check::InternalOnly,
+            Subject::Symbol {
+                path,
+                owner,
+                name,
+                nth,
+            },
+        ) => {
+            let Some((_, sid, _)) = find_symbol(ws, path, owner.as_deref(), name, *nth) else {
+                return Vec::new();
+            };
+            ws.graph
+                .imports_naming(sid)
+                .into_iter()
+                .filter(|&(file, _)| finding.check == Check::Unused || file != sid.file)
+                .map(|(file, import)| (file, import.span))
+                .collect()
+        }
+        _ => return Vec::new(),
     };
-    let Some(file) = ws.graph.file_by_path(path) else {
-        return Vec::new();
-    };
-    let dependencies: Vec<&Finding> = findings
+    let removed_with: Vec<&Finding> = findings
         .iter()
         .filter(|f| finding.depends_on.contains(&f.id))
+        .chain([finding])
         .collect();
-    let mut importers = Vec::new();
-    for &importer in ws
-        .graph
-        .file_imported_by
-        .get(file.id.index())
-        .into_iter()
-        .flatten()
-    {
-        let g = ws.graph.file(importer);
-        let breaks =
-            g.ir.imports
-                .iter()
-                .zip(&g.import_resolutions)
-                .any(|(import, res)| {
-                    matches!(res, ImportResolution::Files(targets) if targets.contains(&file.id))
-                        && !dependencies
-                            .iter()
-                            .any(|d| removes(ws, d, &g.path, import.span))
-                });
-        if breaks {
-            importers.push(g.path.clone());
+    let mut importers: Vec<ProjectPath> = Vec::new();
+    for (file, span) in imports {
+        let path = &ws.graph.file(file).path;
+        if !removed_with.iter().any(|d| removes(ws, d, path, span)) && !importers.contains(path) {
+            importers.push(path.clone());
         }
     }
     importers

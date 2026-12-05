@@ -26,6 +26,8 @@
 //! An unused file is deleted whole, which breaks every import of it that
 //! stays. Its finding depends on the unused code its imports sit in; an import
 //! in used code stays, so the finding names the file that imports it instead.
+//! Removing an unused symbol likewise breaks every import that names it, so
+//! its finding depends on the unused code such an import sits in.
 //!
 //! A finding that holds only because the code using its subject is unused
 //! lists those `unused` findings in `depends_on`, names them in its message,
@@ -377,6 +379,16 @@ pub fn compute_unused_code(
                 .dead_files
                 .iter()
                 .filter_map(|f| file_candidate_of.get(f).copied()),
+        );
+        // Removing the symbol breaks every import that names it: one in
+        // unused code goes with that code, one in used code keeps the fix
+        // back (see `kndo::fix::used_importers`).
+        depends_on.extend(
+            graph
+                .imports_naming(sid)
+                .into_iter()
+                .filter_map(|(file, import)| unused_at(file, import.span))
+                .filter(|&on| on != index),
         );
         depends_on.sort_unstable();
         depends_on.dedup();

@@ -91,9 +91,9 @@ When new findings have a safe fix, `next` offers `kndo fix --cascade <path>`. Af
 | Check | Languages / Scope | Edit performed |
 |---|---|---|
 | `unused` (file) | All languages (non-generated, `Certain`) | Deletes the unreachable file (disable with `--no-delete-files`). A file that used code still imports gets no fix: remove that import first |
-| `unused` (symbol) | TS/JS, Rust, Go, Python, Java, Kotlin, Swift | Removes undecorated top-level/method declaration together with contiguous doc-comments (`///`, `/** ... */`, `//`, `#`) |
+| `unused` (symbol) | TS/JS, Rust, Go, Python, Java, Kotlin, Swift | Removes undecorated top-level/method declaration together with contiguous doc-comments (`///`, `/** ... */`, `//`, `#`). A symbol that an import in used code names gets no fix: remove that import first |
 | `unused` (CSS) | CSS | Removes unused `--custom-property`, `@keyframes`, or `.class` rule (only when sole selector — shared `.live, .dead` rules are never touched) |
-| `internal-only` | TS/JS, Rust, Java, Kotlin, Swift (`Certain`) | Narrows visibility (`export fn` → `fn`, `pub` → private or `pub(crate)`, `public` → package-private/`internal`), to the file when only the file uses the symbol once the unused code its finding depends on goes |
+| `internal-only` | TS/JS, Rust, Java, Kotlin, Swift (`Certain`) | Narrows visibility (`export fn` → `fn`, `pub` → private or `pub(crate)`, `public` → package-private/`internal`), to the file when only the file uses the symbol once the unused code its finding depends on goes. A symbol that an import in another used file names gets no fix |
 | `cyclic` (type-only edge) | TypeScript / JS | Converts `import { Foo } from './a'` → `import type { Foo } from './a'` when every direct reference across that cycle edge is in a type position and the cycle's files load no other cycle without it |
 
 ### `Unsafe` (requires `--unsafe`)

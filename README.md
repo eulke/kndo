@@ -132,7 +132,7 @@ All commands accept global `--full`, `--dig`, `--format text|json|markdown|html`
 | `metric` | Declarative `[[metrics]]` thresholds (`fan-out`, `fan-in`, `blast-radius`, `cyclomatic`, `param-count`, `unit-deps`, `file-count`, `count`) | Diagnostic |
 | `pattern` | Declarative `[[patterns]]` rules (`forbid_calls`, `match_symbol` + `require`, `forbid_extensions`, `max_name_len`) | Diagnostic |
 
-A reference from unused code is not evidence of use, so one run reports what removing that code would leave behind: the declarations, files, exports, test-only symbols and dependencies that only unused code uses or imports, and the types only an internal-only signature exposes. A package only unused code imports is no undeclared dependency. Such a finding names that code in its message and lists those findings in `depends_on`, and `kndo fix` writes its fix only together with theirs. An unused file that used code still imports gets no fix until that import goes.
+A reference from unused code is not evidence of use, so one run reports what removing that code would leave behind: the declarations, files, exports, test-only symbols and dependencies that only unused code uses or imports, and the types only an internal-only signature exposes. A package only unused code imports is no undeclared dependency. Such a finding names that code in its message and lists those findings in `depends_on`, and `kndo fix` writes its fix only together with theirs. An unused file that used code still imports, or a symbol that such an import names, gets no fix until that import goes.
 
 Details on safety levels, syntax guard, and cascade behavior: **[docs/AUTOFIX.md](docs/AUTOFIX.md)**.
 

@@ -3,16 +3,17 @@
 //! the edited project holds exactly the first report's findings, minus the
 //! ones whose fix was written, minus the ones whose subject sat inside code a
 //! written fix removed. Nothing new, nothing else missing, and no fix removes
-//! what code that stays still uses. Each project pairs a fix with the checks
-//! its edit could change, and runs as `kndo fix` and as `kndo fix --unsafe`.
+//! what code that stays still uses, nor leaves an import that stays naming
+//! nothing. Each project pairs a fix with the checks its edit could change,
+//! and runs as `kndo fix` and as `kndo fix --unsafe`.
 #![cfg(test)]
 
 use kndo::analyze::CheckOptions;
 use kndo::{
-    Check, Confidence, DiskSource, FileOp, Finding, FindingId, Fix, FixOptions, FixOutcome, Kndo,
-    LineSpan, Report, Subject, Workspace,
+    Check, Confidence, DiskSource, FileOp, Finding, FindingId, Fix, FixOptions, FixOutcome,
+    ImportResolution, ImportShape, Kndo, LineSpan, Report, Subject, Visibility, Workspace,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 fn open(dir: &Path) -> Workspace {
@@ -24,11 +25,13 @@ fn open(dir: &Path) -> Workspace {
 }
 
 /// One round of `kndo fix` on a project: the report it read, what it
-/// wrote, and the report of the edited project.
+/// wrote, the report of the edited project, and the imports that named a
+/// symbol before the round and name nothing after it.
 struct Round {
     first: Report,
     written: FixOutcome,
     second: Report,
+    dangling: Vec<String>,
 }
 
 impl Round {
@@ -66,12 +69,47 @@ fn one_round(files: &[(&str, &str)], include_unsafe: bool) -> Round {
     };
     let fixes = ws.plan_fixes_for_report(&first, &opts).unwrap();
     let written = ws.apply_selected_fixes(&fixes, false).unwrap();
-    let second = open(dir.path()).check(CheckOptions::default());
+    let edited = open(dir.path());
+    let second = edited.check(CheckOptions::default());
+    let after = import_bindings(&edited);
+    let dangling = import_bindings(&ws)
+        .into_iter()
+        .filter(|(binding, named)| *named && after.get(binding) == Some(&false))
+        .map(|(binding, _)| binding)
+        .collect();
     Round {
         first,
         written,
         second,
+        dangling,
     }
+}
+
+/// Every name an import binds or re-exports, as `file: specifier name`, and
+/// whether a file the import resolves to declares a symbol by that name that
+/// the import can see: any in its own file, one visible beyond its file in
+/// another.
+fn import_bindings(ws: &Workspace) -> BTreeMap<String, bool> {
+    let graph = ws.graph();
+    let mut bindings = BTreeMap::new();
+    for file in &graph.files {
+        for (import, resolution) in file.ir.imports.iter().zip(&file.import_resolutions) {
+            let (ImportShape::Bindings(names) | ImportShape::Reexport(names)) = &import.shape
+            else {
+                continue;
+            };
+            for name in names {
+                let named = matches!(resolution, ImportResolution::Files(targets)
+                if targets.iter().any(|&t| graph.file(t).ir.symbols.iter().any(|s| {
+                    (s.name == name.imported || s.exported_as.as_ref() == Some(&name.imported))
+                        && (t == file.id || s.visibility > Visibility::File)
+                })));
+                let binding = format!("{}: {} {}", file.path, import.specifier, name.imported);
+                bindings.insert(binding, named);
+            }
+        }
+    }
+    bindings
 }
 
 /// The bytes of `lines` in `text` from their first non-blank byte to the
@@ -167,12 +205,13 @@ fn assert_holds(round: &Round, files: &[(&str, &str)], mode: &str) {
         })
         .collect();
     assert!(
-        new.is_empty() && missing.is_empty() && orphaned.is_empty(),
+        new.is_empty() && missing.is_empty() && orphaned.is_empty() && round.dangling.is_empty(),
         "{mode}: one round broke the invariant\nnew:\n{}\nmissing:\n{}\nwritten while what it \
-         depends on stays:\n{}\nwritten: {:?}\nskipped: {:?}",
+         depends on stays:\n{}\nimports naming nothing:\n{}\nwritten: {:?}\nskipped: {:?}",
         new.join("\n"),
         missing.join("\n"),
         orphaned.join("\n"),
+        round.dangling.join("\n"),
         written.iter().map(|fix| &fix.title).collect::<Vec<_>>(),
         round.written.skipped
     );
@@ -604,6 +643,56 @@ fn typescript_an_import_in_unused_code_declares_nothing() {
         ["one-round -> left-pad-x", "one-round -> yaml-x"]
     );
     assert!(safe.wrote_fix_for("src/lib.ts#neverCalled"));
+}
+
+/// unused × import: a symbol that an import in used code names gets no fix,
+/// however unused it is, and no export narrows from under such an import:
+/// either edit breaks the import. An import in an unused file goes with the
+/// file, so the symbol it names goes in the same round.
+#[test]
+fn typescript_a_symbol_an_import_names_goes_only_with_the_import() {
+    let files = [
+        (
+            "package.json",
+            "{\n  \"name\": \"one-round\",\n  \"private\": true,\n  \"main\": \"src/main.ts\"\n}\n",
+        ),
+        (
+            "src/main.ts",
+            "import { a } from './a';\nimport { other } from './h';\n\n\
+             export function main(): number {\n  return a() + other();\n}\n",
+        ),
+        (
+            "src/h.ts",
+            "export function helper(): number {\n  return 2;\n}\n\n\
+             export function inner(): number {\n  return 4;\n}\n\n\
+             export function other(): number {\n  return 3 + inner();\n}\n\n\
+             export function legacy(): number {\n  return 5;\n}\n",
+        ),
+        (
+            "src/a.ts",
+            "import { helper, inner } from './h';\n\n\
+             export function a(): number {\n  return 1;\n}\n\n\
+             function old(): number {\n  return helper();\n}\n",
+        ),
+        (
+            "src/stale.ts",
+            "import { legacy } from './h';\n\n\
+             export function stale(): number {\n  return 1;\n}\n",
+        ),
+    ];
+    let (safe, _) = assert_one_round_holds(&files);
+    assert!(safe.wrote_fix_for("src/a.ts#old"));
+    assert!(!safe.wrote_fix_for("src/h.ts#helper"));
+    assert!(
+        safe.finding("src/h.ts#inner")
+            .is_some_and(|f| f.check == Check::InternalOnly)
+    );
+    assert!(!safe.wrote_fix_for("src/h.ts#inner"));
+    let stale = safe.finding("src/stale.ts").unwrap();
+    let legacy = safe.finding("src/h.ts#legacy").unwrap();
+    assert_eq!(legacy.depends_on, std::slice::from_ref(&stale.id));
+    assert!(safe.wrote_fix_for("src/stale.ts"));
+    assert!(safe.wrote_fix_for("src/h.ts#legacy"));
 }
 
 /// unused × unused: a type used through a re-export keeps the module it is
