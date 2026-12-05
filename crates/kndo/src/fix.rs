@@ -958,6 +958,8 @@ struct FixWrite<'f> {
 /// is undone, and the rest of the group is tried again. What a fix depends
 /// on is settled before it is weighed, so no decision is taken back once
 /// its group is done, and nothing is written until every fix is decided.
+/// The outcome lists each fix in the order `fixes` gives it, whatever
+/// order it was weighed in.
 ///
 /// An op in a file deleted or code removed by a fix accepted before it goes
 /// with that code, so a fix whose every op does is covered, not skipped.
