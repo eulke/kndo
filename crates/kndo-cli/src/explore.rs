@@ -71,11 +71,11 @@ fn map_explore_result(result: Result<surco_tui::Exit<()>, TerminalFailure>) -> R
 
 /// The piles in the order a reader works them: what kndo will not edit
 /// first, then what it would.
-const ORDER: [Pile; 4] = [Pile::Review, Pile::FixNow, Pile::OneCause, Pile::Noted];
+const PILE_ORDER: [Pile; 4] = [Pile::Review, Pile::FixNow, Pile::OneCause, Pile::Noted];
 
 /// The rows a pile the selection is not in shows beside the detail, and the
 /// most rows an opened finding keeps above it in one pane.
-const SHOWN: usize = 3;
+const SHOWN_ROWS: usize = 3;
 
 /// What the list holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,9 +117,9 @@ enum Entry {
 /// What the detail says about the selected row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Detail {
-    /// The row itself: a finding as `kndo check --full` opens it, a group,
+    /// The row's overview: a finding as `kndo check --full` opens it, a group,
     /// a file, a symbol.
-    Itself,
+    Overview,
     Uses,
     UsedBy,
     Impact,
@@ -144,10 +144,10 @@ enum ActiveOverlay {
 struct FileItem {
     path: ProjectPath,
     language: String,
-    symbols: usize,
-    imports: usize,
-    imported_by: usize,
-    text: String,
+    symbols_count: usize,
+    imports_count: usize,
+    imported_by_count: usize,
+    search_text: String,
 }
 
 struct SymbolItem {
@@ -157,10 +157,10 @@ struct SymbolItem {
     kind: SymbolKind,
     visibility: Visibility,
     lines: LineSpan,
-    uses: usize,
-    used_by: usize,
+    uses_count: usize,
+    used_by_count: usize,
     cyclomatic: u32,
-    text: String,
+    search_text: String,
 }
 
 /// One analysis of the project and what the page lists from it.
@@ -171,13 +171,13 @@ struct Analysis {
     /// The pile each finding sits in, by its index in the report.
     piles: Vec<Pile>,
     /// What the filter matches each finding against, lowercased.
-    texts: Vec<String>,
+    search_texts: Vec<String>,
     files: Vec<FileItem>,
     symbols: Vec<SymbolItem>,
 }
 
 impl Analysis {
-    fn of(ws: Workspace) -> Self {
+    fn new(ws: Workspace) -> Self {
         let report = ws.check(CheckOptions::default());
         let every = all_fixes_options(&CheckOptions::default(), Confidence::Possible);
         let fixes = ws
@@ -192,7 +192,7 @@ impl Analysis {
                 }
             }
         }
-        let texts = report
+        let search_texts = report
             .findings
             .iter()
             .map(|f| {
@@ -214,13 +214,13 @@ impl Analysis {
             .map(|file| FileItem {
                 path: file.path.clone(),
                 language: file.ir.language.to_string(),
-                symbols: file.ir.symbols.len(),
-                imports: graph.file_imports.get(file.id.index()).map_or(0, Vec::len),
-                imported_by: graph
+                symbols_count: file.ir.symbols.len(),
+                imports_count: graph.file_imports.get(file.id.index()).map_or(0, Vec::len),
+                imported_by_count: graph
                     .file_imported_by
                     .get(file.id.index())
                     .map_or(0, Vec::len),
-                text: format!("{} {}", file.path, file.ir.language).to_lowercase(),
+                search_text: format!("{} {}", file.path, file.ir.language).to_lowercase(),
             })
             .collect();
         files.sort_by(|a, b| {
@@ -231,15 +231,15 @@ impl Analysis {
             .map(|(sid, symbol)| {
                 let selector = graph.format_symbol(sid);
                 SymbolItem {
-                    text: format!("{selector} {}", symbol.kind.as_str()).to_lowercase(),
+                    search_text: format!("{selector} {}", symbol.kind.as_str()).to_lowercase(),
                     selector,
                     path: graph.file(sid.file).path.clone(),
                     name: symbol.name.to_string(),
                     kind: symbol.kind,
                     visibility: symbol.visibility,
                     lines: graph.symbol_line_span(sid),
-                    uses: graph.outgoing_for(sid).len(),
-                    used_by: graph.incoming_for(sid).len(),
+                    uses_count: graph.outgoing_for(sid).len(),
+                    used_by_count: graph.incoming_for(sid).len(),
                     cyclomatic: u32::from(symbol.cyclomatic),
                 }
             })
@@ -252,7 +252,7 @@ impl Analysis {
             report,
             triage,
             piles,
-            texts,
+            search_texts,
             files,
             symbols,
         }
@@ -273,9 +273,9 @@ struct ListLayout {
     cells: usize,
     glyphs: Glyphs,
     /// Whether the list is the only pane.
-    alone: bool,
+    single_pane: bool,
     /// The selected row's detail, when it is opened under the row.
-    opened: Vec<Line>,
+    detail_lines: Vec<Line>,
 }
 
 /// Interactive TUI application state for `kndo explore`.
@@ -289,14 +289,14 @@ pub struct ExploreApp {
     /// filter keeps.
     cursor: [usize; 2],
     /// The groups opened to their findings.
-    opened: HashSet<(Pile, usize)>,
+    expanded_groups: HashSet<(Pile, usize)>,
     /// Whether the selected row's detail is opened under it, in one pane.
-    open: bool,
+    detail_open: bool,
     detail: Detail,
     viewport: Sight,
-    most: usize,
-    filter: String,
-    typed: TypedLine,
+    max_scroll: usize,
+    filter_query: String,
+    filter_input: TypedLine,
     overlay: ActiveOverlay,
     status: Option<Noted>,
     /// Set when a write went through and the analysis after it failed: the
@@ -311,17 +311,17 @@ impl ExploreApp {
         let name = views::workspace_name(&ws);
         let mut app = Self {
             name,
-            analysis: Analysis::of(ws),
+            analysis: Analysis::new(ws),
             view: View::Triage,
             selected: None,
             cursor: [0; 2],
-            opened: HashSet::new(),
-            open: false,
-            detail: Detail::Itself,
+            expanded_groups: HashSet::new(),
+            detail_open: false,
+            detail: Detail::Overview,
             viewport: Sight::default(),
-            most: 0,
-            filter: String::new(),
-            typed: TypedLine::holding(""),
+            max_scroll: 0,
+            filter_query: String::new(),
+            filter_input: TypedLine::holding(""),
             overlay: ActiveOverlay::None,
             status: None,
             stale: false,
@@ -334,7 +334,7 @@ impl ExploreApp {
     }
 
     fn needle(&self) -> String {
-        self.filter.trim().to_lowercase()
+        self.filter_query.trim().to_lowercase()
     }
 
     fn matches(&self, at: usize) -> bool {
@@ -342,7 +342,7 @@ impl ExploreApp {
         needle.is_empty()
             || self
                 .analysis
-                .texts
+                .search_texts
                 .get(at)
                 .is_some_and(|text| text.contains(&needle))
     }
@@ -372,7 +372,7 @@ impl ExploreApp {
                 }
                 Pile::OneCause | Pile::Noted => {
                     entries.push(Entry::Group(pile, index));
-                    if self.opened.contains(&(pile, index)) {
+                    if self.expanded_groups.contains(&(pile, index)) {
                         entries.extend(members.into_iter().map(Entry::Finding));
                     }
                 }
@@ -383,11 +383,14 @@ impl ExploreApp {
 
     /// Every row a reader can select, pile after pile.
     fn sequence(&self) -> Vec<Entry> {
-        ORDER.iter().flat_map(|&pile| self.entries(pile)).collect()
+        PILE_ORDER
+            .iter()
+            .flat_map(|&pile| self.entries(pile))
+            .collect()
     }
 
     /// The selected triage row, or the first when the selected one is gone.
-    fn entry(&self) -> Option<Entry> {
+    fn selected_entry(&self) -> Option<Entry> {
         let sequence = self.sequence();
         self.selected
             .filter(|entry| sequence.contains(entry))
@@ -407,8 +410,8 @@ impl ExploreApp {
 
     /// The selected finding and its index in the report, when a finding is
     /// selected.
-    fn finding(&self) -> Option<(usize, &Finding)> {
-        match (self.view, self.entry()) {
+    fn selected_finding(&self) -> Option<(usize, &Finding)> {
+        match (self.view, self.selected_entry()) {
             (View::Triage, Some(Entry::Finding(at))) => {
                 Some((at, self.analysis.report.findings.get(at)?))
             }
@@ -421,7 +424,7 @@ impl ExploreApp {
         self.analysis
             .files
             .iter()
-            .filter(|file| file.text.contains(&needle))
+            .filter(|file| file.search_text.contains(&needle))
             .collect()
     }
 
@@ -430,39 +433,40 @@ impl ExploreApp {
         self.analysis
             .symbols
             .iter()
-            .filter(|symbol| symbol.text.contains(&needle))
+            .filter(|symbol| symbol.search_text.contains(&needle))
             .collect()
     }
 
-    fn file(&self) -> Option<&FileItem> {
+    fn selected_file(&self) -> Option<&FileItem> {
         let files = self.files();
         files
             .get(self.cursor[0].min(files.len().saturating_sub(1)))
             .copied()
     }
 
-    fn symbol(&self) -> Option<&SymbolItem> {
+    fn selected_symbol(&self) -> Option<&SymbolItem> {
         let symbols = self.symbols();
         symbols
             .get(self.cursor[1].min(symbols.len().saturating_sub(1)))
             .copied()
     }
 
-    /// The graph node the selected row names, for `u`, `b` and `i`.
-    fn selector(&self) -> Option<String> {
+    /// The selector of the graph node the selected row names, for `u`, `b`
+    /// and `i`.
+    fn selected_node(&self) -> Option<String> {
         match self.view {
             View::Triage => {
-                let (_, f) = self.finding()?;
+                let (_, f) = self.selected_finding()?;
                 node_of(&self.analysis.ws, &f.subject).map(|node| node.selector)
             }
-            View::Files => self.file().map(|file| file.path.to_string()),
-            View::Symbols => self.symbol().map(|symbol| symbol.selector.clone()),
+            View::Files => self.selected_file().map(|file| file.path.to_string()),
+            View::Symbols => self.selected_symbol().map(|symbol| symbol.selector.clone()),
         }
     }
 
     /// Where the selected row sits in its pile: the pile, which, of how many.
     fn position(&self) -> Option<(Pile, usize, usize)> {
-        let entry = self.entry()?;
+        let entry = self.selected_entry()?;
         let pile = self.pile_of(entry);
         let rows: Vec<Entry> = match entry {
             Entry::Group(..) => self
@@ -494,7 +498,7 @@ impl ExploreApp {
                     return;
                 };
                 let at = self
-                    .entry()
+                    .selected_entry()
                     .and_then(|entry| sequence.iter().position(|e| *e == entry))
                     .unwrap_or(0);
                 let to = at.saturating_add_signed(by).min(last);
@@ -518,13 +522,13 @@ impl ExploreApp {
 
     fn go_to(&mut self, view: View) {
         self.view = view;
-        self.detail = Detail::Itself;
-        self.open = false;
+        self.detail = Detail::Overview;
+        self.detail_open = false;
         self.viewport.top = 0;
     }
 
-    fn filtered(&mut self, filter: String) {
-        self.filter = filter;
+    fn apply_filter(&mut self, query: String) {
+        self.filter_query = query;
         self.selected = self.sequence().first().copied();
         self.cursor = [0; 2];
         self.viewport.top = 0;
@@ -537,7 +541,7 @@ impl ExploreApp {
         if self.refuse_if_stale() {
             return;
         }
-        let Some((at, f)) = self.finding() else {
+        let Some((at, f)) = self.selected_finding() else {
             return;
         };
         let Some(planned) = self.analysis.triage.fix(at) else {
@@ -564,7 +568,7 @@ impl ExploreApp {
         if self.refuse_if_stale() {
             return;
         }
-        let Some((at, f)) = self.finding() else {
+        let Some((at, f)) = self.selected_finding() else {
             return;
         };
         match self.analysis.ws.plan_keep(f) {
@@ -622,7 +626,7 @@ impl ExploreApp {
             .map(ToString::to_string)
             .collect();
         let said = format!("{} · written to {}", fix.title, written.join(", "));
-        self.analyse_again(said);
+        self.reanalyze(said);
     }
 
     fn write_keep(&mut self, plan: &KeepPlan, reason: &str) {
@@ -634,7 +638,7 @@ impl ExploreApp {
                     plan.path(),
                     plan.line()
                 );
-                self.analyse_again(said);
+                self.reanalyze(said);
             }
             Err(refused) => {
                 self.status = Some(Noted::new(
@@ -647,15 +651,15 @@ impl ExploreApp {
 
     /// Analyse the project again after a write, keeping the selection at the
     /// same place in the queue, and say `written` with what is left.
-    fn analyse_again(&mut self, written: String) {
+    fn reanalyze(&mut self, written: String) {
         let place = self
-            .entry()
+            .selected_entry()
             .and_then(|entry| self.sequence().iter().position(|e| *e == entry))
             .unwrap_or(0);
         match self.analysis.ws.reopen_after_edits() {
             Ok(ws) => {
-                self.analysis = Analysis::of(ws);
-                self.opened.clear();
+                self.analysis = Analysis::new(ws);
+                self.expanded_groups.clear();
                 let sequence = self.sequence();
                 self.selected = sequence
                     .get(place.min(sequence.len().saturating_sub(1)))
@@ -677,17 +681,17 @@ impl ExploreApp {
                 ));
             }
         }
-        self.detail = Detail::Itself;
+        self.detail = Detail::Overview;
         self.viewport.top = 0;
     }
 
     // Answering.
 
-    fn pressed(&mut self, stroke: Stroke) -> Action {
+    fn handle_stroke(&mut self, stroke: Stroke) -> Action {
         match std::mem::replace(&mut self.overlay, ActiveOverlay::None) {
             ActiveOverlay::None => {
                 self.status = None;
-                self.on_the_page(stroke)
+                self.handle_page_stroke(stroke)
             }
             ActiveOverlay::Help => {
                 if !matches!(stroke, Stroke::Decline | Stroke::Insert('?' | 'q')) {
@@ -695,13 +699,13 @@ impl ExploreApp {
                 }
                 Action::keep()
             }
-            ActiveOverlay::Filter => match self.typed.apply(stroke) {
+            ActiveOverlay::Filter => match self.filter_input.apply(stroke) {
                 Edit::Editing => {
                     self.overlay = ActiveOverlay::Filter;
                     Action::keep()
                 }
                 Edit::Answered(typed) => {
-                    self.filtered(typed.value);
+                    self.apply_filter(typed.value);
                     Action::keep()
                 }
                 Edit::Declined => Action::keep(),
@@ -760,25 +764,25 @@ impl ExploreApp {
         }
     }
 
-    fn on_the_page(&mut self, stroke: Stroke) -> Action {
+    fn handle_page_stroke(&mut self, stroke: Stroke) -> Action {
         match stroke {
             Stroke::Insert('q') => return Action::leave(),
             Stroke::Decline => {
-                if self.detail != Detail::Itself {
-                    self.detail = Detail::Itself;
+                if self.detail != Detail::Overview {
+                    self.detail = Detail::Overview;
                     self.viewport.top = 0;
-                } else if self.open {
-                    self.open = false;
-                } else if !self.filter.is_empty() {
-                    self.filtered(String::new());
-                    self.typed = TypedLine::holding("");
+                } else if self.detail_open {
+                    self.detail_open = false;
+                } else if !self.filter_query.is_empty() {
+                    self.apply_filter(String::new());
+                    self.filter_input = TypedLine::holding("");
                 } else {
                     return Action::leave();
                 }
             }
             Stroke::Insert('?') => self.overlay = ActiveOverlay::Help,
             Stroke::Insert('/') => {
-                self.typed = TypedLine::holding(&self.filter);
+                self.filter_input = TypedLine::holding(&self.filter_query);
                 self.overlay = ActiveOverlay::Filter;
             }
             Stroke::Insert(key @ '1'..='3') => {
@@ -791,28 +795,28 @@ impl ExploreApp {
             Stroke::Home => self.step(isize::MIN / 2),
             Stroke::End => self.step(isize::MAX / 2),
             Stroke::PageUp => self.viewport.top = self.viewport.top.saturating_sub(8),
-            Stroke::PageDown => self.viewport.top = (self.viewport.top + 8).min(self.most),
-            Stroke::Enter => match (self.view, self.entry()) {
+            Stroke::PageDown => self.viewport.top = (self.viewport.top + 8).min(self.max_scroll),
+            Stroke::Enter => match (self.view, self.selected_entry()) {
                 (View::Triage, Some(Entry::Group(pile, index))) => {
-                    if !self.opened.remove(&(pile, index)) {
-                        self.opened.insert((pile, index));
+                    if !self.expanded_groups.remove(&(pile, index)) {
+                        self.expanded_groups.insert((pile, index));
                     }
                 }
                 _ => {
-                    self.open = !self.open || self.detail != Detail::Itself;
-                    self.detail = Detail::Itself;
+                    self.detail_open = !self.detail_open || self.detail != Detail::Overview;
+                    self.detail = Detail::Overview;
                     self.viewport.top = 0;
                 }
             },
             Stroke::Insert('f') => self.ask_fix(),
             Stroke::Insert('s') => self.ask_keep(),
-            Stroke::Insert(key @ ('u' | 'b' | 'i')) if self.selector().is_some() => {
+            Stroke::Insert(key @ ('u' | 'b' | 'i')) if self.selected_node().is_some() => {
                 self.detail = match key {
                     'u' => Detail::Uses,
                     'b' => Detail::UsedBy,
                     _ => Detail::Impact,
                 };
-                self.open = true;
+                self.detail_open = true;
                 self.viewport.top = 0;
             }
             _ => {}
@@ -830,19 +834,19 @@ impl ExploreApp {
         }
     }
 
-    fn none_said(&self, what: &str) -> Doc {
-        let said = match self.filter.is_empty() {
+    fn empty_list(&self, what: &str) -> Doc {
+        let said = match self.filter_query.is_empty() {
             true => format!("no {what}"),
-            false => format!("no {what} match `{}`", self.filter),
+            false => format!("no {what} match `{}`", self.filter_query),
         };
         Doc::new().with(Noted::new(Mark::Done, said))
     }
 
     fn triage_list(&self, layout: &ListLayout) -> Doc {
-        let selected = self.entry();
+        let selected = self.selected_entry();
         let current = selected.map(|entry| self.pile_of(entry));
         let mut doc = Doc::new();
-        for pile in ORDER {
+        for pile in PILE_ORDER {
             let entries = self.entries(pile);
             if entries.is_empty() {
                 continue;
@@ -853,7 +857,7 @@ impl ExploreApp {
                 .pile(pile)
                 .map(|group| self.members(group).len())
                 .sum();
-            let rows = match (Some(pile) == current, layout.alone) {
+            let rows = match (Some(pile) == current, layout.single_pane) {
                 (true, _) => self.current_rows(&entries, selected, layout),
                 (false, true) => Vec::new(),
                 (false, false) => self.first_rows(pile, &entries, layout),
@@ -863,13 +867,13 @@ impl ExploreApp {
                 .with(Block::Rows(rows));
         }
         match doc.is_empty() {
-            true => self.none_said("findings"),
+            true => self.empty_list("findings"),
             false => doc,
         }
     }
 
     /// Every row of the pile the selection is in; in one pane with the
-    /// selected row opened, at most [`SHOWN`] above it.
+    /// selected row opened, at most [`SHOWN_ROWS`] above it.
     fn current_rows(
         &self,
         entries: &[Entry],
@@ -877,8 +881,8 @@ impl ExploreApp {
         layout: &ListLayout,
     ) -> Vec<Line> {
         let at = entries.iter().position(|entry| Some(*entry) == selected);
-        let skip = match (layout.opened.is_empty(), at) {
-            (false, Some(at)) => at.saturating_sub(SHOWN),
+        let skip = match (layout.detail_lines.is_empty(), at) {
+            (false, Some(at)) => at.saturating_sub(SHOWN_ROWS),
             _ => 0,
         };
         let mut rows: Vec<Line> = Line::hidden(skip, Hidden::Above, layout.glyphs)
@@ -889,7 +893,7 @@ impl ExploreApp {
             let on = Some(entry) == selected;
             rows.push(self.entry_row(entry, on, layout));
             if on {
-                rows.extend(layout.opened.iter().cloned());
+                rows.extend(layout.detail_lines.iter().cloned());
             }
         }
         rows
@@ -907,13 +911,17 @@ impl ExploreApp {
             .collect();
         let mut rows: Vec<Line> = closed
             .iter()
-            .take(SHOWN)
+            .take(SHOWN_ROWS)
             .map(|&entry| self.entry_row(entry, false, layout))
             .collect();
-        if closed.len() > SHOWN {
+        if closed.len() > SHOWN_ROWS {
             rows.push(Line::new().plain(INDENT).push(
                 Tone::Muted,
-                format!("{} {} more", layout.glyphs.ellipsis(), closed.len() - SHOWN),
+                format!(
+                    "{} {} more",
+                    layout.glyphs.ellipsis(),
+                    closed.len() - SHOWN_ROWS
+                ),
             ));
         }
         rows
@@ -993,7 +1001,7 @@ impl ExploreApp {
     fn files_list(&self, layout: &ListLayout) -> Doc {
         let files = self.files();
         if files.is_empty() {
-            return self.none_said("files");
+            return self.empty_list("files");
         }
         let selected = self.cursor[0].min(files.len() - 1);
         let mut counts: HashMap<&ProjectPath, usize> = HashMap::new();
@@ -1009,7 +1017,7 @@ impl ExploreApp {
             if dir != Some(file.path.dir()) {
                 if let Some(dir) = dir {
                     doc = doc
-                        .with(Block::Heading(dir_said(dir)))
+                        .with(Block::Heading(dir_label(dir)))
                         .with(Block::Rows(rows));
                     rows = Vec::new();
                 }
@@ -1028,12 +1036,12 @@ impl ExploreApp {
             }
             rows.push(row.on_the_selection(on));
             if on {
-                rows.extend(layout.opened.iter().cloned());
+                rows.extend(layout.detail_lines.iter().cloned());
             }
         }
         if let Some(dir) = dir {
             doc = doc
-                .with(Block::Heading(dir_said(dir)))
+                .with(Block::Heading(dir_label(dir)))
                 .with(Block::Rows(rows));
         }
         doc
@@ -1042,7 +1050,7 @@ impl ExploreApp {
     fn symbols_list(&self, layout: &ListLayout) -> Doc {
         let symbols = self.symbols();
         if symbols.is_empty() {
-            return self.none_said("symbols");
+            return self.empty_list("symbols");
         }
         let selected = self.cursor[1].min(symbols.len() - 1);
         let mut doc = Doc::new();
@@ -1069,7 +1077,7 @@ impl ExploreApp {
                     .on_the_selection(on),
             );
             if on {
-                rows.extend(layout.opened.iter().cloned());
+                rows.extend(layout.detail_lines.iter().cloned());
             }
         }
         if let Some(file) = file {
@@ -1085,17 +1093,19 @@ impl ExploreApp {
     /// What the selected row opens to; nothing when no row is selected, since
     /// the list says why.
     fn detail(&self) -> Doc {
-        if self.detail != Detail::Itself {
-            return self.graph(self.selector());
+        if self.detail != Detail::Overview {
+            return self.graph(self.selected_node());
         }
         let detail = match self.view {
-            View::Triage => match self.entry() {
+            View::Triage => match self.selected_entry() {
                 Some(Entry::Finding(at)) => Some(self.finding_detail(at)),
                 Some(Entry::Group(pile, index)) => Some(self.group_detail(pile, index)),
                 None => None,
             },
-            View::Files => self.file().map(|file| self.file_detail(file)),
-            View::Symbols => self.symbol().map(|symbol| self.symbol_detail(symbol)),
+            View::Files => self.selected_file().map(|file| self.file_detail(file)),
+            View::Symbols => self
+                .selected_symbol()
+                .map(|symbol| self.symbol_detail(symbol)),
         };
         detail.unwrap_or_default()
     }
@@ -1168,7 +1178,7 @@ impl ExploreApp {
             Detail::Impact => ws
                 .impact(&selector)
                 .map(|res| impact_doc(ws, &selector, &res, Depth::Full)),
-            Detail::Itself => None,
+            Detail::Overview => None,
         };
         doc.unwrap_or_else(|| {
             Doc::new().with(Noted::new(Mark::Caution, format!("not found: {selector}")))
@@ -1177,9 +1187,9 @@ impl ExploreApp {
 
     fn file_detail(&self, file: &FileItem) -> Doc {
         let headline = Headline::new(Mark::Running, file.path.as_str(), &file.language)
-            .fact(views::counted(file.symbols, "symbol"))
-            .fact(format!("imports {}", file.imports))
-            .fact(format!("imported by {}", file.imported_by));
+            .fact(views::counted(file.symbols_count, "symbol"))
+            .fact(format!("imports {}", file.imports_count))
+            .fact(format!("imported by {}", file.imported_by_count));
         let mut doc = Doc::new().with(headline);
         let rows: Vec<Line> = self
             .analysis
@@ -1220,8 +1230,8 @@ impl ExploreApp {
         let label = |word: &str| Line::new().push(Tone::Muted, word);
         let facts = Labelled::new()
             .row(label("selector"), Some(symbol.selector.as_str()))
-            .row(label("uses"), Some(symbol.uses.to_string()))
-            .row(label("used by"), Some(symbol.used_by.to_string()))
+            .row(label("uses"), Some(symbol.uses_count.to_string()))
+            .row(label("used by"), Some(symbol.used_by_count.to_string()))
             .row(label("complexity"), Some(symbol.cyclomatic.to_string()));
         let mut doc = Doc::new().with(headline).with(facts);
         let mut sources = HashMap::new();
@@ -1236,7 +1246,7 @@ impl ExploreApp {
     }
 
     /// The detail drawn as lines to go under the selected row, `cells` wide.
-    fn opened(&self, look: &Look, cells: usize) -> Vec<Line> {
+    fn detail_lines(&self, look: &Look, cells: usize) -> Vec<Line> {
         let under = INDENT.repeat(2);
         let look = Look {
             width: Width::exact(cells.saturating_sub(under.len())),
@@ -1254,7 +1264,7 @@ impl ExploreApp {
 
     // Drawing the screen.
 
-    fn legend(&self, alone: bool) -> Legend {
+    fn legend(&self, single_pane: bool) -> Legend {
         match &self.overlay {
             ActiveOverlay::Fix(card) => return card.legend().clone(),
             ActiveOverlay::Keep { .. } => {
@@ -1275,31 +1285,31 @@ impl ExploreApp {
             legend = legend.key(pile.as_str(), format!("{at} of {of}"));
         }
         legend = legend.arrows("move");
-        match (self.view, self.entry()) {
+        match (self.view, self.selected_entry()) {
             (View::Triage, Some(Entry::Group(pile, index))) => {
-                let open = self.opened.contains(&(pile, index));
+                let open = self.expanded_groups.contains(&(pile, index));
                 legend = legend.key("enter", if open { "close" } else { "open" });
             }
             (View::Triage, Some(Entry::Finding(_))) => {
-                if alone {
-                    legend = legend.key("enter", if self.open { "close" } else { "open" });
+                if single_pane {
+                    legend = legend.key("enter", if self.detail_open { "close" } else { "open" });
                 }
                 legend = legend.key("f", "fix").key("s", "keep");
             }
             (View::Triage, None) => {}
             (View::Files | View::Symbols, _) => {
-                if alone {
-                    legend = legend.key("enter", if self.open { "close" } else { "open" });
+                if single_pane {
+                    legend = legend.key("enter", if self.detail_open { "close" } else { "open" });
                 }
             }
         }
-        if self.selector().is_some() {
+        if self.selected_node().is_some() {
             legend = legend
                 .key("u", "uses")
                 .key("b", "used by")
                 .key("i", "impact");
         }
-        if self.detail != Detail::Itself {
+        if self.detail != Detail::Overview {
             legend = legend.key("esc", "back");
         }
         legend = legend.key("/", "filter");
@@ -1367,7 +1377,7 @@ impl ExploreApp {
         )
     }
 
-    fn with_tally(&self, mut screen: Screen) -> Screen {
+    fn append_tally(&self, mut screen: Screen) -> Screen {
         let findings = &self.analysis.report.findings;
         let failed = kndo::should_fail_findings(findings, Some(Severity::Info));
         let mut first = true;
@@ -1398,7 +1408,7 @@ impl ExploreApp {
     }
 }
 
-fn dir_said(dir: &str) -> String {
+fn dir_label(dir: &str) -> String {
     match dir.is_empty() {
         true => ".".to_string(),
         false => dir.to_string(),
@@ -1419,22 +1429,22 @@ impl App for ExploreApp {
     fn update(&mut self, event: TuiEvent<Self::Event>) -> Action {
         match event {
             TuiEvent::Laid(laid) => {
-                self.most = laid.main.most;
-                self.viewport.top = self.viewport.top.min(self.most);
+                self.max_scroll = laid.main.most;
+                self.viewport.top = self.viewport.top.min(self.max_scroll);
                 Action::keep()
             }
             TuiEvent::Stroke(Stroke::Interrupt) => Action::interrupt(),
-            TuiEvent::Stroke(stroke) => self.pressed(stroke),
+            TuiEvent::Stroke(stroke) => self.handle_stroke(stroke),
             _ => Action::keep(),
         }
     }
 
     fn view(&self, look: &Look) -> Screen {
         let cells = look.width.cells();
-        let alone = cells < usize::from(inner_columns(SIDE_FROM));
+        let single_pane = cells < usize::from(inner_columns(SIDE_FROM));
         let terminal = Terminal::on(*look);
         let rail = cells / 3;
-        let main_cells = match alone {
+        let main_cells = match single_pane {
             true => cells,
             false => cells.saturating_sub(rail + cell_width(&terminal.edge().text())),
         };
@@ -1445,21 +1455,21 @@ impl App for ExploreApp {
             ..*look
         };
 
-        let main = match (&self.overlay, alone) {
+        let main = match (&self.overlay, single_pane) {
             (ActiveOverlay::Fix(card), _) => {
                 Region::new(self.detail().with(card.card(&main_look))).in_sight(self.viewport)
             }
             (_, false) => Region::new(self.detail()).in_sight(self.viewport),
             (_, true) => {
-                let opened = match self.open || self.detail != Detail::Itself {
-                    true => self.opened(look, inside(main_cells)),
+                let detail_lines = match self.detail_open || self.detail != Detail::Overview {
+                    true => self.detail_lines(look, inside(main_cells)),
                     false => Vec::new(),
                 };
                 let layout = ListLayout {
                     cells: inside(main_cells),
                     glyphs: look.glyphs,
-                    alone,
-                    opened,
+                    single_pane,
+                    detail_lines,
                 };
                 Region::new(self.list(&layout)).listing_items()
             }
@@ -1469,26 +1479,26 @@ impl App for ExploreApp {
             self.name.clone(),
             self.view.name().to_string(),
         ];
-        if !self.filter.is_empty() {
-            trail.push(format!("filter `{}`", self.filter));
+        if !self.filter_query.is_empty() {
+            trail.push(format!("filter `{}`", self.filter_query));
         }
         let mut screen = Screen::new(main)
             .trail(trail)
-            .legend(self.legend(alone))
+            .legend(self.legend(single_pane))
             .title(format!("kndo explore · {}", self.name));
-        if !alone {
+        if !single_pane {
             let layout = ListLayout {
                 cells: inside(rail),
                 glyphs: look.glyphs,
-                alone,
-                opened: Vec::new(),
+                single_pane,
+                detail_lines: Vec::new(),
             };
             let list = Region::new(self.list(&layout))
                 .listing_items()
                 .measured(Measure::of(rail).from_the_left());
             screen = screen.side(Side::left(list).focused(true));
         }
-        screen = self.with_tally(screen);
+        screen = self.append_tally(screen);
         if let Some(status) = &self.status {
             screen = screen.noted(status.clone());
         }
@@ -1497,7 +1507,7 @@ impl App for ExploreApp {
             ActiveOverlay::Filter => {
                 let answer = TypedAnswer::new(
                     Line::new().plain("Keep the rows that match:"),
-                    TypedRow::from_line("/ ", &self.typed),
+                    TypedRow::from_line("/ ", &self.filter_input),
                 )
                 .placeholder("a path, a name, a check or words of a message")
                 .hint("enter filters · esc cancels");
