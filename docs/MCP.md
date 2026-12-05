@@ -40,7 +40,7 @@ If `kndo-mcp` is installed to `~/.local/bin` and your GUI editor doesn't inherit
 |---|---|---|
 | `check` | `path?`, `only?`, `min_confidence?`, `since?` | Run static analysis checks (supports all 15 checks including `boundary`, `metric`, `pattern`, emitting `{check}/{rule_id}`) |
 | `plan_fixes` | `path?`, `include_unsafe?`, `delete_files?`, `only?`, `since?`, `min_confidence?` | Preview deterministic fixes and unified diff without touching disk |
-| `apply_fixes` | `path?`, `include_unsafe?`, `delete_files?`, `only?`, `since?`, `min_confidence?` | Apply the deterministic fixes planned from one analysis, each with the Tree-sitter syntax guard and only with the fixes it depends on |
+| `apply_fixes` | `path?`, `include_unsafe?`, `delete_files?`, `only?`, `since?`, `min_confidence?` | Apply the deterministic fixes planned from one analysis, each with the Tree-sitter syntax guard and only with the fixes it depends on, through the same calls as `kndo fix`; a write that fails partway puts back every file it already changed and returns an error naming the file |
 | `packs` | `path?` | List built-in rule pack catalog and local `.kndo/packs/*.toml` packs with `[detected]` / `[active]` / `[local]` status |
 | `packs_inspect` | `id`, `path?` | Inspect a built-in or local rule pack (DAG inheritance chain, origin, and rules summary) |
 | `health` | `path?` | File/symbol counts, dead-code totals, cycles, and resolution accuracy |
