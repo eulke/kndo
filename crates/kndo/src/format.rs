@@ -202,6 +202,15 @@ pub fn render_fix_outcome_compact(outcome: &kndo_model::FixOutcome) -> String {
             s.reason
         );
     }
+    for c in &outcome.covered {
+        let _ = writeln!(
+            out,
+            "  [covered {}] {} — {}",
+            c.finding_id.as_str(),
+            c.title,
+            c.reason
+        );
+    }
     if !outcome.unified_diff.is_empty() {
         out.push('\n');
         out.push_str(&outcome.unified_diff);

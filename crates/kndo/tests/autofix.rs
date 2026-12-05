@@ -948,3 +948,61 @@ fn keep_refuses_a_line_inside_markup_the_first_grammar_cannot_read() {
         view
     );
 }
+
+/// Two removals that overlap are written as one when the result parses, and
+/// when it does not, the one that comes second is skipped for the next run
+/// rather than written over the first.
+#[test]
+fn overlapping_removals_that_break_syntax_once_joined_skip_the_second() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"joined","private":true,"main":"src/index.ts"}"#,
+    )
+    .unwrap();
+    let original = "export const v = (1) + (2);\n";
+    std::fs::write(dir.path().join("src/index.ts"), original).unwrap();
+    let ws = Kndo::builder()
+        .source(DiskSource::new(dir.path()).unwrap())
+        .no_cache()
+        .build()
+        .unwrap();
+    // Each removal parses on its own (`(2)` or `(1)` is left); together
+    // they leave `export const v = );`.
+    let at = |text: &str| original.find(text).unwrap() as u32;
+    let removal = |name: &str, start: u32, end: u32| Fix {
+        finding_id: FindingId::derive(
+            Check::Unused,
+            None,
+            &Subject::File {
+                path: ProjectPath::new(name),
+            },
+        ),
+        check: Check::Unused,
+        title: format!("remove {name}"),
+        safety: FixSafety::Safe,
+        ops: vec![FileOp::Edit(TextEdit {
+            path: ProjectPath::new("src/index.ts"),
+            span: Span::new(start, end),
+            replacement: String::new(),
+        })],
+    };
+    let first = removal("first", at("(1)"), at("(2)"));
+    let second = removal("second", at(") +"), at(");"));
+    let outcome = ws
+        .apply_selected_fixes(&[], &[first, second], false)
+        .unwrap();
+    let titles: Vec<&str> = outcome.applied.iter().map(|f| f.title.as_str()).collect();
+    assert_eq!(titles, ["remove first"]);
+    let skipped: Vec<&str> = outcome.skipped.iter().map(|s| s.reason.as_str()).collect();
+    assert_eq!(
+        skipped,
+        [
+            "syntax guard rejected edit in `src/index.ts` (0 -> 1 parse errors), \
+             once joined with the removal it overlaps; run `kndo fix` again"
+        ]
+    );
+    let on_disk = std::fs::read_to_string(dir.path().join("src/index.ts")).unwrap();
+    assert_eq!(on_disk, "export const v = (2);\n");
+}

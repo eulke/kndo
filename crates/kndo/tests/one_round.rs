@@ -831,6 +831,75 @@ fn rust_an_unused_module_goes_before_the_code_nested_in_it() {
     let (safe, _) = assert_one_round_holds(&files);
     assert!(safe.wrote_fix_for("src/extra.rs#events"));
     assert!(safe.wrote_fix_for("src/extra.rs#older"));
+    // The fixes for the code nested in them go with them: not written, and
+    // not skipped either.
+    assert!(
+        safe.written.skipped.is_empty(),
+        "{:?}",
+        safe.written.skipped
+    );
+    let covered: Vec<(&str, &str)> = safe
+        .written
+        .covered
+        .iter()
+        .map(|fix| (fix.title.as_str(), fix.reason.as_str()))
+        .collect();
+    assert_eq!(
+        covered,
+        [
+            (
+                "remove unused type `Other`",
+                "inside `older`, which is removed in this run"
+            ),
+            (
+                "remove unused method `build`",
+                "inside `older`, which is removed in this run"
+            ),
+            (
+                "remove unused type `Thing`",
+                "inside `events`, which is removed in this run"
+            ),
+            (
+                "remove unused method `make`",
+                "inside `events`, which is removed in this run"
+            ),
+        ]
+    );
+}
+
+/// unused-dependency × unused-dependency: the removals of two entries side
+/// by side in a manifest overlap at the comma between them, so they are
+/// written as one removal, with no blank line left where they were.
+#[test]
+fn typescript_adjacent_dependencies_go_as_one_removal() {
+    let files = [
+        (
+            "package.json",
+            "{\n  \"name\": \"a\",\n  \"version\": \"1.0.0\",\n  \"main\": \"src/main.ts\",\n  \
+             \"dependencies\": {\n    \"chalk\": \"^5.0.0\",\n    \"left-pad\": \"^1.3.0\"\n  }\n}\n",
+        ),
+        (
+            "src/main.ts",
+            "export function main(): number {\n  return 1;\n}\n\nmain();\n",
+        ),
+    ];
+    let (_, with_unsafe) = assert_one_round_holds(&files);
+    let written = &with_unsafe.written;
+    assert_eq!(written.applied.len(), 2, "{written:?}");
+    assert!(written.skipped.is_empty(), "{:?}", written.skipped);
+    let changed: Vec<&str> = written
+        .unified_diff
+        .lines()
+        .filter(|line| !line.starts_with("---") && !line.starts_with("+++"))
+        .filter(|line| line.starts_with('-') || line.starts_with('+'))
+        .collect();
+    assert_eq!(
+        changed,
+        [
+            "-    \"chalk\": \"^5.0.0\",",
+            "-    \"left-pad\": \"^1.3.0\""
+        ]
+    );
 }
 
 /// unused-dependency × unused (an import inside an unused function). The

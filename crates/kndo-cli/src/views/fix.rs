@@ -24,6 +24,7 @@ use crate::views::finding::{
     RowLayout, UNCERTAIN, append_facts, cascade_hint, finding_row, fix_verb, indented_mark,
     kind_and_name, name_of, new_findings_origin, path_of, place_of, plural, signed_delta,
 };
+use kndo::fix::RUN_AGAIN;
 use kndo::{
     Check, Confidence, FileOp, Finding, FindingId, Fix, FixOutcome, FixPreview, FixSafety,
     FixVerification, LineDelta, PlannedFix, ProjectPath, Report, Severity, SkippedFix, Triage,
@@ -293,6 +294,26 @@ pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
             doc = doc
                 .with(Block::Heading(batch.heading()))
                 .with(fix_table(&batch.fixes));
+        }
+        if !outcome.covered.is_empty() {
+            let names: Vec<String> = outcome
+                .covered
+                .iter()
+                .map(|covered| {
+                    let finding = ctx
+                        .initial_report
+                        .findings
+                        .iter()
+                        .find(|f| f.id == covered.finding_id);
+                    finding.map_or_else(|| covered.title.clone(), |f| format!("`{}`", name_of(f)))
+                })
+                .collect();
+            doc = doc
+                .with(Block::Heading(format!(
+                    "removed with the code they sit in · {}",
+                    counted(names.len(), "fix")
+                )))
+                .with(Prose(names.join(" ")));
         }
     }
     doc = append_skipped(doc, ctx);
@@ -845,15 +866,12 @@ fn next(ctx: &FixViewCtx<'_>) -> Next {
     let overlapped = outcome
         .skipped
         .iter()
-        .filter(|skip| skip.reason.contains("--cascade"))
+        .filter(|skip| skip.reason.ends_with(RUN_AGAIN))
         .count();
-    if overlapped > 0 && !ctx.cascade && !cascades {
+    if overlapped > 0 && !outcome.dry_run && !cascades {
         next.push(
-            ctx.rerun.fix("--cascade"),
-            format!(
-                "write the {} that overlapped, a round at a time",
-                overlapped
-            ),
+            ctx.rerun.fix(""),
+            format!("write the {overlapped} that overlapped"),
         );
     }
     next

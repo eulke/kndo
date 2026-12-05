@@ -2436,3 +2436,37 @@ fn fix_cascade_says_its_rounds_and_offers_no_further_cascade() {
     assert!(out.contains("what is left · no findings"), "{out}");
     assert!(!out.contains("--cascade"), "{out}");
 }
+
+/// A fix whose code a removal in the same run takes goes with it: the dry
+/// run names it under its own heading, and nothing calls it skipped.
+#[test]
+fn fix_dry_run_names_the_fixes_removed_with_the_code_they_sit_in() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"nested-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    fs::write(
+        root.join("src/main.rs"),
+        "mod extra;\n\nfn main() {\n    println!(\"{}\", 1);\n}\n",
+    )
+    .expect("write main.rs");
+    fs::write(
+        root.join("src/extra.rs"),
+        "pub(crate) mod events {\n    pub(crate) struct Thing;\n\n    impl Thing {\n        \
+         pub(crate) fn make() -> Self {\n            Self\n        }\n    }\n}\n",
+    )
+    .expect("write extra.rs");
+
+    let dry = run_kndo(root, &["fix", ".", "--dry-run", "--color", "never"], &[]);
+    let out = String::from_utf8_lossy(&dry.stdout);
+    assert!(
+        out.contains("removed with the code they sit in · 2 fixes"),
+        "{out}"
+    );
+    assert!(out.contains("`Thing` `make`"), "{out}");
+    assert!(!out.contains("skipped"), "{out}");
+}

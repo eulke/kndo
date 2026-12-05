@@ -28,6 +28,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static FIX_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// How a skip that another run of `kndo fix` writes ends its reason.
+pub const RUN_AGAIN: &str = "run `kndo fix` again";
+
 /// Configuration controlling deterministic autofix planning and execution.
 pub struct FixOptions {
     pub check_options: CheckOptions,
@@ -548,7 +551,7 @@ pub fn apply_selected_fixes(
     let mut needing = Vec::new();
     // Each pass either keeps every fix it writes or turns back at least one.
     let (mut outcome, edited, deleted) = loop {
-        let simulated = simulate_writes(ws, &fixes, &mut sources);
+        let simulated = simulate_writes(ws, findings, &fixes, &mut sources);
         let mut written = simulated.0.applied.clone();
         let dropped = drop_fixes_missing_dependencies(ws, findings, &mut written);
         if dropped.is_empty() {
@@ -597,12 +600,26 @@ pub fn apply_selected_fixes(
     Ok(outcome)
 }
 
-/// Writes `fixes` in memory, in order: which are written and which are
-/// skipped and why, the files they change with their bytes after, and the
+/// The edits written in one file, each with the finding of the fix it
+/// came from.
+type WrittenEdits<'f> = Vec<(TextEdit, &'f FindingId)>;
+
+/// Writes `fixes`, planned from `findings`, in memory and in order: which
+/// are written, which are skipped and why, which go with a removal written
+/// before them, the files they change with their bytes after, and the
 /// files they delete. `sources` keeps each file's bytes and syntax errors
 /// as they stand, read once across calls.
+///
+/// An edit inside a file deleted or code removed by a fix written before
+/// it goes with that code, so a fix whose every edit does is covered, not
+/// skipped. A removal that overlaps one written before it is written with
+/// it as one removal of both spans, keeping what the one that starts first
+/// leaves in their place: the other's replacement stands at a point inside
+/// the first, which removes it. Any other overlap is skipped for the next
+/// run.
 fn simulate_writes(
     ws: &Workspace,
+    findings: &[Finding],
     fixes: &[Fix],
     sources: &mut HashMap<ProjectPath, (Vec<u8>, Option<usize>)>,
 ) -> (
@@ -611,16 +628,24 @@ fn simulate_writes(
     BTreeSet<ProjectPath>,
 ) {
     let mut outcome = FixOutcome::default();
-    let skip = |outcome: &mut FixOutcome, fix: &Fix, reason: String| {
-        outcome.skipped.push(SkippedFix {
-            finding_id: fix.finding_id.clone(),
-            title: fix.title.clone(),
-            reason,
-        });
+    let not_written = |fix: &Fix, reason: String| SkippedFix {
+        finding_id: fix.finding_id.clone(),
+        title: fix.title.clone(),
+        reason,
+    };
+    let is_removal = |edit: &TextEdit| edit.replacement.trim().is_empty();
+    // What a covered fix goes with, named by the finding of the fix that
+    // removes it.
+    let inside = |owner: &FindingId| {
+        let named: Vec<&Finding> = findings.iter().filter(|f| &f.id == owner).collect();
+        match named.is_empty() {
+            true => "inside code this run removes".to_string(),
+            false => format!("inside {}", dependency_names(&named, "removed in this run")),
+        }
     };
 
     // Paths first, and the files deleted, so no edit goes to one of them.
-    let mut delete_paths: BTreeSet<ProjectPath> = BTreeSet::new();
+    let mut deleted_by: BTreeMap<ProjectPath, &FindingId> = BTreeMap::new();
     let mut edit_fixes: Vec<&Fix> = Vec::new();
     for fix in fixes {
         let path_err = fix.ops.iter().find_map(|op| {
@@ -632,13 +657,13 @@ fn simulate_writes(
                 .and_then(|root| verify_contained_disk_path(root, p).err())
         });
         if let Some(reason) = path_err {
-            skip(&mut outcome, fix, reason);
+            outcome.skipped.push(not_written(fix, reason));
             continue;
         }
         let mut is_delete_only = true;
         for op in &fix.ops {
             if let FileOp::DeleteFile { path } = op {
-                delete_paths.insert(path.clone());
+                deleted_by.entry(path.clone()).or_insert(&fix.finding_id);
             } else {
                 is_delete_only = false;
             }
@@ -651,27 +676,32 @@ fn simulate_writes(
     }
 
     let mut file_buffers: BTreeMap<ProjectPath, Vec<u8>> = BTreeMap::new();
-    let mut accepted_edits_by_file: BTreeMap<ProjectPath, Vec<TextEdit>> = BTreeMap::new();
+    let mut accepted: BTreeMap<ProjectPath, WrittenEdits<'_>> = BTreeMap::new();
     for fix in edit_fixes {
-        if fix
-            .ops
-            .iter()
-            .any(|op| matches!(op, FileOp::Edit(e) if delete_paths.contains(&e.path)))
-        {
-            skip(
-                &mut outcome,
-                fix,
-                "target file is scheduled for deletion".to_string(),
-            );
-            continue;
-        }
-
+        let mut covered_by: Option<&FindingId> = None;
         let mut edits_for_fix: BTreeMap<ProjectPath, Vec<TextEdit>> = BTreeMap::new();
+        // Per file, the written removals this fix's removals overlap.
+        let mut merged: BTreeMap<ProjectPath, BTreeSet<usize>> = BTreeMap::new();
         let mut overlap_reason: Option<String> = None;
         for op in &fix.ops {
             let FileOp::Edit(edit) = op else {
                 continue;
             };
+            let written = accepted.get(&edit.path).map_or(&[][..], Vec::as_slice);
+            let holder = deleted_by.get(&edit.path).copied().or_else(|| {
+                written.iter().find_map(|(removal, owner)| {
+                    let holds = removal.span.start <= edit.span.start
+                        && edit.span.end <= removal.span.end
+                        && (edit.span.start < edit.span.end
+                            || (removal.span.start < edit.span.start
+                                && edit.span.start < removal.span.end));
+                    (is_removal(removal) && holds).then_some(*owner)
+                })
+            });
+            if let Some(owner) = holder {
+                covered_by = covered_by.or(Some(owner));
+                continue;
+            }
             let Some((orig, _)) = read_source(ws, sources, &edit.path) else {
                 overlap_reason = Some(format!("failed to read `{}`", edit.path));
                 break;
@@ -680,10 +710,19 @@ fn simulate_writes(
                 overlap_reason = Some(format!("span out of bounds in `{}`", edit.path));
                 break;
             }
-            let taken = accepted_edits_by_file.get(&edit.path).into_iter().flatten();
-            if taken.into_iter().any(|e| spans_overlap(e.span, edit.span)) {
+            let overlapped: Vec<usize> = written
+                .iter()
+                .enumerate()
+                .filter(|(_, (e, _))| spans_overlap(e.span, edit.span))
+                .map(|(at, _)| at)
+                .collect();
+            let removals_only = is_removal(edit)
+                && overlapped
+                    .iter()
+                    .all(|&at| written.get(at).is_some_and(|(e, _)| is_removal(e)));
+            if !overlapped.is_empty() && !removals_only {
                 overlap_reason = Some(format!(
-                    "overlaps another edit in `{}` (re-run with --cascade)",
+                    "overlaps another edit in `{}`; {RUN_AGAIN}",
                     edit.path
                 ));
                 break;
@@ -694,55 +733,109 @@ fn simulate_writes(
                 break;
             }
             local_list.push(edit.clone());
+            if !overlapped.is_empty() {
+                merged
+                    .entry(edit.path.clone())
+                    .or_default()
+                    .extend(overlapped);
+            }
         }
         if let Some(reason) = overlap_reason {
-            skip(&mut outcome, fix, reason);
+            outcome.skipped.push(not_written(fix, reason));
+            continue;
+        }
+        if edits_for_fix.is_empty() {
+            let reason =
+                covered_by.map_or_else(|| "inside code this run removes".to_string(), inside);
+            outcome.covered.push(not_written(fix, reason));
             continue;
         }
 
-        // This fix's edits with every edit accepted before it, under the
-        // syntax guard, file by file.
-        let mut candidate_buffers: Vec<(ProjectPath, Vec<u8>)> = Vec::new();
+        // Each touched file with this fix's edits: the edits written before,
+        // the removals this fix overlaps joined with its own into one, under
+        // the syntax guard.
+        let mut candidates: Vec<(ProjectPath, WrittenEdits<'_>, Vec<u8>)> = Vec::new();
         let mut syntax_err_reason: Option<String> = None;
         for (path, new_edits) in &edits_for_fix {
-            let mut combined = accepted_edits_by_file
-                .get(path)
-                .cloned()
-                .unwrap_or_default();
-            combined.extend(new_edits.iter().cloned());
+            let joined = merged.get(path);
+            let mut combined: Vec<(TextEdit, &FindingId)> = Vec::new();
+            let mut joining: Vec<TextEdit> = Vec::new();
+            for (at, written) in accepted.get(path).into_iter().flatten().enumerate() {
+                match joined.is_some_and(|joined| joined.contains(&at)) {
+                    true => joining.push(written.0.clone()),
+                    false => combined.push(written.clone()),
+                }
+            }
+            for edit in new_edits {
+                let (overlapping, apart): (Vec<TextEdit>, Vec<TextEdit>) = joining
+                    .drain(..)
+                    .partition(|e| spans_overlap(e.span, edit.span));
+                joining = apart;
+                let one = overlapping.iter().fold(edit.clone(), |one, e| {
+                    let first = match e.span.start < one.span.start {
+                        true => e,
+                        false => &one,
+                    };
+                    TextEdit {
+                        path: one.path.clone(),
+                        span: Span::new(
+                            one.span.start.min(e.span.start),
+                            one.span.end.max(e.span.end),
+                        ),
+                        replacement: first.replacement.clone(),
+                    }
+                });
+                combined.push((one, &fix.finding_id));
+            }
             let Some((orig, orig_errs)) = sources.get(path) else {
                 syntax_err_reason = Some(format!("failed to read `{path}`"));
                 break;
             };
-            let Some(after) = apply_edits_to_bytes(orig, &combined) else {
+            let edits: Vec<TextEdit> = combined.iter().map(|(e, _)| e.clone()).collect();
+            let Some(after) = apply_edits_to_bytes(orig, &edits) else {
                 syntax_err_reason = Some(format!("invalid byte boundary in `{path}`"));
                 break;
             };
             if let Err(reason) = verify_edited_syntax(ws, path, *orig_errs, &after) {
-                syntax_err_reason = Some(reason);
+                syntax_err_reason = Some(match joined {
+                    Some(_) => {
+                        format!("{reason}, once joined with the removal it overlaps; {RUN_AGAIN}")
+                    }
+                    None => reason,
+                });
                 break;
             }
-            candidate_buffers.push((path.clone(), after));
+            candidates.push((path.clone(), combined, after));
         }
         if let Some(reason) = syntax_err_reason {
-            skip(&mut outcome, fix, reason);
+            outcome.skipped.push(not_written(fix, reason));
             continue;
         }
 
-        for (path, new_edits) in edits_for_fix {
-            accepted_edits_by_file
-                .entry(path)
-                .or_default()
-                .extend(new_edits);
+        for (path, combined, after) in candidates {
+            accepted.insert(path.clone(), combined);
+            file_buffers.insert(path, after);
         }
-        file_buffers.extend(candidate_buffers);
-        outcome.applied.push(fix.clone());
+        let ops = fix
+            .ops
+            .iter()
+            .filter(|op| match op {
+                FileOp::Edit(edit) => edits_for_fix
+                    .get(&edit.path)
+                    .is_some_and(|edits| edits.contains(edit)),
+                FileOp::DeleteFile { .. } => true,
+            })
+            .cloned()
+            .collect();
+        outcome.applied.push(Fix { ops, ..fix.clone() });
     }
 
     file_buffers.retain(|path, after| {
-        !delete_paths.contains(path) && sources.get(path).is_some_and(|(before, _)| before != after)
+        !deleted_by.contains_key(path)
+            && sources.get(path).is_some_and(|(before, _)| before != after)
     });
-    (outcome, file_buffers, delete_paths)
+    let deleted = deleted_by.into_keys().collect();
+    (outcome, file_buffers, deleted)
 }
 
 /// The bytes of `path` as they stand and the syntax errors its grammar finds
