@@ -510,7 +510,9 @@ pub trait Language: Send + Sync {
 
     /// Whether the grammar reads the bytes in `span` of `source` as one
     /// comment: a node the grammar marks as extra, so the text sits outside
-    /// any string or code. `None` for custom non-Tree-sitter extractors.
+    /// any string or code. When the fallback grammar parses `source` with
+    /// fewer errors, as `count_syntax_errors` prefers it, that grammar
+    /// decides. `None` for custom non-Tree-sitter extractors.
     fn reads_comment(&self, path: &ProjectPath, source: &[u8], span: Span) -> Option<bool> {
         if self.extract_custom(path, b"").is_some() {
             return None;
@@ -518,16 +520,18 @@ pub trait Language: Send + Sync {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&self.grammar_for(path)).ok()?;
         let tree = parser.parse(source, None)?;
-        let mut node = tree
-            .root_node()
-            .descendant_for_byte_range(span.start as usize, span.end as usize);
-        while let Some(n) = node {
-            if n.is_extra() {
-                return Some(!n.has_error());
+        if tree.root_node().has_error()
+            && let Some(fb_grammar) = self.fallback_grammar_for(path, source, tree.root_node())
+        {
+            let mut fb_parser = tree_sitter::Parser::new();
+            if fb_parser.set_language(&fb_grammar).is_ok()
+                && let Some(fb_tree) = fb_parser.parse(source, None)
+                && count_tree_errors(fb_tree.root_node()) < count_tree_errors(tree.root_node())
+            {
+                return Some(is_comment(fb_tree.root_node(), span));
             }
-            node = n.parent();
         }
-        Some(false)
+        Some(is_comment(tree.root_node(), span))
     }
 
     /// Count Tree-sitter parse errors (`ERROR` / missing nodes) in `source`, used as a
@@ -645,6 +649,19 @@ pub trait ManifestReader: Send + Sync {
     ) -> Option<Result<&'static str, String>> {
         None
     }
+}
+
+/// Whether the bytes in `span` sit in a node the grammar marks as extra and
+/// parsed without error.
+fn is_comment(root: Node<'_>, span: Span) -> bool {
+    let mut node = root.descendant_for_byte_range(span.start as usize, span.end as usize);
+    while let Some(n) = node {
+        if n.is_extra() {
+            return !n.has_error();
+        }
+        node = n.parent();
+    }
+    false
 }
 
 fn count_tree_errors(root: Node<'_>) -> usize {

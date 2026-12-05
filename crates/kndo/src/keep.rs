@@ -5,7 +5,9 @@
 //! indented like that line, so the analyzer reads it as the line before the
 //! finding. A whole-file finding is refused, though the analyzer would read
 //! line 1 for it: a comment there would also keep whatever is declared on
-//! line 2, and the reader could not tell the two apart.
+//! line 2, and the reader could not tell the two apart. A finding whose line
+//! above already holds a `kndo-ignore` comment is refused too: a new line
+//! between that comment and its code would cut the older keep off.
 //!
 //! The edit runs through the autofix writer ([`crate::fix::apply_selected_fixes`])
 //! after three checks on the edited bytes, any of which refuses the keep and
@@ -47,6 +49,9 @@ pub enum KeepRefused {
     NoLine,
     /// kndo writes no comments in this file's language.
     NoComment { path: ProjectPath },
+    /// The line above already holds a `kndo-ignore` comment, which a new
+    /// line under it would cut off from the code it keeps.
+    KeptAbove { line: u32, category: SmolStr },
     /// The reason is empty, spans lines, or would end the comment.
     Reason(String),
     /// The edited file failed a check, or could not be read or written.
@@ -58,6 +63,10 @@ impl fmt::Display for KeepRefused {
         match self {
             Self::NoLine => f.write_str("this finding has no line a comment can go above"),
             Self::NoComment { path } => write!(f, "kndo writes no comments in `{path}`"),
+            Self::KeptAbove { line, category } => write!(
+                f,
+                "line {line} already holds a `kndo-ignore` comment: add `{category}` to its list"
+            ),
             Self::Reason(why) | Self::Unverified(why) => f.write_str(why),
         }
     }
@@ -111,6 +120,19 @@ impl Keep {
     }
 }
 
+/// A file may open with this mark; the comment for line 1 goes after it.
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
+/// How the first line of `text` that ends, ends.
+fn newline_of(text: &str) -> Option<&'static str> {
+    let end = text.find('\n')?;
+    Some(if text[..end].ends_with('\r') {
+        "\r\n"
+    } else {
+        "\n"
+    })
+}
+
 /// Where the comment keeping `finding` goes, or why there is none.
 pub(crate) fn keep_at(ws: &Workspace, finding: &Finding) -> Result<Keep, KeepRefused> {
     let (Some(path), Some(lines)) = (finding.subject.path(), finding.lines) else {
@@ -123,6 +145,19 @@ pub(crate) fn keep_at(ws: &Workspace, finding: &Finding) -> Result<Keep, KeepRef
         .source
         .read_file(path)
         .map_err(|e| KeepRefused::Unverified(format!("cannot read `{path}`: {e}")))?;
+    let category = finding
+        .rule_id
+        .clone()
+        .unwrap_or_else(|| SmolStr::new(finding.check.as_str()));
+    if let Some(above) = collect_suppressions(&source)
+        .iter()
+        .find(|s| s.line + 1 == lines.start)
+    {
+        return Err(KeepRefused::KeptAbove {
+            line: above.line,
+            category,
+        });
+    }
     let text = String::from_utf8_lossy(&source);
     let mut at = 0usize;
     let mut found = None;
@@ -133,7 +168,11 @@ pub(crate) fn keep_at(ws: &Workspace, finding: &Finding) -> Result<Keep, KeepRef
         }
         at += line.len();
     }
-    let line = found.ok_or(KeepRefused::NoLine)?;
+    let mut line = found.ok_or(KeepRefused::NoLine)?;
+    if let Some(after_mark) = line.strip_prefix(BYTE_ORDER_MARK).filter(|_| at == 0) {
+        at = BYTE_ORDER_MARK.len_utf8();
+        line = after_mark;
+    }
     let indent: String = line
         .chars()
         .take_while(|c| *c == ' ' || *c == '\t')
@@ -145,12 +184,11 @@ pub(crate) fn keep_at(ws: &Workspace, finding: &Finding) -> Result<Keep, KeepRef
         line: lines.start,
         at: at as u32,
         indent,
-        newline: if line.ends_with("\r\n") { "\r\n" } else { "\n" },
+        newline: newline_of(line)
+            .or_else(|| newline_of(&text))
+            .unwrap_or("\n"),
         comment,
-        category: finding
-            .rule_id
-            .clone()
-            .unwrap_or_else(|| SmolStr::new(finding.check.as_str())),
+        category,
     })
 }
 

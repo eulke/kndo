@@ -46,13 +46,6 @@ impl Language for HtmlLanguage {
         &["html", "htm"]
     }
 
-    fn comment(&self) -> Option<kndo_syntax::Comment> {
-        Some(kndo_syntax::Comment {
-            opens: "<!--",
-            closes: Some("-->"),
-        })
-    }
-
     fn query_source_hash(&self, _path: &ProjectPath) -> [u8; 32] {
         *blake3::hash(HTML_EXTRACTOR_TAG).as_bytes()
     }

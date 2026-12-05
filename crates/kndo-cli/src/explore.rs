@@ -291,6 +291,10 @@ pub struct ExploreApp {
     typed: TypedLine,
     asking: Asking,
     said: Option<Noted>,
+    /// Set when a write went through and the analysis after it failed: the
+    /// page then shows the project as it was before the write, so its lines
+    /// and offsets are not safe to edit from.
+    behind: bool,
 }
 
 impl ExploreApp {
@@ -312,6 +316,7 @@ impl ExploreApp {
             typed: TypedLine::holding(""),
             asking: Asking::Nothing,
             said: None,
+            behind: false,
         };
         app.pointed = app.sequence().first().copied();
         if app.pointed.is_none() {
@@ -509,6 +514,9 @@ impl ExploreApp {
 
     /// `f`: the card for the pointed finding's fix, or why it has none.
     fn ask_fix(&mut self) {
+        if self.refuses_to_write() {
+            return;
+        }
         let Some(at) = self.finding() else {
             return;
         };
@@ -534,6 +542,9 @@ impl ExploreApp {
     /// `s`: ask for the reason that keeps the pointed finding, or say why
     /// no comment can keep it.
     fn ask_keep(&mut self) {
+        if self.refuses_to_write() {
+            return;
+        }
         let Some(at) = self.finding() else {
             return;
         };
@@ -552,6 +563,17 @@ impl ExploreApp {
                 ));
             }
         }
+    }
+
+    /// Whether the page is behind the files on disk, saying so when it is.
+    fn refuses_to_write(&mut self) -> bool {
+        if self.behind {
+            self.said = Some(Noted::new(
+                Mark::Failed,
+                "nothing written · this page is older than the last write: quit and open it again",
+            ));
+        }
+        self.behind
     }
 
     fn write_fix(&mut self, fix: &Fix) {
@@ -628,6 +650,7 @@ impl ExploreApp {
                 ));
             }
             Err(err) => {
+                self.behind = true;
                 self.said = Some(Noted::new(
                     Mark::Failed,
                     format!("{written} · kndo could not analyse the project again: {err}"),

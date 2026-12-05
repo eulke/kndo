@@ -831,3 +831,79 @@ fn keep_refuses_an_edit_that_does_not_parse_clean_or_lands_in_a_string() {
         ts_before
     );
 }
+
+#[test]
+fn keep_goes_after_a_byte_order_mark_and_ends_its_line_as_the_file_does() {
+    let dir = keep_repo();
+    std::fs::write(
+        dir.path().join("src/marked.ts"),
+        "\u{feff}export const a = 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/crlf.ts"),
+        "export const a = 1;\r\nexport const b = 2",
+    )
+    .unwrap();
+    let ws = open(dir.path());
+
+    let first_line = ws.keep_at(&finding_at("src/marked.ts", 1)).unwrap();
+    ws.keep(&first_line, "kept").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/marked.ts")).unwrap(),
+        "\u{feff}// kndo-ignore: unused -- kept\nexport const a = 1;\n",
+        "the mark stays the first thing in the file"
+    );
+
+    let last_line = ws.keep_at(&finding_at("src/crlf.ts", 2)).unwrap();
+    ws.keep(&last_line, "kept").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/crlf.ts")).unwrap(),
+        "export const a = 1;\r\n// kndo-ignore: unused -- kept\r\nexport const b = 2",
+        "a last line with no ending takes the ending the file uses"
+    );
+}
+
+#[test]
+fn keep_refuses_a_line_under_an_older_keep_and_a_language_it_cannot_check() {
+    let dir = keep_repo();
+    let kept = "// kndo-ignore: duplicate -- on purpose\nexport function twin() {}\n";
+    std::fs::write(dir.path().join("src/kept.ts"), kept).unwrap();
+    std::fs::write(dir.path().join("src/page.html"), "<p>hello</p>\n").unwrap();
+    let ws = open(dir.path());
+
+    let refused = ws.keep_at(&finding_at("src/kept.ts", 2)).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "line 1 already holds a `kndo-ignore` comment: add `unused` to its list"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/kept.ts")).unwrap(),
+        kept
+    );
+    assert_eq!(
+        ws.keep_at(&finding_at("src/page.html", 1)),
+        Err(kndo::KeepRefused::NoComment {
+            path: ProjectPath::new("src/page.html")
+        })
+    );
+}
+
+#[test]
+fn keep_refuses_a_line_inside_markup_the_first_grammar_cannot_read() {
+    let dir = keep_repo();
+    let view = "export const View = () => (\n  <p>\n    hello\n  </p>\n);\n";
+    std::fs::write(dir.path().join("src/view.js"), view).unwrap();
+    let ws = open(dir.path());
+
+    let inside_markup = ws.keep_at(&finding_at("src/view.js", 3)).unwrap();
+    let refused = ws.keep(&inside_markup, "kept").unwrap_err();
+    assert!(
+        matches!(refused, kndo::KeepRefused::Unverified(_)),
+        "a comment among the children of an element would be drawn as text, got {refused}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/view.js")).unwrap(),
+        view
+    );
+}
