@@ -1,4 +1,4 @@
-//! The graph commands as Surco `Doc`s: `kndo find`, `uses`,
+//! The graph commands as Surco `Doc`s: `kndo find`, `describe`, `uses`,
 //! `used-by`, `trace` and `impact`.
 //!
 //! A place in a file reads `path:43`, or `path:43-58` for a range.
@@ -6,13 +6,16 @@
 use crate::views::check::Rerun;
 use crate::views::{counted, one_row};
 use kndo::{
-    FileId, ImpactResult, Link, Links, NodeRef, ProjectPath, SearchHit, SymbolId, Workspace,
+    FileId, ImpactResult, LineSpan, Link, Links, NodeDescription, NodeRef, ProjectPath, SearchHit,
+    SymbolId, Workspace,
 };
 use std::collections::{HashSet, VecDeque};
-use surco_core::components::{Cell, Column, Headline, Holds, Labelled, Next, Row, Table, Title};
+use surco_core::components::{
+    Cell, Column, Headline, Holds, Labelled, Marked, Next, Row, Table, Title,
+};
 use surco_core::diagram::{Diagram, Direction, Flowchart, Node as DiagramNode, Stroke};
 use surco_core::element::{TreeNode, tree};
-use surco_core::{Block, Depth, Doc, Line};
+use surco_core::{Block, Depth, Doc, Line, Mark};
 use surco_tokens::{Syntax, Tone};
 
 /// What `kndo find` was asked, what it found, and how the reader ran it.
@@ -115,6 +118,70 @@ fn name_in_file(hit: &SearchHit) -> &str {
         .strip_prefix(hit.path.as_str())
         .and_then(|rest| rest.strip_prefix('#'))
         .unwrap_or(&hit.selector)
+}
+
+/// Build the Surco `Doc` for `kndo describe`.
+pub fn describe_doc(desc: &NodeDescription) -> Doc {
+    let subject = match (desc.selector.split_once('#'), desc.lines) {
+        (Some((path, symbol)), Some(lines)) => format!("{} › {symbol}", place(path, lines)),
+        _ => desc.selector.clone(),
+    };
+    let mut headline = Headline::running(subject).fact(desc.kind.as_str());
+    if let Some(vis) = desc.visibility {
+        headline = headline.fact(vis.as_str());
+    }
+    if desc.selector.split_once('#').is_none()
+        && let Some(lines) = desc.lines
+    {
+        headline = headline.fact(counted(lines.end as usize, "line"));
+    }
+
+    let mut details = Labelled::new()
+        .row(
+            Line::new().push(Tone::Muted, "uses"),
+            Some(desc.uses_count.to_string()),
+        )
+        .row(
+            Line::new().push(Tone::Muted, "used by"),
+            Some(desc.used_by_count.to_string()),
+        );
+    if !desc.supertypes.is_empty() {
+        details = details.row(
+            Line::new().push(Tone::Muted, "supertypes"),
+            Some(desc.supertypes.join(", ")),
+        );
+    }
+
+    let mut doc = Doc::new().with(headline).with(details);
+    if !desc.members.is_empty() {
+        doc = doc
+            .with(Block::Heading(format!("members ({})", desc.members.len())))
+            .with(Marked::new(Mark::Absent, desc.members.clone()));
+    }
+
+    let next = Next::new()
+        .step(
+            format!("kndo uses {}", desc.selector),
+            "list direct outgoing dependencies",
+        )
+        .step(
+            format!("kndo used-by {}", desc.selector),
+            "list direct incoming references",
+        )
+        .step(
+            format!("kndo impact {}", desc.selector),
+            "compute transitive blast radius",
+        );
+
+    doc.with(next)
+}
+
+/// `path:43`, or `path:43-58` when `lines` spans more than one.
+fn place(path: &str, lines: LineSpan) -> String {
+    match lines.start == lines.end {
+        true => format!("{path}:{}", lines.start),
+        false => format!("{path}:{}-{}", lines.start, lines.end),
+    }
 }
 
 /// Which way `kndo used-by` and `kndo uses` read a node's links.
@@ -486,7 +553,7 @@ pub(crate) fn build_impact_tree(
             build_symbol_bfs_tree(ws, root_sid, root_label, max_nodes)
         }
         Some(NodeRef::File(root_fid)) => build_file_bfs_tree(ws, root_fid, root_label, max_nodes),
-        None => TreeNode::line(styled_selector_line(root_label, true)),
+        None => TreeNode::line(styled_selector_line(root_label, None, true)),
     }
 }
 
@@ -573,14 +640,13 @@ fn assemble_symbol_tree(arena: &[BfsSymbolNode], idx: usize) -> TreeNode {
         .map(|&child_idx| assemble_symbol_tree(arena, child_idx))
         .collect();
     if item.hop == 0 {
-        return TreeNode::line(styled_selector_line(&item.label, true)).children(children);
+        return TreeNode::line(styled_selector_line(&item.label, None, true)).children(children);
     }
-    let ann = if item.hop == 1 {
-        format!("(direct · L{})", item.line)
-    } else {
-        format!("(hop {})", item.hop)
+    let (line, ann) = match item.hop {
+        1 => (Some(item.line), "(direct)".to_string()),
+        hop => (None, format!("(hop {hop})")),
     };
-    TreeNode::line(styled_selector_line(&item.label, item.hop == 1))
+    TreeNode::line(styled_selector_line(&item.label, line, item.hop == 1))
         .annotation(Line::new().push(Tone::Muted, ann))
         .children(children)
 }
@@ -671,27 +737,35 @@ fn assemble_file_tree(arena: &[BfsFileNode], idx: usize) -> TreeNode {
         .map(|&child_idx| assemble_file_tree(arena, child_idx))
         .collect();
     if item.hop == 0 {
-        return TreeNode::line(styled_selector_line(&item.label, true)).children(children);
+        return TreeNode::line(styled_selector_line(&item.label, None, true)).children(children);
     }
-    let ann = match (item.hop, item.line) {
-        (1, Some(l)) => format!("(direct · L{l})"),
-        (1, None) => "(direct)".to_string(),
-        (h, _) => format!("(hop {h})"),
+    let (line, ann) = match item.hop {
+        1 => (item.line, "(direct)".to_string()),
+        hop => (None, format!("(hop {hop})")),
     };
-    TreeNode::line(styled_selector_line(&item.label, item.hop == 1))
+    TreeNode::line(styled_selector_line(&item.label, line, item.hop == 1))
         .annotation(Line::new().push(Tone::Muted, ann))
         .children(children)
 }
 
-fn styled_selector_line(selector: &str, emphasize: bool) -> Line {
+/// `selector` as `path › name`, the path read as `path:line` when the
+/// reference's line is known.
+fn styled_selector_line(selector: &str, line: Option<u32>, emphasize: bool) -> Line {
     let tone = if emphasize { Tone::Strong } else { Tone::Plain };
-    if let Some((path, sym)) = selector.split_once('#') {
-        Line::new()
+    let (path, sym) = match selector.split_once('#') {
+        Some((path, sym)) => (path, Some(sym)),
+        None => (selector, None),
+    };
+    let path = match line {
+        Some(line) => format!("{path}:{line}"),
+        None => path.to_string(),
+    };
+    match sym {
+        Some(sym) => Line::new()
             .push(tone, path)
             .push(Tone::Faint, " › ")
-            .push(Tone::Code(Syntax::Function), sym)
-    } else {
-        Line::new().push(tone, selector)
+            .push(Tone::Code(Syntax::Function), sym),
+        None => Line::new().push(tone, path),
     }
 }
 

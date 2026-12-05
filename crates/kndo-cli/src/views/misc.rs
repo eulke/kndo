@@ -1,16 +1,15 @@
-//! Surco `Doc` views for `init`, `packs`, `baseline` and `describe`.
+//! Surco `Doc` views for `init`, `packs` and `baseline`.
 
 use crate::views::counted;
-use kndo::NodeDescription;
 use kndo::format::format_detect_spec;
 use kndo::rule_packs::{self, LoadedLocalPack, PackInspect, PackSummary};
 use std::collections::HashSet;
 use std::path::Path;
 use surco_core::components::{
-    Cell, Check as SurcoCheck, Checklist, Column, Fields, Found, Headline, Holds, Labelled, Marked,
-    Next, Noted, Row, Table,
+    Cell, Check as SurcoCheck, Checklist, Column, Fields, Found, Headline, Holds, Next, Noted, Row,
+    Table,
 };
-use surco_core::{Block, Depth, Doc, Line, Mark};
+use surco_core::{Block, Depth, Doc, Mark};
 use surco_tokens::Tone;
 
 /// Build the Surco `Doc` for `kndo init`, explaining each detected pack by its `[pack.detect]` spec.
@@ -317,54 +316,4 @@ pub fn baseline_doc(saved: &Path, finding_count: usize) -> Doc {
             "kndo check --baseline",
             "compare future edits against this baseline",
         ))
-}
-
-/// Build the Surco `Doc` for `kndo describe`.
-pub fn describe_doc(desc: &NodeDescription) -> Doc {
-    let mut headline = Headline::running(desc.selector.as_str()).fact(desc.kind.as_str());
-    if let Some(vis) = desc.visibility {
-        headline = headline.fact(vis.as_str());
-    }
-    if let Some(l) = desc.lines {
-        headline = headline.fact(format!("L{}-{}", l.start, l.end));
-    }
-
-    let mut details = Labelled::new()
-        .row(
-            Line::new().push(Tone::Muted, "uses"),
-            Some(desc.uses_count.to_string()),
-        )
-        .row(
-            Line::new().push(Tone::Muted, "used by"),
-            Some(desc.used_by_count.to_string()),
-        );
-    if !desc.supertypes.is_empty() {
-        details = details.row(
-            Line::new().push(Tone::Muted, "supertypes"),
-            Some(desc.supertypes.join(", ")),
-        );
-    }
-
-    let mut doc = Doc::new().with(headline).with(details);
-    if !desc.members.is_empty() {
-        doc = doc
-            .with(Block::Heading(format!("members ({})", desc.members.len())))
-            .with(Marked::new(Mark::Absent, desc.members.clone()));
-    }
-
-    let next = Next::new()
-        .step(
-            format!("kndo uses {}", desc.selector),
-            "list direct outgoing dependencies",
-        )
-        .step(
-            format!("kndo used-by {}", desc.selector),
-            "list direct incoming references",
-        )
-        .step(
-            format!("kndo impact {}", desc.selector),
-            "compute transitive blast radius",
-        );
-
-    doc.with(next)
 }

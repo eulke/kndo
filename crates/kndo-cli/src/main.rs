@@ -1012,7 +1012,7 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
             match ctx.format {
                 OutputFormat::Json => write_json(serde_json::to_string_pretty(&desc))?,
                 _ => {
-                    let doc = views::misc::describe_doc(&desc);
+                    let doc = views::graph::describe_doc(&desc);
                     emit_doc(&doc, ctx.format, ctx.color, "kndo describe")?;
                 }
             }

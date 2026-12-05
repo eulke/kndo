@@ -853,12 +853,24 @@ fn health_init_packs_baseline_and_navigation_commands() {
     assert!(find_out.status.success());
     assert!(String::from_utf8_lossy(&find_out.stdout).contains("verifyToken"));
 
+    // A place reads `path:line`, or `path:start-end` for a range.
     let desc_out = run_kndo(
         root,
         &["describe", "src/auth/token.ts#verifyToken", "--root", "."],
         &[],
     );
     assert!(desc_out.status.success());
+    let desc_str = String::from_utf8_lossy(&desc_out.stdout);
+    assert!(
+        desc_str.contains("src/auth/token.ts:1-3 › verifyToken · function"),
+        "{desc_str}"
+    );
+    let desc_file = run_kndo(root, &["describe", "src/auth/token.ts"], &[]);
+    let desc_file = String::from_utf8_lossy(&desc_file.stdout);
+    assert!(
+        desc_file.contains("src/auth/token.ts · file · 8 lines"),
+        "{desc_file}"
+    );
 
     let uses_out = run_kndo(
         root,
@@ -890,8 +902,11 @@ fn health_init_packs_baseline_and_navigation_commands() {
     );
     assert!(impact_out.status.success());
     let imp_str = String::from_utf8_lossy(&impact_out.stdout);
-    assert!(imp_str.contains("direct"), "{imp_str}");
-    assert!(imp_str.contains("requireAuth"), "{imp_str}");
+    assert!(
+        imp_str.contains("src/auth/middleware.ts:4 › requireAuth (direct)"),
+        "{imp_str}"
+    );
+    assert!(!imp_str.contains("· L"), "{imp_str}");
 
     // kndo fix --dry-run (does not modify disk)
     let before_token = fs::read_to_string(root.join("src/auth/token.ts")).expect("read token");
