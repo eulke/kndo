@@ -9,7 +9,7 @@
 
 use kndo::analyze::CheckOptions;
 use kndo::{
-    Confidence, DiskSource, FileOp, Finding, FindingId, Fix, FixOptions, FixOutcome, Kndo,
+    Check, Confidence, DiskSource, FileOp, Finding, FindingId, Fix, FixOptions, FixOutcome, Kndo,
     LineSpan, Report, Subject, Workspace,
 };
 use std::collections::BTreeSet;
@@ -408,6 +408,65 @@ fn swift_internal_only_narrows_to_the_file_once_unused_code_goes() {
         "{:?}",
         safe.written.applied
     );
+}
+
+/// cyclic × cyclic: converting one import to type-only breaks a cycle of two
+/// files, but leaves a smaller cycle in a component of three, so kndo
+/// converts nothing there. unused × unused: an interface only an unused
+/// field names stays while the field, whose removal is unsafe, does.
+#[test]
+fn typescript_a_cycle_converts_only_when_one_import_breaks_it() {
+    let files = [
+        (
+            "package.json",
+            "{\n  \"name\": \"one-round\",\n  \"private\": true,\n  \"main\": \"src/main.ts\"\n}\n",
+        ),
+        (
+            "src/main.ts",
+            "import { b } from './b';\nimport { c } from './c';\nimport { e } from './e';\n\n\
+             export function main(): number {\n  return b() + c() + e();\n}\n",
+        ),
+        (
+            "src/a.ts",
+            "import { B } from './b';\n\nexport interface A {\n  b: B;\n}\n\n\
+             export function a(x: A): number {\n  return 1;\n}\n",
+        ),
+        (
+            "src/b.ts",
+            "import { a, A } from './a';\nimport { c } from './c';\n\n\
+             export interface B {\n  n: number;\n}\n\n\
+             export function b(): number {\n  const x: A = { b: { n: 1 } };\n  return a(x) + c();\n}\n",
+        ),
+        (
+            "src/c.ts",
+            "import { b } from './b';\n\nexport function c(): number {\n  return 3;\n}\n\n\
+             export function cb(): number {\n  return b();\n}\n",
+        ),
+        (
+            "src/d.ts",
+            "import { E } from './e';\n\nexport interface D {\n  e: E;\n}\n\n\
+             export function d(x: D): number {\n  return x.e.n;\n}\n",
+        ),
+        (
+            "src/e.ts",
+            "import { d } from './d';\n\nexport interface E {\n  n: number;\n}\n\n\
+             export function e(): number {\n  return d({ e: { n: 1 } });\n}\n",
+        ),
+    ];
+    let (safe, _) = assert_one_round_holds(&files);
+    let cycle_fixes: Vec<&str> = safe
+        .written
+        .applied
+        .iter()
+        .filter(|fix| fix.check == Check::Cyclic)
+        .map(|fix| fix.title.as_str())
+        .collect();
+    assert_eq!(cycle_fixes.len(), 1, "{cycle_fixes:?}");
+    assert!(
+        cycle_fixes.iter().all(|t| t.contains("`./e`")),
+        "{cycle_fixes:?}"
+    );
+    assert!(!safe.wrote_fix_for("src/b.ts#B"));
 }
 
 /// unused × unused: a type used through a re-export keeps the module it is

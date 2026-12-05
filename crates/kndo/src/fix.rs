@@ -11,7 +11,7 @@ use crate::{
 };
 use kndo_graph::GraphFile;
 use kndo_model::{
-    Check, Confidence, DeclIdx, FileOp, Finding, FindingId, Fix, FixOutcome, FixSafety,
+    Check, Confidence, DeclIdx, FileId, FileOp, Finding, FindingId, Fix, FixOutcome, FixSafety,
     ImportResolution, ImportTiming, ProjectPath, RefKind, Report, Resolution, SkippedFix, Span,
     Subject, Symbol, SymbolId, TextEdit, Visibility,
 };
@@ -1231,13 +1231,14 @@ fn plan_cycle_type_import_fix(
             .imports
             .iter()
             .zip(&from_file.import_resolutions)
-            .find(|(imp, res)| {
+            .enumerate()
+            .find(|(_, (imp, res))| {
                 imp.timing == ImportTiming::Load
                     && imp.span.start < imp.span.end
                     && matches!(res, ImportResolution::Files(targets) if targets.contains(&to_file.id))
             })
-            .map(|(imp, _)| imp);
-        let Some(import) = matching_import else {
+            .map(|(at, (imp, _))| (at, imp));
+        let Some((at, import)) = matching_import else {
             continue;
         };
 
@@ -1268,7 +1269,10 @@ fn plan_cycle_type_import_fix(
                 }
             }
         }
-        if refs_to_target == 0 || !all_type_only {
+        if refs_to_target == 0
+            || !all_type_only
+            || !is_acyclic_without(ws, cycle_files, from_file.id, at)
+        {
             continue;
         }
 
@@ -1286,6 +1290,66 @@ fn plan_cycle_type_import_fix(
         }
     }
     None
+}
+
+/// Whether the load-time imports among `cycle_files` form no cycle once the
+/// import at index `converted` of `from` no longer loads its target. A cycle
+/// finding names a whole strongly connected component, so converting one
+/// import of a component with more than one cycle leaves a smaller cycle.
+fn is_acyclic_without(
+    ws: &Workspace,
+    cycle_files: &[ProjectPath],
+    from: FileId,
+    converted: usize,
+) -> bool {
+    let files: Vec<FileId> = cycle_files
+        .iter()
+        .filter_map(|p| ws.graph.file_by_path(p).map(|f| f.id))
+        .collect();
+    let loads = |f: FileId| -> Vec<FileId> {
+        let g = ws.graph.file(f);
+        g.ir.imports
+            .iter()
+            .zip(&g.import_resolutions)
+            .enumerate()
+            .filter(|(at, (imp, _))| {
+                imp.timing == ImportTiming::Load && (f, *at) != (from, converted)
+            })
+            .filter_map(|(_, (_, res))| match res {
+                ImportResolution::Files(targets) => Some(targets.iter().copied()),
+                _ => None,
+            })
+            .flatten()
+            .filter(|t| *t != f && files.contains(t))
+            .collect()
+    };
+    let edges: Vec<(FileId, Vec<FileId>)> = files.iter().map(|&f| (f, loads(f))).collect();
+    // Acyclic when every file can be put in order, each after what loads it.
+    let mut loaded_by: HashMap<FileId, usize> = files.iter().map(|&f| (f, 0)).collect();
+    for target in edges.iter().flat_map(|(_, targets)| targets) {
+        if let Some(n) = loaded_by.get_mut(target) {
+            *n += 1;
+        }
+    }
+    let mut ready: Vec<FileId> = files
+        .iter()
+        .copied()
+        .filter(|f| loaded_by.get(f) == Some(&0))
+        .collect();
+    let mut ordered = 0;
+    while let Some(f) = ready.pop() {
+        ordered += 1;
+        let targets = edges.iter().filter(|(g, _)| *g == f).flat_map(|(_, t)| t);
+        for target in targets {
+            if let Some(n) = loaded_by.get_mut(target) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    ready.push(*target);
+                }
+            }
+        }
+    }
+    ordered == files.len()
 }
 
 fn plan_remove_dep_fix(
