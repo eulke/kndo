@@ -113,14 +113,16 @@ impl CodeGraph {
     }
 
     pub fn format_symbol(&self, id: SymbolId) -> String {
-        let f = self.file(id.file);
+        format!("{}#{}", self.file(id.file).path, self.symbol_name(id))
+    }
+
+    /// The symbol as a reader names it inside its file: `name`, or
+    /// `Owner.name` for a member.
+    pub fn symbol_name(&self, id: SymbolId) -> String {
         let sym = self.symbol(id);
         match self.symbol_owner(id) {
-            Some(owner_id) => {
-                let owner_name = &self.symbol(owner_id).name;
-                format!("{}#{owner_name}.{}", f.path, sym.name)
-            }
-            None => format!("{}#{}", f.path, sym.name),
+            Some(owner_id) => format!("{}.{}", self.symbol(owner_id).name, sym.name),
+            None => sym.name.to_string(),
         }
     }
 

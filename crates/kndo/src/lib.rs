@@ -18,8 +18,9 @@ pub use fix::{FixOptions, FixPreview, FixVerification, LineDelta, certain_enough
 pub use kndo_analyze as analyze;
 pub use kndo_graph::{
     CacheConfig, CacheKey, CacheStats, CachedFile, CodeGraph, DiskIrCache, DiskSource, EdgeView,
-    FileSource, GitSource, GraphBuilder, GraphError, ImpactResult, IrCache, MemoryIrCache,
-    MemorySource, NodeDescription, NodeRef, PackResolveInput, PackResolver, SearchHit,
+    FileSource, GitSource, GraphBuilder, GraphError, ImpactResult, IrCache, Link, Links,
+    MemoryIrCache, MemorySource, NodeDescription, NodeRef, PackResolveInput, PackResolver,
+    SearchHit,
 };
 pub use kndo_languages::rule_packs;
 pub use kndo_model::*;
@@ -503,6 +504,18 @@ impl Workspace {
 
     pub fn used_by(&self, selector: &str) -> Option<Vec<EdgeView>> {
         self.graph.used_by(selector)
+    }
+
+    /// What `selector` refers to directly, told by file and symbol
+    /// ([`CodeGraph::links_from`]).
+    pub fn links_from(&self, selector: &str) -> Option<Links> {
+        self.graph.links_from(selector)
+    }
+
+    /// What refers directly to `selector`, told by file and symbol
+    /// ([`CodeGraph::links_to`]).
+    pub fn links_to(&self, selector: &str) -> Option<Links> {
+        self.graph.links_to(selector)
     }
 
     pub fn trace(&self, from: &str, to: &str) -> Option<Vec<String>> {
