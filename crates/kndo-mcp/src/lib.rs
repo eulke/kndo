@@ -10,6 +10,7 @@ use kndo::{
     Check, Confidence, DiskSource, FileSource, FixOptions, Kndo, Workspace, format, rule_packs,
 };
 use serde_json::{Value, json};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -291,21 +292,19 @@ impl McpServer {
     fn workspace_for(&mut self, path: &str) -> Result<&Workspace, String> {
         let key = canonical_key(path);
         let fp = compute_disk_fingerprint(&key);
-        let needs_reload = self
-            .workspaces
-            .get(&key)
-            .is_none_or(|held| held.fingerprint != fp);
-        if needs_reload {
-            let workspace = Kndo::open(&key).map_err(|e| format!("error: {e}"))?;
-            self.workspaces.insert(
-                key.clone(),
-                HeldWorkspace {
-                    workspace,
-                    fingerprint: fp,
-                },
-            );
-        }
-        Ok(&self.workspaces[&key].workspace)
+        let held = match self.workspaces.entry(key) {
+            Entry::Occupied(held) if held.get().fingerprint == fp => held.into_mut(),
+            entry => {
+                let workspace = Kndo::open(entry.key()).map_err(|e| format!("error: {e}"))?;
+                entry
+                    .insert_entry(HeldWorkspace {
+                        workspace,
+                        fingerprint: fp,
+                    })
+                    .into_mut()
+            }
+        };
+        Ok(&held.workspace)
     }
 }
 
