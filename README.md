@@ -80,7 +80,7 @@ kndo fix . --cascade      # clean newly orphaned code until fixed point
 **4. Navigate your codebase from the same graph**
 
 ```sh
-kndo explore .                              # interactive full-screen code-graph & findings TUI
+kndo explore .                              # work through the findings: f fixes, s keeps with a reason
 kndo find Client --kind type
 kndo used-by src/client.ts#Client.send
 kndo trace src/index.ts#main src/db.ts#Pool.query
@@ -100,7 +100,7 @@ kndo impact src/client.ts#Client
 | `kndo fix [PATH]` | Deterministically fix findings (`--dry-run`, `-i`, `--cascade`, `--unsafe`, `--since`, `--pack`, `--no-delete-files`) |
 | `kndo health [PATH]` | How far references resolved, by kind and by language, and what there is to clean |
 | `kndo baseline [PATH]` | Snapshot current findings to `.kndo/baseline.json` for gradual adoption |
-| `kndo explore [PATH]` | Interactive full-screen code-graph and findings TUI browser |
+| `kndo explore [PATH]` | Work through the findings as a queue (`review`, `fix now`, `one cause`, `noted`): `f` writes a fix, `s` keeps a finding with a reason; files and symbols views |
 | `kndo find <QUERY>` | Search files and symbols by name: kind, name and `path:line` per match (`--kind`, `--limit`) |
 | `kndo describe <SEL>` | Inspect one file or symbol (`path`, `path#name`, `path#Owner.name`) |
 | `kndo uses <SEL>` | Direct dependencies of a file or symbol, grouped by file |
@@ -224,6 +224,8 @@ export function keptForReflection() {}
 // kndo-ignore: *
 function suppressAllChecksOnNextLine() {}
 ```
+
+- `kndo explore` writes this comment for you: point at a finding, press `s`, and give a one-line reason.
 
 ---
 

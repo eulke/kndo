@@ -61,7 +61,7 @@ Findings follow in four piles, sorted by what they ask of you. A pile with nothi
 A finding always reads as two lines: the message, then `path:line`, the owner (`› Type`) when it has one, the check, the confidence, and `safe fix`/`unsafe fix` when kndo planned one. Every command the page prints repeats the path and the flags you passed.
 
 - **`--only <checks>`**: every finding of those checks as two-line rows, under the same piles.
-- **`--full`**: every pile opened. Warnings and errors show their source (`-->`/`^^^`), then `used by` and `uses` (with the `kndo used-by`/`kndo uses` command), the `fix` or why there is `no fix`, how to `keep it` with an inline `kndo-ignore` comment, and the stable `id`. A `one cause` group shows its source once and then one `path:line` per finding. Info findings stay two-line rows; a duplicate's message says where the other body is.
+- **`--full`**: every pile opened. Warnings and errors show their source (`-->`/`^^^`), then `used by` and `uses` (with the `kndo used-by`/`kndo uses` command), the `fix` or why there is `no fix`, the inline `kndo-ignore` comment that would `keep it` (when the finding has a line to put it above), and the stable `id`. A `one cause` group shows its source once and then one `path:line` per finding. Info findings stay two-line rows; a duplicate's message says where the other body is.
 - **`--dig`**: everything `--full` prints, plus the `graph & resolution` section (files, packs, references, resolved) and the id on every row.
 - **`--only cyclic` (or `--only cycle`)**: flowchart diagram (`-->` load-time, `-.->` type-only edge) and edge breakdown (`--full` opens the findings as above; `--dig` adds resolution telemetry).
 - **`--diff` and `--baseline`**: added findings as the same two-line rows (`--dig` adds ids), and the ids of fixed findings.
@@ -155,25 +155,29 @@ kndo impact src/router.ts#Router
 
 ### `kndo explore [PATH]`
 
-Launches an interactive full-screen code-graph and findings browser in your terminal.
+The findings as a queue to work through, full screen. The trail reads `kndo › <project> › triage`, and the counts at the top right are `kndo check`'s verdict.
 
-- Requires an interactive TTY and at least `60x14` terminal cells (the left list pane collapses to a single-line status summary below `102` columns).
-- Exits with code `2` when run without a TTY or with `--format json`.
+- The list holds the piles `kndo check` sorts findings into, in the order you work them: `review`, `fix now`, `one cause`, `noted`. Each pile is a heading with its count. The pile the pointer is in shows every row; beside the detail, every other pile shows its first three rows and `… N more`. `one cause` lists one row per cause and `noted` one row per check; `Enter` opens a group to its findings.
+- From `102` columns the list is a rail on the left third, and the pointed finding opens beside it as `kndo check --full` opens it: the message, the source with its caret, `used by`, `uses`, the `fix` or why there is `no fix`, the comment that would `keep it`, and the `id`. Below `102` columns the list is the only pane, and `Enter` opens the pointed finding under its row.
+- `2` lists files under their directory and `3` lists symbols under their file; `1` comes back to the queue.
+- Two keys write, and nothing else does. `f` shows the pointed finding's fix on the card `kndo fix -i` shows, and `y` writes it through the same syntax guard; a finding without a fix says why, in `kndo check --full`'s words. `s` asks for a one-line reason and writes the inline `kndo-ignore` comment that keeps the finding (see [Rule Packs §6](RULE_PACKS.md#6-overrides--inline-kndo-ignore)). An empty reason or `Esc` writes nothing. After either write the project is analysed again and the queue updates.
+- The legend names only the keys that work on the pointed row, after where the pointer is: `review 2 of 4`.
+- Requires an interactive TTY and at least `60x14` cells. Exits `2` without a TTY or with `--format json`.
 
 | Key | Action |
 |---|---|
-| `1` / `2` / `3` | Switch list tab (`Findings` / `Files` / `Symbols`) |
-| `j` / `k` / `↑` / `↓` / `Home` / `End` | Move selection in list pane or scroll detail pane |
-| `Tab` / `Shift-Tab` | Switch focus between list and detail panes |
-| `o` | Cycle sort order for the active list |
-| `v` | Cycle detail view (`Overview` → `Uses` → `Used-By` → `Impact`) |
-| `u` / `b` / `i` / `Enter` | Jump directly to `Uses` / `Used-By` / `Impact` / `Overview` |
-| `PageUp` / `PageDown` | Scroll detail pane by 8 lines |
-| `/` | Filter items by path, symbol, check, or message (`Enter` applies, `Esc` cancels) |
-| `?` | Toggle keybinding help overlay |
-| `Esc` | Close help overlay, clear active filter, or quit (`exit 0`) |
-| `q` | Quit immediately (`exit 0`) |
-| `Ctrl-C` | Interrupt and exit (`exit 2`), restoring terminal state |
+| `↑` / `↓` / `j` / `k` / `Home` / `End` | Move the pointer |
+| `Enter` | Open or close a group; below `102` columns, open or close the pointed row under it |
+| `f` | The pointed finding's fix on the `kndo fix -i` card (`y` writes it, `Esc` writes nothing) |
+| `s` | Keep the pointed finding with an inline `kndo-ignore` comment and your reason |
+| `u` / `b` / `i` | What the pointed row uses, what uses it, what changing it reaches |
+| `PageUp` / `PageDown` | Scroll the detail |
+| `/` | Filter the list by path, name, check, or words of a message; the trail shows it |
+| `1` / `2` / `3` | Triage, files, symbols |
+| `?` | The keys |
+| `Esc` | Back one step: from `u`/`b`/`i`, from an opened row, from the filter, then leave (`exit 0`) |
+| `q` | Leave (`exit 0`) |
+| `Ctrl-C` | Interrupt and exit (`exit 2`), restoring the terminal |
 
 ---
 
