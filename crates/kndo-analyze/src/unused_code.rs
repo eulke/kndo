@@ -214,6 +214,7 @@ pub fn compute_unused_code(
     let mut queue: VecDeque<SymbolId> = VecDeque::new();
     // Without a live file the flood anchors nothing, so every symbol would be
     // unused code; there any reference counts as use, as before this rule.
+    // Code nested in a symbol is no reference to it, so it counts as ever.
     let unused_from = |from: Option<SymbolId>| {
         from.filter(|&s| has_any_live_file && nearest_unused(graph, s, &unused, &is_used).is_some())
     };
@@ -270,7 +271,7 @@ pub fn compute_unused_code(
             if has_live_use {
                 break;
             }
-            match unused_from(Some(member)) {
+            match nearest_unused(graph, member, &unused, &is_used) {
                 Some(from) if from == member => members.push(from),
                 Some(_) => inside.extend(graph.nested_symbols(member)),
                 None => has_live_use = true,
@@ -919,6 +920,19 @@ mod tests {
         fx.refer(lib, Some(a), b);
 
         assert_eq!(reported(&fx.unused()), ["src/lib.x#a"]);
+    }
+
+    #[test]
+    fn without_a_live_file_an_unused_member_keeps_no_type() {
+        let mut fx = Fixture::new();
+        let lib = fx.file("src/lib.x", false);
+        let obsolete = fx.symbol(lib, "Obsolete", SymbolKind::Type, None);
+        fx.symbol(lib, "m", SymbolKind::Method, Some(obsolete));
+
+        assert_eq!(
+            reported(&fx.unused()),
+            ["src/lib.x#Obsolete", "src/lib.x#Obsolete.m"]
+        );
     }
 
     #[test]

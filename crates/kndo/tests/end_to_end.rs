@@ -4978,3 +4978,19 @@ fn a_file_the_user_keeps_uses_what_it_imports() {
     assert!(unused.is_empty(), "{unused:?}");
     assert_eq!(report.suppressed, 1);
 }
+
+#[test]
+fn without_an_entry_a_type_whose_only_method_is_unused_is_unused() {
+    let ws = Kndo::from_memory([("legacy.ts", "class Obsolete {\n  m() {}\n}\n")]).unwrap();
+
+    let report = ws.check(CheckOptions::default());
+
+    let mut unused: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    unused.sort();
+    assert_eq!(unused, ["legacy.ts#Obsolete", "legacy.ts#Obsolete.m"]);
+}
