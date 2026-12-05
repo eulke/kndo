@@ -1,4 +1,4 @@
-use crate::graph::{CodeGraph, GraphFile, ResolvedEdge};
+use crate::graph::{CodeGraph, GraphFile, Nesting, ResolvedEdge};
 use kndo_model::{
     AmbiguityReason, DeclIdx, FileIR, FileId, ImportResolution, ImportShape, ImportTiming,
     LivenessRule, ManifestIncomplete, ProjectPath, Receiver, RefIdx, Resolution, ResolutionStats,
@@ -542,48 +542,30 @@ pub fn assemble_and_resolve(
     let mut incoming_refs: HashMap<SymbolId, Vec<ResolvedEdge>> = HashMap::new();
 
     for (ef, refs_out) in extracted.iter().zip(&all_ref_resolutions) {
-        let track_stats = !ef.ir.role.is_generated();
-        if track_stats {
-            stats.locals_discarded += ef.ir.locals_discarded as u64;
-            stats.unread_spans += ef.ir.unread.len() as u64;
-        }
+        stats.add(&ResolutionStats::from_file(&ef.ir, refs_out));
         for (r_idx, res) in refs_out.iter().enumerate() {
+            let Resolution::Project(targets) = res else {
+                continue;
+            };
             let rid = RefIdx(r_idx as u32);
-            match res {
-                Resolution::Project(targets) => {
-                    if track_stats {
-                        stats.resolved_project += 1;
-                    }
-                    let r = &ef.ir.references[r_idx];
-                    let from_symbol = r.enclosing.map(|d| SymbolId::new(ef.id, d));
-                    for &to_symbol in targets {
-                        // Do not record a self-reference to the exact same declaration as keeping it alive.
-                        if from_symbol == Some(to_symbol) {
-                            continue;
-                        }
-                        let edge = ResolvedEdge {
-                            from_file: ef.id,
-                            from_symbol,
-                            ref_index: rid,
-                            to_symbol,
-                            span: r.span,
-                        };
-                        if let Some(fs) = from_symbol {
-                            outgoing_refs.entry(fs).or_default().push(edge.clone());
-                        }
-                        incoming_refs.entry(to_symbol).or_default().push(edge);
-                    }
+            let r = &ef.ir.references[r_idx];
+            let from_symbol = r.enclosing.map(|d| SymbolId::new(ef.id, d));
+            for &to_symbol in targets {
+                // Do not record a self-reference to the exact same declaration as keeping it alive.
+                if from_symbol == Some(to_symbol) {
+                    continue;
                 }
-                Resolution::External => {
-                    if track_stats {
-                        stats.resolved_external += 1;
-                    }
+                let edge = ResolvedEdge {
+                    from_file: ef.id,
+                    from_symbol,
+                    ref_index: rid,
+                    to_symbol,
+                    span: r.span,
+                };
+                if let Some(fs) = from_symbol {
+                    outgoing_refs.entry(fs).or_default().push(edge.clone());
                 }
-                Resolution::Ambiguous { .. } => {
-                    if track_stats {
-                        stats.ambiguous += 1;
-                    }
-                }
+                incoming_refs.entry(to_symbol).or_default().push(edge);
             }
         }
     }
@@ -622,6 +604,7 @@ pub fn assemble_and_resolve(
         .collect();
 
     CodeGraph {
+        nesting: Nesting::new(&files),
         files,
         path_to_file,
         project_files: all_paths.to_vec(),
@@ -5200,6 +5183,9 @@ mod tests {
 
     impl Language for MockLanguage {
         fn id(&self) -> &'static str {
+            self.id
+        }
+        fn name(&self) -> &'static str {
             self.id
         }
         fn extensions(&self) -> &'static [&'static str] {

@@ -1,4 +1,5 @@
 //! Adversarial hardening, composition, manifest-tool, and CI-filtering tests.
+#![cfg(test)]
 
 use kndo::analyze::CheckOptions;
 use kndo::{
@@ -553,7 +554,7 @@ fn apply_selected_fixes_rejects_parent_traversal_and_symlink_escape() {
         .unwrap();
 
     let trav_outcome = ws
-        .apply_selected_fixes(&[raw_edit_fix, raw_del_fix], false)
+        .apply_selected_fixes(&[], &[raw_edit_fix, raw_del_fix], false)
         .unwrap();
     assert!(trav_outcome.applied.is_empty(), "{trav_outcome:?}");
     assert_eq!(trav_outcome.skipped.len(), 2, "{trav_outcome:?}");
@@ -616,7 +617,7 @@ fn apply_selected_fixes_rejects_parent_traversal_and_symlink_escape() {
             mk_edit("src/link_dir/secret.txt"),
             mk_del("src/link_dir/secret.txt"),
         ];
-        let sym_outcome = ws_sym.apply_selected_fixes(&sym_fixes, false).unwrap();
+        let sym_outcome = ws_sym.apply_selected_fixes(&[], &sym_fixes, false).unwrap();
         assert!(sym_outcome.applied.is_empty(), "{sym_outcome:?}");
         assert_eq!(sym_outcome.skipped.len(), 4, "{sym_outcome:?}");
         assert!(

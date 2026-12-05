@@ -10,6 +10,7 @@ use kndo::{
     Check, Confidence, DiskSource, FileSource, FixOptions, Kndo, Workspace, format, rule_packs,
 };
 use serde_json::{Value, json};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -100,10 +101,6 @@ impl McpServer {
                     .get("include_unsafe")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let cascade = args
-                    .get("cascade")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
                 let delete_files = args
                     .get("delete_files")
                     .and_then(Value::as_bool)
@@ -142,8 +139,6 @@ impl McpServer {
                     min_confidence,
                     include_unsafe,
                     delete_files,
-                    cascade,
-                    max_iterations: 10,
                     only_paths,
                 };
                 match ws.apply_fixes(&opts, dry_run) {
@@ -291,21 +286,19 @@ impl McpServer {
     fn workspace_for(&mut self, path: &str) -> Result<&Workspace, String> {
         let key = canonical_key(path);
         let fp = compute_disk_fingerprint(&key);
-        let needs_reload = self
-            .workspaces
-            .get(&key)
-            .is_none_or(|held| held.fingerprint != fp);
-        if needs_reload {
-            let workspace = Kndo::open(&key).map_err(|e| format!("error: {e}"))?;
-            self.workspaces.insert(
-                key.clone(),
-                HeldWorkspace {
-                    workspace,
-                    fingerprint: fp,
-                },
-            );
-        }
-        Ok(&self.workspaces[&key].workspace)
+        let held = match self.workspaces.entry(key) {
+            Entry::Occupied(held) if held.get().fingerprint == fp => held.into_mut(),
+            entry => {
+                let workspace = Kndo::open(entry.key()).map_err(|e| format!("error: {e}"))?;
+                entry
+                    .insert_entry(HeldWorkspace {
+                        workspace,
+                        fingerprint: fp,
+                    })
+                    .into_mut()
+            }
+        };
+        Ok(&held.workspace)
     }
 }
 
@@ -394,7 +387,7 @@ fn tools_list() -> Value {
         "tools": [
             { "name": "check", "description": "Analyze project (auto-reloads on disk edits; supports only, min_confidence, and since git ref)", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "only": { "type": "string" }, "min_confidence": { "type": "string", "enum": ["certain", "probable", "possible"] }, "since": { "type": "string" } } } },
             { "name": "plan_fixes", "description": "Preview deterministic autofixes and unified diff without modifying files", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "include_unsafe": { "type": "boolean" }, "delete_files": { "type": "boolean" }, "only": { "type": "string" }, "since": { "type": "string" }, "min_confidence": { "type": "string", "enum": ["certain", "probable", "possible"] } } } },
-            { "name": "apply_fixes", "description": "Apply deterministic autofixes with Tree-sitter syntax verification and optional cascade", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "include_unsafe": { "type": "boolean" }, "cascade": { "type": "boolean" }, "delete_files": { "type": "boolean" }, "only": { "type": "string" }, "since": { "type": "string" }, "min_confidence": { "type": "string", "enum": ["certain", "probable", "possible"] } } } },
+            { "name": "apply_fixes", "description": "Apply deterministic autofixes planned from one analysis, with Tree-sitter syntax verification", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "include_unsafe": { "type": "boolean" }, "delete_files": { "type": "boolean" }, "only": { "type": "string" }, "since": { "type": "string" }, "min_confidence": { "type": "string", "enum": ["certain", "probable", "possible"] } } } },
             { "name": "packs", "description": "List built-in rule pack catalog and local .kndo/packs/*.toml packs with detected/active status", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } } },
             { "name": "packs_inspect", "description": "Inspect a built-in or local rule pack (DAG inheritance chain, origin, and rules summary)", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "id": { "type": "string" } }, "required": ["id"] } },
             { "name": "health", "description": "Project health and resolution accuracy summary", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } } },

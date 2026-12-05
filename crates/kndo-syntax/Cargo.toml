@@ -13,3 +13,6 @@ smol_str.workspace = true
 streaming-iterator.workspace = true
 thiserror.workspace = true
 tree-sitter.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

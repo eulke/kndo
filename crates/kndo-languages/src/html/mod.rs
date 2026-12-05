@@ -38,6 +38,10 @@ impl Language for HtmlLanguage {
         "html"
     }
 
+    fn name(&self) -> &'static str {
+        "HTML"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["html", "htm"]
     }

@@ -23,3 +23,6 @@ toml.workspace = true
 [dev-dependencies]
 kndo-languages.workspace = true
 tempfile.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -2,6 +2,7 @@ use crate::checks;
 use crate::coverage::{self, CoverageMap, DEFAULT_CRAP_THRESHOLD};
 use crate::liveness::{Liveness, compute_liveness};
 use crate::packs::{self, OverrideSet};
+use crate::unused_code::{UnusedCode, compute_unused_code};
 use kndo_graph::CodeGraph;
 use kndo_model::{Check, Finding, Health, Report, RulePack, sort_findings};
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,6 +77,20 @@ impl CheckOptions {
 pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
     let overrides = OverrideSet::from_packs(&opts.packs);
     let liveness = compute_liveness(graph, &opts.packs);
+    let unused = compute_unused_code(graph, &liveness, &opts.packs);
+    let runs = |check| opts.checks.contains(&check) && !overrides.is_check_disabled(check);
+    let not_kept = |f: &&Finding| !overrides.is_exempt(graph, f) && !is_suppressed(graph, f);
+    let internal_only = match runs(Check::InternalOnly) {
+        true => checks::internal_only(graph, &liveness, &unused, &opts.packs),
+        false => Vec::new(),
+    };
+    let unused_dependencies = match runs(Check::UnusedDependency) {
+        true => checks::unused_dependencies(graph, &unused, &opts.packs),
+        false => Vec::new(),
+    };
+    // What the user does not keep, which kndo narrows or removes.
+    let narrowed: Vec<&Finding> = internal_only.iter().filter(not_kept).collect();
+    let removed: Vec<&Finding> = unused_dependencies.iter().filter(not_kept).collect();
     let mut raw: Vec<Finding> = Vec::new();
 
     for &check in &opts.checks {
@@ -83,22 +98,26 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
             continue;
         }
         match check {
-            Check::Unused => raw.extend(checks::unused(graph, &liveness, &opts.packs)),
-            Check::InternalOnly => raw.extend(checks::internal_only(graph, &liveness)),
-            Check::TestOnly => raw.extend(checks::test_only(graph, &liveness, &opts.packs)),
-            Check::Cyclic => raw.extend(checks::cyclic(graph)),
-            Check::UnusedDependency => {
-                raw.extend(checks::unused_dependencies(graph, &opts.packs));
+            Check::Unused => raw.extend(unused.findings().iter().cloned()),
+            Check::InternalOnly => raw.extend(internal_only.iter().cloned()),
+            Check::TestOnly => {
+                raw.extend(checks::test_only(graph, &liveness, &unused, &opts.packs))
             }
+            Check::Cyclic => raw.extend(checks::cyclic(graph)),
+            Check::UnusedDependency => raw.extend(unused_dependencies.iter().cloned()),
             Check::UndeclaredDependency => {
-                raw.extend(checks::undeclared_dependencies(graph, &opts.packs));
+                raw.extend(checks::undeclared_dependencies(graph, &unused, &opts.packs));
             }
             Check::UnresolvedImport => {
                 raw.extend(checks::unresolved_imports(graph, &opts.packs));
             }
-            Check::VersionSkew => raw.extend(checks::version_skew(graph)),
-            Check::PrivateTypeLeak => raw.extend(checks::private_type_leak(graph, &liveness)),
-            Check::Duplicate => raw.extend(checks::duplicate(graph, &liveness)),
+            Check::VersionSkew => raw.extend(checks::version_skew(graph, &removed)),
+            Check::PrivateTypeLeak => {
+                raw.extend(checks::private_type_leak(
+                    graph, &liveness, &unused, &narrowed,
+                ));
+            }
+            Check::Duplicate => raw.extend(checks::duplicate(graph, &liveness, &unused)),
             Check::Untested => {
                 if let Some(ref cov) = opts.coverage {
                     raw.extend(coverage::untested(graph, &liveness, cov));
@@ -153,7 +172,7 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
         *counts.entry(f.check).or_insert(0) += 1;
     }
 
-    let health = compute_health(graph, &liveness, &opts.packs);
+    let health = compute_health(graph, &unused);
     Report {
         findings,
         suppressed,
@@ -162,8 +181,8 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
     }
 }
 
-pub fn compute_health(graph: &CodeGraph, liveness: &Liveness, packs: &[RulePack]) -> Health {
-    let unused_findings = checks::unused(graph, liveness, packs);
+pub fn compute_health(graph: &CodeGraph, unused: &UnusedCode) -> Health {
+    let unused_findings = unused.findings();
     let unused_files = unused_findings
         .iter()
         .filter(|f| matches!(f.subject, kndo_model::Subject::File { .. }))
@@ -178,6 +197,7 @@ pub fn compute_health(graph: &CodeGraph, liveness: &Liveness, packs: &[RulePack]
     Health {
         files: graph.files.len() as u64,
         symbols,
+        live_files: unused.live_files() as u64,
         unused_files,
         unused_symbols,
         cycles,
@@ -185,7 +205,7 @@ pub fn compute_health(graph: &CodeGraph, liveness: &Liveness, packs: &[RulePack]
     }
 }
 
-fn is_suppressed(graph: &CodeGraph, finding: &Finding) -> bool {
+pub(crate) fn is_suppressed(graph: &CodeGraph, finding: &Finding) -> bool {
     let Some(path) = finding.subject.path() else {
         return false;
     };

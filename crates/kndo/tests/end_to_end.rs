@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use kndo::analyze::{self, CheckOptions};
 use kndo::{Check, Kndo, Subject};
 
@@ -407,6 +409,91 @@ impl Client {
     assert!(report.findings.iter().any(|f| {
         f.check == Check::UnusedDependency && f.subject.render().contains("unused_crate")
     }));
+}
+
+#[test]
+fn usages_name_each_reference_by_file_symbol_line_and_test() {
+    let ws = Kndo::from_memory([
+        (
+            "Cargo.toml",
+            b"[package]\nname = \"demo\"\npublish = false\n".as_slice(),
+        ),
+        (
+            "src/lib.rs",
+            b"pub mod client;\n\npub fn connect() -> client::Client {\n    client::Client::new()\n}\n"
+                .as_slice(),
+        ),
+        (
+            "src/client.rs",
+            b"pub struct Client;\n\nimpl Client {\n    pub fn new() -> Client {\n        Client\n    }\n}\n"
+                .as_slice(),
+        ),
+        (
+            "tests/client.rs",
+            b"use demo::client::Client;\n\n#[test]\nfn builds() {\n    let _ = Client::new();\n}\n"
+                .as_slice(),
+        ),
+    ])
+    .unwrap();
+
+    let to_new = ws
+        .usages_of("src/client.rs#Client.new")
+        .expect("Client.new");
+    assert_eq!(to_new.node, "src/client.rs#Client.new");
+    assert_eq!(to_new.file.as_str(), "src/client.rs");
+    let mut told: Vec<(String, Option<String>, Option<u32>, bool)> = to_new
+        .usages
+        .iter()
+        .map(|l| (l.file.to_string(), l.symbol.clone(), l.line, l.in_test))
+        .collect();
+    told.sort();
+    assert_eq!(
+        told,
+        [
+            ("src/lib.rs".into(), Some("connect".into()), Some(4), false),
+            (
+                "tests/client.rs".into(),
+                Some("builds".into()),
+                Some(5),
+                true
+            ),
+        ]
+    );
+
+    // `used_by` and `uses` list the same usages as selectors.
+    let used_by: Vec<String> = ws
+        .used_by("src/client.rs#Client.new")
+        .expect("Client.new")
+        .into_iter()
+        .map(|e| format!("{}:{}", e.from, e.line))
+        .collect();
+    let listed_usages: Vec<String> = to_new
+        .usages
+        .iter()
+        .map(|l| format!("{}:{}", l.selector(), l.line.unwrap_or(1)))
+        .collect();
+    assert_eq!(used_by, listed_usages);
+
+    let from_connect = ws.usages_in("src/lib.rs#connect").expect("connect");
+    let symbols: Vec<_> = from_connect
+        .usages
+        .iter()
+        .map(|l| (l.file.as_str(), l.symbol.as_deref()))
+        .collect();
+    assert!(
+        symbols.contains(&("src/client.rs", Some("Client.new"))),
+        "{symbols:?}"
+    );
+
+    // A file's usages are its imports, with no line.
+    let importers = ws.usages_of("src/client.rs").expect("client.rs");
+    assert!(!importers.usages.is_empty());
+    assert!(
+        importers
+            .usages
+            .iter()
+            .all(|l| l.symbol.is_none() && l.line.is_none())
+    );
 }
 
 #[test]
@@ -900,7 +987,7 @@ fn html_css_and_ts_cross_language_graph_and_dead_styles() {
     ])
     .unwrap();
 
-    // `index.html` links directly to `styles/app.css#btn`, and `styles/app.css` uses `styles/tokens.css#--brand`!
+    // `index.html` links directly to `styles/app.css#btn`, and the `.btn` rule uses `styles/tokens.css#--brand`!
     let btn_users = ws.used_by("styles/app.css#btn").expect("btn symbol");
     assert_eq!(
         btn_users.len(),
@@ -915,9 +1002,9 @@ fn html_css_and_ts_cross_language_graph_and_dead_styles() {
     assert_eq!(
         token_users.len(),
         1,
-        "expected app.css using --brand, got {token_users:?}"
+        "expected .btn using --brand, got {token_users:?}"
     );
-    assert_eq!(token_users[0].from, "styles/app.css");
+    assert_eq!(token_users[0].from, "styles/app.css#btn");
 
     let report = ws.check(CheckOptions::default());
     let unused: Vec<_> = report
@@ -947,6 +1034,20 @@ fn html_css_and_ts_cross_language_graph_and_dead_styles() {
         || s.ends_with("#--brand")
         || s.ends_with("#fadeIn")
         || s == "src/main.ts"));
+
+    // Each language by the name people write, most files first, and the
+    // languages together count every reference the graph counts.
+    let languages = ws.resolution_by_language();
+    let named: Vec<(&str, u64)> = languages
+        .iter()
+        .map(|l| (l.language.as_str(), l.files))
+        .collect();
+    assert_eq!(named, [("CSS", 3), ("TypeScript", 1), ("HTML", 1)]);
+    let mut total = kndo::ResolutionStats::default();
+    for language in &languages {
+        total.add(&language.resolution);
+    }
+    assert_eq!(total, ws.health().resolution);
 }
 
 #[test]
@@ -994,7 +1095,8 @@ export function differentLogic(items: number[]): number {
     .unwrap();
 
     let liveness = analyze::compute_liveness(ws.graph(), ws.active_packs());
-    let dups = analyze::duplicate(ws.graph(), &liveness);
+    let unused = analyze::compute_unused_code(ws.graph(), &liveness, ws.active_packs());
+    let dups = analyze::duplicate(ws.graph(), &liveness, &unused);
     assert_eq!(
         dups.len(),
         1,
@@ -1831,11 +1933,20 @@ fn runs() {
         .filter(|f| f.check == Check::InternalOnly)
         .map(|f| f.subject.render())
         .collect();
-    assert!(
-        !internal_only
+    // `make_exposed` is internal-only itself, so narrowing it leaves the type it
+    // returns unexposed: the two narrow together.
+    let internal_only_finding = |name: &str| {
+        report
+            .findings
             .iter()
-            .any(|s| s == "crates/app/src/main.rs#ExposedRet"),
-        "ExposedRet (returned by pub fn make_exposed) must NOT be internal-only: {internal_only:?}"
+            .find(|f| f.check == Check::InternalOnly && f.subject.render() == name)
+            .unwrap_or_else(|| panic!("{name} must be internal-only: {internal_only:?}"))
+    };
+    let make_exposed = internal_only_finding("crates/app/src/main.rs#make_exposed");
+    assert_eq!(
+        internal_only_finding("crates/app/src/main.rs#ExposedRet").depends_on,
+        std::slice::from_ref(&make_exposed.id),
+        "ExposedRet, returned by pub fn make_exposed, narrows only with it"
     );
     assert!(
         internal_only
@@ -2554,13 +2665,15 @@ export function run(): number { return accept(emptyNs); }
         }),
         "kndo fix must NOT plan deleting live empty namespace module src/empty.ts; got {ts_plan:?}"
     );
+    // Its import in `src/main.ts` sits outside `deadFn` and stays, so
+    // deleting the file would break it.
     assert!(
-        ts_plan.iter().any(|fix| {
+        !ts_plan.iter().any(|fix| {
             fix.ops.iter().any(|op| {
                 matches!(op, kndo::FileOp::DeleteFile { path } if path.as_str() == "src/unused_empty.ts")
             })
         }),
-        "kndo fix SHOULD plan deleting unused empty module src/unused_empty.ts; got {ts_plan:?}"
+        "kndo fix must NOT plan deleting src/unused_empty.ts while src/main.ts imports it; got {ts_plan:?}"
     );
 
     // 2. Python dotted `import pkg.mod` passed as value + package `__init__.py` + dotted member chain.
@@ -4499,4 +4612,515 @@ public class Main {
         field_used_by.len() >= 2,
         "expected >=2 field-read edges on Adapter.delegate, got {field_used_by:?}"
     );
+}
+
+/// The finding `check` reports on `subject`, as `Subject::render` writes it.
+fn finding_on<'a>(report: &'a kndo::Report, check: Check, subject: &str) -> &'a kndo::Finding {
+    report
+        .findings
+        .iter()
+        .find(|f| f.check == check && f.subject.render() == subject)
+        .unwrap_or_else(|| panic!("no {check:?} finding on {subject}: {:#?}", report.findings))
+}
+
+/// The ids of the findings on `subjects`, sorted as `resolved_by` keeps them.
+fn ids_of(report: &kndo::Report, subjects: &[(Check, &str)]) -> Vec<kndo::FindingId> {
+    let mut ids: Vec<kndo::FindingId> = subjects
+        .iter()
+        .map(|&(check, subject)| finding_on(report, check, subject).id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn a_leak_through_code_other_findings_report_stays_with_what_resolves_it() {
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            r#"{"name":"fixture","version":"1.0.0","main":"src/index.ts"}"#,
+        ),
+        (
+            "src/index.ts",
+            "import { run } from './run';\nimport { kept } from './old';\n\
+             export function main(): number {\n  return run() + kept();\n}\n",
+        ),
+        (
+            "src/old.ts",
+            "import { make } from './run';\nimport { gone } from './missing';\n\
+             export function kept(): number {\n  return 0;\n}\n\
+             function legacy(): number {\n  return make().n + gone();\n}\n",
+        ),
+        (
+            "src/run.ts",
+            "interface Shape { n: number }\n\
+             export function make(): Shape {\n  return { n: 0 };\n}\n\
+             export function run(): number {\n  return make().n;\n}\n\
+             export function oldMake(): Shape {\n  return { n: 1 };\n}\n",
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::default());
+
+    // `make` is internal-only only because `legacy`, which a probable finding
+    // reports unused, uses it: the leak holds until that narrowing is written.
+    let leak = finding_on(&report, Check::PrivateTypeLeak, "src/run.ts#make");
+    assert_eq!(
+        leak.message,
+        "exported function `make` exposes non-exported type(s): Shape"
+    );
+    assert_eq!(leak.confidence, kndo::Confidence::Certain);
+    assert!(leak.depends_on.is_empty());
+    assert_eq!(
+        leak.resolved_by,
+        ids_of(&report, &[(Check::InternalOnly, "src/run.ts#make")])
+    );
+    let unused_leak = finding_on(&report, Check::PrivateTypeLeak, "src/run.ts#oldMake");
+    assert_eq!(
+        unused_leak.resolved_by,
+        ids_of(&report, &[(Check::Unused, "src/run.ts#oldMake")])
+    );
+}
+
+#[test]
+fn a_skew_unused_declarations_hold_stays_with_what_resolves_it() {
+    let manifest = |name: &str, deps: &str| {
+        format!(
+            "{{\"name\":\"{name}\",\"private\":true,\"main\":\"src/index.ts\",\"dependencies\":{{{deps}}}}}"
+        )
+    };
+    let ws = Kndo::from_memory([
+        (
+            "package.json".to_string(),
+            r#"{"name":"fixture","private":true,"workspaces":["packages/*"]}"#.to_string(),
+        ),
+        (
+            "packages/a/package.json".to_string(),
+            manifest("a", r#""left-pad":"1.0.0","chalk":"5.0.0""#),
+        ),
+        (
+            "packages/a/src/index.ts".to_string(),
+            "import leftPad from 'left-pad';\nimport chalk from 'chalk';\n\
+             export function main(): string { return leftPad('a', 3) + chalk.red('b'); }\n"
+                .to_string(),
+        ),
+        (
+            "packages/b/package.json".to_string(),
+            manifest("b", r#""left-pad":"1.3.0","chalk":"4.0.0""#),
+        ),
+        (
+            "packages/b/src/index.ts".to_string(),
+            "export function main(): number { return 1; }\n".to_string(),
+        ),
+        (
+            "packages/c/package.json".to_string(),
+            manifest("c", r#""left-pad":"2.0.0","chalk":"4.0.0""#),
+        ),
+        (
+            "packages/c/src/index.ts".to_string(),
+            "import chalk from 'chalk';\nexport function main(): string { return chalk.red('c'); }\n"
+                .to_string(),
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::default());
+
+    // Every version but the one `a` imports goes with an unused declaration.
+    let skew = finding_on(&report, Check::VersionSkew, "workspace -> left-pad");
+    assert_eq!(
+        skew.message,
+        "package `left-pad` has multiple versions across workspace: \
+         1.0.0 (a) vs 1.3.0 (b) vs 2.0.0 (c)"
+    );
+    assert_eq!(
+        skew.resolved_by,
+        ids_of(
+            &report,
+            &[
+                (Check::UnusedDependency, "b -> left-pad"),
+                (Check::UnusedDependency, "c -> left-pad"),
+            ]
+        )
+    );
+    // `c` imports chalk 4.0.0, so removing `b`'s declaration ends nothing.
+    let skew = finding_on(&report, Check::VersionSkew, "workspace -> chalk");
+    assert!(skew.resolved_by.is_empty(), "{skew:?}");
+}
+
+#[test]
+fn a_duplicate_unused_code_holds_stays_with_what_resolves_it() {
+    let body = |name: &str, export: &str| {
+        format!(
+            "{export}function {name}(n: number): number {{\n  if (n > 1) {{\n    return n * 2;\n  }}\n  \
+             if (n < -1) {{\n    return n * 3;\n  }}\n  return n;\n}}\n"
+        )
+    };
+    let index = format!(
+        "{}{}{}export function main(): number {{\n  return third(2);\n}}\n",
+        body("first", ""),
+        body("second", ""),
+        body("third", "")
+    );
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            r#"{"name":"fixture","private":true,"main":"src/index.ts"}"#,
+        ),
+        ("src/index.ts", index.as_str()),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::default());
+
+    // `second` goes with its own removal; `third` stays a duplicate until
+    // both bodies before it go.
+    let second = finding_on(&report, Check::Duplicate, "src/index.ts#second");
+    assert_eq!(
+        second.message,
+        "function `second` duplicates `first` at src/index.ts:1 (3 structurally identical bodies, 9 lines)"
+    );
+    assert_eq!(
+        second.resolved_by,
+        ids_of(&report, &[(Check::Unused, "src/index.ts#second")])
+    );
+    let third = finding_on(&report, Check::Duplicate, "src/index.ts#third");
+    assert_eq!(
+        third.resolved_by,
+        ids_of(
+            &report,
+            &[
+                (Check::Unused, "src/index.ts#first"),
+                (Check::Unused, "src/index.ts#second"),
+            ]
+        )
+    );
+}
+
+#[test]
+fn an_undeclared_package_unused_code_imports_stays_with_what_resolves_it() {
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            r#"{"name":"fixture","private":true,"main":"src/index.ts"}"#,
+        ),
+        (
+            "src/index.ts",
+            "import { pad } from 'left-pad-x';\n\
+             export function main(): string {\n  return pad('a');\n}\n\
+             function oneYaml(): string {\n  const y = require('yaml-x');\n  return y.name;\n}\n\
+             function otherYaml(): string {\n  const y = require('yaml-x');\n  return y.name;\n}\n",
+        ),
+        (
+            "src/old.ts",
+            "import { pad } from 'left-pad-x';\nimport chalk from 'chalk-x';\n\
+             export function padded(): string {\n  return pad('b') + chalk.red('c');\n}\n",
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::default());
+
+    let used = finding_on(
+        &report,
+        Check::UndeclaredDependency,
+        "fixture -> left-pad-x",
+    );
+    assert!(used.resolved_by.is_empty(), "{used:?}");
+    let in_unused_file = finding_on(&report, Check::UndeclaredDependency, "fixture -> chalk-x");
+    assert_eq!(
+        in_unused_file.message,
+        "package `chalk-x` is imported in unit `fixture` but not declared in its manifest"
+    );
+    assert_eq!(
+        in_unused_file.resolved_by,
+        ids_of(&report, &[(Check::Unused, "src/old.ts")])
+    );
+    let in_two_functions = finding_on(&report, Check::UndeclaredDependency, "fixture -> yaml-x");
+    assert_eq!(
+        in_two_functions.resolved_by,
+        ids_of(
+            &report,
+            &[
+                (Check::Unused, "src/index.ts#oneYaml"),
+                (Check::Unused, "src/index.ts#otherYaml"),
+            ]
+        )
+    );
+}
+
+#[test]
+fn an_export_the_user_keeps_still_exposes_the_types_in_its_signature() {
+    let run = |keep: &str| {
+        format!(
+            "export interface Shape {{\n  n: number;\n}}\n{keep}\
+             export function makeShape(): Shape {{\n  return {{ n: 0 }};\n}}\n\
+             export function run(): number {{\n  return makeShape().n;\n}}\n"
+        )
+    };
+    let suppressed = run("// kndo-ignore: internal-only -- consumed by a plugin\n");
+    let exempt = run("");
+    for (run, config) in [
+        (suppressed.as_str(), ""),
+        (
+            exempt.as_str(),
+            "[overrides]\nexempt_symbols = [\"*#makeShape\"]\n",
+        ),
+    ] {
+        let ws = Kndo::from_memory([
+            (
+                "package.json",
+                r#"{"name":"fixture","private":true,"main":"src/index.ts"}"#,
+            ),
+            (
+                "src/index.ts",
+                "import { run } from './run';\nexport function main(): number {\n  return run();\n}\n",
+            ),
+            ("src/run.ts", run),
+            ("kndo.toml", config),
+        ])
+        .unwrap();
+
+        let report = ws.check(CheckOptions::default());
+
+        let internal_only: Vec<String> = report
+            .findings
+            .iter()
+            .filter(|f| f.check == Check::InternalOnly)
+            .map(|f| f.message.clone())
+            .collect();
+        assert!(internal_only.is_empty(), "{config}: {internal_only:?}");
+    }
+}
+
+#[test]
+fn a_kept_function_keeps_the_function_it_is_nested_in_and_what_it_calls() {
+    let ts = |keep: &str| {
+        format!(
+            "export function main() {{ return 3; }}\nfunction outer() {{\n{keep}  \
+             function retainedInner() {{ return downstream(); }}\n  return 18;\n}}\n\
+             function downstream() {{ return 23; }}\n"
+        )
+    };
+    let suppressed = ts("  // kndo-ignore: unused -- registered with external host\n");
+    let exempt = ts("");
+    let package = r#"{"name":"fixture","private":true,"main":"index.ts"}"#;
+    let pyproject = "[project]\nname = \"edge\"\nversion = \"0.1.0\"\n\n\
+                     [project.scripts]\nedge = \"app.main:main\"\n";
+    let python = "def main():\n    return 42\n\ndef _outer():\n    \
+                  # kndo-ignore: unused -- documentation hook\n    def _keep():\n        \
+                  return _target() + 3\n    return 6\n\ndef _target():\n    return 12\n";
+    let projects: [Vec<(&str, &str)>; 3] = [
+        vec![("package.json", package), ("index.ts", &suppressed)],
+        vec![
+            ("package.json", package),
+            ("index.ts", &exempt),
+            (
+                "kndo.toml",
+                "[overrides]\nexempt_symbols = [\"*#retainedInner\"]\n",
+            ),
+        ],
+        vec![
+            ("pyproject.toml", pyproject),
+            ("app/__init__.py", ""),
+            ("app/main.py", python),
+        ],
+    ];
+    for files in projects {
+        let ws = Kndo::from_memory(files.clone()).unwrap();
+
+        let report = ws.check(CheckOptions::default());
+
+        let unused: Vec<String> = report
+            .findings
+            .iter()
+            .filter(|f| f.check == Check::Unused)
+            .map(|f| f.message.clone())
+            .collect();
+        assert!(unused.is_empty(), "{:?}: {unused:?}", files.last());
+    }
+}
+
+#[test]
+fn a_file_the_user_keeps_uses_what_it_imports() {
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            r#"{"name":"fixture","private":true,"main":"src/index.ts"}"#,
+        ),
+        (
+            "src/index.ts",
+            "import { run } from './run';\nexport function main(): number {\n  return run();\n}\n",
+        ),
+        (
+            "src/run.ts",
+            "export function run(): number {\n  return 0;\n}\n\
+             export function neededByPlugin(): number {\n  return 7;\n}\n",
+        ),
+        (
+            "src/plugin.ts",
+            "// kndo-ignore: unused -- loaded by a plugin host\n\
+             import { neededByPlugin } from './run';\n\
+             export function plugin(): number {\n  return neededByPlugin();\n}\n",
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::default());
+
+    let unused: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.message.clone())
+        .collect();
+    assert!(unused.is_empty(), "{unused:?}");
+    assert_eq!(report.suppressed, 1);
+}
+
+#[test]
+fn without_an_entry_a_type_whose_only_method_is_unused_is_unused() {
+    let ws = Kndo::from_memory([("legacy.ts", "class Obsolete {\n  m() {}\n}\n")]).unwrap();
+
+    let report = ws.check(CheckOptions::default());
+
+    let mut unused: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.subject.render())
+        .collect();
+    unused.sort();
+    assert_eq!(unused, ["legacy.ts#Obsolete", "legacy.ts#Obsolete.m"]);
+}
+
+#[test]
+fn a_file_only_unused_code_imports_is_unused_in_the_first_report() {
+    let package = r#"{"name":"fixture","private":true,"main":"src/index.ts"}"#;
+    let pyproject = "[project]\nname = \"edge\"\nversion = \"0.1.0\"\n\n\
+                     [project.scripts]\nedge = \"app.main:main\"\n";
+    // A required file, a dynamically imported one, and a package whose
+    // `__init__` re-exports, which the flood keeps alive whatever is bound.
+    let cases = [
+        (
+            vec![
+                ("package.json", package),
+                (
+                    "src/index.ts",
+                    "export function run(): number {\n  return 0;\n}\n\n\
+                     function dead(): void {\n  require('./plugin');\n}\n",
+                ),
+                ("src/plugin.ts", "console.log('plugin');\n"),
+            ],
+            "src/plugin.ts",
+            "src/index.ts#dead",
+        ),
+        (
+            vec![
+                ("package.json", package),
+                (
+                    "src/index.ts",
+                    "export function main() { return 5; }\n\
+                     function dead() { return import('./a').then(a => a.feature()); }\n",
+                ),
+                ("src/a.ts", "export function feature() { return 23; }\n"),
+            ],
+            "src/a.ts",
+            "src/index.ts#dead",
+        ),
+        (
+            vec![
+                ("pyproject.toml", pyproject),
+                ("app/__init__.py", ""),
+                (
+                    "app/main.py",
+                    "def main():\n    return 42\n\ndef _dead():\n    \
+                     from app.plugins import hook\n    return hook()\n",
+                ),
+                ("app/plugins/__init__.py", "from .core import hook\n"),
+                ("app/plugins/core.py", "def hook():\n    return 1\n"),
+            ],
+            "app/plugins/__init__.py",
+            "app/main.py#_dead",
+        ),
+    ];
+    for (files, file, holder) in cases {
+        let ws = Kndo::from_memory(files).unwrap();
+
+        let report = ws.check(CheckOptions::default());
+
+        let holder = finding_on(&report, Check::Unused, holder);
+        let file = finding_on(&report, Check::Unused, file);
+        assert_eq!(file.depends_on, std::slice::from_ref(&holder.id));
+    }
+}
+
+#[test]
+fn a_decorator_or_a_rule_goes_with_the_code_it_belongs_to() {
+    let package = r#"{"name":"fixture","private":true,"main":"index.ts"}"#;
+    let pyproject = "[project]\nname = \"edge\"\nversion = \"0.1.0\"\n\n\
+                     [project.scripts]\nedge = \"app.main:main\"\n";
+    let cases = [
+        (
+            vec![
+                ("package.json", package),
+                (
+                    "index.ts",
+                    "export function main() { return new Old().live(); }\n\
+                     class Old {\n  @methodMark\n  work() { return 1; }\n  live() { return 2; }\n}\n\
+                     function methodMark(_v: unknown, _c: ClassMethodDecoratorContext) {}\n",
+                ),
+            ],
+            vec![("index.ts#methodMark", "index.ts#Old.work")],
+        ),
+        (
+            vec![
+                ("pyproject.toml", pyproject),
+                ("app/__init__.py", ""),
+                (
+                    "app/main.py",
+                    "def main():\n    return 42\n\ndef _decorate(fn):\n    return fn\n\n\
+                     @_decorate\ndef _dead():\n    return 3\n",
+                ),
+            ],
+            vec![("app/main.py#_decorate", "app/main.py#_dead")],
+        ),
+        (
+            vec![
+                (
+                    "index.html",
+                    "<!doctype html><html lang=\"en\"><head>\
+                     <link rel=\"stylesheet\" href=\"main.css\"></head>\
+                     <body><div class=\"alive\">ok</div></body></html>\n",
+                ),
+                (
+                    "main.css",
+                    ":root {\n  --active: 7px;\n  --stale: 20px;\n}\n\
+                     .alive { width: var(--active); }\n\
+                     .ghost { width: var(--stale); animation: fade 1s; }\n\
+                     @keyframes fade { from { opacity: 0; } to { opacity: 1; } }\n",
+                ),
+            ],
+            vec![
+                ("main.css#--stale", "main.css#ghost"),
+                ("main.css#fade", "main.css#ghost"),
+            ],
+        ),
+    ];
+    for (files, held) in cases {
+        let ws = Kndo::from_memory(files).unwrap();
+
+        let report = ws.check(CheckOptions::default());
+
+        for (subject, holder) in held {
+            let holder = finding_on(&report, Check::Unused, holder);
+            let finding = finding_on(&report, Check::Unused, subject);
+            assert_eq!(
+                finding.depends_on,
+                std::slice::from_ref(&holder.id),
+                "{subject}"
+            );
+        }
+    }
 }

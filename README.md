@@ -6,7 +6,7 @@ It builds one real cross-file `SymbolId -> SymbolId` graph across your codebase 
 
 - **Real resolution, not name-guessing.** Every reference resolves to `Project`, `External`, or `Ambiguous`. When syntax is ambiguous, `kndo` degrades gracefully instead of reporting false positives.
 - **Deterministic & fast.** An incremental content-addressed IR cache (`.kndo/cache/ir-v1.bin`) makes warm runs take **12–90 ms** on typical repositories while staying byte-identical to `--no-cache`.
-- **Safe deterministic autofixes.** `kndo fix` previews unified diffs (`--dry-run`), separates `Safe` vs opt-in `--unsafe` edits, supports fixed-point `--cascade` cleanup, and re-parses every modified file with Tree-sitter before writing so it never leaves broken syntax on disk.
+- **Safe deterministic autofixes.** `kndo fix` names every fix it plans (`--dry-run`), separates `Safe` vs opt-in `--unsafe` edits, re-parses every modified file with Tree-sitter before writing so it never leaves broken syntax on disk, and plans and writes every fix from one analysis, which already says what the fixes leave behind.
 - **Runs anywhere.** Ships as a single static CLI (`kndo`), a live-reloading stdio MCP server (`kndo-mcp`), and an embeddable Rust library (`kndo`) with zero daemon and zero cloud account.
 
 ---
@@ -61,22 +61,25 @@ kndo init .
 **2. Analyze your repository**
 
 ```sh
-kndo check .
+kndo check .              # a verdict, then findings grouped by what they ask of you
+kndo check . --full       # every finding with its source, its fix or why there is none, and its id
+kndo check . --dig        # plus how the graph resolved
 ```
+
+The first line says whether the run `failed` against `--fail-on` or `finished`, and how many findings reached it. Findings follow in four piles: `fix now` (a safe fix exists), `review` (warnings with no safe fix), `one cause` (many findings with one outside cause, such as an import that never resolves), and `noted` (info that asks for nothing). Each summarized pile ends with the command that opens it. See [docs/CLI.md](docs/CLI.md#kndo-check-path).
 
 **3. Preview and apply safe deterministic fixes**
 
 ```sh
-kndo fix . --dry-run      # inspect exact unified diffs without touching disk
-kndo fix .                # apply Safe fixes with Tree-sitter syntax verification
-kndo fix . -i             # review each fix in an interactive DiffReviewer card (y/n/a/q or Esc)
-kndo fix . --cascade      # clean newly orphaned code until fixed point
+kndo fix . --dry-run      # every planned fix, named and grouped by check, without touching disk
+kndo fix .                # write Safe fixes with Tree-sitter syntax verification, then see what is left
+kndo fix . -i             # decide each fix on a card (y/n/a/q or Esc)
 ```
 
 **4. Navigate your codebase from the same graph**
 
 ```sh
-kndo explore .                              # interactive full-screen code-graph & findings TUI
+kndo explore .                              # work through the findings: f fixes, s keeps with a reason
 kndo find Client --kind type
 kndo used-by src/client.ts#Client.send
 kndo trace src/index.ts#main src/db.ts#Pool.query
@@ -93,14 +96,14 @@ kndo impact src/client.ts#Client
 | `kndo packs [PATH]` | Browse built-in rule packs and local `.kndo/packs/*.toml` packs, marking detected and active ones (`--detected`) |
 | `kndo packs inspect <ID>` | Inspect a built-in or local pack's DAG `extends` chain and rules summary |
 | `kndo check [PATH]` | Run all 15 checks (dead code, cycles, dependencies, duplicates, coverage, and declarative graph assertions); default when running `kndo`; `--format sarif` for code scanning |
-| `kndo fix [PATH]` | Deterministically fix findings (`--dry-run`, `-i`, `--cascade`, `--unsafe`, `--since`, `--pack`, `--no-delete-files`) |
-| `kndo health [PATH]` | Summary of files, symbols, dead code, cycles, and per-language resolution accuracy |
+| `kndo fix [PATH]` | Deterministically fix findings (`--dry-run`, `-i`, `--unsafe`, `--since`, `--pack`, `--no-delete-files`) |
+| `kndo health [PATH]` | How far references resolved, by kind and by language, and what there is to clean |
 | `kndo baseline [PATH]` | Snapshot current findings to `.kndo/baseline.json` for gradual adoption |
-| `kndo explore [PATH]` | Interactive full-screen code-graph and findings TUI browser |
-| `kndo find <QUERY>` | Search files and symbols (`--kind`, `--limit`) |
+| `kndo explore [PATH]` | Work through the findings as a queue (`review`, `fix now`, `one cause`, `noted`): `f` writes a fix, `s` keeps a finding with a reason; files and symbols views |
+| `kndo find <QUERY>` | Search files and symbols by name: kind, name and `path:line` per match (`--kind`, `--limit`) |
 | `kndo describe <SEL>` | Inspect one file or symbol (`path`, `path#name`, `path#Owner.name`) |
-| `kndo uses <SEL>` | Direct outgoing dependencies of a file or symbol |
-| `kndo used-by <SEL>` | Direct incoming callers/references to a file or symbol |
+| `kndo uses <SEL>` | Direct dependencies of a file or symbol, grouped by file |
+| `kndo used-by <SEL>` | Direct references to a file or symbol, grouped by referring file, with tests counted apart (`--full` for every line) |
 | `kndo trace <A> <B>` | Shortest dependency path between two files or symbols |
 | `kndo impact <SEL>` | Transitive blast radius of changing or deleting a file or symbol |
 
@@ -112,7 +115,7 @@ All commands accept global `--full`, `--dig`, `--format text|json|markdown|html`
 
 | Check | What it detects | `kndo fix` support |
 |---|---|---|
-| `unused` | Unreachable files, declarations, and CSS rules/tokens | **Safe** (files, undecorated symbols, CSS) · **Unsafe** (fields, enum variants, decorated) |
+| `unused` | Unreachable files, declarations, and CSS rules/tokens, including code only other unused code refers to | **Safe** (files, undecorated symbols, CSS) · **Unsafe** (fields, enum variants, decorated) |
 | `internal-only` | Exported symbols only used inside their own file | **Safe** (TS/JS, Rust, Java, Kotlin, Swift) · **Unsafe** (Go package-wide unexport rename) |
 | `cyclic` | Load-time import cycles (excludes `import type` and lazy imports) | **Safe** when a cycle edge is used only in type positions (`import` → `import type`) |
 | `unused-dependency` | Declared dependencies never imported or invoked in scripts/tools/features | **Unsafe** (surgical removal in `package.json`, `Cargo.toml`, `pyproject.toml`) |
@@ -128,7 +131,9 @@ All commands accept global `--full`, `--dig`, `--format text|json|markdown|html`
 | `metric` | Declarative `[[metrics]]` thresholds (`fan-out`, `fan-in`, `blast-radius`, `cyclomatic`, `param-count`, `unit-deps`, `file-count`, `count`) | Diagnostic |
 | `pattern` | Declarative `[[patterns]]` rules (`forbid_calls`, `match_symbol` + `require`, `forbid_extensions`, `max_name_len`) | Diagnostic |
 
-Details on safety levels, syntax guard, and cascade behavior: **[docs/AUTOFIX.md](docs/AUTOFIX.md)**.
+A reference from unused code is not evidence of use, so one run reports what removing that code would leave behind: the declarations, files, exports, test-only symbols and dependencies that only unused code uses or imports, and the types only an internal-only signature exposes. Such a finding names that code in its message and lists those findings in `depends_on`, and `kndo fix` writes its fix only together with theirs. A private-type leak, version skew, duplicate or undeclared dependency that holds only while such code stays is still reported, and lists in `resolved_by` the findings whose fixes together end it: the unused code importing an undeclared package, the unused declarations behind a skew, the unused bodies a duplicate repeats, the export a leak runs through. An unused file that used code still imports, or a symbol that such an import names, gets no fix until that import goes.
+
+Details on safety levels, the syntax guard, and what one run leaves: **[docs/AUTOFIX.md](docs/AUTOFIX.md)**.
 
 ---
 
@@ -221,13 +226,15 @@ export function keptForReflection() {}
 function suppressAllChecksOnNextLine() {}
 ```
 
+- `kndo explore` writes this comment for you: point at a finding, press `s`, and give a one-line reason.
+
 ---
 
 ## Documentation
 
 - **[Documentation Index](docs/README.md)** — Overview of all guides
 - **[CLI Reference & CI Recipes](docs/CLI.md)** — Every command, flag, SARIF output, coverage format, and CI workflow
-- **[Deterministic Autofix Guide](docs/AUTOFIX.md)** — `Safe` vs `Unsafe`, syntax guard, cascade, and interactive mode
+- **[Deterministic Autofix Guide](docs/AUTOFIX.md)** — `Safe` vs `Unsafe`, syntax guard, what one run leaves, and interactive mode
 - **[MCP Server Guide](docs/MCP.md)** — Connecting AI agents (`kndo-mcp`, 12 tools) and live-reload workflows
 - **[Rule Packs Guide](docs/RULE_PACKS.md)** — `.kndo/packs/*.toml`, `kndo.toml`, DAG `extends`, project knowledge, graph assertions, and overrides
 - **[Contributing](CONTRIBUTING.md)** — Architecture, local verification, and release process

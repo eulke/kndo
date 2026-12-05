@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use kndo_mcp::McpServer;
 use serde_json::json;
 

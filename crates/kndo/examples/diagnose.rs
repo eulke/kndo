@@ -4,11 +4,11 @@
 use kndo::{Kndo, Receiver, Resolution};
 use std::collections::BTreeMap;
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args()
         .nth(1)
-        .expect("usage: diagnose <repo-path>");
-    let ws = Kndo::open(&path).expect("open workspace");
+        .ok_or("usage: diagnose <repo-path>")?;
+    let ws = Kndo::open(&path)?;
     let g = ws.graph();
 
     let mut by_recv_kind: BTreeMap<&'static str, u64> = BTreeMap::new();
@@ -16,9 +16,8 @@ fn main() {
     let mut top_examples: BTreeMap<(String, &'static str), (u64, String)> = BTreeMap::new();
 
     for f in &g.files {
-        for (i, res) in f.ref_resolutions.iter().enumerate() {
+        for (r, res) in f.ir.references.iter().zip(&f.ref_resolutions) {
             if let Resolution::Ambiguous { reason, .. } = res {
-                let r = &f.ir.references[i];
                 let rk = match &r.receiver {
                     Receiver::None => "None(bare)",
                     Receiver::SelfType(_) => "SelfType",
@@ -58,4 +57,5 @@ fn main() {
     for ((name, rk), (cnt, loc)) in sorted.into_iter().take(25) {
         println!("  {cnt:>5}  {name:<24} {rk:<16} {loc}");
     }
+    Ok(())
 }

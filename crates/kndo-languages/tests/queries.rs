@@ -1725,3 +1725,71 @@ test = ["pytest>=8.2", "httpx>=0.27"]
     assert!(svc.entries.contains(&ProjectPath::new("svc/__main__.py")));
     assert!(!svc.entries.contains(&ProjectPath::new("tests/__main__.py")));
 }
+
+/// The name of the symbol enclosing each reference named `name` in `ir`.
+fn enclosing_of(ir: &kndo_model::FileIR, name: &str) -> Vec<Option<String>> {
+    ir.references
+        .iter()
+        .filter(|r| r.name == name)
+        .map(|r| {
+            r.enclosing
+                .and_then(|d| ir.symbols.get(d.index()))
+                .map(|s| s.name.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn a_decorator_or_annotation_is_code_of_what_it_decorates() {
+    let ts = extract_file(
+        &TypeScriptLanguage::new(),
+        &ProjectPath::new("index.ts"),
+        b"@mark\nclass Old {\n  @methodMark\n  work() { return 1; }\n  @fieldMark\n  size = 2;\n}\n",
+    )
+    .unwrap();
+    assert_eq!(enclosing_of(&ts, "mark"), [Some("Old".into())]);
+    assert_eq!(enclosing_of(&ts, "methodMark"), [Some("work".into())]);
+    assert_eq!(enclosing_of(&ts, "fieldMark"), [Some("size".into())]);
+
+    let py = extract_file(
+        &PythonLanguage::new(),
+        &ProjectPath::new("app/main.py"),
+        b"@register\ndef dead():\n    return 1\n\nclass Old:\n    @method_mark\n    def work(self):\n        return 1\n",
+    )
+    .unwrap();
+    assert_eq!(enclosing_of(&py, "register"), [Some("dead".into())]);
+    assert_eq!(enclosing_of(&py, "method_mark"), [Some("work".into())]);
+
+    let rust = extract_file(
+        &RustLanguage::new(),
+        &ProjectPath::new("src/main.rs"),
+        b"#[derive(Default)]\nstruct Config {\n    #[serde(default = \"default_port\")]\n    port: u16,\n}\nfn default_port() -> u16 {\n    80\n}\n",
+    )
+    .unwrap();
+    assert_eq!(enclosing_of(&rust, "default_port"), [Some("port".into())]);
+
+    // Java and Kotlin annotations make no references; a Swift attribute sits
+    // inside the declaration it decorates.
+    let swift = extract_file(
+        &SwiftLanguage::new(),
+        &ProjectPath::new("Sources/App/main.swift"),
+        b"struct Worker {\n    @Clamped var legacy: Int\n}\n",
+    )
+    .unwrap();
+    assert_eq!(enclosing_of(&swift, "Clamped"), [Some("legacy".into())]);
+}
+
+#[test]
+fn a_reference_in_a_rule_one_class_selects_is_code_of_that_class() {
+    let css = extract_file(
+        &CssLanguage::new(),
+        &ProjectPath::new("main.css"),
+        b":root {\n  --stale: 20px;\n}\n.ghost { width: var(--stale); animation: fade 1s; }\n\
+          .a, .b { color: var(--shared); }\n\
+          @keyframes fade { from { opacity: 0; } to { opacity: 1; } }\n",
+    )
+    .unwrap();
+    assert_eq!(enclosing_of(&css, "--stale"), [Some("ghost".into())]);
+    assert_eq!(enclosing_of(&css, "fade"), [Some("ghost".into())]);
+    assert_eq!(enclosing_of(&css, "--shared"), [None]);
+}

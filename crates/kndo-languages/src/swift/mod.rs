@@ -38,8 +38,19 @@ impl Language for SwiftLanguage {
         "swift"
     }
 
+    fn name(&self) -> &'static str {
+        "Swift"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["swift"]
+    }
+
+    fn comment(&self) -> Option<kndo_syntax::Comment> {
+        Some(kndo_syntax::Comment {
+            opens: "//",
+            closes: None,
+        })
     }
 
     fn grammar_for(&self, _path: &ProjectPath) -> tree_sitter::Language {

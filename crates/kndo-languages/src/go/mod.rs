@@ -36,8 +36,19 @@ impl Language for GoLanguage {
         "go"
     }
 
+    fn name(&self) -> &'static str {
+        "Go"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["go"]
+    }
+
+    fn comment(&self) -> Option<kndo_syntax::Comment> {
+        Some(kndo_syntax::Comment {
+            opens: "//",
+            closes: None,
+        })
     }
 
     fn grammar_for(&self, _path: &ProjectPath) -> tree_sitter::Language {

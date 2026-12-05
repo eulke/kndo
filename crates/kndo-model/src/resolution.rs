@@ -1,4 +1,5 @@
 use crate::id::{FileId, SymbolId};
+use crate::ir::FileIR;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -86,6 +87,35 @@ pub struct ResolutionStats {
 }
 
 impl ResolutionStats {
+    /// What one file adds to the totals: nothing for a generated file; else
+    /// the locals it discarded, the spans it could not read, and each of its
+    /// `references` by how it resolved.
+    pub fn from_file(ir: &FileIR, references: &[Resolution]) -> Self {
+        let mut stats = Self::default();
+        if ir.role.is_generated() {
+            return stats;
+        }
+        stats.locals_discarded = ir.locals_discarded as u64;
+        stats.unread_spans = ir.unread.len() as u64;
+        for resolution in references {
+            match resolution {
+                Resolution::Project(_) => stats.resolved_project += 1,
+                Resolution::External => stats.resolved_external += 1,
+                Resolution::Ambiguous { .. } => stats.ambiguous += 1,
+            }
+        }
+        stats
+    }
+
+    /// Adds `other` into these totals.
+    pub fn add(&mut self, other: &Self) {
+        self.locals_discarded += other.locals_discarded;
+        self.resolved_project += other.resolved_project;
+        self.resolved_external += other.resolved_external;
+        self.ambiguous += other.ambiguous;
+        self.unread_spans += other.unread_spans;
+    }
+
     pub fn total_cross_file(&self) -> u64 {
         self.resolved_project + self.resolved_external + self.ambiguous
     }

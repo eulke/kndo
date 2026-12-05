@@ -3,11 +3,11 @@
 
 use kndo_analyze::runner::run_checks;
 use kndo_analyze::{
-    CheckOptions, compute_liveness, private_type_leak, test_only, undeclared_dependencies,
-    unresolved_imports, unused, unused_dependencies,
+    CheckOptions, UnusedCode, compute_liveness, compute_unused_code, private_type_leak, test_only,
+    undeclared_dependencies, unresolved_imports, unused_dependencies,
 };
 use kndo_graph::cache::CacheStats;
-use kndo_graph::{CodeGraph, GraphFile, ResolvedEdge};
+use kndo_graph::{CodeGraph, GraphFile, Nesting, ResolvedEdge};
 use kndo_model::{
     ApiSurface, BoundaryRule, CallMatcher, Check, Confidence, DeclIdx, DepScope, DependencySpec,
     FileIR, FileId, FileRole, ImpliedDepRule, Import, ImportResolution, ImportShape, ImportTiming,
@@ -48,6 +48,7 @@ fn empty_graph() -> CodeGraph {
         subtypes: HashMap::new(),
         external_supertypes: HashMap::new(),
         language_rules: Vec::new(),
+        nesting: Nesting::default(),
         stats: ResolutionStats::default(),
         cache_stats: CacheStats::default(),
     }
@@ -107,6 +108,7 @@ fn add_file(graph: &mut CodeGraph, gf: GraphFile) {
     graph.files.push(gf);
     graph.file_imports.push(Vec::new());
     graph.file_imported_by.push(Vec::new());
+    graph.nesting = Nesting::new(&graph.files);
 }
 
 fn wire_hierarchy(graph: &mut CodeGraph) {
@@ -326,11 +328,13 @@ fn unused_dependencies_resolves_cross_unit_files_without_affecting_undeclared() 
     add_file(&mut g, hoisted_f);
     add_file(&mut g, app_f);
 
-    let unused_deps = unused_dependencies(&g, &[]);
+    let liveness = compute_liveness(&g, &[]);
+    let unused = compute_unused_code(&g, &liveness, &[]);
+    let unused_deps = unused_dependencies(&g, &unused, &[]);
     let names: Vec<String> = unused_deps.iter().map(|f| f.subject.render()).collect();
     assert_eq!(names, vec!["app -> unused-dep"]);
 
-    let undeclared = undeclared_dependencies(&g, &[]);
+    let undeclared = undeclared_dependencies(&g, &unused, &[]);
     assert!(
         undeclared.is_empty(),
         "cross-unit Files imports must never trigger undeclared_dependencies; got {undeclared:?}"
@@ -545,7 +549,7 @@ fn private_type_leak_gates_owners_aliases_and_generics_cleanly() {
     wire_hierarchy(&mut g);
 
     let liveness = compute_liveness(&g, &[]);
-    let leaks = private_type_leak(&g, &liveness);
+    let leaks = private_type_leak(&g, &liveness, &UnusedCode::default(), &[]);
     let rendered: Vec<String> = leaks.iter().map(|f| f.subject.render()).collect();
     assert_eq!(
         rendered,
@@ -950,7 +954,7 @@ fn file_role_seeding_checks_and_propagation_work_agnostically() {
         "Non-trait-impl dead Module must stay unused"
     );
 
-    let unused_res = unused(&g, &liveness, &[]);
+    let unused_res = compute_unused_code(&g, &liveness, &[]).findings().to_vec();
     let unused_syms: Vec<String> = unused_res.iter().map(|f| f.subject.render()).collect();
     assert!(unused_syms.contains(&"cli/main.src#DeadExecType".to_string()));
     assert!(unused_syms.contains(&"cli/main.src#CliCmd.dead_f".to_string()));
@@ -964,7 +968,7 @@ fn file_role_seeding_checks_and_propagation_work_agnostically() {
         "Fixture unresolved import must NOT degrade Production confidence"
     );
 
-    let test_only_res = test_only(&g, &liveness, &[]);
+    let test_only_res = test_only(&g, &liveness, &compute_unused_code(&g, &liveness, &[]), &[]);
     assert!(
         test_only_res.is_empty(),
         "Non-prod roles must not emit test_only: {test_only_res:?}"
@@ -1698,7 +1702,7 @@ fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_fi
     );
     add_file(&mut g_alias, f_alias);
     let liv_alias = compute_liveness(&g_alias, &[]);
-    let leaks = private_type_leak(&g_alias, &liv_alias);
+    let leaks = private_type_leak(&g_alias, &liv_alias, &UnusedCode::default(), &[]);
     let leak_subjects: Vec<String> = leaks.iter().map(|f| f.subject.render()).collect();
     assert_eq!(leak_subjects, vec!["lib/api.src#leak_cyclic"]);
 
@@ -2074,7 +2078,12 @@ fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_fi
     add_file(&mut g_ext, f_test);
     add_file(&mut g_ext, f_ext_only);
     let liv_ext = compute_liveness(&g_ext, &[]);
-    let to_res = test_only(&g_ext, &liv_ext, &[]);
+    let to_res = test_only(
+        &g_ext,
+        &liv_ext,
+        &compute_unused_code(&g_ext, &liv_ext, &[]),
+        &[],
+    );
     assert!(
         to_res.is_empty(),
         "Production ext_only sharing unit with Test file must not get TestOnly: {to_res:?}"
@@ -2625,7 +2634,7 @@ fn fn1_scoped_ambiguous_names_respects_units_visibility_ecosystems_and_modes() {
     wire_hierarchy(&mut g);
 
     let liv = compute_liveness(&g, &[]);
-    let unused_res = unused(&g, &liv, &[]);
+    let unused_res = compute_unused_code(&g, &liv, &[]).findings().to_vec();
     let unused_names: Vec<String> = unused_res.iter().map(|f| f.subject.render()).collect();
 
     assert!(
@@ -2653,7 +2662,7 @@ fn fn1_scoped_ambiguous_names_respects_units_visibility_ecosystems_and_modes() {
         "dependent unit `unit_c` member ambiguity MUST suppress `Bag.depExportedMember`: {unused_names:?}"
     );
 
-    let test_only_res = test_only(&g, &liv, &[]);
+    let test_only_res = test_only(&g, &liv, &compute_unused_code(&g, &liv, &[]), &[]);
     assert!(
         test_only_res
             .iter()
@@ -2661,7 +2670,7 @@ fn fn1_scoped_ambiguous_names_respects_units_visibility_ecosystems_and_modes() {
         "test-only ambiguity must NOT suppress `TestOnly` check: {test_only_res:?}"
     );
 
-    let internal_res = internal_only(&g, &liv);
+    let internal_res = internal_only(&g, &liv, &compute_unused_code(&g, &liv, &[]), &[]);
     assert!(
         internal_res
             .iter()
@@ -2670,7 +2679,7 @@ fn fn1_scoped_ambiguous_names_respects_units_visibility_ecosystems_and_modes() {
     );
 
     // Quick sanity check that `duplicate` is exported from `kndo_analyze`
-    let _ = duplicate(&g, &liv);
+    let _ = duplicate(&g, &liv, &compute_unused_code(&g, &liv, &[]));
 }
 
 #[test]
@@ -2811,7 +2820,7 @@ fn fp18_duplicate_exempts_witnesses_test_roots_and_short_linear_wrappers() {
     };
 
     let liv = compute_liveness(&g, &[pack]);
-    let dups = duplicate(&g, &liv);
+    let dups = duplicate(&g, &liv, &UnusedCode::default());
     let subjects: Vec<String> = dups.iter().map(|f| f.subject.render()).collect();
 
     assert_eq!(

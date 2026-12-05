@@ -295,6 +295,10 @@ export function legacyBridge() {}
 import { queryDb } from '../db/repo';
 ```
 
+What you keep stays in the source, so the code it needs stays too: what a kept symbol or a kept file (a `kndo-ignore: unused` on its first line) refers to or imports is used, a kept function nested in another keeps the outer one, and the types in the signature of an export kept from `internal-only` stay exported.
+
+`kndo explore` writes this comment for you: point at a finding, press `s`, and give a one-line reason. kndo puts `kndo-ignore: <check or rule_id> -- <reason>` in the file's own comment syntax on a new line above the finding's first line, indented like it. Before writing, it checks that the edited file parses with the new text as a comment and not inside a string, and that kndo reads it back as a keep for that finding; otherwise it writes nothing and says why. A finding with no line to put a comment above, such as a manifest dependency or a whole file, gets no comment. Neither does a finding whose line above already holds a `kndo-ignore` comment, since a new line under that comment would cut it off from its code: add the check to its list instead. HTML files get none, because kndo cannot check a comment there.
+
 ---
 
 ## 7. Built-in Rule Pack Catalog

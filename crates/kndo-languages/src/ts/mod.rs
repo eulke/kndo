@@ -43,8 +43,19 @@ impl Language for TypeScriptLanguage {
         "typescript"
     }
 
+    fn name(&self) -> &'static str {
+        "TypeScript"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]
+    }
+
+    fn comment(&self) -> Option<kndo_syntax::Comment> {
+        Some(kndo_syntax::Comment {
+            opens: "//",
+            closes: None,
+        })
     }
 
     fn grammar_for(&self, path: &ProjectPath) -> tree_sitter::Language {
@@ -217,7 +228,7 @@ impl Language for TypeScriptLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        20
+        21
     }
 
     fn binding_type_hint(
@@ -1100,6 +1111,8 @@ impl Language for TypeScriptLanguage {
         {
             apply_test_callback_this_context(root, ir);
         }
+
+        enclose_decorator_refs(root, ir);
     }
 }
 
@@ -3968,6 +3981,44 @@ fn has_leading_deprecated_jsdoc(decl_node: Node<'_>, source: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// A decorator on a class member sits beside the member in the class body,
+/// and one on an exported class in front of `export`, outside the decorated
+/// declaration's span. What the decorator refers to is code of that
+/// declaration and goes with it.
+fn enclose_decorator_refs(root: Node<'_>, ir: &mut FileIR) {
+    let decl_at: HashMap<(u32, u32), DeclIdx> = ir
+        .symbols
+        .iter()
+        .enumerate()
+        .map(|(i, s)| ((s.span.start, s.span.end), DeclIdx(i as u32)))
+        .collect();
+    let mut decorated: Vec<(Span, DeclIdx)> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let mut pending: Vec<Span> = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "decorator" => pending.push(node_span(child)),
+                "comment" => {}
+                _ => {
+                    let at = (child.start_byte() as u32, child.end_byte() as u32);
+                    if let Some(&decl) = decl_at.get(&at) {
+                        decorated.extend(pending.iter().map(|&span| (span, decl)));
+                    }
+                    pending.clear();
+                }
+            }
+            stack.push(child);
+        }
+    }
+    for r in &mut ir.references {
+        if let Some(&(_, decl)) = decorated.iter().find(|(span, _)| span.encloses(r.span)) {
+            r.enclosing = Some(decl);
+        }
+    }
 }
 
 fn contains_deprecated_tag(jsdoc: &str) -> bool {

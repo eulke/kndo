@@ -8,20 +8,32 @@ pub mod config;
 #[cfg(feature = "analyze")]
 pub mod fix;
 pub mod format;
+#[cfg(feature = "analyze")]
+pub mod keep;
+#[cfg(feature = "analyze")]
+pub mod triage;
 
 pub use config::{ProjectConfig, parse_project_config, parse_rule_pack};
 #[cfg(feature = "analyze")]
-pub use fix::{FixOptions, FixPreview, FixVerification};
+pub use fix::{
+    FixOptions, FixPlan, FixPreview, FixVerification, LineDelta, SyntaxErrors, dependency_fixes,
+    drop_fixes_missing_dependencies, planned_report, remaining_findings,
+};
+#[cfg(feature = "analyze")]
+pub use keep::{KeepPlan, KeepRefused};
 #[cfg(feature = "analyze")]
 pub use kndo_analyze as analyze;
 pub use kndo_graph::{
     CacheConfig, CacheKey, CacheStats, CachedFile, CodeGraph, DiskIrCache, DiskSource, EdgeView,
     FileSource, GitSource, GraphBuilder, GraphError, ImpactResult, IrCache, MemoryIrCache,
-    MemorySource, NodeDescription, NodeRef, PackResolveInput, PackResolver, SearchHit,
+    MemorySource, NodeDescription, NodeRef, PackResolveInput, PackResolver, SearchHit, Usage,
+    Usages,
 };
 pub use kndo_languages::rule_packs;
 pub use kndo_model::*;
 pub use kndo_syntax::{Language, ManifestReader};
+#[cfg(feature = "analyze")]
+pub use triage::{Group, PlannedFix, Triage};
 
 use smol_str::SmolStr;
 use std::collections::HashSet;
@@ -40,6 +52,31 @@ pub enum KndoError {
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    /// A write of fixes failed at `path`; the files written or deleted
+    /// before it are put back, all but `unrestored`.
+    #[error("could not write `{path}`: {error}; {}", put_back_said(.unrestored))]
+    Write {
+        path: ProjectPath,
+        #[source]
+        error: std::io::Error,
+        unrestored: Vec<ProjectPath>,
+    },
+}
+
+/// What a failed write left: every file it changed put back, or the ones it
+/// could not put back.
+fn put_back_said(unrestored: &[ProjectPath]) -> String {
+    match unrestored {
+        [] => "every file written before it is as it was".to_string(),
+        _ => format!(
+            "could not put back {}",
+            unrestored
+                .iter()
+                .map(|path| format!("`{path}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
 }
 
 /// Load a standalone `.toml` or `.json` `RulePack` file from disk,
@@ -362,6 +399,17 @@ impl PackResolver for KndoPackResolver<'_> {
     }
 }
 
+/// How the references in one language's files resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageResolution {
+    /// The language's name as people write it ([`Language::name`]).
+    pub language: SmolStr,
+    /// The files it reads, generated ones included.
+    pub files: u64,
+    /// Its references, counted as [`CodeGraph::stats`] counts them.
+    pub resolution: ResolutionStats,
+}
+
 /// An analyzed project workspace holding its resolved `CodeGraph` and configuration.
 ///
 /// Serves both navigation queries (`find`, `describe`, `uses`, `used_by`, `trace`, `impact`)
@@ -372,7 +420,6 @@ pub struct Workspace {
     ext_anchors: Vec<PathBuf>,
     #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
     pub(crate) source: Box<dyn FileSource>,
-    #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
     pub(crate) languages: Vec<Box<dyn Language>>,
     #[cfg_attr(not(feature = "analyze"), allow(dead_code))]
     pub(crate) manifest_readers: Vec<Box<dyn ManifestReader>>,
@@ -491,12 +538,63 @@ impl Workspace {
         self.graph.used_by(selector)
     }
 
+    /// What `selector` refers to directly, by file and symbol
+    /// ([`CodeGraph::usages_in`]).
+    pub fn usages_in(&self, selector: &str) -> Option<Usages> {
+        self.graph.usages_in(selector)
+    }
+
+    /// What refers directly to `selector`, by file and symbol
+    /// ([`CodeGraph::usages_of`]).
+    pub fn usages_of(&self, selector: &str) -> Option<Usages> {
+        self.graph.usages_of(selector)
+    }
+
     pub fn trace(&self, from: &str, to: &str) -> Option<Vec<String>> {
         self.graph.trace(from, to)
     }
 
     pub fn impact(&self, selector: &str) -> Option<ImpactResult> {
         self.graph.impact(selector)
+    }
+
+    /// How the references in each language's files resolved, counted as
+    /// [`CodeGraph::stats`] counts them all: the language with the most files
+    /// first, then the one with more references resolved, then by name.
+    pub fn resolution_by_language(&self) -> Vec<LanguageResolution> {
+        let mut by_language: Vec<LanguageResolution> = Vec::new();
+        for file in &self.graph.files {
+            let language = self
+                .languages
+                .iter()
+                .find(|language| language.id() == file.ir.language)
+                .map_or(file.ir.language.clone(), |language| {
+                    SmolStr::new_static(language.name())
+                });
+            let resolution = ResolutionStats::from_file(&file.ir, &file.ref_resolutions);
+            if let Some(seen) = by_language
+                .iter_mut()
+                .find(|seen| seen.language == language)
+            {
+                seen.files += 1;
+                seen.resolution.add(&resolution);
+            } else {
+                by_language.push(LanguageResolution {
+                    language,
+                    files: 1,
+                    resolution,
+                });
+            }
+        }
+        let resolved = |r: &ResolutionStats| r.resolved_project + r.resolved_external;
+        by_language.sort_by(|a, b| {
+            (b.files, resolved(&b.resolution), &a.language).cmp(&(
+                a.files,
+                resolved(&a.resolution),
+                &b.language,
+            ))
+        });
+        by_language
     }
 
     // --- Analyses (behind `analyze` feature, enabled by default) ---
@@ -530,7 +628,8 @@ impl Workspace {
     #[cfg(feature = "analyze")]
     pub fn health(&self) -> Health {
         let liveness = analyze::compute_liveness(&self.graph, &self.resolved_packs);
-        analyze::compute_health(&self.graph, &liveness, &self.resolved_packs)
+        let unused = analyze::compute_unused_code(&self.graph, &liveness, &self.resolved_packs);
+        analyze::compute_health(&self.graph, &unused)
     }
 
     #[cfg(feature = "analyze")]
@@ -595,27 +694,41 @@ impl Workspace {
         fix::plan_fixes_for_report(self, report, opts)
     }
 
-    /// Apply deterministic autofixes (`dry_run = true` previews unified diff without disk writes).
-    /// Supports fixed-point `--cascade` cleanup and Tree-sitter post-edit syntax verification.
+    /// Sort the findings of `report` into piles by what they ask of a reader,
+    /// given what `plan` planned for them, its unsafe fixes left out
+    /// included (see [`triage`]).
+    #[cfg(feature = "analyze")]
+    pub fn triage(&self, report: &Report, plan: &FixPlan) -> Triage {
+        let mut source_cache = std::collections::HashMap::new();
+        let planned = plan
+            .fixes
+            .iter()
+            .chain(&plan.gated_unsafe)
+            .map(|fix| PlannedFix {
+                lines: fix::line_delta(self, fix, &mut source_cache),
+                fix: fix.clone(),
+            })
+            .collect();
+        Triage::new(report, planned, plan.no_fix.clone())
+    }
+
+    /// Apply deterministic autofixes planned from one analysis (`dry_run = true` previews the
+    /// unified diff without disk writes), each verified by the Tree-sitter syntax guard.
     #[cfg(feature = "analyze")]
     pub fn apply_fixes(&self, opts: &FixOptions, dry_run: bool) -> Result<FixOutcome, KndoError> {
         fix::apply_fixes(self, opts, dry_run)
     }
 
-    /// Apply a caller-selected subset of planned `Fix`es (used by interactive confirmation flows).
+    /// Write `fixes`, planned from `findings`, each only with the fixes that
+    /// remove what it depends on (see [`fix::apply_selected_fixes`]).
     #[cfg(feature = "analyze")]
     pub fn apply_selected_fixes(
         &self,
+        findings: &[Finding],
         fixes: &[Fix],
         dry_run: bool,
     ) -> Result<FixOutcome, KndoError> {
-        fix::apply_selected_fixes(self, fixes, dry_run)
-    }
-
-    /// Preview the unified diff for one planned `Fix` without touching disk.
-    #[cfg(feature = "analyze")]
-    pub fn preview_single_fix(&self, f: &Fix) -> Result<String, KndoError> {
-        fix::preview_single_fix(self, f)
+        fix::apply_selected_fixes(self, findings, fixes, dry_run)
     }
 
     /// Inspect one planned `Fix`, returning its primary before/after hunk,
@@ -623,6 +736,19 @@ impl Workspace {
     #[cfg(feature = "analyze")]
     pub fn inspect_fix(&self, f: &Fix) -> Result<FixPreview, KndoError> {
         fix::inspect_single_fix(self, f)
+    }
+
+    /// The syntax errors the grammar that reads `path` finds in the file as
+    /// it stands now. `None` when no grammar reads the file or it cannot be
+    /// read.
+    #[cfg(feature = "analyze")]
+    pub fn syntax_errors(&self, path: &ProjectPath) -> Option<SyntaxErrors> {
+        let language = fix::language_for_path(self, path)?;
+        let source = self.source.read_file(path).ok()?;
+        Some(SyntaxErrors {
+            language_id: language.id(),
+            count: language.count_syntax_errors(path, &source)?,
+        })
     }
 
     /// Validate raw bytes for a claimed manifest path using registered `ManifestReader`s.
@@ -633,6 +759,21 @@ impl Workspace {
         content: &[u8],
     ) -> Option<Result<&'static str, String>> {
         fix::manifest_reader_for_path(self, path)?.validate_manifest(path, content)
+    }
+
+    /// Where the inline `kndo-ignore` comment that keeps `finding` goes, or
+    /// why there is no line for one (see [`keep`]).
+    #[cfg(feature = "analyze")]
+    pub fn plan_keep(&self, finding: &Finding) -> Result<KeepPlan, KeepRefused> {
+        keep::plan_keep(self, finding)
+    }
+
+    /// Write the comment `plan` describes, with `reason` after its check. The
+    /// edited file is parsed again first, and nothing is written when it
+    /// fails a check (see [`keep`]).
+    #[cfg(feature = "analyze")]
+    pub fn apply_keep(&self, plan: &KeepPlan, reason: &str) -> Result<(), KeepRefused> {
+        keep::apply_keep(self, plan, reason)
     }
 
     /// Re-open this disk-backed workspace preserving cache config and rule packs.

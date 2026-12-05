@@ -2,11 +2,13 @@ use crate::packs::{
     OverrideSet, RuntimeOverlay, ecosystem_matches_liveness, path_matches_pattern,
     symbol_inherits_from, wildcard_match,
 };
-use kndo_graph::CodeGraph;
+use crate::unused_code::compute_unused_code;
+use kndo_graph::{CodeGraph, GraphFile};
 use kndo_model::{
     ApiSurface, DeclIdx, DepScope, FileId, FileRole, ImportResolution, ImportShape, ProjectPath,
     ReachColors, Receiver, RefKind, RelationKind, Resolution, RuleEffect, RulePack, RuleTrigger,
-    SymbolId, SymbolKind, TypeExpr, TypeExprKind, UnitId, UnitKind, Visibility, VisibilityModel,
+    Span, SymbolId, SymbolKind, TypeExpr, TypeExprKind, UnitId, UnitKind, Visibility,
+    VisibilityModel,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -24,12 +26,14 @@ enum AmbigSite {
         file: FileId,
         unit: Option<UnitId>,
         eco: Option<&'static str>,
+        enclosing: Option<SymbolId>,
         via_import_files: Option<SmallVec<[FileId; 2]>>,
     },
     Member {
         file: FileId,
         unit: Option<UnitId>,
         eco: Option<&'static str>,
+        enclosing: Option<SymbolId>,
         target_types: Option<SmallVec<[SymbolId; 2]>>,
         target_files: Option<SmallVec<[FileId; 2]>>,
         is_namespace_or_unbound: bool,
@@ -46,6 +50,15 @@ impl AmbigSite {
             | Self::Member {
                 file, unit, eco, ..
             } => (file, unit, eco),
+        }
+    }
+
+    /// The declaration whose body or signature contains the site, `None` at top
+    /// level. A parse-error span has no reliable one, so it reports `None` too.
+    fn enclosing(&self) -> Option<SymbolId> {
+        match *self {
+            Self::Unread { .. } => None,
+            Self::Bare { enclosing, .. } | Self::Member { enclosing, .. } => enclosing,
         }
     }
 }
@@ -127,6 +140,20 @@ impl Liveness {
         cross_file_only: bool,
         prod_only: bool,
     ) -> bool {
+        self.any_ambiguous_site(graph, sid, cross_file_only, prod_only, |_, _| true)
+    }
+
+    /// Like [`Self::is_ambiguous_symbol`], but counts only the sites for which
+    /// `counts(file, enclosing)` is true, so a caller can pass over sites in
+    /// code it already knows to be unused.
+    pub fn any_ambiguous_site(
+        &self,
+        graph: &CodeGraph,
+        sid: SymbolId,
+        cross_file_only: bool,
+        prod_only: bool,
+        mut counts: impl FnMut(FileId, Option<SymbolId>) -> bool,
+    ) -> bool {
         let sym = graph.symbol(sid);
         let Some(sites) = self.ambiguous_sites.get(sym.name.as_str()) else {
             return false;
@@ -158,8 +185,9 @@ impl Liveness {
             let sf = graph.file(site_file);
             match site {
                 AmbigSite::Unread { .. } => {
-                    if site_file == sid.file
-                        || cross_file_visibility_allows(graph, g, sym, sf, site_unit)
+                    if (site_file == sid.file
+                        || cross_file_visibility_allows(graph, g, sym, sf, site_unit))
+                        && counts(site_file, site.enclosing())
                     {
                         return true;
                     }
@@ -173,7 +201,10 @@ impl Liveness {
                         continue;
                     }
                     if site_file == sid.file {
-                        return true;
+                        if counts(site_file, site.enclosing()) {
+                            return true;
+                        }
+                        continue;
                     }
                     if !cross_file_visibility_allows(graph, g, sym, sf, site_unit) {
                         continue;
@@ -184,7 +215,9 @@ impl Liveness {
                     {
                         continue;
                     }
-                    return true;
+                    if counts(site_file, site.enclosing()) {
+                        return true;
+                    }
                 }
                 AmbigSite::Member {
                     target_types,
@@ -204,7 +237,10 @@ impl Liveness {
                         {
                             continue;
                         }
-                        return true;
+                        if counts(site_file, site.enclosing()) {
+                            return true;
+                        }
+                        continue;
                     }
                     if let Some(tf) = target_files {
                         if !tf.contains(&sid.file) {
@@ -215,7 +251,10 @@ impl Liveness {
                         {
                             continue;
                         }
-                        return true;
+                        if counts(site_file, site.enclosing()) {
+                            return true;
+                        }
+                        continue;
                     }
                     if site_file != sid.file
                         && !cross_file_visibility_allows(graph, g, sym, sf, site_unit)
@@ -229,7 +268,9 @@ impl Liveness {
                     {
                         continue;
                     }
-                    return true;
+                    if counts(site_file, site.enclosing()) {
+                        return true;
+                    }
                 }
             }
         }
@@ -271,7 +312,88 @@ struct ActiveLivenessRule<'a> {
     roles: &'a [FileRole],
 }
 
+/// The files and symbols reachable from the project's roots.
+///
+/// An import lexically enclosed in a symbol runs with that symbol's code, so
+/// one inside unused code keeps no file alive. Which code is unused is a
+/// greatest fixed point over what the flood reached (see `UnusedCode`), so
+/// the flood runs again without the imports unused code holds until no more
+/// turn up. A project with no such import in code the flood left unreached
+/// floods once.
 pub fn compute_liveness(graph: &CodeGraph, packs: &[RulePack]) -> Liveness {
+    let mut ignored: HashSet<(FileId, usize)> = HashSet::new();
+    loop {
+        let liveness = flood(graph, packs, &ignored);
+        // The imports that keep a file alive from inside code the flood
+        // left unreached.
+        let mut enclosed: Vec<(FileId, usize, Span)> = Vec::new();
+        for f in graph.files.iter().filter(|f| liveness.is_file_alive(f.id)) {
+            for (i, imp) in f.ir.imports.iter().enumerate() {
+                let unreached = graph
+                    .innermost_symbol(f.id, imp.span)
+                    .is_some_and(|s| !liveness.is_symbol_alive(s));
+                if unreached && !ignored.contains(&(f.id, i)) && keeps_alive(graph, f, i) {
+                    enclosed.push((f.id, i, imp.span));
+                }
+            }
+        }
+        if enclosed.is_empty() {
+            return liveness;
+        }
+        let unused = compute_unused_code(graph, &liveness, packs);
+        let before = ignored.len();
+        for (file, i, span) in enclosed {
+            if unused.finding_at(graph, file, span).is_some() {
+                ignored.insert((file, i));
+            }
+        }
+        if ignored.len() == before {
+            return liveness;
+        }
+    }
+}
+
+/// Whether import `i` of `f` keeps the files it resolves to alive whatever
+/// it binds: it runs their code, re-exports them, or one is a barrel or a
+/// flat-global file it globs.
+fn keeps_alive(graph: &CodeGraph, f: &GraphFile, i: usize) -> bool {
+    let (Some(imp), Some(ImportResolution::Files(targets))) =
+        (f.ir.imports.get(i), f.import_resolutions.get(i))
+    else {
+        return false;
+    };
+    targets
+        .iter()
+        .any(|&t| keeps_alive_target(graph, &imp.shape, t))
+}
+
+/// Whether an import of `shape` keeps `target` alive by itself (see `keeps_alive`).
+fn keeps_alive_target(graph: &CodeGraph, shape: &ImportShape, target: FileId) -> bool {
+    let tf = graph.file(target);
+    let always = matches!(
+        shape,
+        ImportShape::TestMount
+            | ImportShape::SideEffect
+            | ImportShape::Reexport(_)
+            | ImportShape::ReexportAll
+            | ImportShape::Mount
+            | ImportShape::Include
+    );
+    let target_is_barrel = tf.ir.imports.iter().any(|ti| {
+        matches!(
+            ti.shape,
+            ImportShape::Reexport(_) | ImportShape::ReexportAll
+        )
+    });
+    // Global stylesheets / flat-global assets linked via `<link rel="stylesheet">`
+    // or `@import` execute unconditionally even if they declare only tag rules.
+    let target_is_flat_global_glob = matches!(shape, ImportShape::Glob)
+        && tf.semantics.visibility_model == VisibilityModel::FlatGlobal;
+    always || target_is_barrel || target_is_flat_global_glob
+}
+
+/// The flood from the project's roots, leaving out the `ignored` imports.
+fn flood(graph: &CodeGraph, packs: &[RulePack], ignored: &HashSet<(FileId, usize)>) -> Liveness {
     let n_files = graph.files.len();
     let mut file_colors = vec![ReachColors::empty(); n_files];
     let mut symbol_colors: Vec<Vec<ReachColors>> = graph
@@ -668,35 +790,17 @@ pub fn compute_liveness(graph: &CodeGraph, packs: &[RulePack]) -> Liveness {
             // Side-effect, re-export, mount, and barrel-file imports propagate file liveness directly.
             // Test-gated mounts (`TestMount`) propagate ONLY `ReachColors::TEST`.
             for (i, imp) in f.ir.imports.iter().enumerate() {
-                let is_test_mount = matches!(imp.shape, ImportShape::TestMount);
-                let always_live_edge = is_test_mount
-                    || matches!(
-                        imp.shape,
-                        ImportShape::SideEffect
-                            | ImportShape::Reexport(_)
-                            | ImportShape::ReexportAll
-                            | ImportShape::Mount
-                            | ImportShape::Include
-                    );
-                let edge_color = if is_test_mount {
+                if ignored.contains(&(fid, i)) {
+                    continue;
+                }
+                let edge_color = if matches!(imp.shape, ImportShape::TestMount) {
                     ReachColors::TEST
                 } else {
                     color
                 };
                 if let ImportResolution::Files(targets) = &f.import_resolutions[i] {
                     for &t in targets {
-                        let tf = graph.file(t);
-                        let target_is_barrel = tf.ir.imports.iter().any(|ti| {
-                            matches!(
-                                ti.shape,
-                                ImportShape::Reexport(_) | ImportShape::ReexportAll
-                            )
-                        });
-                        // Global stylesheets / flat-global assets linked via `<link rel="stylesheet">`
-                        // or `@import` execute unconditionally even if they declare only tag rules.
-                        let target_is_flat_global_glob = matches!(imp.shape, ImportShape::Glob)
-                            && tf.semantics.visibility_model == VisibilityModel::FlatGlobal;
-                        if always_live_edge || target_is_barrel || target_is_flat_global_glob {
+                        if keeps_alive_target(graph, &imp.shape, t) {
                             let added = edge_color - file_colors[t.index()];
                             if !added.is_empty() {
                                 file_colors[t.index()] |= added;
@@ -1052,6 +1156,7 @@ pub fn compute_liveness(graph: &CodeGraph, packs: &[RulePack]) -> Liveness {
             if res.is_ambiguous() {
                 let r = &f.ir.references[i];
                 let name = &r.name;
+                let enclosing = r.enclosing.map(|d| SymbolId::new(f.id, d));
                 if runtime_overlay.is_builtin_type_or_value(f.semantics.ecosystem, name.as_str())
                     || runtime_overlay.is_universal_member(f.semantics.ecosystem, name.as_str())
                 {
@@ -1071,6 +1176,7 @@ pub fn compute_liveness(graph: &CodeGraph, packs: &[RulePack]) -> Liveness {
                             file: f.id,
                             unit: f.unit,
                             eco: f.semantics.ecosystem,
+                            enclosing,
                             via_import_files,
                         }
                     }
@@ -1108,6 +1214,7 @@ pub fn compute_liveness(graph: &CodeGraph, packs: &[RulePack]) -> Liveness {
                             file: f.id,
                             unit: f.unit,
                             eco: f.semantics.ecosystem,
+                            enclosing,
                             target_types,
                             target_files,
                             is_namespace_or_unbound,

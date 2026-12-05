@@ -1,5 +1,5 @@
 use kndo_model::{
-    FileIR, FileRole, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming,
+    DeclIdx, FileIR, FileRole, Import, ImportBinding, ImportResolution, ImportShape, ImportTiming,
     LanguageSemantics, LivenessRule, Marker, ProjectPath, Receiver, RelationKind, RuleEffect,
     RuleTrigger, Span, SymbolKind, TypeExpr, TypeExprKind, Visibility, VisibilityModel,
 };
@@ -35,8 +35,19 @@ impl Language for PythonLanguage {
         "python"
     }
 
+    fn name(&self) -> &'static str {
+        "Python"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["py", "pyi"]
+    }
+
+    fn comment(&self) -> Option<kndo_syntax::Comment> {
+        Some(kndo_syntax::Comment {
+            opens: "#",
+            closes: None,
+        })
     }
 
     fn grammar_for(&self, _path: &ProjectPath) -> tree_sitter::Language {
@@ -106,7 +117,7 @@ impl Language for PythonLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        9
+        10
     }
 
     fn propose_symbol_fix(
@@ -501,6 +512,24 @@ impl Language for PythonLanguage {
                 && let Some(class_idx) = owner_of[parent_idx.index()]
             {
                 sym.owner = Some(class_idx);
+            }
+        }
+
+        // A decorator sits in front of the definition it decorates, outside its
+        // span, and is captured as one of its markers. What the decorator
+        // refers to is code of that definition and goes with it.
+        let decorated: Vec<(Span, DeclIdx)> = ir
+            .symbols
+            .iter()
+            .enumerate()
+            .flat_map(|(i, s)| {
+                let outside = s.markers.iter().filter(|m| !s.span.encloses(m.span));
+                outside.map(move |m| (m.span, DeclIdx(i as u32)))
+            })
+            .collect();
+        for r in &mut ir.references {
+            if let Some(&(_, decl)) = decorated.iter().find(|(span, _)| span.encloses(r.span)) {
+                r.enclosing = Some(decl);
             }
         }
 

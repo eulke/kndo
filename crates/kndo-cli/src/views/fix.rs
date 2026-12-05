@@ -1,23 +1,1154 @@
-//! `kndo fix` summary (`Headline`, `Diffstat`, `Next`) and `kndo fix -i` `DiffReviewer` session.
+//! `kndo fix` as a Surco `Doc`, and the `kndo fix -i` review.
+//!
+//! The page opens with what the run did: a dry run writes nothing, a run
+//! without `--dry-run` writes every fix it planned. A dry run names every
+//! fix, grouped by check in the order [`Triage`] gives: a group whose fixes
+//! each edit one line in place lists one row per file with the names it
+//! edits, any other group one row per fix, largest first. The form follows
+//! the lines each fix changes, never the check. Findings kndo will not edit
+//! sit under `left alone` with the reason.
+//!
+//! After writing, the page says what is left: the findings of the one
+//! analysis the fixes were planned from, minus those the written fixes
+//! answer or remove with their code (`remaining_findings`). kndo does not
+//! analyse the project again to say it.
+//!
+//! `kndo fix -i` asks about one fix at a time on a Surco card: the finding's
+//! message, where it is, the lines the edit changes, and what the syntax
+//! guard found. Surco's card has no key that unfolds a cut change, so the
+//! card says how many lines it leaves out, and `--dry-run --full` shows them.
 
+use crate::views::check::Rerun;
 use crate::views::counted;
-use kndo::{Finding, Fix, FixOutcome, FixPreview, FixSafety, ProjectPath};
-use std::collections::BTreeMap;
-use surco_cli::interact::{
-    DiffAction, DiffFix, DiffReviewer, NoAnswer, PromptHost, emit_noted, hold,
+use crate::views::finding::{
+    RowLayout, UNCERTAIN, finding_row, fix_verb, kind_and_name, name_of, path_of, place_of, plural,
+    signed_delta,
 };
-use surco_core::components::{Code, Diffstat, FileRow, Headline, Marked, Next, Noted};
-use surco_core::{Block, Depth, Doc, Mark};
+use kndo::{
+    Check, Confidence, FileOp, Finding, FindingId, Fix, FixOutcome, FixPreview, FixSafety,
+    FixVerification, LineDelta, NoFix, PlannedFix, ProjectPath, Report, Severity, SkipKind,
+    SkippedFix, Triage, Workspace, drop_fixes_missing_dependencies,
+};
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
+use surco_cli::Terminal;
+use surco_cli::interact::{
+    CardAction, CardOutcome, CardPrompt, DiffAction, NoAnswer, PromptHost, emit_noted, hold,
+};
+use surco_core::components::{
+    Cell, Column, Gist, Headline, Holds, Legend, Marked, Next, Noted, Prose, Row, Table,
+};
+use surco_core::figures;
+use surco_core::width::INDENT;
+use surco_core::{Answerable, Block, Depth, Doc, Glyphs, InAscii, Line, Look, Mark, Press, Stroke};
 use surco_tokens::Tone;
 
-/// Additional context enriching `kndo fix` summary rendering without changing
-/// the `--format json` [`FixOutcome`] schema.
+/// A fix kndo planned and the finding it answers, with what it edits said
+/// while the workspace still holds it.
+#[derive(Debug, Clone)]
+pub struct FixEntry {
+    finding: Finding,
+    planned: PlannedFix,
+    /// What the fix edits, its kind before its name: method `push_commit`.
+    target: String,
+}
+
+impl FixEntry {
+    /// The fixes `triage` planned that `include` accepts, in the order the
+    /// triage gives. `ws` is the workspace `report` was raised in.
+    pub fn from_triage(
+        ws: &Workspace,
+        report: &Report,
+        triage: &Triage,
+        include: impl Fn(&Fix) -> bool,
+    ) -> Vec<FixEntry> {
+        triage
+            .groups()
+            .iter()
+            .flat_map(|group| &group.findings)
+            .filter_map(|&at| {
+                let planned = triage.fix(at)?;
+                let finding = report.findings.get(at)?;
+                include(&planned.fix).then(|| FixEntry {
+                    finding: finding.clone(),
+                    planned: planned.clone(),
+                    target: kind_and_name(ws, finding),
+                })
+            })
+            .collect()
+    }
+
+    /// The file the fix edits first.
+    fn path(&self) -> Option<&ProjectPath> {
+        self.planned.fix.ops.first().map(FileOp::path)
+    }
+
+    /// The file and line the fix edits: the finding's place, or the file
+    /// the fix edits when the finding names no file.
+    fn place(&self) -> (String, u32) {
+        let line = self.finding.lines.map_or(0, |lines| lines.start);
+        match (path_of(&self.finding.subject), self.path()) {
+            (Some(path), _) | (None, Some(path)) => (path.to_string(), line),
+            (None, None) => (place_of(&self.finding), line),
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.planned.lines.added + self.planned.lines.removed
+    }
+}
+
+/// What the syntax guard read in the files the fixes edit.
 #[derive(Debug, Clone, Default)]
-pub struct FixSummaryCtx {
-    pub include_unsafe: bool,
-    pub gated_unsafe: Vec<Fix>,
-    pub user_skipped: Vec<(ProjectPath, String)>,
-    pub manifest_labels: BTreeMap<ProjectPath, &'static str>,
+pub struct SyntaxGuardSummary {
+    /// By grammar: how many edits it read, and the syntax errors left in
+    /// each file they edit.
+    grammars: BTreeMap<&'static str, (usize, BTreeMap<ProjectPath, usize>)>,
+    /// Manifest edits, by what their reader checked: `JSON valid`.
+    manifests: BTreeMap<&'static str, usize>,
+    /// Fixes that delete a whole file, which leave nothing to parse.
+    deleted_files: usize,
+    /// Whether kndo read the files again after writing them.
+    reparsed: bool,
+}
+
+impl SyntaxGuardSummary {
+    /// Each fix checked on its own before anything is written.
+    pub fn planned(ws: &Workspace, fixes: &[Fix]) -> Self {
+        let mut summary = Self::default();
+        for fix in fixes {
+            let Ok(preview) = ws.inspect_fix(fix) else {
+                continue;
+            };
+            match preview.verification {
+                FixVerification::TreeSitter {
+                    language_id,
+                    after_errors,
+                    ..
+                } => summary.record(language_id, preview.path, after_errors),
+                FixVerification::ManifestValid { label } => {
+                    *summary.manifests.entry(label).or_default() += 1;
+                }
+                FixVerification::NotApplicable | FixVerification::Rejected { .. } => {
+                    summary.deleted_files += usize::from(deletes_file(fix));
+                }
+            }
+        }
+        summary
+    }
+
+    /// The files each written fix edits, read again from disk. `ws` reads
+    /// the project as written.
+    pub fn written(ws: &Workspace, fixes: &[Fix]) -> Self {
+        let mut summary = Self {
+            reparsed: true,
+            ..Self::default()
+        };
+        for fix in fixes {
+            let edited = fix.ops.iter().find_map(|op| match op {
+                FileOp::Edit(edit) => Some(&edit.path),
+                FileOp::DeleteFile { .. } => None,
+            });
+            let Some(path) = edited else {
+                summary.deleted_files += usize::from(deletes_file(fix));
+                continue;
+            };
+            if let Some(errors) = ws.syntax_errors(path) {
+                summary.record(errors.language_id, path.clone(), errors.count);
+            } else if let Some(root) = ws.root_dir()
+                && let Ok(bytes) = std::fs::read(root.join(path.as_str()))
+                && let Some(Ok(label)) = ws.validate_manifest_bytes(path, &bytes)
+            {
+                *summary.manifests.entry(label).or_default() += 1;
+            }
+        }
+        summary
+    }
+
+    fn record(&mut self, grammar: &'static str, path: ProjectPath, errors: usize) {
+        let (edits, files) = self.grammars.entry(grammar).or_default();
+        *edits += 1;
+        files.insert(path, errors);
+    }
+
+    /// What the guard found, said for `fixes` fixes: `all 40 edits parse
+    /// with 0 syntax errors (tree-sitter-rust)`.
+    fn lines(&self, fixes: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        let read: usize = self.grammars.values().map(|(edits, _)| edits).sum();
+        if read > 0 {
+            let errors: usize = self
+                .grammars
+                .values()
+                .flat_map(|(_, files)| files.values())
+                .sum();
+            let verb = match (self.reparsed, read) {
+                (true, _) => "parsed again",
+                (false, 1) => "parses",
+                (false, _) => "parse",
+            };
+            let found = match errors {
+                0 => "0 syntax errors".to_string(),
+                n => format!(
+                    "the {n} syntax {} their files already had",
+                    plural(n, "error", "errors")
+                ),
+            };
+            let mut line = format!("{} {verb} with {found}", count_phrase(read, fixes, "edit"));
+            if !self.reparsed {
+                let grammars: Vec<String> = self
+                    .grammars
+                    .keys()
+                    .map(|grammar| format!("tree-sitter-{grammar}"))
+                    .collect();
+                line.push_str(&format!(" ({})", grammars.join(", ")));
+            }
+            lines.push(line);
+        }
+        for (label, &count) in &self.manifests {
+            let are = plural(count, "is", "are");
+            lines.push(format!(
+                "{} {are} {label}",
+                count_phrase(count, fixes, "manifest edit")
+            ));
+        }
+        if self.deleted_files > 0 {
+            lines.push(format!(
+                "{} deleted whole",
+                count_phrase(self.deleted_files, fixes, "file")
+            ));
+        }
+        lines
+    }
+}
+
+/// `count` of `noun` out of `of`: `the edit`, `both edits`, `all 40 edits`,
+/// `3 edits`.
+fn count_phrase(count: usize, of: usize, noun: &str) -> String {
+    match (count, of) {
+        (1, 1) => format!("the {noun}"),
+        (2, 2) => format!("both {noun}s"),
+        (count, of) if count == of => format!("all {count} {noun}s"),
+        (count, _) => counted(count, noun),
+    }
+}
+
+fn deletes_file(fix: &Fix) -> bool {
+    fix.ops
+        .iter()
+        .any(|op| matches!(op, FileOp::DeleteFile { .. }))
+}
+
+/// Everything the `kndo fix` page says.
+pub struct FixViewCtx<'a> {
+    pub name: String,
+    /// The analysis the fixes were planned from.
+    pub report: &'a Report,
+    pub triage: &'a Triage,
+    /// The fixes the run wrote, or would write on a dry run, in triage order.
+    pub fixes: &'a [FixEntry],
+    /// Unsafe fixes left out because the run had no `--unsafe`.
+    pub gated_unsafe: &'a [FixEntry],
+    pub outcome: &'a FixOutcome,
+    pub syntax_guard: &'a SyntaxGuardSummary,
+    /// Fixes the reader skipped in `kndo fix -i`: the file and the fix title.
+    pub user_skipped: &'a [(ProjectPath, String)],
+    /// The findings of `report` the written fixes leave; `None` on a dry
+    /// run.
+    pub remaining: Option<&'a [Finding]>,
+    /// Whether the project sits in a git work tree, so `git diff` reads it.
+    pub in_git: bool,
+    pub depth: Depth,
+    pub elapsed: Duration,
+    pub rerun: &'a Rerun,
+}
+
+/// The `kndo fix` page.
+pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
+    let outcome = ctx.outcome;
+    let mut doc = Doc::new().with(headline(ctx));
+    let mut changed = Vec::new();
+    let lines = diff_line_delta(&outcome.unified_diff);
+    if !signed_delta(lines).is_empty() {
+        changed.push(format!("{} lines", signed_delta(lines)));
+    }
+    changed.extend(ctx.syntax_guard.lines(outcome.applied.len()));
+    if !changed.is_empty() {
+        // Wrapped rather than cut: every part of the line is a fact.
+        doc = doc.with(Gist {
+            said: changed.join(" · "),
+            on_one_row: false,
+        });
+    }
+
+    let full = ctx.depth.reaches(Depth::Full);
+    if outcome.dry_run || full {
+        for batch in batches(ctx.fixes) {
+            doc = doc
+                .with(Block::Heading(batch.heading()))
+                .with(fix_table(&batch.fixes));
+        }
+        if !outcome.covered.is_empty() {
+            let names: Vec<String> = outcome
+                .covered
+                .iter()
+                .map(|covered| {
+                    let finding = ctx
+                        .report
+                        .findings
+                        .iter()
+                        .find(|f| f.id == covered.finding_id);
+                    finding.map_or_else(|| covered.title.clone(), |f| format!("`{}`", name_of(f)))
+                })
+                .collect();
+            doc = doc
+                .with(Block::Heading(format!(
+                    "removed with the code they sit in · {}",
+                    counted(names.len(), "fix")
+                )))
+                .with(Prose(names.join(" ")));
+        }
+    }
+    doc = append_skipped(doc, ctx);
+    if outcome.dry_run {
+        if !ctx.gated_unsafe.is_empty() {
+            let gated_unsafe: Vec<&FixEntry> = ctx.gated_unsafe.iter().collect();
+            doc = doc
+                .with(Block::Heading(format!(
+                    "left out · {} {}: kndo writes them only with --unsafe",
+                    ctx.gated_unsafe.len(),
+                    plural(ctx.gated_unsafe.len(), "unsafe fix", "unsafe fixes")
+                )))
+                .with(fix_table(&gated_unsafe));
+        }
+        for (heading, names) in uncertain_groups(ctx.report, ctx.triage) {
+            doc = doc.with(Block::Heading(heading)).with(Prose(names));
+        }
+    }
+    if let Some(remaining) = ctx.remaining {
+        let touched = !outcome.files_modified.is_empty() || !outcome.files_deleted.is_empty();
+        doc = append_remaining(doc, ctx.report, remaining, touched);
+    }
+    if full && !outcome.unified_diff.trim().is_empty() {
+        doc = doc
+            .with(Block::Heading(format!(
+                "diff · {}",
+                counted(outcome.unified_diff.lines().count(), "line")
+            )))
+            .with(Block::Lines(
+                outcome.unified_diff.lines().map(styled_diff_line).collect(),
+            ));
+    }
+    let next = next(ctx);
+    if !next.steps.is_empty() {
+        doc = doc.with(next);
+    }
+    doc
+}
+
+/// The first line: a dry run or what was written, how many fixes in how
+/// many files, and how long it took.
+fn headline(ctx: &FixViewCtx<'_>) -> Headline {
+    let outcome = ctx.outcome;
+    let fixes = outcome.applied.len();
+    let files = counted(
+        outcome.files_modified.len() + outcome.files_deleted.len(),
+        "file",
+    );
+    let unsafe_fixes = outcome
+        .applied
+        .iter()
+        .filter(|fix| fix.safety == FixSafety::Unsafe)
+        .count();
+    let name = ctx.name.clone();
+    let headline = match (outcome.dry_run, fixes) {
+        (true, 0) => Headline::new(Mark::Absent, name, "dry run")
+            .fact("no fix to write")
+            .fact("nothing written"),
+        (true, _) => {
+            let planned = match unsafe_fixes {
+                0 => counted(fixes, "safe fix"),
+                some => format!("{} ({some} unsafe)", counted(fixes, "fix")),
+            };
+            Headline::new(Mark::Absent, name, "dry run")
+                .fact(format!("{planned} in {files}"))
+                .fact("nothing written")
+        }
+        (false, 0) => match outcome.skipped.is_empty() && ctx.user_skipped.is_empty() {
+            true => Headline::new(Mark::Done, name, "finished").fact("nothing to fix"),
+            false => Headline::new(Mark::Caution, name, "finished").fact("nothing written"),
+        },
+        (false, _) => {
+            let mark = match outcome.skipped.is_empty() {
+                true => Mark::Done,
+                false => Mark::Caution,
+            };
+            let mut written = format!("{} written in {files}", counted(fixes, "fix"));
+            if unsafe_fixes > 0 {
+                written.push_str(&format!(" ({unsafe_fixes} unsafe)"));
+            }
+            Headline::new(mark, name, "finished").fact(written)
+        }
+    };
+    headline.edge(figures::latency(ctx.elapsed))
+}
+
+/// Lines the whole diff adds and removes.
+fn diff_line_delta(diff: &str) -> LineDelta {
+    parse_diff_lines(diff)
+        .iter()
+        .map(|row| LineDelta {
+            added: usize::from(row.added),
+            removed: usize::from(!row.added),
+        })
+        .sum()
+}
+
+/// Fixes of one check and one safety, the way the page lists them.
+struct Batch<'a> {
+    check: Check,
+    safety: FixSafety,
+    fixes: Vec<&'a FixEntry>,
+}
+
+impl Batch<'_> {
+    /// The batch's verb, how many fixes of which check, and the lines they
+    /// change: `remove · 9 unused · −117`.
+    fn heading(&self) -> String {
+        let mut said = format!(
+            "{} · {} {}",
+            fix_verb(self.check),
+            self.fixes.len(),
+            self.check.as_str()
+        );
+        if edits_in_place(&self.fixes) {
+            let files: HashSet<Option<&ProjectPath>> =
+                self.fixes.iter().map(|fix| fix.path()).collect();
+            said.push_str(&format!(" in {}", counted(files.len(), "file")));
+        }
+        if self.safety == FixSafety::Unsafe {
+            said.push_str(" · unsafe");
+        }
+        let lines = signed_delta(self.fixes.iter().map(|fix| fix.planned.lines).sum());
+        if !lines.is_empty() {
+            said.push_str(&format!(" · {lines}"));
+        }
+        said
+    }
+}
+
+/// `fixes` grouped by check and safety, each group where its first fix
+/// stands.
+fn batches(fixes: &[FixEntry]) -> Vec<Batch<'_>> {
+    let mut batches: Vec<Batch<'_>> = Vec::new();
+    for entry in fixes {
+        let (check, safety) = (entry.planned.fix.check, entry.planned.fix.safety);
+        match batches
+            .iter_mut()
+            .find(|batch| batch.check == check && batch.safety == safety)
+        {
+            Some(batch) => batch.fixes.push(entry),
+            None => batches.push(Batch {
+                check,
+                safety,
+                fixes: vec![entry],
+            }),
+        }
+    }
+    batches
+}
+
+/// Whether every fix edits one line in place, so the fixes read best one
+/// file at a time.
+fn edits_in_place(fixes: &[&FixEntry]) -> bool {
+    fixes.iter().all(|fix| {
+        fix.planned.lines
+            == LineDelta {
+                added: 1,
+                removed: 1,
+            }
+    })
+}
+
+/// Every fix named: one row per file with the names it edits when each fix
+/// edits one line in place, otherwise one row per fix, largest first.
+fn fix_table(fixes: &[&FixEntry]) -> Table {
+    if edits_in_place(fixes) {
+        let mut files: BTreeMap<String, Vec<&FixEntry>> = BTreeMap::new();
+        for fix in fixes {
+            files.entry(fix.place().0).or_default().push(fix);
+        }
+        let mut files: Vec<(String, Vec<&FixEntry>)> = files.into_iter().collect();
+        files.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+        return Table::new(vec![
+            Column::new("", Holds::Words),
+            Column::new("", Holds::Prose),
+        ])
+        .rows(files.into_iter().map(|(path, mut fixes)| {
+            fixes.sort_by_key(|fix| fix.place().1);
+            let names: Vec<String> = fixes
+                .iter()
+                .map(|fix| format!("`{}`", name_of(&fix.finding)))
+                .collect();
+            Row::new(vec![Cell::plain(path), Cell::plain(names.join(" "))])
+        }));
+    }
+    let mut fixes = fixes.to_vec();
+    fixes.sort_by(|a, b| {
+        b.size()
+            .cmp(&a.size())
+            .then_with(|| a.place().cmp(&b.place()))
+    });
+    Table::new(vec![
+        Column::new("", Holds::Words),
+        Column::new("", Holds::Rest),
+        Column::new("", Holds::Figure),
+    ])
+    .rows(fixes.into_iter().map(|fix| {
+        let (path, line) = fix.place();
+        let place = match line {
+            0 => path,
+            line => format!("{path}:{line}"),
+        };
+        Row::new(vec![
+            Cell::plain(place),
+            Cell::plain(fix.target.as_str()),
+            Cell::toned(Tone::Muted, signed_delta(fix.planned.lines)),
+        ])
+    }))
+}
+
+/// Fixes kndo planned but did not write: those the guard turned back, and
+/// those the reader skipped in `kndo fix -i`.
+fn append_skipped(mut doc: Doc, ctx: &FixViewCtx<'_>) -> Doc {
+    let skipped = &ctx.outcome.skipped;
+    if !skipped.is_empty() {
+        doc = doc
+            .with(Block::Heading(format!(
+                "skipped · {} kndo could not write",
+                counted(skipped.len(), "fix")
+            )))
+            .with(Marked::new(
+                Mark::Caution,
+                skipped
+                    .iter()
+                    .map(|skip| format!("{}: {}", skip.title, skip.reason))
+                    .collect::<Vec<_>>(),
+            ));
+    }
+    if !ctx.user_skipped.is_empty() {
+        doc = doc
+            .with(Block::Heading(format!(
+                "skipped by you · {}",
+                counted(ctx.user_skipped.len(), "fix")
+            )))
+            .with(Marked::new(
+                Mark::Skipped,
+                ctx.user_skipped
+                    .iter()
+                    .map(|(path, title)| format!("{path} · {title}"))
+                    .collect::<Vec<_>>(),
+            ));
+    }
+    doc
+}
+
+/// Findings kndo plans no fix for because it is not certain enough to edit,
+/// per check and confidence: the heading with the reason, and the names.
+fn uncertain_groups(report: &Report, triage: &Triage) -> Vec<(String, String)> {
+    let mut groups: Vec<((Check, Confidence), Vec<&Finding>)> = Vec::new();
+    for (at, finding) in report.findings.iter().enumerate() {
+        if triage.planned(at) != Err(&NoFix::Uncertain) {
+            continue;
+        }
+        let key = (finding.check, finding.confidence);
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, members)) => members.push(finding),
+            None => groups.push((key, vec![finding])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|((check, confidence), members)| {
+            let heading = format!(
+                "left alone · {} {} {} `{}`: {UNCERTAIN}",
+                members.len(),
+                check.as_str(),
+                plural(members.len(), "is", "are"),
+                confidence.as_str(),
+            );
+            let names: Vec<String> = members
+                .iter()
+                .map(|f| format!("`{}`", name_of(f)))
+                .collect();
+            (heading, names.join(" "))
+        })
+        .collect()
+}
+
+/// What the written fixes leave: how many findings, and the warnings and
+/// errors among them, which were all there before. A metric is kept as it
+/// was measured, so once `touched` code it is said to be measured again.
+/// Without an entry point in `report`, the analysis counted references from
+/// code the fixes removed, so what only that code used shows next time.
+fn append_remaining(doc: Doc, report: &Report, findings: &[Finding], touched: bool) -> Doc {
+    let heading = match findings.len() {
+        0 => "what is left · no findings".to_string(),
+        n => format!(
+            "what is left · {}: {}",
+            counted(n, "finding"),
+            severity_counts(findings)
+        ),
+    };
+    let mut said: Vec<Line> = unchanged_summary(findings)
+        .into_iter()
+        .map(|said| Line::new().plain(INDENT).push(Tone::Muted, said))
+        .collect();
+    if touched && findings.iter().any(|f| f.check == Check::Metric) {
+        said.push(Line::new().plain(INDENT).push(
+            Tone::Muted,
+            "a metric is measured again by the next `kndo check`",
+        ));
+    }
+    if touched && report.health.found_no_entry() {
+        said.push(Line::new().plain(INDENT).push(
+            Tone::Muted,
+            "no entry point, so the next `kndo check` shows what only removed code used",
+        ));
+    }
+    let doc = doc.with(Block::Heading(heading));
+    match said.is_empty() {
+        true => doc,
+        false => doc.with(Block::Lines(said)),
+    }
+}
+
+/// `86 warnings, 187 info`.
+fn severity_counts(findings: &[Finding]) -> String {
+    [
+        (Severity::Error, "error", "errors"),
+        (Severity::Warning, "warning", "warnings"),
+        (Severity::Info, "info", "info"),
+    ]
+    .into_iter()
+    .filter_map(|(severity, one, many)| {
+        let count = findings.iter().filter(|f| f.severity == severity).count();
+        (count > 0).then(|| format!("{count} {}", plural(count, one, many)))
+    })
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+/// The warnings and errors that were there before the fixes, per check:
+/// `the 4 `probable` unused and the 77 unresolved-import are as they were`.
+fn unchanged_summary(findings: &[Finding]) -> Option<String> {
+    let mut groups: Vec<(Check, Vec<&Finding>)> = Vec::new();
+    for finding in findings {
+        if finding.severity == Severity::Info {
+            continue;
+        }
+        match groups.iter_mut().find(|(check, _)| *check == finding.check) {
+            Some((_, members)) => members.push(finding),
+            None => groups.push((finding.check, vec![finding])),
+        }
+    }
+    let total: usize = groups.iter().map(|(_, members)| members.len()).sum();
+    let said: Vec<String> = groups
+        .iter()
+        .map(|(check, members)| {
+            let shared = members.first().map(|f| f.confidence).filter(|&confidence| {
+                confidence != Confidence::Certain
+                    && members.iter().all(|f| f.confidence == confidence)
+            });
+            match shared {
+                Some(confidence) => format!(
+                    "the {} `{}` {}",
+                    members.len(),
+                    confidence.as_str(),
+                    check.as_str()
+                ),
+                None => format!("the {} {}", members.len(), check.as_str()),
+            }
+        })
+        .collect();
+    let (last, rest) = said.split_last()?;
+    let listed = match rest.is_empty() {
+        true => last.clone(),
+        false => format!("{} and {last}", rest.join(", ")),
+    };
+    Some(format!(
+        "{listed} {}",
+        plural(total, "is as it was", "are as they were")
+    ))
+}
+
+/// The commands that come next, with the path and flags the reader typed.
+fn next(ctx: &FixViewCtx<'_>) -> Next {
+    let outcome = ctx.outcome;
+    let fixes = outcome.applied.len();
+    let mut next = Next::new();
+    if outcome.dry_run && fixes > 0 {
+        next.push(
+            ctx.rerun.fix(""),
+            format!("write the {}", counted(fixes, "fix")),
+        );
+        next.push(ctx.rerun.fix("-i"), "decide each one");
+        if !ctx.depth.reaches(Depth::Full) {
+            next.push(
+                ctx.rerun.fix("--dry-run --full"),
+                format!(
+                    "the whole diff, {}",
+                    counted(outcome.unified_diff.lines().count(), "line")
+                ),
+            );
+        }
+    }
+    if let Some(remaining) = ctx.remaining {
+        if ctx.in_git && fixes > 0 {
+            next.push(ctx.rerun.git_diff(), "read what was written");
+        }
+        if !remaining.is_empty() {
+            next.push(
+                ctx.rerun.check(&ctx.rerun.only, None),
+                format!("the {} that remain", remaining.len()),
+            );
+        }
+    }
+    if !ctx.gated_unsafe.is_empty() {
+        next.push(
+            ctx.rerun.fix("--unsafe --dry-run"),
+            format!(
+                "see the {} {} left out",
+                ctx.gated_unsafe.len(),
+                plural(ctx.gated_unsafe.len(), "unsafe fix", "unsafe fixes")
+            ),
+        );
+    }
+    let overlapped = outcome
+        .skipped
+        .iter()
+        .filter(|skip| skip.kind == SkipKind::Overlap)
+        .count();
+    if overlapped > 0 && !outcome.dry_run {
+        next.push(
+            ctx.rerun.fix(""),
+            format!("write the {overlapped} that overlapped"),
+        );
+    }
+    next
+}
+
+/// A line of the unified diff in the tone of what it does.
+fn styled_diff_line(line: &str) -> Line {
+    let tone = if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("@@") {
+        Tone::Muted
+    } else if line.starts_with('+') {
+        Tone::Added
+    } else if line.starts_with('-') {
+        Tone::Removed
+    } else {
+        Tone::Plain
+    };
+    Line::new().push(tone, line)
+}
+
+/// One changed line of a unified diff: the file, its line number (in the
+/// file before for a removed line, after for an added one), whether it was
+/// added, and its text.
+struct DiffLine<'a> {
+    path: &'a str,
+    line: usize,
+    added: bool,
+    text: &'a str,
+}
+
+/// Every added and removed line of `diff`. Reads each hunk by the line
+/// counts its header gives, so a removed line that begins `--` is still a
+/// removed line.
+fn parse_diff_lines(diff: &str) -> Vec<DiffLine<'_>> {
+    let mut lines = Vec::new();
+    let mut path = "";
+    // Where the hunk stands in the file before and after, and how many of
+    // its lines each has left.
+    let (mut old, mut new): ((usize, usize), (usize, usize)) = ((0, 0), (0, 0));
+    for line in diff.lines() {
+        if old.1 > 0 || new.1 > 0 {
+            match line.as_bytes().first() {
+                Some(b'\\') => {}
+                Some(sign @ (b'-' | b'+')) => {
+                    let added = *sign == b'+';
+                    let side = match added {
+                        true => &mut new,
+                        false => &mut old,
+                    };
+                    lines.push(DiffLine {
+                        path,
+                        line: side.0,
+                        added,
+                        text: &line[1..],
+                    });
+                    *side = (side.0 + 1, side.1.saturating_sub(1));
+                }
+                _ => {
+                    old = (old.0 + 1, old.1.saturating_sub(1));
+                    new = (new.0 + 1, new.1.saturating_sub(1));
+                }
+            }
+            continue;
+        }
+        if let Some(named) = line
+            .strip_prefix("--- ")
+            .or_else(|| line.strip_prefix("+++ "))
+        {
+            if named != "/dev/null" {
+                path = named
+                    .strip_prefix("a/")
+                    .or_else(|| named.strip_prefix("b/"))
+                    .unwrap_or(named);
+            }
+            continue;
+        }
+        if let Some((before, after)) = parse_hunk_header(line) {
+            (old, new) = (before, after);
+        }
+    }
+    lines
+}
+
+/// `@@ -a,b +c,d @@`: where a hunk starts in the file before and after, and
+/// how many lines it spans in each.
+fn parse_hunk_header(line: &str) -> Option<((usize, usize), (usize, usize))> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (before, rest) = rest.split_once(" +")?;
+    let (after, _) = rest.split_once(" @@")?;
+    let span = |part: &str| -> Option<(usize, usize)> {
+        match part.split_once(',') {
+            Some((at, count)) => Some((at.parse().ok()?, count.parse().ok()?)),
+            None => Some((part.parse().ok()?, 1)),
+        }
+    };
+    Some((span(before)?, span(after)?))
+}
+
+/// A fix put to the reader in `kndo fix -i`: the fix, the finding it
+/// answers, and what writing it would change.
+#[derive(Debug, Clone)]
+pub struct Proposal {
+    pub fix: Fix,
+    pub finding: Option<Finding>,
+    pub preview: FixPreview,
+}
+
+impl Proposal {
+    /// One proposal per fix, in the order given. `report` holds the
+    /// findings the fixes answer.
+    pub fn from_fixes(
+        ws: &Workspace,
+        report: &Report,
+        fixes: &[Fix],
+    ) -> Result<Vec<Proposal>, String> {
+        fixes
+            .iter()
+            .map(|fix| {
+                Ok(Proposal {
+                    finding: report
+                        .findings
+                        .iter()
+                        .find(|f| f.id == fix.finding_id)
+                        .cloned(),
+                    preview: ws.inspect_fix(fix).map_err(|e| e.to_string())?,
+                    fix: fix.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Where the fix edits and what kndo knows of its finding, as the row
+    /// `kndo check` draws it: `path:line › Owner · check · confidence`.
+    fn place(&self) -> String {
+        if let Some(finding) = &self.finding
+            && let Some(row) = finding_row(finding, None, RowLayout::Page { with_id: false }).get(1)
+        {
+            return row.text().trim().to_string();
+        }
+        match self.preview.line {
+            Some(line) => format!("{}:{line}", self.preview.path),
+            None => self.preview.path.to_string(),
+        }
+    }
+
+    /// The lines the fix changes in the file it edits first, cut to what a
+    /// card shows: up to two above the finding's line and three from it
+    /// on, each run closed by how many lines it leaves out.
+    fn change_lines(&self, room: usize, glyphs: Glyphs) -> Vec<Line> {
+        let rows: Vec<DiffLine<'_>> = parse_diff_lines(&self.preview.unified_diff)
+            .into_iter()
+            .filter(|row| row.path == self.preview.path.as_str())
+            .collect();
+        let from = self
+            .finding
+            .as_ref()
+            .and_then(|f| f.lines)
+            .map_or(0, |lines| lines.start as usize);
+        let width = rows
+            .iter()
+            .map(|row| row.line.to_string().len())
+            .max()
+            .unwrap_or(1);
+        let numbered = |at: String| {
+            Line::new()
+                .push(Tone::Muted, format!("{INDENT}{at:>width$} "))
+                .push(Tone::Faint, format!("{} ", glyphs.gutter()))
+        };
+        let (above, rest): (Vec<&DiffLine<'_>>, Vec<&DiffLine<'_>>) =
+            rows.iter().partition(|row| row.line < from);
+        let mut lines = Vec::new();
+        for (run, most) in [(above, 2), (rest, 3)] {
+            // A run one row longer than `most` shows that row instead of a
+            // line saying one more.
+            let (shown, hidden) = match run.split_at_checked(most) {
+                Some((shown, hidden)) if hidden.len() > 1 => (shown, hidden),
+                _ => (run.as_slice(), &[][..]),
+            };
+            for row in shown {
+                let (tone, sign) = match row.added {
+                    true => (Tone::Added, "+"),
+                    false => (Tone::Removed, "−"),
+                };
+                lines.push(
+                    numbered(row.line.to_string())
+                        .push(tone, format!("{sign}{}", row.text))
+                        .cut(room, glyphs),
+                );
+            }
+            if !hidden.is_empty() {
+                let done = match (
+                    hidden.iter().all(|row| !row.added),
+                    hidden.iter().all(|row| row.added),
+                ) {
+                    (true, _) => "removed",
+                    (_, true) => "added",
+                    _ => "changed",
+                };
+                lines.push(numbered(String::new()).push(
+                    Tone::Muted,
+                    format!(
+                        "{} {} {done}",
+                        glyphs.ellipsis(),
+                        counted(hidden.len(), "more line")
+                    ),
+                ));
+            }
+        }
+        let others = self.preview.files_touched.saturating_sub(1);
+        if others > 0 {
+            lines.push(numbered(String::new()).push(
+                Tone::Muted,
+                format!("{} and {} more", glyphs.ellipsis(), counted(others, "file")),
+            ));
+        }
+        lines
+    }
+
+    /// What the syntax guard found when it parsed the file after the edit.
+    fn verification_line(&self) -> Line {
+        let (word, tone, said) = match &self.preview.verification {
+            FixVerification::TreeSitter {
+                language_id,
+                before_errors,
+                after_errors,
+            } => {
+                let mut said = format!(
+                    "the file parses with {after_errors} syntax {} after the edit",
+                    plural(*after_errors, "error", "errors")
+                );
+                if *before_errors > 0 {
+                    said.push_str(&format!(", {before_errors} before it"));
+                }
+                said.push_str(&format!(" (tree-sitter-{language_id})"));
+                ("verified", Mark::Done.tone(), said)
+            }
+            FixVerification::ManifestValid { label } => (
+                "verified",
+                Mark::Done.tone(),
+                format!("{} is {label} after the edit", self.preview.path),
+            ),
+            FixVerification::Rejected { reason } => {
+                ("rejected", Mark::Failed.tone(), reason.clone())
+            }
+            FixVerification::NotApplicable => match deletes_file(&self.fix) {
+                true => (
+                    "deletes",
+                    Tone::Muted,
+                    "the whole file, so nothing is left to parse".to_string(),
+                ),
+                false => (
+                    "unparsed",
+                    Tone::Muted,
+                    "no grammar kndo knows reads this file".to_string(),
+                ),
+            },
+        };
+        Line::new().push(tone, word).plain("  ").plain(said)
+    }
+}
+
+/// One `kndo fix -i` card: a headline saying which fix of how many, above a
+/// Surco card that asks about it. `kndo explore` asks about one fix with
+/// the same card.
+pub(crate) struct FixCard {
+    proposal: Proposal,
+    /// The fixes written with it, which remove the code its finding depends
+    /// on.
+    with: Vec<Fix>,
+    headline: Headline,
+    prompt: CardPrompt<DiffAction>,
+    legend: Legend,
+}
+
+impl FixCard {
+    /// The card for `proposal`, written `with` the fixes it needs, fix `at`
+    /// (from 0) of `total`. `chosen` fixes are already set to be written;
+    /// `then_safe` safe fixes come after it.
+    pub(crate) fn new(
+        proposal: Proposal,
+        with: Vec<Fix>,
+        (at, total): (usize, usize),
+        chosen: usize,
+        then_safe: usize,
+    ) -> Self {
+        let safe = proposal.fix.safety == FixSafety::Safe;
+        let headline = Headline::new(Mark::NeedsYou, "kndo fix", "needs you")
+            .fact(format!("fix {} of {total}", at + 1))
+            .fact(proposal.fix.safety.as_str());
+        let skip = match at + 1 < total {
+            true => format!("leave it and go to fix {} of {total}", at + 2),
+            false => "leave it".to_string(),
+        };
+        let quit = match chosen {
+            0 => "stop here: nothing has been written".to_string(),
+            n => format!("stop here and write only the {} chosen", counted(n, "fix")),
+        };
+        let apply = match with.len() {
+            0 => format!("write the edit to {}", proposal.preview.path),
+            n => format!("write it and the {} it needs", counted(n, "fix")),
+        };
+        let mut actions = vec![
+            CardAction::new("apply", DiffAction::Apply)
+                .said(apply)
+                .shortcut('y'),
+            CardAction::new("skip", DiffAction::Skip)
+                .said(skip)
+                .shortcut('n'),
+        ];
+        let mut legend = Legend::new()
+            .arrows("choose")
+            .key("enter", "confirm")
+            .key("y", "apply")
+            .key("n", "skip");
+        if safe && then_safe > 0 {
+            let those = match then_safe == total - at - 1 {
+                true => then_safe.to_string(),
+                false => counted(then_safe, "safe fix"),
+            };
+            actions.push(
+                CardAction::new("apply all", DiffAction::ApplyAllSafe)
+                    .said(format!("write this one and the {those} that remain"))
+                    .shortcut('a'),
+            );
+            legend = legend.key("a", "all");
+        }
+        actions.push(
+            CardAction::new("quit", DiffAction::Quit)
+                .said(quit)
+                .shortcut('q'),
+        );
+        let question = match &proposal.finding {
+            Some(finding) => finding.message.to_string(),
+            None => proposal.fix.title.clone(),
+        };
+        let prompt = CardPrompt::new(question, actions)
+            .about_line(proposal.place())
+            .emit_noted(false);
+        Self {
+            proposal,
+            with,
+            headline,
+            prompt,
+            legend: legend.key("q", "quit"),
+        }
+    }
+}
+
+impl FixCard {
+    /// The fix the card asks about, then those written with it.
+    pub(crate) fn fixes(&self) -> Vec<Fix> {
+        let mut fixes = vec![self.proposal.fix.clone()];
+        fixes.extend(self.with.iter().cloned());
+        fixes
+    }
+
+    /// The card itself, without the headline over it, at `look`'s width:
+    /// the question, where the fix edits, the lines it changes, what the
+    /// syntax guard found, and the choices.
+    pub(crate) fn card(&self, look: &Look) -> Block {
+        // The card's edge takes two cells of every row.
+        let room = look.width.cells().saturating_sub(2);
+        let mut card = match self.prompt.block(look) {
+            Block::Card(card) => card,
+            other => return other,
+        };
+        card.blocks = vec![
+            Block::Lines(self.proposal.change_lines(room, look.glyphs)),
+            Block::Lines(vec![self.proposal.verification_line()]),
+        ];
+        if !self.with.is_empty() {
+            card.blocks.push(Block::Lines(
+                self.with
+                    .iter()
+                    .map(|fix| {
+                        Line::new()
+                            .push(Tone::Muted, "with")
+                            .plain("  ")
+                            .plain(fix.title.as_str())
+                            .cut(room, look.glyphs)
+                    })
+                    .collect(),
+            ));
+        }
+        card.legend = self.legend.clone();
+        Block::Card(card)
+    }
+
+    /// The keys the card takes, for a screen's legend.
+    pub(crate) fn legend(&self) -> &Legend {
+        &self.legend
+    }
+}
+
+impl Answerable for FixCard {
+    type Answer = CardOutcome<DiffAction>;
+
+    fn press(&mut self, stroke: Stroke) -> Press<Self::Answer> {
+        self.prompt.press(stroke)
+    }
+
+    fn typing(&self) -> bool {
+        self.prompt.typing()
+    }
+
+    fn block(&self, look: &Look) -> Block {
+        let drawn = |block: Block| {
+            let block = match look.glyphs {
+                Glyphs::Ascii => block.in_ascii(),
+                Glyphs::Unicode => block,
+            };
+            Terminal::on(*look).block(&block)
+        };
+        let mut lines = drawn(Block::Headline(self.headline.clone()));
+        lines.extend(drawn(self.card(look)));
+        Block::Lines(lines)
+    }
 }
 
 /// Outcome of an interactive [`review_fixes_interactively`] session.
@@ -25,220 +1156,23 @@ pub struct FixSummaryCtx {
 pub struct InteractiveReview {
     pub chosen: Vec<Fix>,
     pub user_skipped: Vec<(ProjectPath, String)>,
-    pub quit_early: bool,
+    /// Fixes the review did not ask about, since a fix each needs was
+    /// skipped, with what it needed.
+    pub skipped: Vec<SkippedFix>,
     pub cancelled: bool,
 }
 
-/// Build the Surco `Doc` for a `FixOutcome` summary with gated-unsafe, user-skipped,
-/// and manifest validation context.
-pub fn fix_outcome_doc_with_ctx(
-    outcome: &FixOutcome,
-    elapsed_ms: u128,
-    depth: Depth,
-    ctx: &FixSummaryCtx,
-) -> Doc {
-    let total_skipped = outcome.skipped.len() + ctx.gated_unsafe.len() + ctx.user_skipped.len();
-    let mark = if !outcome.applied.is_empty() || total_skipped == 0 {
-        Mark::Done
-    } else {
-        Mark::Caution
-    };
-
-    let verb = if outcome.dry_run {
-        "planned"
-    } else {
-        "applied"
-    };
-    let fix_noun = if !ctx.include_unsafe && !outcome.applied.is_empty() {
-        "safe fix"
-    } else {
-        "fix"
-    };
-    let subject = format!("{verb} {}", counted(outcome.applied.len(), fix_noun));
-
-    let mut headline = Headline::new(mark, subject, "");
-    if outcome.dry_run {
-        headline = headline.fact_toned(Tone::Running, "dry-run");
-    }
-    if total_skipped > 0 {
-        let label = if outcome.skipped.is_empty() && ctx.user_skipped.is_empty() {
-            format!("{} skipped (unsafe)", ctx.gated_unsafe.len())
-        } else if outcome.skipped.is_empty() && ctx.gated_unsafe.is_empty() {
-            format!("{} skipped by user", ctx.user_skipped.len())
-        } else {
-            format!("{total_skipped} skipped")
-        };
-        headline = headline.fact_toned(Tone::Caution, label);
-    }
-    if outcome.iterations > 1 {
-        headline = headline.fact(format!("{} cascade passes", outcome.iterations));
-    }
-    headline = headline.edge(format!("{elapsed_ms} ms"));
-
-    let mut doc = Doc::new().with(headline);
-
-    let line_counts = parse_diff_line_counts(&outcome.unified_diff);
-    let mut notes_by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for f in &outcome.applied {
-        let mut touched: Vec<String> = f
-            .ops
-            .iter()
-            .map(|op| op.path().as_str().to_string())
-            .collect();
-        touched.sort();
-        touched.dedup();
-        for p in touched {
-            notes_by_file.entry(p).or_default().push(f.title.clone());
-        }
-    }
-
-    let mut all_files: Vec<(&ProjectPath, bool)> = outcome
-        .files_modified
-        .iter()
-        .map(|p| (p, false))
-        .chain(outcome.files_deleted.iter().map(|p| (p, true)))
-        .collect();
-    all_files.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-
-    if !all_files.is_empty() {
-        let mut diffstat = Diffstat::new();
-        for (path, is_deleted) in all_files {
-            let (added, removed) = line_counts.get(path.as_str()).copied().unwrap_or((0, 0));
-            let mut row = FileRow::new(path.as_str(), added, removed);
-            if is_deleted {
-                row = row.with_note("deleted unused file");
-            } else if let Some(titles) = notes_by_file.get(path.as_str()) {
-                let summary = if titles.len() == 1 {
-                    titles[0].clone()
-                } else {
-                    format!("{} ({} fixes)", titles[0], titles.len())
-                };
-                let note = match ctx.manifest_labels.get(path) {
-                    Some(label) => format!("{label} · {summary}"),
-                    None => summary,
-                };
-                row = row.with_note(note);
-            } else if let Some(label) = ctx.manifest_labels.get(path) {
-                row = row.with_note(*label);
-            }
-            diffstat = diffstat.file(row);
-        }
-        doc = doc
-            .with(Block::Heading("changed files".to_string()))
-            .with(diffstat);
-    } else if outcome.applied.is_empty() && total_skipped == 0 {
-        doc = doc.with(Noted::new(Mark::Done, "no eligible fixes"));
-    }
-
-    let mut skipped_items = Vec::new();
-    for s in &outcome.skipped {
-        skipped_items.push(format!("{} — {}", s.title, s.reason));
-    }
-    for f in &ctx.gated_unsafe {
-        let path = fix_primary_path(f);
-        if path.is_empty() {
-            skipped_items.push(format!("{} (requires --unsafe)", f.title));
-        } else {
-            skipped_items.push(format!("{path}  {} (requires --unsafe)", f.title));
-        }
-    }
-    for (path, title) in &ctx.user_skipped {
-        skipped_items.push(format!("{path}  {title} (skipped)"));
-    }
-    if !skipped_items.is_empty() {
-        doc = doc
-            .with(Block::Heading(format!("skipped ({})", skipped_items.len())))
-            .with(Marked::new(Mark::Caution, skipped_items));
-    }
-
-    if (depth.reaches(Depth::Full) || outcome.dry_run) && !outcome.unified_diff.trim().is_empty() {
-        let mut code = Code::whole(
-            "diff",
-            Some("unified diff".to_string()),
-            &outcome.unified_diff,
-        );
-        if !depth.reaches(Depth::Full) {
-            code = code.cut(40, "run with --full for complete diff");
-        }
-        doc = doc.with(Block::Heading("diff".to_string())).with(code);
-    }
-
-    let mut next = Next::new();
-    if outcome.dry_run && !outcome.applied.is_empty() {
-        let apply_note = if ctx.include_unsafe {
-            "apply planned fixes"
-        } else {
-            "apply planned safe fixes"
-        };
-        next = next
-            .step("kndo fix", apply_note)
-            .step("kndo fix -i", "review and apply each fix interactively");
-    } else if !outcome.applied.is_empty() {
-        next = next
-            .step("git diff", "review applied edits")
-            .step("kndo check", "verify remaining findings");
-    }
-    if !ctx.gated_unsafe.is_empty() {
-        next = next.step(
-            "kndo fix --unsafe --dry-run",
-            format!(
-                "preview {}",
-                counted(ctx.gated_unsafe.len(), "remaining unsafe fix")
-            ),
-        );
-    }
-    if outcome
-        .skipped
-        .iter()
-        .any(|s| s.reason.contains("--cascade"))
-    {
-        next = next.step(
-            "kndo fix --cascade",
-            "re-run iteratively to resolve overlapping edits",
-        );
-    }
-    if !next.steps.is_empty() {
-        doc = doc.with(next);
-    }
-
-    doc
-}
-
-/// Build a [`DiffFix`] card payload from a planned [`Fix`] and its [`FixPreview`].
-pub fn build_diff_fix(
-    index: usize,
-    total: usize,
-    fix: &Fix,
-    preview: &FixPreview,
-    finding: Option<&Finding>,
-) -> DiffFix {
-    let mut df = DiffFix::new(&fix.title, preview.path.as_str(), &preview.proposed)
-        .header("kndo fix")
-        .progress(index + 1, total)
-        .safe(fix.safety == FixSafety::Safe)
-        .start_line(preview.start_line);
-
-    if let Some(line) = preview.line {
-        df = df.line(line);
-    }
-    if let Some(reason) = concise_reason(fix, preview, finding) {
-        df = df.reason(reason);
-    }
-    if let Some(existing) = &preview.existing {
-        df = df.existing(existing.clone());
-    }
-    if let Some(detail) = preview.verification.verified_detail() {
-        df = df.verified(detail);
-    }
-    df
-}
-
-/// Drive interactive `kndo fix -i` confirmation over `surco_cli::interact::DiffReviewer`.
+/// `kndo fix -i`: one card per proposal, in order. Picking `apply all` on a
+/// safe fix takes every safe fix after it without asking; unsafe ones still
+/// get a card. A fix that needs one the reader skipped gets no card, since
+/// kndo would not write it: `findings` are those the fixes answer.
 pub fn review_fixes_interactively<H: PromptHost + ?Sized>(
     host: &mut H,
-    items: &[(Fix, DiffFix)],
+    ws: &Workspace,
+    findings: &[Finding],
+    proposals: &[Proposal],
 ) -> Result<InteractiveReview, String> {
-    if items.is_empty() {
+    if proposals.is_empty() {
         return Ok(InteractiveReview::default());
     }
     if !host.is_attended() {
@@ -249,22 +1183,41 @@ pub fn review_fixes_interactively<H: PromptHost + ?Sized>(
 
     let mut review = InteractiveReview::default();
     let mut auto_accept_safe = false;
-
-    for (idx, (fix, diff_fix)) in items.iter().enumerate() {
+    let total = proposals.len();
+    let mut declined: HashSet<&FindingId> = HashSet::new();
+    for (at, proposal) in proposals.iter().enumerate() {
+        let fix = &proposal.fix;
         if auto_accept_safe && fix.safety == FixSafety::Safe {
             review.chosen.push(fix.clone());
             continue;
         }
-
-        let remaining_safe = items[idx + 1..]
+        if !declined.is_empty() {
+            let mut kept: Vec<Fix> = proposals
+                .iter()
+                .filter(|p| !declined.contains(&p.fix.finding_id))
+                .map(|p| p.fix.clone())
+                .collect();
+            let dropped = drop_fixes_missing_dependencies(ws, findings, &mut kept);
+            if let Some(skip) = dropped.into_iter().find(|d| d.finding_id == fix.finding_id) {
+                declined.insert(&fix.finding_id);
+                review.skipped.push(skip);
+                continue;
+            }
+        }
+        let then_safe = proposals
             .iter()
-            .filter(|(f, _)| f.safety == FixSafety::Safe)
+            .skip(at + 1)
+            .filter(|later| later.fix.safety == FixSafety::Safe)
             .count();
-        let allow_all = fix.safety == FixSafety::Safe && remaining_safe > 0;
-        let mut reviewer = DiffReviewer::new(diff_fix.clone()).allow_apply_all(allow_all);
-
-        let decision = match hold(host, &mut reviewer) {
-            Ok(decision) => decision,
+        let mut card = FixCard::new(
+            proposal.clone(),
+            Vec::new(),
+            (at, total),
+            review.chosen.len(),
+            then_safe,
+        );
+        let action = match hold(host, &mut card) {
+            Ok(outcome) => outcome.value,
             Err(NoAnswer::Declined) => {
                 review.chosen.clear();
                 review.user_skipped.clear();
@@ -284,173 +1237,61 @@ pub fn review_fixes_interactively<H: PromptHost + ?Sized>(
 
         if let Ok((columns, _)) = host.size() {
             let look = host.look(columns);
-            let noted = match decision.action {
-                DiffAction::Apply => Noted::new(Mark::Done, format!("applied {}", diff_fix.path)),
-                DiffAction::Skip => Noted::new(Mark::Skipped, format!("skipped {}", diff_fix.path)),
+            let noted = match action {
+                DiffAction::Apply => Noted::new(Mark::Done, format!("apply · {}", fix.title)),
+                DiffAction::Skip => Noted::new(Mark::Skipped, format!("skip · {}", fix.title)),
                 DiffAction::ApplyAllSafe => Noted::new(
                     Mark::Done,
-                    format!("applied {} and remaining safe fixes", diff_fix.path),
+                    format!(
+                        "apply · {} and the {} after it",
+                        fix.title,
+                        counted(then_safe, "safe fix")
+                    ),
                 ),
-                DiffAction::Quit => Noted::new(Mark::Caution, "stopped interactive review"),
+                DiffAction::Quit => Noted::new(Mark::Caution, "stopped the review"),
+            };
+            let noted = match look.glyphs {
+                Glyphs::Ascii => noted.in_ascii(),
+                Glyphs::Unicode => noted,
             };
             let _ = emit_noted(host, &noted, &look);
         }
 
-        match decision.action {
-            DiffAction::Apply => {
-                review.chosen.push(fix.clone());
-            }
+        match action {
+            DiffAction::Apply => review.chosen.push(fix.clone()),
             DiffAction::Skip => {
+                declined.insert(&fix.finding_id);
                 review
                     .user_skipped
-                    .push((ProjectPath::new(&diff_fix.path), fix.title.clone()));
+                    .push((proposal.preview.path.clone(), fix.title.clone()));
             }
             DiffAction::ApplyAllSafe => {
                 review.chosen.push(fix.clone());
                 auto_accept_safe = true;
             }
             DiffAction::Quit => {
-                for (rem_fix, rem_df) in &items[idx..] {
-                    if auto_accept_safe && rem_fix.safety == FixSafety::Safe {
-                        review.chosen.push(rem_fix.clone());
+                for later in proposals.iter().skip(at) {
+                    if auto_accept_safe && later.fix.safety == FixSafety::Safe {
+                        review.chosen.push(later.fix.clone());
                     } else {
                         review
                             .user_skipped
-                            .push((ProjectPath::new(&rem_df.path), rem_fix.title.clone()));
+                            .push((later.preview.path.clone(), later.fix.title.clone()));
                     }
                 }
-                review.quit_early = true;
                 break;
             }
         }
     }
-
     Ok(review)
 }
 
-fn concise_reason(fix: &Fix, preview: &FixPreview, finding: Option<&Finding>) -> Option<String> {
-    let base = match finding {
-        Some(f) if !f.message.trim().is_empty() => truncate_chars(f.message.trim(), 72),
-        _ => fix.check.as_str().to_string(),
-    };
-    let extra = if preview.files_touched > 1 {
-        Some(format!("{} files", preview.files_touched))
-    } else if preview.edits_count > 1 {
-        Some(format!("{} edits", preview.edits_count))
-    } else {
-        None
-    };
-    Some(match extra {
-        Some(tag) => format!("{base}; {tag}"),
-        None => base,
-    })
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (idx, ch) in s.chars().enumerate() {
-        if idx >= max_chars {
-            out.push_str("...");
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn fix_primary_path(fix: &Fix) -> &str {
-    fix.ops
-        .first()
-        .map(|op| op.path().as_str())
-        .unwrap_or_default()
-}
-
-fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
-    let rest = line.strip_prefix("@@ -")?;
-    let (old_part, after_old) = rest.split_once(" +")?;
-    let (new_part, _) = after_old.split_once(" @@")?;
-    let old_cnt = old_part
-        .split_once(',')
-        .map_or(Some(1), |(_, c)| c.parse::<usize>().ok())?;
-    let new_cnt = new_part
-        .split_once(',')
-        .map_or(Some(1), |(_, c)| c.parse::<usize>().ok())?;
-    Some((old_cnt, new_cnt))
-}
-
-fn parse_diff_line_counts(unified_diff: &str) -> BTreeMap<String, (u64, u64)> {
-    let mut counts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    let mut current: Option<String> = None;
-    let mut in_hunk: Option<(usize, usize)> = None;
-
-    for line in unified_diff.lines() {
-        if let Some((ref mut old_rem, ref mut new_rem)) = in_hunk {
-            if line.starts_with('\\') {
-                continue;
-            }
-            if let Some(ref path) = current {
-                let entry = counts.entry(path.clone()).or_insert((0, 0));
-                if line.starts_with('+') {
-                    entry.0 += 1;
-                    *new_rem = new_rem.saturating_sub(1);
-                } else if line.starts_with('-') {
-                    entry.1 += 1;
-                    *old_rem = old_rem.saturating_sub(1);
-                } else {
-                    *old_rem = old_rem.saturating_sub(1);
-                    *new_rem = new_rem.saturating_sub(1);
-                }
-            } else {
-                if line.starts_with('+') {
-                    *new_rem = new_rem.saturating_sub(1);
-                } else if line.starts_with('-') {
-                    *old_rem = old_rem.saturating_sub(1);
-                } else {
-                    *old_rem = old_rem.saturating_sub(1);
-                    *new_rem = new_rem.saturating_sub(1);
-                }
-            }
-            if *old_rem == 0 && *new_rem == 0 {
-                in_hunk = None;
-            }
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix("--- ") {
-            let p = rest.strip_prefix("a/").unwrap_or(rest).trim();
-            if p != "/dev/null" {
-                current = Some(p.to_string());
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("+++ ") {
-            let p = rest.strip_prefix("b/").unwrap_or(rest).trim();
-            if p != "/dev/null" {
-                current = Some(p.to_string());
-            }
-            continue;
-        }
-        if let Some(hunk) = parse_hunk_header(line) {
-            if hunk != (0, 0) {
-                in_hunk = Some(hunk);
-            }
-            continue;
-        }
-    }
-
-    counts
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::views::{DocSurface, render_doc};
-    use kndo::{
-        Check, FileOp, FixOptions, FixVerification, Kndo, SkippedFix, Span, Subject, TextEdit,
-    };
+    use kndo::{Check, FileOp, FixOptions, FixVerification, Kndo, Span, Subject, TextEdit};
     use surco_cli::interact::MockHost;
-    use surco_cli::{ColorWhen, Terminal};
-    use surco_core::{Glyphs, InAscii, Look, Stroke, Surface, Width};
+    use surco_core::{Glyphs, Look, Stroke};
     use surco_test::TestDriver;
 
     fn sample_ts_workspace() -> kndo::Workspace {
@@ -502,7 +1343,6 @@ export function helperUsed(): number {
     fn inspect_fix_produces_treesitter_manifest_rejected_and_delete_previews() {
         let ws = sample_ts_workspace();
         let report = ws.check(kndo::analyze::CheckOptions::default());
-        let finding_by_id: BTreeMap<_, _> = report.findings.iter().map(|f| (&f.id, f)).collect();
         let fixes = ws
             .plan_fixes_for_report(
                 &report,
@@ -519,14 +1359,6 @@ export function helperUsed(): number {
 
         for f in &fixes {
             let preview = ws.inspect_fix(f).expect("inspect fix");
-            let df = build_diff_fix(
-                0,
-                fixes.len(),
-                f,
-                &preview,
-                finding_by_id.get(&f.finding_id).copied(),
-            );
-            assert_eq!(df.header.as_deref(), Some("kndo fix"));
             match &preview.verification {
                 FixVerification::TreeSitter {
                     language_id,
@@ -591,8 +1423,112 @@ export function helperUsed(): number {
         assert!(bad_preview.verification.verified_detail().is_none());
     }
 
+    /// The fix page, in Markdown, for `outcome` and what it leaves of the
+    /// sample's report.
+    fn page_for(outcome: &FixOutcome, remaining: impl Fn(&Report) -> Vec<Finding>) -> String {
+        let report = sample_ts_workspace().check(kndo::analyze::CheckOptions::default());
+        page_of(&report, outcome, &remaining(&report))
+    }
+
+    /// The page for `outcome` written from `report`, leaving `remaining`.
+    fn page_of(report: &Report, outcome: &FixOutcome, remaining: &[Finding]) -> String {
+        let triage = Triage::new(report, Vec::new(), Default::default());
+        let rerun = Rerun::new(std::path::Path::new("."));
+        let doc = fix_doc(&FixViewCtx {
+            name: "demo".to_string(),
+            report,
+            triage: &triage,
+            fixes: &[],
+            gated_unsafe: &[],
+            outcome,
+            syntax_guard: &SyntaxGuardSummary::default(),
+            user_skipped: &[],
+            remaining: Some(remaining),
+            in_git: false,
+            depth: Depth::Glance,
+            elapsed: Duration::ZERO,
+            rerun: &rerun,
+        });
+        crate::views::render_doc(
+            &doc,
+            crate::views::DocSurface::Markdown,
+            surco_cli::ColorWhen::Never,
+            "",
+        )
+    }
+
+    /// The page offers another run for the fixes skipped as overlapping,
+    /// told by their kind, whatever their reason says.
     #[test]
-    fn parse_diff_line_counts_handles_double_dash_and_plus_code_lines() {
+    fn fix_page_offers_another_run_for_the_fixes_that_overlapped() {
+        let skipped = |kind, reason: &str| SkippedFix {
+            finding_id: kndo::FindingId::derive(
+                Check::Unused,
+                None,
+                &Subject::File {
+                    path: ProjectPath::new("src/dead.ts"),
+                },
+            ),
+            title: "remove unused function `neverCalled`".to_string(),
+            kind,
+            reason: reason.to_string(),
+        };
+        let outcome = FixOutcome {
+            skipped: vec![
+                skipped(SkipKind::Overlap, "overlaps another edit"),
+                skipped(SkipKind::SyntaxGuard, "the guard rejected it"),
+            ],
+            ..FixOutcome::default()
+        };
+        let page = page_for(&outcome, |_| Vec::new());
+        assert!(page.contains("write the 1 that overlapped"), "{page}");
+    }
+
+    /// What is left keeps a metric as it was, and says so once the write
+    /// changed code.
+    #[test]
+    fn fix_page_says_a_metric_is_measured_again() {
+        let metric = |report: &Report| {
+            let mut finding = report.findings.first().expect("a finding").clone();
+            finding.check = Check::Metric;
+            vec![finding]
+        };
+        let said = "a metric is measured again by the next `kndo check`";
+        let untouched = page_for(&FixOutcome::default(), metric);
+        assert!(!untouched.contains(said), "{untouched}");
+        let written = FixOutcome {
+            files_modified: vec![ProjectPath::new("src/calc.ts")],
+            ..FixOutcome::default()
+        };
+        let touched = page_for(&written, metric);
+        assert!(touched.contains(said), "{touched}");
+        let no_metric = page_for(&written, |report| report.findings.clone());
+        assert!(!no_metric.contains(said), "{no_metric}");
+    }
+
+    /// With no entry point, what is left says that the next `kndo check`
+    /// shows what only removed code used, once the write changed code. With
+    /// an entry point it says nothing of it.
+    #[test]
+    fn fix_page_says_what_shows_next_without_an_entry_point() {
+        let said = "no entry point, so the next `kndo check` shows what only removed code used";
+        let mut report = sample_ts_workspace().check(kndo::analyze::CheckOptions::default());
+        let written = FixOutcome {
+            files_modified: vec![ProjectPath::new("src/calc.ts")],
+            ..FixOutcome::default()
+        };
+        assert!(report.health.live_files > 0);
+        let rooted = page_of(&report, &written, &[]);
+        assert!(!rooted.contains(said), "{rooted}");
+        report.health.live_files = 0;
+        let touched = page_of(&report, &written, &[]);
+        assert!(touched.contains(said), "{touched}");
+        let untouched = page_of(&report, &FixOutcome::default(), &[]);
+        assert!(!untouched.contains(said), "{untouched}");
+    }
+
+    #[test]
+    fn parse_diff_lines_reads_hunks_by_their_counts() {
         let diff = "\
 --- a/src/query.sql
 +++ b/src/query.sql
@@ -602,220 +1538,180 @@ export function helperUsed(): number {
 +++ added marker line
  SELECT 2;
 ";
-        let counts = parse_diff_line_counts(diff);
-        assert_eq!(counts.get("src/query.sql"), Some(&(1, 1)));
-        assert_eq!(counts.len(), 1);
+        let lines = parse_diff_lines(diff);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|row| row.path == "src/query.sql"));
+        assert_eq!((lines[0].line, lines[0].added), (2, false));
+        assert_eq!(lines[0].text, "-- legacy SQL comment");
+        assert_eq!((lines[1].line, lines[1].added), (2, true));
+        assert_eq!(
+            diff_line_delta(diff),
+            LineDelta {
+                added: 1,
+                removed: 1
+            }
+        );
     }
 
-    #[test]
-    fn fix_outcome_doc_with_ctx_renders_truthful_summary_across_formats() {
-        let mut manifest_labels = BTreeMap::new();
-        manifest_labels.insert(ProjectPath::new("package.json"), "JSON valid");
-        let outcome = FixOutcome {
-            dry_run: false,
-            iterations: 2,
-            applied: vec![Fix {
-                finding_id: kndo::FindingId::derive(
-                    Check::UnusedDependency,
-                    None,
-                    &Subject::Dependency {
-                        unit: "demo".into(),
-                        package: "left-pad".into(),
-                    },
-                ),
-                check: Check::UnusedDependency,
-                title: "rm `left-pad`".to_string(),
-                safety: FixSafety::Unsafe,
-                ops: vec![FileOp::Edit(TextEdit {
-                    path: ProjectPath::new("package.json"),
-                    span: Span::new(0, 1),
-                    replacement: String::new(),
-                })],
-            }],
-            skipped: vec![SkippedFix {
-                finding_id: kndo::FindingId::derive(
-                    Check::Unused,
-                    None,
-                    &Subject::File {
-                        path: ProjectPath::new("src/a.ts"),
-                    },
-                ),
-                title: "remove `foo`".to_string(),
-                reason: "overlaps another edit in `src/a.ts` (re-run with --cascade)".to_string(),
-            }],
-            files_modified: vec![ProjectPath::new("package.json")],
-            files_deleted: vec![],
-            unified_diff: "--- a/package.json\n+++ b/package.json\n@@ -4,1 +4,0 @@\n-    \"left-pad\": \"^1.3.0\"\n".to_string(),
-        };
-        let ctx = FixSummaryCtx {
-            include_unsafe: false,
-            gated_unsafe: vec![Fix {
-                finding_id: kndo::FindingId::derive(
-                    Check::UnusedDependency,
-                    None,
-                    &Subject::Dependency {
-                        unit: "demo".into(),
-                        package: "chalk".into(),
-                    },
-                ),
-                check: Check::UnusedDependency,
-                title: "remove unused dep `chalk`".to_string(),
-                safety: FixSafety::Unsafe,
-                ops: vec![FileOp::Edit(TextEdit {
-                    path: ProjectPath::new("package.json"),
-                    span: Span::new(0, 1),
-                    replacement: String::new(),
-                })],
-            }],
-            user_skipped: vec![(
-                ProjectPath::new("src/calc.ts"),
-                "unexport `helper`".to_string(),
-            )],
-            manifest_labels,
-        };
+    /// The sample's fixes as `kndo fix -i` puts them: two safe, then the
+    /// unsafe manifest edit.
+    fn proposals() -> Vec<Proposal> {
+        let ws = sample_ts_workspace();
+        let report = ws.check(kndo::analyze::CheckOptions::default());
+        let mut fixes = ws
+            .plan_fixes_for_report(
+                &report,
+                &FixOptions {
+                    include_unsafe: true,
+                    ..FixOptions::default()
+                },
+            )
+            .expect("plan fixes");
+        fixes.sort_by_key(|fix| fix.safety);
+        let proposals = Proposal::from_fixes(&ws, &report, &fixes).expect("proposals");
+        let safety: Vec<FixSafety> = proposals.iter().map(|p| p.fix.safety).collect();
+        assert_eq!(
+            safety,
+            [FixSafety::Safe, FixSafety::Safe, FixSafety::Unsafe]
+        );
+        proposals
+    }
 
-        let doc = fix_outcome_doc_with_ctx(&outcome, 68, Depth::Full, &ctx);
-        for surface in [DocSurface::Text, DocSurface::Markdown, DocSurface::Html] {
-            let out = render_doc(&doc, surface, ColorWhen::Never, "kndo fix");
-            assert!(out.contains("applied 1 safe fix"), "{out}");
-            assert!(out.contains("2 cascade passes"), "{out}");
-            assert!(out.contains("JSON valid"), "{out}");
-            assert!(out.contains("requires --unsafe"), "{out}");
-            assert!(out.contains("kndo fix --unsafe --dry-run"), "{out}");
-            assert!(out.contains("kndo fix --cascade"), "{out}");
+    /// A proposal removing an eight-line method under a six-line doc
+    /// comment, the finding at its first line.
+    fn long_removal() -> Proposal {
+        let subject = Subject::Symbol {
+            path: ProjectPath::new("src/forge.rs"),
+            owner: Some("Forge".into()),
+            name: "push_commit".into(),
+            nth: 0,
+        };
+        let finding = Finding::new(
+            Check::Unused,
+            kndo::Severity::Warning,
+            kndo::Confidence::Certain,
+            subject,
+            Some(kndo::LineSpan::new(16, 23)),
+            "method `push_commit` is never used",
+        );
+        let mut diff =
+            "--- a/src/forge.rs\n+++ b/src/forge.rs\n@@ -8,16 +8,2 @@\n     }\n \n".to_string();
+        for at in 10..16 {
+            diff.push_str(&format!("-    /// doc line {at}\n"));
+        }
+        for at in 16..24 {
+            diff.push_str(&format!("-    body line {at}\n"));
+        }
+        let fix = Fix {
+            finding_id: finding.id.clone(),
+            check: Check::Unused,
+            title: "remove unused method `push_commit`".to_string(),
+            safety: FixSafety::Safe,
+            ops: vec![FileOp::Edit(TextEdit {
+                path: ProjectPath::new("src/forge.rs"),
+                span: Span::new(0, 1),
+                replacement: String::new(),
+            })],
+        };
+        Proposal {
+            fix,
+            finding: Some(finding),
+            preview: FixPreview {
+                path: ProjectPath::new("src/forge.rs"),
+                line: Some(10),
+                start_line: 10,
+                existing: None,
+                proposed: String::new(),
+                files_touched: 1,
+                edits_count: 1,
+                verification: FixVerification::TreeSitter {
+                    language_id: "rust",
+                    before_errors: 0,
+                    after_errors: 0,
+                },
+                unified_diff: diff,
+            },
         }
     }
 
-    fn make_test_items() -> Vec<(Fix, DiffFix)> {
-        let f1 = Fix {
-            finding_id: kndo::FindingId::derive(
-                Check::InternalOnly,
-                None,
-                &Subject::File {
-                    path: ProjectPath::new("src/orders/calc.ts"),
-                },
-            ),
-            check: Check::InternalOnly,
-            title: "Remove unused export keyword from `roundCents`".to_string(),
-            safety: FixSafety::Safe,
-            ops: vec![FileOp::Edit(TextEdit {
-                path: ProjectPath::new("src/orders/calc.ts"),
-                span: Span::new(0, 7),
-                replacement: String::new(),
-            })],
-        };
-        let df1 = DiffFix::new(
-            &f1.title,
-            "src/orders/calc.ts",
-            "// Internal rounding helper\nfunction roundCents(n: number): number {\n  return Math.round(n * 100) / 100;\n}",
-        )
-        .header("kndo fix")
-        .progress(1, 3)
-        .safe(true)
-        .line(19)
-        .start_line(18)
-        .reason("only used inside this file")
-        .existing("// Internal rounding helper\nexport function roundCents(n: number): number {\n  return Math.round(n * 100) / 100;\n}")
-        .verified("tree-sitter-typescript: 0 errors");
-
-        let f2 = Fix {
-            finding_id: kndo::FindingId::derive(
-                Check::Unused,
-                None,
-                &Subject::File {
-                    path: ProjectPath::new("src/auth/legacy.ts"),
-                },
-            ),
-            check: Check::Unused,
-            title: "Remove unused function `deadFn`".to_string(),
-            safety: FixSafety::Safe,
-            ops: vec![FileOp::Edit(TextEdit {
-                path: ProjectPath::new("src/auth/legacy.ts"),
-                span: Span::new(0, 10),
-                replacement: String::new(),
-            })],
-        };
-        let df2 = DiffFix::new(&f2.title, "src/auth/legacy.ts", "")
-            .header("kndo fix")
-            .progress(2, 3)
-            .safe(true)
-            .line(10)
-            .start_line(10)
-            .reason("never referenced")
-            .existing("export function deadFn() { return 1; }")
-            .verified("tree-sitter-typescript: 0 errors");
-
-        let f3 = Fix {
-            finding_id: kndo::FindingId::derive(
-                Check::UnusedDependency,
-                None,
-                &Subject::Dependency {
-                    unit: "demo".into(),
-                    package: "moment".into(),
-                },
-            ),
-            check: Check::UnusedDependency,
-            title: "Remove unused dependency `moment`".to_string(),
-            safety: FixSafety::Unsafe,
-            ops: vec![FileOp::Edit(TextEdit {
-                path: ProjectPath::new("package.json"),
-                span: Span::new(0, 10),
-                replacement: String::new(),
-            })],
-        };
-        let df3 = DiffFix::new(&f3.title, "package.json", "")
-            .header("kndo fix")
-            .progress(3, 3)
-            .safe(false)
-            .line(8)
-            .start_line(8)
-            .reason("declared but never imported")
-            .existing("    \"moment\": \"^2.30.1\",")
-            .verified("JSON valid");
-
-        vec![(f1, df1), (f2, df2), (f3, df3)]
+    fn unicode_host() -> MockHost {
+        MockHost::new(100, 30)
+            .with_look(Look {
+                glyphs: Glyphs::Unicode,
+                ..Look::default()
+            })
+            .with_attended(true)
     }
 
     #[test]
-    fn diff_reviewer_renders_card_and_ascii_via_test_driver() {
-        let items = make_test_items();
-        let reviewer = DiffReviewer::new(items[0].1.clone()).allow_apply_all(true);
-        let driver = TestDriver::interact(reviewer, 96, 26).expect("interact driver");
-        driver.check_contains("kndo fix").expect("header");
-        driver.check_contains("needs you").expect("pill");
-        driver
-            .check_contains("src/orders/calc.ts:19")
-            .expect("location");
-        driver
-            .check_contains("tree-sitter-typescript: 0 errors")
-            .expect("verification");
-        driver
-            .check_contains("apply all")
-            .expect("apply all option");
+    fn fix_card_says_the_finding_where_it_is_and_what_the_edit_removes() {
+        let proposal = long_removal();
+        let card = FixCard::new(proposal.clone(), Vec::new(), (0, 40), 0, 39);
+        let driver = TestDriver::interact_with_host(card, unicode_host()).expect("driver");
+        for said in [
+            "kndo fix · needs you · fix 1 of 40 · safe",
+            "method `push_commit` is never used",
+            "src/forge.rs:16 › Forge · unused · certain",
+            "10 │ −    /// doc line 10",
+            "11 │ −    /// doc line 11",
+            "│ … 4 more lines removed",
+            "16 │ −    body line 16",
+            "18 │ −    body line 18",
+            "│ … 5 more lines removed",
+            "verified  the file parses with 0 syntax errors after the edit (tree-sitter-rust)",
+            "apply      write the edit to src/forge.rs",
+            "skip       leave it and go to fix 2 of 40",
+            "apply all  write this one and the 39 that remain",
+            "quit       stop here: nothing has been written",
+            "y apply · n skip · a all · q quit",
+        ] {
+            driver.check_contains(said).expect(said);
+        }
+        assert!(driver.check_contains("doc line 12").is_err());
+        assert!(driver.check_contains("body line 19").is_err());
 
-        let ascii_host = MockHost::new(90, 26)
+        let ascii_host = MockHost::new(90, 30)
             .with_look(Look {
                 glyphs: Glyphs::Ascii,
                 ..Look::default()
             })
             .with_attended(true);
-        let reviewer_ascii = DiffReviewer::new(items[0].1.clone()).allow_apply_all(true);
-        let ascii_driver =
-            TestDriver::interact_with_host(reviewer_ascii, ascii_host).expect("ascii driver");
+        let card = FixCard::new(proposal.clone(), Vec::new(), (0, 40), 0, 39);
+        let ascii_driver = TestDriver::interact_with_host(card, ascii_host).expect("ascii driver");
         ascii_driver.check_ascii().expect("pure ASCII card");
     }
 
     #[test]
+    fn fix_card_quit_says_what_it_writes_once_fixes_are_chosen() {
+        let proposals = proposals();
+        let last = proposals.last().expect("a proposal");
+        let card = FixCard::new(last.clone(), Vec::new(), (2, 3), 2, 0);
+        let driver = TestDriver::interact_with_host(card, unicode_host()).expect("driver");
+        driver
+            .check_contains("fix 3 of 3 · unsafe")
+            .expect("unsafe fix");
+        driver.check_contains("skip   leave it").expect("skip");
+        driver
+            .check_contains("stop here and write only the 2 fixes chosen")
+            .expect("quit");
+        driver
+            .check_contains("package.json is JSON valid after the edit")
+            .expect("manifest verification");
+        assert!(driver.check_contains("apply all").is_err());
+    }
+
+    #[test]
     fn review_fixes_interactively_handles_y_n_a_q_esc_ctrl_c_eof_and_unattended() {
-        let items = make_test_items();
+        let ws = sample_ts_workspace();
+        let items = proposals();
 
         // Unattended non-TTY returns error
         let mut unattended = MockHost::new(90, 26).with_attended(false);
-        let err = review_fixes_interactively(&mut unattended, &items).unwrap_err();
+        let err = review_fixes_interactively(&mut unattended, &ws, &[], &items).unwrap_err();
         assert!(err.contains("requires an interactive terminal"), "{err}");
 
         // Empty items returns cleanly even when unattended
-        let empty = review_fixes_interactively(&mut unattended, &[]).expect("empty ok");
+        let empty = review_fixes_interactively(&mut unattended, &ws, &[], &[]).expect("empty ok");
         assert!(empty.chosen.is_empty());
         assert!(!empty.cancelled);
 
@@ -827,7 +1723,7 @@ export function helperUsed(): number {
             Stroke::Insert('y'),
         ]);
         let run_yny = TestDriver::run_interact(host_yny, |h| {
-            Ok(review_fixes_interactively(h, &items).expect("yny"))
+            Ok(review_fixes_interactively(h, &ws, &[], &items).expect("yny"))
         })
         .expect("run yny");
         assert_eq!(run_yny.scrollback().len(), 3);
@@ -839,7 +1735,7 @@ export function helperUsed(): number {
         let mut host_a_n = MockHost::new(96, 26);
         host_a_n.push_strokes([Stroke::Insert('a'), Stroke::Insert('n')]);
         let run_a_n = TestDriver::run_interact(host_a_n, |h| {
-            Ok(review_fixes_interactively(h, &items).expect("a then n"))
+            Ok(review_fixes_interactively(h, &ws, &[], &items).expect("a then n"))
         })
         .expect("run a_n");
         let res_a_n = run_a_n.into_result().expect("a_n result");
@@ -850,52 +1746,121 @@ export function helperUsed(): number {
         // `y` then `q` applies first and skips remaining 2
         let mut host_yq = MockHost::new(96, 26);
         host_yq.push_strokes([Stroke::Insert('y'), Stroke::Insert('q')]);
-        let res_yq = review_fixes_interactively(&mut host_yq, &items).expect("yq");
-        assert_eq!(res_yq.chosen.len(), 1);
-        assert_eq!(res_yq.user_skipped.len(), 2);
-        assert!(res_yq.quit_early);
+        let res_yq = review_fixes_interactively(&mut host_yq, &ws, &[], &items).expect("yq");
+        let chosen: Vec<&str> = res_yq.chosen.iter().map(|f| f.title.as_str()).collect();
+        assert_eq!(chosen, [items[0].fix.title.as_str()]);
+        let skipped: Vec<&str> = res_yq
+            .user_skipped
+            .iter()
+            .map(|(_, t)| t.as_str())
+            .collect();
+        assert_eq!(
+            skipped,
+            [items[1].fix.title.as_str(), items[2].fix.title.as_str()]
+        );
 
         // `Esc` (`Stroke::Decline`) cancels with zero chosen
         let mut host_esc = MockHost::new(96, 26);
         host_esc.push_strokes([Stroke::Insert('y'), Stroke::Decline]);
-        let res_esc = review_fixes_interactively(&mut host_esc, &items).expect("esc");
+        let res_esc = review_fixes_interactively(&mut host_esc, &ws, &[], &items).expect("esc");
         assert!(res_esc.cancelled);
         assert!(res_esc.chosen.is_empty());
 
         // `Ctrl-C` (`Stroke::Interrupt`) aborts with error
         let mut host_int = MockHost::new(96, 26);
         host_int.push_stroke(Stroke::Interrupt);
-        let err_int = review_fixes_interactively(&mut host_int, &items).unwrap_err();
+        let err_int = review_fixes_interactively(&mut host_int, &ws, &[], &items).unwrap_err();
         assert!(err_int.contains("interrupted"), "{err_int}");
 
         // UnexpectedEof returns error
         let mut host_eof = MockHost::new(96, 26).with_eof_on_empty(true);
-        let err_eof = review_fixes_interactively(&mut host_eof, &items).unwrap_err();
+        let err_eof = review_fixes_interactively(&mut host_eof, &ws, &[], &items).unwrap_err();
         assert!(err_eof.contains("failed"), "{err_eof}");
+    }
+
+    /// A project where removing `legacy` needs `src/stale.ts`, the only
+    /// file that imports it, deleted with it.
+    pub(crate) const NEEDS_STALE: [(&str, &str); 4] = [
+        (
+            "package.json",
+            "{\n  \"name\": \"needs\",\n  \"private\": true,\n  \"main\": \"src/main.ts\"\n}\n",
+        ),
+        (
+            "src/main.ts",
+            "import { other } from './h';\n\nexport function main(): number {\n  return other();\n}\n",
+        ),
+        (
+            "src/h.ts",
+            "export function other(): number {\n  return 3;\n}\n\n\
+             export function legacy(): number {\n  return 5;\n}\n",
+        ),
+        (
+            "src/stale.ts",
+            "import { legacy } from './h';\n\nexport function stale(): number {\n  return legacy();\n}\n",
+        ),
+    ];
+
+    #[test]
+    fn review_fixes_interactively_asks_nothing_about_a_fix_whose_dependency_was_skipped() {
+        let ws = Kndo::from_memory(NEEDS_STALE).expect("workspace");
+        let report = ws.check(kndo::analyze::CheckOptions::default());
+        let fixes = ws
+            .plan_fixes_for_report(&report, &FixOptions::default())
+            .expect("plan fixes");
+        let mut items = Proposal::from_fixes(&ws, &report, &fixes).expect("proposals");
+        // The file first, then the function only it imports.
+        items.sort_by_key(|p| p.fix.title.contains("legacy"));
+        let titles: Vec<&str> = items.iter().map(|p| p.fix.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "delete unused file `src/stale.ts`",
+                "remove unused function `legacy`"
+            ]
+        );
+        let mut host = MockHost::new(96, 26);
+        host.push_strokes([Stroke::Insert('n')]);
+        let run = TestDriver::run_interact(host, |h| {
+            Ok(review_fixes_interactively(h, &ws, &report.findings, &items).expect("n"))
+        })
+        .expect("run n");
+        assert_eq!(run.scrollback().len(), 1, "one card asked");
+        let review = run.into_result().expect("n result");
+        assert!(review.chosen.is_empty());
+        assert_eq!(review.user_skipped.len(), 1);
+        let skipped: Vec<(&str, &str)> = review
+            .skipped
+            .iter()
+            .map(|skip| (skip.title.as_str(), skip.reason.as_str()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [(
+                "remove unused function `legacy`",
+                "needs the fix for `src/stale.ts`, which is not written"
+            )]
+        );
     }
 
     #[test]
     fn review_fixes_interactively_a_then_q_applies_trailing_safe_and_skips_unsafe() {
-        let mut items = make_test_items();
+        let ws = sample_ts_workspace();
+        let mut items = proposals();
         // Reorder to [Safe, Unsafe, Safe]
         items.swap(1, 2);
-        assert_eq!(items[0].0.safety, FixSafety::Safe);
-        assert_eq!(items[1].0.safety, FixSafety::Unsafe);
-        assert_eq!(items[2].0.safety, FixSafety::Safe);
 
         // `a` on Safe[0], then `q` on Unsafe[1] -> both Safe items chosen, Unsafe[1] skipped
         let mut host_aq = MockHost::new(96, 26);
         host_aq.push_strokes([Stroke::Insert('a'), Stroke::Insert('q')]);
         let run_aq = TestDriver::run_interact(host_aq, |h| {
-            Ok(review_fixes_interactively(h, &items).expect("a then q"))
+            Ok(review_fixes_interactively(h, &ws, &[], &items).expect("a then q"))
         })
         .expect("run a_q");
         let res_aq = run_aq.into_result().expect("a_q result");
-        assert!(res_aq.quit_early);
         assert!(!res_aq.cancelled);
         assert_eq!(res_aq.chosen.len(), 2);
-        assert_eq!(res_aq.chosen[0].title, items[0].0.title);
-        assert_eq!(res_aq.chosen[1].title, items[2].0.title);
+        assert_eq!(res_aq.chosen[0].title, items[0].fix.title);
+        assert_eq!(res_aq.chosen[1].title, items[2].fix.title);
         assert_eq!(res_aq.user_skipped.len(), 1);
         assert_eq!(res_aq.user_skipped[0].0.as_str(), "package.json");
         assert_eq!(res_aq.chosen.len() + res_aq.user_skipped.len(), items.len());
@@ -903,15 +1868,24 @@ export function helperUsed(): number {
         // `y` on Safe[0], then `q` on Unsafe[1] -> only Safe[0] chosen; Unsafe[1] and Safe[2] skipped
         let mut host_yq = MockHost::new(96, 26);
         host_yq.push_strokes([Stroke::Insert('y'), Stroke::Insert('q')]);
-        let res_yq = review_fixes_interactively(&mut host_yq, &items).expect("y then q");
-        assert!(res_yq.quit_early);
-        assert_eq!(res_yq.chosen.len(), 1);
-        assert_eq!(res_yq.user_skipped.len(), 2);
+        let res_yq = review_fixes_interactively(&mut host_yq, &ws, &[], &items).expect("y then q");
+        let chosen: Vec<&str> = res_yq.chosen.iter().map(|f| f.title.as_str()).collect();
+        assert_eq!(chosen, [items[0].fix.title.as_str()]);
+        let skipped: Vec<&str> = res_yq
+            .user_skipped
+            .iter()
+            .map(|(_, t)| t.as_str())
+            .collect();
+        assert_eq!(
+            skipped,
+            [items[1].fix.title.as_str(), items[2].fix.title.as_str()]
+        );
 
         // `a` on Safe[0], then `Esc` on Unsafe[1] -> cancelled, 0 chosen
         let mut host_a_esc = MockHost::new(96, 26);
         host_a_esc.push_strokes([Stroke::Insert('a'), Stroke::Decline]);
-        let res_a_esc = review_fixes_interactively(&mut host_a_esc, &items).expect("a then esc");
+        let res_a_esc =
+            review_fixes_interactively(&mut host_a_esc, &ws, &[], &items).expect("a then esc");
         assert!(res_a_esc.cancelled);
         assert!(res_a_esc.chosen.is_empty());
         assert!(res_a_esc.user_skipped.is_empty());
@@ -919,112 +1893,7 @@ export function helperUsed(): number {
         // `a` on Safe[0], then `Ctrl-C` on Unsafe[1] -> interrupted error
         let mut host_a_int = MockHost::new(96, 26);
         host_a_int.push_strokes([Stroke::Insert('a'), Stroke::Interrupt]);
-        let err_a_int = review_fixes_interactively(&mut host_a_int, &items).unwrap_err();
+        let err_a_int = review_fixes_interactively(&mut host_a_int, &ws, &[], &items).unwrap_err();
         assert!(err_a_int.contains("interrupted"), "{err_a_int}");
-    }
-
-    #[test]
-    fn diffstat_preserves_manifest_validation_labels_at_80_columns() {
-        let mut manifest_labels = BTreeMap::new();
-        manifest_labels.insert(ProjectPath::new("Cargo.toml"), "TOML valid");
-        manifest_labels.insert(ProjectPath::new("pyproject.toml"), "TOML valid");
-        manifest_labels.insert(ProjectPath::new("package.json"), "JSON valid");
-
-        let mk_fix = |path: &str, pkg: &str| Fix {
-            finding_id: kndo::FindingId::derive(
-                Check::UnusedDependency,
-                None,
-                &Subject::Dependency {
-                    unit: "demo".into(),
-                    package: pkg.into(),
-                },
-            ),
-            check: Check::UnusedDependency,
-            title: format!("remove unused dependency `{pkg}` from `{path}`"),
-            safety: FixSafety::Unsafe,
-            ops: vec![FileOp::Edit(TextEdit {
-                path: ProjectPath::new(path),
-                span: Span::new(0, 1),
-                replacement: String::new(),
-            })],
-        };
-
-        let outcome = FixOutcome {
-            dry_run: true,
-            iterations: 1,
-            applied: vec![
-                mk_fix("Cargo.toml", "unused_crate"),
-                mk_fix("pyproject.toml", "requests"),
-                mk_fix("package.json", "left-pad"),
-            ],
-            skipped: vec![],
-            files_modified: vec![
-                ProjectPath::new("Cargo.toml"),
-                ProjectPath::new("pyproject.toml"),
-                ProjectPath::new("package.json"),
-            ],
-            files_deleted: vec![],
-            unified_diff: "\
---- a/Cargo.toml
-+++ b/Cargo.toml
-@@ -4,1 +4,0 @@
--unused_crate = \"0.1\"
---- a/pyproject.toml
-+++ b/pyproject.toml
-@@ -4,1 +4,0 @@
--    \"requests\",
---- a/package.json
-+++ b/package.json
-@@ -4,1 +4,0 @@
--    \"left-pad\": \"^1.3.0\"
-"
-            .to_string(),
-        };
-        let ctx = FixSummaryCtx {
-            include_unsafe: true,
-            gated_unsafe: vec![],
-            user_skipped: vec![],
-            manifest_labels,
-        };
-
-        let doc = fix_outcome_doc_with_ctx(&outcome, 12, Depth::Glance, &ctx);
-
-        for glyphs in [Glyphs::Unicode, Glyphs::Ascii] {
-            let look = Look {
-                width: Width::exact(80),
-                glyphs,
-                ..Look::default()
-            };
-            let term = Terminal::on(look);
-            let rendered = if glyphs == Glyphs::Ascii {
-                term.draw(&doc.in_ascii())
-            } else {
-                term.draw(&doc)
-            };
-            let cargo_line = rendered
-                .lines()
-                .find(|l| l.contains("Cargo.toml"))
-                .expect("Cargo.toml line");
-            assert!(
-                cargo_line.contains("TOML valid"),
-                "expected TOML valid in 80-col Cargo.toml row: {cargo_line}"
-            );
-            let py_line = rendered
-                .lines()
-                .find(|l| l.contains("pyproject.toml"))
-                .expect("pyproject.toml line");
-            assert!(
-                py_line.contains("TOML valid"),
-                "expected TOML valid in 80-col pyproject.toml row: {py_line}"
-            );
-            let npm_line = rendered
-                .lines()
-                .find(|l| l.contains("package.json"))
-                .expect("package.json line");
-            assert!(
-                npm_line.contains("JSON valid"),
-                "expected JSON valid in 80-col package.json row: {npm_line}"
-            );
-        }
     }
 }

@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -137,6 +139,20 @@ fn run_kndo(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> std::process::O
     cmd.output().expect("execute kndo")
 }
 
+/// The cells after `label` on the first row of `page` that starts with it,
+/// one space apart, however wide the columns are drawn.
+fn cells(page: &str, label: &str) -> String {
+    let row = page
+        .lines()
+        .map(str::trim_start)
+        .find(|row| row.starts_with(label))
+        .unwrap_or_else(|| panic!("no row starts with {label:?} in:\n{page}"));
+    row[label.len()..]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[test]
 fn help_and_version_render_expected_surfaces() {
     let dir = create_sample_repo();
@@ -202,10 +218,64 @@ fn check_depths_cycle_diagram_and_formats() {
     );
     assert_eq!(glance.status.code(), Some(0));
     let glance_out = String::from_utf8_lossy(&glance.stdout);
-    assert!(glance_out.contains("resolved"), "{glance_out}");
-    assert!(glance_out.contains("unusedLegacyHelper"), "{glance_out}");
-    assert!(glance_out.contains("safe fix"), "{glance_out}");
-    assert!(glance_out.contains("next"), "{glance_out}");
+    let glance_lines: Vec<&str> = glance_out.lines().collect();
+    // A verdict first, then how much of the graph resolved.
+    assert!(
+        glance_lines[0].contains("finished") && glance_lines[0].contains("--fail-on none"),
+        "{glance_out}"
+    );
+    assert!(glance_lines[1].contains("resolved"), "{glance_out}");
+    // Safe fixes are summed up per check and closed by the command that shows them.
+    assert!(
+        glance_out.contains("fix now · 2 warnings have a safe fix"),
+        "{glance_out}"
+    );
+    let tally = glance_lines
+        .iter()
+        .position(|l| l.contains("unused") && l.contains("remove code nothing uses"))
+        .unwrap_or_else(|| panic!("missing unused tally row: {glance_out}"));
+    assert!(
+        glance_lines[tally].trim_end().ends_with("lines"),
+        "{glance_out}"
+    );
+    assert_eq!(glance_lines[tally + 1].trim(), "kndo fix --dry-run");
+    assert!(
+        !glance_out.contains("unusedLegacyHelper"),
+        "the summary names no finding it can fix: {glance_out}"
+    );
+    // Warnings without a safe fix are listed whole, two lines each.
+    assert!(
+        glance_out.contains("review · 4 warnings kndo has no safe fix for"),
+        "{glance_out}"
+    );
+    assert!(
+        glance_out.contains("acme-web › next · unused-dependency · probable · unsafe fix"),
+        "{glance_out}"
+    );
+    assert!(glance_out.contains("kndo explore"), "{glance_out}");
+
+    // --only lists every finding of the checks it names as two-line rows.
+    let only = run_kndo(
+        root,
+        &["check", ".", "--only", "unused", "--fail-on", "none"],
+        &[("LC_ALL", "en_US.UTF-8")],
+    );
+    let only_out = String::from_utf8_lossy(&only.stdout);
+    let only_lines: Vec<&str> = only_out.lines().collect();
+    assert!(only_lines[0].contains("2 unused"), "{only_out}");
+    let helper = only_lines
+        .iter()
+        .position(|l| l.contains("`unusedLegacyHelper`"))
+        .unwrap_or_else(|| panic!("missing unusedLegacyHelper row: {only_out}"));
+    assert!(
+        only_lines[helper + 1].contains("src/auth/token.ts:")
+            && only_lines[helper + 1].contains(" · unused · certain · safe fix"),
+        "second line holds place, check, confidence and fix: {only_out}"
+    );
+    assert!(
+        only_out.contains("kndo check --only unused --full"),
+        "{only_out}"
+    );
 
     // --full (Problem + source snippet + ^^^ underline)
     let full = run_kndo(
@@ -248,6 +318,10 @@ fn check_depths_cycle_diagram_and_formats() {
     assert!(
         dig_out.contains("kndo baseline"),
         "missing baseline next step: {dig_out}"
+    );
+    assert!(
+        dig_out.contains("  resolved  ") && !dig_out.contains("decided"),
+        "one name for resolution: {dig_out}"
     );
 
     // --only cycle and --only cyclic produce cycle Diagram view
@@ -301,6 +375,144 @@ fn check_depths_cycle_diagram_and_formats() {
         html_out.contains("<html") && html_out.contains("--s-ground"),
         "expected Surco HTML page: {html_out}"
     );
+}
+
+#[test]
+fn check_verdict_follows_fail_on_and_full_opens_each_warning() {
+    let dir = create_sample_repo();
+    let root = dir.path();
+    let first_line = |out: &std::process::Output| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    let failed = run_kndo(root, &["check", ".", "--fail-on", "warning"], &[]);
+    assert_eq!(failed.status.code(), Some(1));
+    let verdict = first_line(&failed);
+    assert!(
+        verdict.contains("failed") && verdict.contains("reach --fail-on warning"),
+        "{verdict}"
+    );
+
+    let below = run_kndo(root, &["check", ".", "--fail-on", "error"], &[]);
+    assert_eq!(below.status.code(), Some(0));
+    let verdict = first_line(&below);
+    assert!(
+        verdict.contains("finished") && verdict.contains("none reach --fail-on error"),
+        "{verdict}"
+    );
+
+    // --full opens each warning: its source, who uses it, the fix, how to keep it, its id.
+    let json = run_kndo(root, &["check", ".", "--format", "json"], &[]);
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).expect("report json");
+    let helper = report["findings"]
+        .as_array()
+        .and_then(|all| {
+            all.iter()
+                .find(|f| f["subject"]["name"] == "unusedLegacyHelper")
+        })
+        .expect("unusedLegacyHelper finding");
+    let id = helper["id"].as_str().expect("finding id");
+    let full = run_kndo(root, &["check", ".", "--full", "--fail-on", "none"], &[]);
+    let full_out = String::from_utf8_lossy(&full.stdout);
+    let fact = |label: &str| {
+        full_out
+            .lines()
+            .find(|l| l.trim_start().starts_with(label))
+            .unwrap_or_else(|| panic!("missing `{label}` fact: {full_out}"))
+            .to_string()
+    };
+    assert!(
+        fact("used by").contains("nothing in the graph"),
+        "{full_out}"
+    );
+    assert!(
+        full_out.lines().any(|l| l.trim_start().starts_with("fix ")
+            && l.contains("remove unused function `unusedLegacyHelper` · lines 5 to 7 · −3")),
+        "{full_out}"
+    );
+    assert!(
+        full_out
+            .lines()
+            .any(|l| l.trim_start().starts_with("unsafe fix ")
+                && l.contains("remove unused dependency `next`")),
+        "an unsafe fix is labelled as one: {full_out}"
+    );
+    assert!(
+        fact("keep it").contains("kndo-ignore: unused -- why it stays"),
+        "{full_out}"
+    );
+    assert!(
+        full_out
+            .lines()
+            .any(|l| l.trim_start().starts_with("id ") && l.trim_end().ends_with(id)),
+        "missing id {id}: {full_out}"
+    );
+    assert!(full_out.contains("no fix"), "{full_out}");
+}
+
+#[test]
+fn check_without_findings_is_two_lines() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"clean","version":"1.0.0","main":"index.ts"}"#,
+    )
+    .expect("write package.json");
+    fs::write(
+        root.join("index.ts"),
+        "export function main(): number {\n  return 1;\n}\n",
+    )
+    .expect("write index.ts");
+
+    let out = run_kndo(root, &["check", "."], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(
+        lines[0].contains("finished") && lines[0].contains("no findings reach --fail-on info"),
+        "{text}"
+    );
+    assert!(
+        lines[1].contains("% resolved · 1 file · 1 symbol"),
+        "{text}"
+    );
+}
+
+/// With no entry point, the line under the resolution says what the
+/// findings then mean, in every page format. With one, the page has no
+/// such line.
+#[test]
+fn check_says_when_it_finds_no_entry_point() {
+    let said = "kndo found no entry point, so only code nothing refers to is reported unused";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::write(
+        root.join("main.py"),
+        "def helper():\n    return 2\n\nclass Thing:\n    def old(self):\n        return helper()\n\nif __name__ == \"__main__\":\n    print(Thing())\n",
+    )
+    .expect("write main.py");
+
+    let out = run_kndo(root, &["check", ".", "--color", "never"], &[]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[1].contains("% resolved · 1 file"), "{text}");
+    assert!(lines[2].contains(said), "{text}");
+    for format in ["markdown", "html"] {
+        let out = run_kndo(root, &["check", ".", "--format", format], &[]);
+        let page = String::from_utf8_lossy(&out.stdout);
+        assert!(page.contains(said), "{format}:\n{page}");
+    }
+
+    let rooted = create_sample_repo();
+    let out = run_kndo(rooted.path(), &["check", ".", "--color", "never"], &[]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("no entry point"), "{text}");
 }
 
 #[test]
@@ -377,6 +589,205 @@ fn color_flags_and_no_color_env_are_honored() {
     );
 }
 
+/// A project whose `Client` is used from two files, its own file, and a
+/// test file.
+fn create_usages_repo() -> TempDir {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    let files = [
+        (
+            "package.json",
+            r#"{ "name": "links-demo", "version": "1.0.0", "devDependencies": { "vitest": "2.0.0" } }"#,
+        ),
+        (
+            "src/client.ts",
+            "export class Client {\n    send(): number {\n        return 1;\n    }\n}\n\n\
+             export function makeClient(): Client {\n    return new Client();\n}\n",
+        ),
+        (
+            "src/app.ts",
+            "import { Client, makeClient } from \"./client\";\n\n\
+             export function run(): number {\n    const a: Client = makeClient();\n    \
+             const b: Client = new Client();\n    return a.send() + b.send();\n}\n\n\
+             export function check(c: Client): number {\n    return c.send();\n}\n",
+        ),
+        (
+            "src/admin.ts",
+            "import { Client } from \"./client\";\n\n\
+             export function audit(c: Client): number {\n    return c.send();\n}\n",
+        ),
+        (
+            "src/client.test.ts",
+            "import { Client } from \"./client\";\nimport { run } from \"./app\";\n\
+             import { audit } from \"./admin\";\nimport { check } from \"./app\";\n\n\
+             export function sends(): number {\n    const c = new Client();\n    \
+             return c.send() + run() + audit(c) + check(c);\n}\n",
+        ),
+    ];
+    for (path, text) in files {
+        fs::write(root.join(path), text).expect("write fixture");
+    }
+    dir
+}
+
+#[test]
+fn used_by_groups_references_by_file_and_counts_tests_apart() {
+    let dir = create_usages_repo();
+    let root = dir.path();
+
+    let page = run_kndo(root, &["used-by", "src/client.ts#Client"], &[]);
+    assert!(page.status.success());
+    let page = String::from_utf8_lossy(&page.stdout);
+    let mut lines = page.lines();
+    assert_eq!(
+        lines.next(),
+        Some("src/client.ts › Client · used by 8 references in 4 files")
+    );
+    assert_eq!(
+        lines.next(),
+        Some("  7 outside tests in 3 files · 1 in tests in 1 file")
+    );
+    // One group per referring file outside tests, largest first; the
+    // node's own file is one line.
+    let at = |line: &str| {
+        page.lines()
+            .position(|row| row == line)
+            .unwrap_or_else(|| panic!("no line {line:?} in:\n{page}"))
+    };
+    assert!(at("src/app.ts · 4") < at("src/client.ts · 2, its own file"));
+    assert!(at("src/client.ts · 2, its own file") < at("src/admin.ts · 1"));
+    assert_eq!(cells(&page, "run"), "3 references first at :4");
+    assert_eq!(cells(&page, "check"), "1 reference");
+    assert!(!page.contains("makeClient"), "{page}");
+    assert!(!page.contains("client.test.ts"), "{page}");
+    assert!(
+        page.ends_with("… 1 test file, 1 reference · --full lists every reference with its line\n"),
+        "{page}"
+    );
+
+    // --full lists every group, tests last, with every reference's line.
+    let full = run_kndo(root, &["used-by", "src/client.ts#Client", "--full"], &[]);
+    let full = String::from_utf8_lossy(&full.stdout);
+    assert_eq!(cells(&full, "run"), "3 references :4 :5 :5");
+    assert_eq!(cells(&full, "makeClient"), "2 references :7 :8");
+    assert_eq!(cells(&full, "sends"), "1 reference :7");
+    assert!(!full.contains('…'), "{full}");
+
+    // `uses` reads the other way; its lines are in its own file, so the
+    // page names how many references go to each symbol.
+    let uses = run_kndo(root, &["uses", "src/app.ts#run"], &[]);
+    let uses = String::from_utf8_lossy(&uses.stdout);
+    assert!(
+        uses.starts_with("src/app.ts › run · refers 6 times to 3 symbols in 1 file\n"),
+        "{uses}"
+    );
+    assert_eq!(cells(&uses, "Client.send"), "2 references");
+
+    // A file is used by the files that import it.
+    let file = run_kndo(root, &["used-by", "src/client.ts"], &[]);
+    let file = String::from_utf8_lossy(&file.stdout);
+    assert!(
+        file.starts_with(
+            "src/client.ts · imported by 3 files\n  2 files outside tests · 1 file in tests\n"
+        ),
+        "{file}"
+    );
+    assert!(
+        file.ends_with("… 1 test file · --full lists every file\n"),
+        "{file}"
+    );
+
+    // JSON keeps one edge per reference.
+    let json = run_kndo(
+        root,
+        &["used-by", "src/client.ts#Client", "--format", "json"],
+        &[],
+    );
+    let edges: serde_json::Value = serde_json::from_slice(&json.stdout).expect("edges JSON");
+    assert_eq!(edges.as_array().map(Vec::len), Some(8));
+    assert!(edges[0].get("from").is_some() && edges[0].get("line").is_some());
+}
+
+#[test]
+fn find_names_each_match_and_who_refers_to_the_first() {
+    let dir = create_usages_repo();
+    let root = dir.path();
+
+    let page = run_kndo(root, &["find", "send"], &[]);
+    let page = String::from_utf8_lossy(&page.stdout);
+    assert!(page.starts_with("2 symbols match `send`\n"), "{page}");
+    assert_eq!(cells(&page, "method"), "Client.send src/client.ts:2");
+    assert_eq!(cells(&page, "function"), "sends src/client.test.ts:6");
+    assert_eq!(
+        cells(&page, "kndo used-by src/client.ts#Client.send"),
+        "who refers to the method"
+    );
+
+    // At the limit the page counts the first matches and offers more.
+    let limited = run_kndo(
+        root,
+        &["find", "send", "--limit", "1", "--root", "src/.."],
+        &[],
+    );
+    let limited = String::from_utf8_lossy(&limited.stdout);
+    assert!(
+        limited.starts_with("the first 1 symbol that matches `send`\n"),
+        "{limited}"
+    );
+    assert!(
+        limited.contains("kndo used-by src/client.ts#Client.send --root src/.."),
+        "{limited}"
+    );
+    assert_eq!(
+        cells(&limited, "kndo find send --root src/.. --limit 2"),
+        "see past the first 1"
+    );
+
+    let none = run_kndo(root, &["find", "zzz"], &[]);
+    assert!(none.status.success());
+    let none = String::from_utf8_lossy(&none.stdout);
+    assert_eq!(
+        none,
+        "nothing matches `zzz`\n  try part of the name; find matches any path or name that contains it\n"
+    );
+    let kind = run_kndo(root, &["find", "zzz", "--kind", "class"], &[]);
+    let kind = String::from_utf8_lossy(&kind.stdout);
+    assert!(kind.starts_with("no class matches `zzz`\n"), "{kind}");
+    assert_eq!(cells(&kind, "kndo find zzz"), "look in every kind");
+}
+
+#[test]
+fn health_cautions_only_where_it_shows_why() {
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(
+        dir.path().join("main.py"),
+        "def run(job):\n    return job.start()\n",
+    )
+    .expect("write main.py");
+
+    let unicode = run_kndo(dir.path(), &["health", "."], &[]);
+    let page = String::from_utf8_lossy(&unicode.stdout);
+    assert!(page.starts_with("▲ "), "{page}");
+    assert_eq!(
+        cells(&page, "┄ ambiguous"),
+        "1 100.0% kndo could not pin them to one target"
+    );
+    assert_eq!(
+        cells(&page, "Python"),
+        format!("1 0.0% {} ▲ nothing in it resolved", "░".repeat(20))
+    );
+
+    // Without a UTF-8 locale the bars and marks are drawn in ASCII, not cut.
+    let ascii = run_kndo(dir.path(), &["health", "."], &[("LC_ALL", "C")]);
+    let page = String::from_utf8_lossy(&ascii.stdout);
+    assert!(page.is_ascii(), "{page}");
+    assert_eq!(
+        cells(&page, "Python"),
+        format!("1 0.0% {} ^ nothing in it resolved", "_".repeat(20))
+    );
+}
+
 #[test]
 fn health_init_packs_baseline_and_navigation_commands() {
     let dir = create_sample_repo();
@@ -386,10 +797,45 @@ fn health_init_packs_baseline_and_navigation_commands() {
     let health_txt = run_kndo(root, &["health", "."], &[("LC_ALL", "en_US.UTF-8")]);
     assert!(health_txt.status.success());
     let h_out = String::from_utf8_lossy(&health_txt.stdout);
-    assert!(h_out.contains("resolution by language"), "{h_out}");
-    assert!(h_out.contains("TypeScript"), "{h_out}");
-    assert!(h_out.contains("Python"), "{h_out}");
-    assert!(h_out.contains("waste & structure"), "{h_out}");
+    assert!(
+        h_out.starts_with("✓ acme-web · 100.0% resolved · 7 files · 10 symbols\n"),
+        "{h_out}"
+    );
+    // The references table is the legend of the bar above it, each row led
+    // by the glyph that draws its part.
+    assert_eq!(cells(&h_out, "━ in the project"), "7 100.0% resolved");
+    assert_eq!(cells(&h_out, "━ external"), "0 0.0% resolved");
+    assert_eq!(
+        cells(&h_out, "┄ ambiguous"),
+        "0 0.0% kndo could not pin them to one target"
+    );
+    assert_eq!(cells(&h_out, "locals, not counted"), "3");
+    assert_eq!(
+        cells(&h_out, "TypeScript"),
+        format!("6 100.0% {}", "█".repeat(20))
+    );
+    assert_eq!(
+        cells(&h_out, "Python"),
+        format!("1 100.0% {}", "█".repeat(20))
+    );
+    assert_eq!(cells(&h_out, "unused symbols"), "1 10 1 has a safe fix");
+    assert_eq!(cells(&h_out, "unused files"), "1 7 1 has a safe fix");
+    assert_eq!(cells(&h_out, "import cycles"), "1");
+    assert_eq!(
+        cells(&h_out, "kndo fix --dry-run --only unused"),
+        "see the 2 removals as a diff"
+    );
+    assert_eq!(
+        cells(&h_out, "kndo check"),
+        "the 6 findings, by what they ask of you"
+    );
+    assert!(!h_out.contains("unparsed"), "{h_out}");
+    let dig = run_kndo(root, &["health", ".", "--dig"], &[]);
+    let dig_out = String::from_utf8_lossy(&dig.stdout);
+    assert_eq!(
+        cells(&dig_out, "unparsed, not counted"),
+        "0 spans kndo could not parse"
+    );
 
     let health_json = run_kndo(root, &["health", ".", "--format", "json"], &[]);
     assert!(health_json.status.success());
@@ -440,12 +886,24 @@ fn health_init_packs_baseline_and_navigation_commands() {
     assert!(find_out.status.success());
     assert!(String::from_utf8_lossy(&find_out.stdout).contains("verifyToken"));
 
+    // A place reads `path:line`, or `path:start-end` for a range.
     let desc_out = run_kndo(
         root,
         &["describe", "src/auth/token.ts#verifyToken", "--root", "."],
         &[],
     );
     assert!(desc_out.status.success());
+    let desc_str = String::from_utf8_lossy(&desc_out.stdout);
+    assert!(
+        desc_str.contains("src/auth/token.ts:1-3 › verifyToken · function"),
+        "{desc_str}"
+    );
+    let desc_file = run_kndo(root, &["describe", "src/auth/token.ts"], &[]);
+    let desc_file = String::from_utf8_lossy(&desc_file.stdout);
+    assert!(
+        desc_file.contains("src/auth/token.ts · file · 8 lines"),
+        "{desc_file}"
+    );
 
     let uses_out = run_kndo(
         root,
@@ -477,16 +935,32 @@ fn health_init_packs_baseline_and_navigation_commands() {
     );
     assert!(impact_out.status.success());
     let imp_str = String::from_utf8_lossy(&impact_out.stdout);
-    assert!(imp_str.contains("direct"), "{imp_str}");
-    assert!(imp_str.contains("requireAuth"), "{imp_str}");
+    assert!(
+        imp_str.contains("src/auth/middleware.ts:4 › requireAuth (direct)"),
+        "{imp_str}"
+    );
+    assert!(!imp_str.contains("· L"), "{imp_str}");
 
     // kndo fix --dry-run (does not modify disk)
     let before_token = fs::read_to_string(root.join("src/auth/token.ts")).expect("read token");
     let fix_dry = run_kndo(root, &["fix", ".", "--dry-run"], &[]);
     assert!(fix_dry.status.success());
     let fix_str = String::from_utf8_lossy(&fix_dry.stdout);
-    assert!(fix_str.contains("planned"), "{fix_str}");
-    assert!(fix_str.contains("changed files"), "{fix_str}");
+    assert!(
+        fix_str.contains("acme-web · dry run · 2 safe fixes in 2 files · nothing written"),
+        "{fix_str}"
+    );
+    assert!(fix_str.contains("remove · 2 unused · −5"), "{fix_str}");
+    assert!(
+        fix_str.contains("src/auth/token.ts:5  function `unusedLegacyHelper`"),
+        "{fix_str}"
+    );
+    assert!(
+        fix_str.contains("left out · 3 unsafe fixes: kndo writes them only with --unsafe"),
+        "{fix_str}"
+    );
+    assert!(fix_str.contains("dependency `unused-pkg`"), "{fix_str}");
+    assert!(fix_str.contains("kndo fix -i"), "{fix_str}");
     assert_eq!(
         fs::read_to_string(root.join("src/auth/token.ts")).expect("read token after"),
         before_token
@@ -608,14 +1082,27 @@ export default function Page(): number {
     assert_eq!(diff_out.status.code(), Some(1));
     let diff_str = String::from_utf8_lossy(&diff_out.stdout);
     assert!(diff_str.contains("+1 added"), "{diff_str}");
-    assert!(diff_str.contains("extra_unused.ts"), "{diff_str}");
+    let diff_lines: Vec<&str> = diff_str.lines().collect();
+    let added = diff_lines
+        .iter()
+        .position(|l| l.contains("file `src/auth/extra_unused.ts` is never imported"))
+        .unwrap_or_else(|| panic!("missing added finding row: {diff_str}"));
+    assert!(
+        diff_lines[added + 1].trim() == "src/auth/extra_unused.ts · unused · certain",
+        "an added finding reads as the same two-line row as in check: {diff_str}"
+    );
 
-    // `--full` renders Info findings in `info (...)` section rather than mislabeling as `warning`
+    // `--full` keeps Info findings as rows rather than mislabeling them as `warning`
     let full = run_kndo(root, &["check", ".", "--full", "--fail-on", "none"], &[]);
     assert_eq!(full.status.code(), Some(0));
     let full_str = String::from_utf8_lossy(&full.stdout);
-    assert!(full_str.contains("info ("), "{full_str}");
     assert!(full_str.contains("onlyUsedInside"), "{full_str}");
+    assert!(
+        !full_str
+            .lines()
+            .any(|l| l.contains("warning") && l.contains("onlyUsedInside")),
+        "{full_str}"
+    );
 }
 
 #[test]
@@ -1170,7 +1657,8 @@ fn adversarial_xss_filenames_and_identifiers_escaped_in_html_and_markdown() {
     )
     .expect("write hostile ts");
 
-    for extra in [&[][..], &["--full"][..]] {
+    // The summary names no finding, so the listings that print paths carry the payload.
+    for extra in [&["--only", "unused"][..], &["--full"][..]] {
         let mut html_args = vec![
             "check",
             ".",
@@ -1306,8 +1794,8 @@ fn color_always_and_never_honored_across_all_doc_commands() {
     assert!(fix_never.status.success());
     let fix_never_out = String::from_utf8_lossy(&fix_never.stdout);
     assert!(!fix_never_out.contains('\x1b'));
-    assert!(fix_never_out.contains("planned"));
-    assert!(fix_never_out.contains("changed files"));
+    assert!(fix_never_out.contains("dry run"), "{fix_never_out}");
+    assert!(fix_never_out.contains("nothing written"), "{fix_never_out}");
 }
 
 #[test]
@@ -1720,4 +2208,280 @@ fn adversarial_raw_ansi_escapes_stripped_in_markdown_and_html() {
         !html.stdout.contains(&0x07u8),
         "raw BEL (0x07) leaked into html output"
     );
+}
+
+/// A project where `deadCaller` is the only caller of `onlyForDead`, so both
+/// are unused.
+fn create_chained_unused_repo() -> TempDir {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{
+  "name": "leaves-demo",
+  "version": "1.0.0",
+  "private": true,
+  "main": "src/main.ts"
+}
+"#,
+    )
+    .expect("write package.json");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    fs::write(
+        root.join("src/main.ts"),
+        r#"import { used } from "./lib";
+
+export function run(): number {
+  return used();
+}
+"#,
+    )
+    .expect("write main.ts");
+    fs::write(
+        root.join("src/lib.ts"),
+        r#"export function used(): number {
+  return 1;
+}
+
+export function deadCaller(): number {
+  return onlyForDead();
+}
+
+function onlyForDead(): number {
+  return 2;
+}
+"#,
+    )
+    .expect("write lib.ts");
+    dir
+}
+
+/// A project whose `main.ts` imports `stale.ts` but uses nothing from it:
+/// the unused file goes, and the import that named it stays behind.
+fn create_unused_file_still_imported_repo() -> TempDir {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{
+  "name": "leaves-demo",
+  "version": "1.0.0",
+  "private": true,
+  "main": "src/main.ts"
+}
+"#,
+    )
+    .expect("write package.json");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    fs::write(
+        root.join("src/main.ts"),
+        r#"import { used } from "./lib";
+import { stale } from "./stale";
+
+export function run(): number {
+  return used();
+}
+"#,
+    )
+    .expect("write main.ts");
+    fs::write(
+        root.join("src/lib.ts"),
+        "export function used(): number {\n  return 1;\n}\n\n\
+         export function forStale(): number {\n  return 2;\n}\n",
+    )
+    .expect("write lib.ts");
+    fs::write(
+        root.join("src/stale.ts"),
+        "import { forStale } from \"./lib\";\n\n\
+         export function stale(): number {\n  return forStale();\n}\n",
+    )
+    .expect("write stale.ts");
+    dir
+}
+
+#[test]
+fn fix_keeps_an_unused_file_that_used_code_imports() {
+    let dir = create_unused_file_still_imported_repo();
+    let root = dir.path();
+
+    let dry = run_kndo(root, &["fix", ".", "--dry-run", "--color", "never"], &[]);
+    assert!(dry.status.success());
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(
+        !dry_out.contains("what is left"),
+        "a dry run writes nothing, so nothing is left: {dry_out}"
+    );
+    assert!(dry_out.contains("no fix to write"), "{dry_out}");
+
+    // Deleting the file would break the import in `src/main.ts`, and
+    // `forStale` goes only with the file that uses it.
+    let written = run_kndo(root, &["fix", ".", "--color", "never"], &[]);
+    assert!(written.status.success());
+    let out = String::from_utf8_lossy(&written.stdout);
+    assert!(root.join("src/stale.ts").exists());
+    let lib = fs::read_to_string(root.join("src/lib.ts")).expect("read lib.ts");
+    assert!(lib.contains("forStale"), "{lib}");
+    assert!(
+        out.contains("leaves-demo · finished · nothing to fix"),
+        "{out}"
+    );
+    assert!(
+        out.contains("what is left · 2 findings: 2 warnings"),
+        "{out}"
+    );
+    assert!(out.contains("the 2 unused are as they were"), "{out}");
+
+    let full = run_kndo(
+        root,
+        &[
+            "check",
+            ".",
+            "--full",
+            "--fail-on",
+            "none",
+            "--color",
+            "never",
+        ],
+        &[],
+    );
+    let full_out = String::from_utf8_lossy(&full.stdout);
+    assert!(
+        full_out.contains("file `src/stale.ts` is imported by `src/main.ts`, which uses"),
+        "{full_out}"
+    );
+    assert!(
+        full_out
+            .lines()
+            .any(|l| l.trim_start().starts_with("no fix")
+                && l.contains("remove the import in `src/main.ts` first")),
+        "{full_out}"
+    );
+    assert!(
+        full_out
+            .lines()
+            .any(|l| l.trim_start().starts_with("no fix")
+                && l.contains("kndo fixes it only with what it depends on")),
+        "{full_out}"
+    );
+}
+
+/// `helper` is used only by unused code, but an import in used code names
+/// it: removing it would break that import, so it keeps its code and says
+/// why, while the unused code that used it goes.
+#[test]
+fn fix_keeps_an_unused_symbol_that_an_import_still_names() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    fs::write(
+        root.join("package.json"),
+        "{\"name\": \"names-demo\", \"private\": true, \"main\": \"src/main.ts\"}\n",
+    )
+    .expect("write package.json");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    for (path, text) in [
+        (
+            "src/main.ts",
+            "import { a } from \"./a\";\nimport { other } from \"./h\";\n\n\
+             export function run(): number {\n  return a() + other();\n}\n",
+        ),
+        (
+            "src/h.ts",
+            "export function helper(): number {\n  return 2;\n}\n\n\
+             export function other(): number {\n  return 3;\n}\n",
+        ),
+        (
+            "src/a.ts",
+            "import { helper } from \"./h\";\n\n\
+             export function a(): number {\n  return 1;\n}\n\n\
+             function old(): number {\n  return helper();\n}\n",
+        ),
+    ] {
+        fs::write(root.join(path), text).expect("write source");
+    }
+
+    let full = run_kndo(
+        root,
+        &[
+            "check",
+            ".",
+            "--full",
+            "--fail-on",
+            "none",
+            "--color",
+            "never",
+        ],
+        &[],
+    );
+    let full_out = String::from_utf8_lossy(&full.stdout);
+    assert!(
+        full_out
+            .lines()
+            .any(|l| l.trim_start().starts_with("no fix")
+                && l.contains("remove the import in `src/a.ts` first")),
+        "{full_out}"
+    );
+
+    let written = run_kndo(root, &["fix", ".", "--color", "never"], &[]);
+    assert!(written.status.success());
+    let h = fs::read_to_string(root.join("src/h.ts")).expect("read h.ts");
+    assert!(h.contains("function helper"), "{h}");
+    let a = fs::read_to_string(root.join("src/a.ts")).expect("read a.ts");
+    assert!(!a.contains("function old"), "{a}");
+}
+
+#[test]
+fn fix_write_removes_an_unused_chain_in_one_round() {
+    let dir = create_chained_unused_repo();
+    let root = dir.path();
+
+    let written = run_kndo(root, &["fix", ".", "--color", "never"], &[]);
+    assert!(written.status.success());
+    let out = String::from_utf8_lossy(&written.stdout);
+    let lib = fs::read_to_string(root.join("src/lib.ts")).expect("read lib.ts");
+    assert!(!lib.contains("deadCaller"), "{lib}");
+    assert!(!lib.contains("onlyForDead"), "{lib}");
+
+    assert!(
+        out.contains("leaves-demo · finished · 2 fixes written in 1 file"),
+        "{out}"
+    );
+    assert!(
+        out.contains("both edits parsed again with 0 syntax errors"),
+        "{out}"
+    );
+    assert!(out.contains("what is left · no findings"), "{out}");
+}
+
+/// A fix whose code a removal in the same run takes goes with it: the dry
+/// run names it under its own heading, and nothing calls it skipped.
+#[test]
+fn fix_dry_run_names_the_fixes_removed_with_the_code_they_sit_in() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"nested-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    fs::write(
+        root.join("src/main.rs"),
+        "mod extra;\n\nfn main() {\n    println!(\"{}\", 1);\n}\n",
+    )
+    .expect("write main.rs");
+    fs::write(
+        root.join("src/extra.rs"),
+        "pub(crate) mod events {\n    pub(crate) struct Thing;\n\n    impl Thing {\n        \
+         pub(crate) fn make() -> Self {\n            Self\n        }\n    }\n}\n",
+    )
+    .expect("write extra.rs");
+
+    let dry = run_kndo(root, &["fix", ".", "--dry-run", "--color", "never"], &[]);
+    let out = String::from_utf8_lossy(&dry.stdout);
+    assert!(
+        out.contains("removed with the code they sit in · 2 fixes"),
+        "{out}"
+    );
+    assert!(out.contains("`Thing` `make`"), "{out}");
+    assert!(!out.contains("skipped"), "{out}");
 }

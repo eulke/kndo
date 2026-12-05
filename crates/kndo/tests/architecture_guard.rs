@@ -1,6 +1,7 @@
 //! Architectural guard: verifies that all language-agnostic shared crates
 //! (`kndo-model`, `kndo-syntax`, `kndo-graph`, `kndo-analyze`) remain 100% blind
 //! to specific languages, ecosystems, and Tree-sitter grammar node kinds.
+#![cfg(test)]
 
 use std::path::PathBuf;
 
@@ -14,6 +15,18 @@ const NON_CLI_CRATES: &[&str] = &[
     "kndo-analyze",
     "kndo",
     "kndo-mcp",
+];
+
+/// Crates that do not inherit `[workspace.lints]` yet. Cargo refuses
+/// `workspace = true` beside lints of the crate's own, so each of these
+/// forbids `unsafe` with a `[lints.rust]` table copied from the root
+/// `[workspace.lints.rust]`. A crate leaves this list in the commit that makes
+/// it inherit the workspace lints; none joins it.
+const PENDING_LINT_CRATES: &[&str] = &[
+    "kndo-syntax",
+    "kndo-languages",
+    "kndo-graph",
+    "kndo-analyze",
 ];
 
 const FORBIDDEN_UI_DEPS: &[&str] = &["surco", "ratatui", "crossterm", "kndo-cli", "kndo_cli"];
@@ -124,6 +137,88 @@ fn workspace_cargo_tomls_do_not_depend_on_scripting_runtimes() {
             );
         }
     }
+}
+
+#[test]
+fn crates_inherit_the_workspace_lints() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let crates_dir = manifest_dir.parent().expect("crates dir");
+    let root = read_manifest(
+        &crates_dir
+            .parent()
+            .expect("workspace root")
+            .join("Cargo.toml"),
+    );
+    let workspace_rust = root
+        .get("workspace")
+        .and_then(|workspace| workspace.get("lints"))
+        .and_then(|lints| lints.get("rust"))
+        .expect("the root Cargo.toml has `[workspace.lints.rust]`");
+    let pending_lints = toml::Value::Table(toml::Table::from_iter([(
+        "rust".to_string(),
+        workspace_rust.clone(),
+    )]));
+
+    let mut violations = Vec::new();
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(crates_dir).expect("read crates dir") {
+        let crate_dir = entry.expect("dir entry").path();
+        let cargo_toml = crate_dir.join("Cargo.toml");
+        if !cargo_toml.is_file() {
+            continue;
+        }
+        let name = crate_dir
+            .file_name()
+            .expect("crate dir name")
+            .to_string_lossy()
+            .into_owned();
+        let lints = read_manifest(&cargo_toml).get("lints").cloned();
+        let inherits = lints
+            .as_ref()
+            .and_then(|lints| lints.get("workspace"))
+            .and_then(toml::Value::as_bool)
+            == Some(true);
+        if PENDING_LINT_CRATES.contains(&name.as_str()) {
+            found.push(name.clone());
+            if inherits {
+                violations.push(format!(
+                    "`{name}` inherits `[workspace.lints]` now: remove it from \
+                     PENDING_LINT_CRATES in crates/kndo/tests/architecture_guard.rs"
+                ));
+            } else if lints.as_ref() != Some(&pending_lints) {
+                violations.push(format!(
+                    "{}: until the crate inherits `[workspace.lints]`, its only lints are \
+                     `[lints.rust]` copied from the root `[workspace.lints.rust]`",
+                    cargo_toml.display()
+                ));
+            }
+        } else if !inherits {
+            violations.push(format!(
+                "{} does not inherit the workspace lints. Add\n\n[lints]\nworkspace = true\n\n\
+                 so the crate keeps the Safe Rust rule in the root Cargo.toml's `[workspace.lints]`",
+                cargo_toml.display()
+            ));
+        }
+    }
+    for name in PENDING_LINT_CRATES {
+        if !found.iter().any(|found| found == name) {
+            violations.push(format!(
+                "`{name}` is in PENDING_LINT_CRATES but crates/{name}/Cargo.toml does not \
+                 exist: remove it from the list in crates/kndo/tests/architecture_guard.rs"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "A crate is not held to the workspace lints:\n{}",
+        violations.join("\n")
+    );
+}
+
+fn read_manifest(path: &std::path::Path) -> toml::Table {
+    let content = std::fs::read_to_string(path).expect("read Cargo.toml");
+    toml::from_str(&content).expect("parse Cargo.toml")
 }
 
 fn strip_line_comment(line: &str) -> &str {

@@ -25,6 +25,11 @@ pub fn render_report_compact(report: &Report) -> String {
         r.ambiguous,
         r.locals_discarded,
     );
+    if report.health.found_no_entry() {
+        out.push_str(
+            "kndo found no entry point, so only code nothing refers to is reported unused\n",
+        );
+    }
     for f in &report.findings {
         let loc = match f.lines {
             Some(l) => format!("{}:{}", f.subject.render(), l.start),
@@ -50,9 +55,10 @@ pub fn render_report_compact(report: &Report) -> String {
 pub fn render_health_compact(h: &Health) -> String {
     let r = &h.resolution;
     format!(
-        "files: {}\nsymbols: {}\nunused_files: {}\nunused_symbols: {}\ncycles: {}\nresolution_decided: {:.1}% (project={}, external={}, ambiguous={}, locals_discarded={}, unread_spans={})\n",
+        "files: {}\nsymbols: {}\nlive_files: {}\nunused_files: {}\nunused_symbols: {}\ncycles: {}\nresolution_decided: {:.1}% (project={}, external={}, ambiguous={}, locals_discarded={}, unread_spans={})\n",
         h.files,
         h.symbols,
+        h.live_files,
         h.unused_files,
         h.unused_symbols,
         h.cycles,
@@ -176,12 +182,11 @@ pub fn render_fix_outcome_compact(outcome: &kndo_model::FixOutcome) -> String {
     };
     let _ = writeln!(
         out,
-        "kndo fix: {} {verb}, {} skipped | {} files modified, {} files deleted (iterations: {})",
+        "kndo fix: {} {verb}, {} skipped | {} files modified, {} files deleted",
         outcome.applied.len(),
         outcome.skipped.len(),
         outcome.files_modified.len(),
         outcome.files_deleted.len(),
-        outcome.iterations,
     );
     for f in &outcome.applied {
         let _ = writeln!(
@@ -200,6 +205,15 @@ pub fn render_fix_outcome_compact(outcome: &kndo_model::FixOutcome) -> String {
             s.finding_id.as_str(),
             s.title,
             s.reason
+        );
+    }
+    for c in &outcome.covered {
+        let _ = writeln!(
+            out,
+            "  [covered {}] {} — {}",
+            c.finding_id.as_str(),
+            c.title,
+            c.reason
         );
     }
     if !outcome.unified_diff.is_empty() {
@@ -767,6 +781,35 @@ mod tests {
     use smol_str::SmolStr;
     use std::collections::BTreeMap;
 
+    /// The compact report says when kndo found no entry point, and only
+    /// then; the compact health gives the count either way.
+    #[test]
+    fn compact_output_says_when_kndo_found_no_entry_point() {
+        let said = "kndo found no entry point, so only code nothing refers to is reported unused";
+        let report = |live_files| Report {
+            findings: Vec::new(),
+            suppressed: 0,
+            counts: BTreeMap::new(),
+            health: Health {
+                files: 2,
+                live_files,
+                ..Health::default()
+            },
+        };
+        assert!(render_report_compact(&report(0)).contains(said));
+        assert!(!render_report_compact(&report(2)).contains(said));
+        assert!(render_health_compact(&report(0).health).contains("\nlive_files: 0\n"));
+    }
+
+    /// A health saved before `live_files` existed still reads, as zero.
+    #[test]
+    fn a_health_without_live_files_still_reads() {
+        let mut json = serde_json::to_value(Health::default()).unwrap();
+        json.as_object_mut().unwrap().remove("live_files");
+        let health: Health = serde_json::from_value(json).unwrap();
+        assert_eq!(health.live_files, 0);
+    }
+
     #[test]
     fn sarif_report_and_diff_conform_to_v2_1_0() {
         let mut f_boundary = Finding::for_rule(
@@ -814,6 +857,7 @@ mod tests {
             health: Health {
                 files: 4,
                 symbols: 10,
+                live_files: 4,
                 unused_files: 0,
                 unused_symbols: 0,
                 cycles: 1,

@@ -106,6 +106,34 @@ impl Confidence {
     }
 }
 
+/// What a finding asks of its reader, in the order a page shows the piles.
+/// `kndo::triage` holds the rule that puts each finding in one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Pile {
+    /// kndo has a safe fix planned for it.
+    FixNow,
+    /// A warning or an error kndo will not edit, so a person decides.
+    Review,
+    /// One of several findings of one check about one name outside their
+    /// files, which a single change answers together.
+    OneCause,
+    /// Information that asks for nothing.
+    Noted,
+}
+
+impl Pile {
+    pub const ALL: [Pile; 4] = [Pile::FixNow, Pile::Review, Pile::OneCause, Pile::Noted];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FixNow => "fix now",
+            Self::Review => "review",
+            Self::OneCause => "one cause",
+            Self::Noted => "noted",
+        }
+    }
+}
+
 bitflags! {
     /// Reachability colors for a file or symbol in a single pass.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -265,6 +293,16 @@ pub struct Finding {
     pub rule_id: Option<SmolStr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack: Option<SmolStr>,
+    /// The findings this one holds only because of: what uses, imports or
+    /// exposes its subject is itself unused, or internal-only, so this one is
+    /// true only while those are. Sorted, without repeats.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<FindingId>,
+    /// The findings whose code is all that makes this one hold: it is true
+    /// while that code stays, and no longer holds once every one of them is
+    /// fixed or removed. Sorted, without repeats.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_by: Vec<FindingId>,
 }
 
 impl Finding {
@@ -287,6 +325,8 @@ impl Finding {
             message: message.into(),
             rule_id: None,
             pack: None,
+            depends_on: Vec::new(),
+            resolved_by: Vec::new(),
         }
     }
 
@@ -313,7 +353,29 @@ impl Finding {
             message: message.into(),
             rule_id: Some(rule_id),
             pack,
+            depends_on: Vec::new(),
+            resolved_by: Vec::new(),
         }
+    }
+
+    /// Records that this finding holds only while `dependencies` hold, so it is
+    /// never more confident than the least confident of them.
+    pub fn depend_on<'a>(&mut self, dependencies: impl IntoIterator<Item = &'a Finding>) {
+        for dependency in dependencies {
+            self.depends_on.push(dependency.id.clone());
+            self.confidence = self.confidence.max(dependency.confidence);
+        }
+        self.depends_on.sort();
+        self.depends_on.dedup();
+    }
+
+    /// Records that this finding stops holding once every one of `findings`
+    /// is fixed or removed.
+    pub fn resolve_by<'a>(&mut self, findings: impl IntoIterator<Item = &'a Finding>) {
+        self.resolved_by
+            .extend(findings.into_iter().map(|f| f.id.clone()));
+        self.resolved_by.sort();
+        self.resolved_by.dedup();
     }
 }
 
@@ -339,10 +401,23 @@ pub fn sort_findings(findings: &mut [Finding]) {
 pub struct Health {
     pub files: u64,
     pub symbols: u64,
+    /// The files the liveness flood reached from the project's entry points.
+    /// Zero with files present means kndo found no entry point, so any
+    /// reference counts as use and only code nothing refers to is unused.
+    #[serde(default)]
+    pub live_files: u64,
     pub unused_files: u64,
     pub unused_symbols: u64,
     pub cycles: u64,
     pub resolution: ResolutionStats,
+}
+
+impl Health {
+    /// Whether the project has files and the flood reached none of them
+    /// (see [`Health::live_files`]).
+    pub fn found_no_entry(&self) -> bool {
+        self.files > 0 && self.live_files == 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,4 +468,39 @@ pub enum RuleEffect {
     ToolingRoot,
     Witness,
     Exempt,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unused_symbol(name: &str, confidence: Confidence) -> Finding {
+        Finding::new(
+            Check::Unused,
+            Severity::Warning,
+            confidence,
+            Subject::Symbol {
+                path: ProjectPath::new("src/a.rs"),
+                owner: None,
+                name: SmolStr::new(name),
+                nth: 0,
+            },
+            None,
+            format!("function `{name}` is never used"),
+        )
+    }
+
+    #[test]
+    fn depend_on_keeps_ids_sorted_once_and_the_least_confidence() {
+        let a = unused_symbol("a", Confidence::Certain);
+        let b = unused_symbol("b", Confidence::Probable);
+        let mut finding = unused_symbol("c", Confidence::Certain);
+
+        finding.depend_on([&b, &a, &b]);
+
+        let mut expected = vec![a.id.clone(), b.id.clone()];
+        expected.sort();
+        assert_eq!(finding.depends_on, expected);
+        assert_eq!(finding.confidence, Confidence::Probable);
+    }
 }

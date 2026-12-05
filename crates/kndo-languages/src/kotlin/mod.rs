@@ -35,8 +35,19 @@ impl Language for KotlinLanguage {
         "kotlin"
     }
 
+    fn name(&self) -> &'static str {
+        "Kotlin"
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         &["kt", "kts"]
+    }
+
+    fn comment(&self) -> Option<kndo_syntax::Comment> {
+        Some(kndo_syntax::Comment {
+            opens: "//",
+            closes: None,
+        })
     }
 
     fn grammar_for(&self, _path: &ProjectPath) -> tree_sitter::Language {
