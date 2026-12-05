@@ -5,6 +5,7 @@ use kndo_model::{
     ResolutionStats, Span, Symbol, SymbolId, UnitId, UnitSpec,
 };
 use smol_str::SmolStr;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 
 /// One resolved edge from a reference site to a project symbol.
@@ -77,6 +78,8 @@ pub struct CodeGraph {
     pub external_supertypes: HashMap<SymbolId, Vec<SmolStr>>,
     /// Built-in language rules collected from active languages.
     pub language_rules: Vec<kndo_model::LivenessRule>,
+    /// Which symbol each symbol is nested in, from `files`.
+    pub nesting: Nesting,
     /// Aggregate resolution telemetry.
     pub stats: ResolutionStats,
     /// Per-build incremental IR cache telemetry (never included in serialized reports).
@@ -129,6 +132,32 @@ impl CodeGraph {
     pub fn symbol_line_span(&self, id: SymbolId) -> LineSpan {
         let f = self.file(id.file);
         f.line_span(self.symbol(id).span)
+    }
+
+    /// The symbol `id` is nested in, as [`Nesting`] finds it.
+    pub fn enclosing_symbol(&self, id: SymbolId) -> Option<SymbolId> {
+        let file = self.nesting.files.get(id.file.index())?;
+        let parent = file.parents.get(id.index.index()).copied().flatten()?;
+        Some(SymbolId::new(id.file, parent))
+    }
+
+    /// The symbols nested directly in `id`.
+    pub fn nested_symbols(&self, id: SymbolId) -> impl Iterator<Item = SymbolId> + '_ {
+        let file = self.nesting.files.get(id.file.index());
+        let children = file.and_then(|f| f.children.get(id.index.index()));
+        children
+            .into_iter()
+            .flatten()
+            .map(move |&child| SymbolId::new(id.file, child))
+    }
+
+    /// The innermost symbol whose span holds `span` in `file`: the smallest,
+    /// the first of equal ones, as a reference's `enclosing` is found.
+    pub fn innermost_symbol(&self, file: FileId, span: Span) -> Option<SymbolId> {
+        let symbols = &self.files.get(file.index())?.ir.symbols;
+        let nesting = self.nesting.files.get(file.index())?;
+        let innermost = nesting.innermost(symbols, span)?;
+        Some(SymbolId::new(file, innermost))
     }
 
     pub fn incoming_for(&self, id: SymbolId) -> &[ResolvedEdge] {
@@ -188,6 +217,163 @@ impl CodeGraph {
     }
 }
 
+/// Which symbol each symbol of every file is nested in: the smallest other
+/// symbol whose span strictly holds its own, else its `owner`, as for a method
+/// assigned to a type outside the type's body. Every language states symbol
+/// spans, and deleting a symbol's span deletes the symbols inside it, so code
+/// nested in a symbol cannot outlive it.
+#[derive(Debug, Clone, Default)]
+pub struct Nesting {
+    files: Vec<FileNesting>,
+}
+
+impl Nesting {
+    pub fn new(files: &[GraphFile]) -> Self {
+        let files = files.iter().map(|f| FileNesting::new(&f.ir.symbols));
+        Self {
+            files: files.collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct FileNesting {
+    /// The symbol each symbol is nested in.
+    parents: Vec<Option<DeclIdx>>,
+    /// The symbols nested directly in each symbol.
+    children: Vec<Vec<DeclIdx>>,
+    /// The symbols by span start, each before the ones its span holds, then
+    /// by index.
+    by_start: Vec<DeclIdx>,
+    /// The symbols whose parent is their `owner`, not a span holding theirs.
+    owned: Vec<DeclIdx>,
+    /// Two spans overlap without one holding the other, so `by_start` finds
+    /// no innermost symbol and a lookup scans.
+    overlapping: bool,
+}
+
+impl FileNesting {
+    fn new(symbols: &[Symbol]) -> Self {
+        let mut order: Vec<(Span, DeclIdx)> = symbols
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.span, DeclIdx(i as u32)))
+            .collect();
+        order.sort_by_key(|&(span, i)| (span.start, Reverse(span.end), i));
+        let mut parents: Vec<Option<DeclIdx>> = vec![None; symbols.len()];
+        let mut overlapping = false;
+        // The symbols whose spans hold the current one, outermost first, each
+        // with the first symbol of its span.
+        let mut holding: Vec<(Span, DeclIdx)> = Vec::new();
+        for &(span, i) in &order {
+            while let Some(&(top, _)) = holding.last() {
+                if top.encloses(span) {
+                    break;
+                }
+                overlapping |= span.start < top.end;
+                holding.pop();
+            }
+            let parent = holding.iter().rev().find(|&&(s, _)| s != span);
+            if let Some(slot) = parents.get_mut(i.index()) {
+                *slot = parent.map(|&(_, first)| first);
+            }
+            let first = match holding.last() {
+                Some(&(s, first)) if s == span => first,
+                _ => i,
+            };
+            holding.push((span, first));
+        }
+        if overlapping {
+            for (slot, s) in parents.iter_mut().zip(symbols) {
+                *slot = smallest_holding(symbols, s.span, |other| other != s.span);
+            }
+        }
+        let mut owned = Vec::new();
+        for (i, s) in symbols.iter().enumerate() {
+            let i = DeclIdx(i as u32);
+            let Some(owner) = s.owner.filter(|&o| o != i) else {
+                continue;
+            };
+            if parents.get(i.index()) == Some(&None) && !is_nested_in(&parents, owner, i) {
+                if let Some(slot) = parents.get_mut(i.index()) {
+                    *slot = Some(owner);
+                }
+                owned.push(i);
+            }
+        }
+        let mut children: Vec<Vec<DeclIdx>> = vec![Vec::new(); symbols.len()];
+        for (i, parent) in parents.iter().enumerate() {
+            if let Some(list) = parent.and_then(|p| children.get_mut(p.index())) {
+                list.push(DeclIdx(i as u32));
+            }
+        }
+        Self {
+            parents,
+            children,
+            by_start: order.into_iter().map(|(_, i)| i).collect(),
+            owned,
+            overlapping,
+        }
+    }
+
+    /// The innermost symbol whose span holds `span`. When spans nest, it is
+    /// the symbol starting last at or before `span` or one that symbol is
+    /// nested in.
+    fn innermost(&self, symbols: &[Symbol], span: Span) -> Option<DeclIdx> {
+        if self.overlapping {
+            return smallest_holding(symbols, span, |_| true);
+        }
+        let span_of = |d: &DeclIdx| symbols.get(d.index()).map(|s| s.span);
+        let mut at = self
+            .by_start
+            .partition_point(|d| span_of(d).is_some_and(|s| s.start <= span.start));
+        // The first of the symbols sharing that span.
+        while at > 1 && span_of(self.by_start.get(at - 2)?) == span_of(self.by_start.get(at - 1)?) {
+            at -= 1;
+        }
+        let mut current = *self.by_start.get(at.checked_sub(1)?)?;
+        // Each step goes to a strictly larger span.
+        for _ in 0..=symbols.len() {
+            if span_of(&current)?.encloses(span) {
+                return Some(current);
+            }
+            if self.owned.binary_search(&current).is_ok() {
+                return None;
+            }
+            current = self.parents.get(current.index()).copied().flatten()?;
+        }
+        None
+    }
+}
+
+/// Whether `inner` is `outer` or nested in it, as `parents` has it so far.
+fn is_nested_in(parents: &[Option<DeclIdx>], inner: DeclIdx, outer: DeclIdx) -> bool {
+    let mut current = Some(inner);
+    for _ in 0..=parents.len() {
+        match current {
+            Some(c) if c == outer => return true,
+            Some(c) => current = parents.get(c.index()).copied().flatten(),
+            None => return false,
+        }
+    }
+    true
+}
+
+/// The smallest symbol whose span holds `span` and that `counts` accepts by
+/// span, the first of equal ones.
+fn smallest_holding(
+    symbols: &[Symbol],
+    span: Span,
+    counts: impl Fn(Span) -> bool,
+) -> Option<DeclIdx> {
+    symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.span.encloses(span) && counts(s.span))
+        .min_by_key(|&(i, s)| (s.span.end.saturating_sub(s.span.start), i))
+        .map(|(i, _)| DeclIdx(i as u32))
+}
+
 pub fn compute_line_starts(source: &[u8]) -> Vec<u32> {
     let mut starts = vec![0u32];
     for (i, &b) in source.iter().enumerate() {
@@ -196,4 +382,107 @@ pub fn compute_line_starts(source: &[u8]) -> Vec<u32> {
         }
     }
     starts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kndo_model::SymbolKind;
+
+    fn symbols(spans: &[(u32, u32, Option<u32>)]) -> Vec<Symbol> {
+        spans
+            .iter()
+            .map(|&(start, end, owner)| Symbol {
+                name: SmolStr::new("s"),
+                kind: SymbolKind::Function,
+                visibility: kndo_model::Visibility::File,
+                owner: owner.map(DeclIdx),
+                owner_type: None,
+                exported_as: None,
+                additional_exports: Vec::new(),
+                span: Span::new(start, end),
+                name_span: Span::new(start, start),
+                declared_type: None,
+                params: Vec::new(),
+                return_type: None,
+                type_params: Vec::new(),
+                init_ref: None,
+                markers: Vec::new(),
+                body_lines: 1,
+                body_fingerprint: None,
+                cyclomatic: 1,
+                is_static: false,
+            })
+            .collect()
+    }
+
+    fn parents(nesting: &FileNesting) -> Vec<Option<u32>> {
+        nesting.parents.iter().map(|p| p.map(|d| d.0)).collect()
+    }
+
+    #[test]
+    fn a_symbol_is_nested_in_the_smallest_span_strictly_holding_it_else_its_owner() {
+        let file = symbols(&[
+            (0, 100, None),
+            (10, 50, None),
+            (20, 30, None),
+            (60, 70, None),
+            (10, 50, None),
+            (200, 210, Some(0)),
+        ]);
+
+        let nesting = FileNesting::new(&file);
+
+        assert!(!nesting.overlapping);
+        assert_eq!(
+            parents(&nesting),
+            [None, Some(0), Some(1), Some(0), Some(0), Some(0)]
+        );
+        assert_eq!(nesting.children.first().map(Vec::len), Some(4));
+    }
+
+    #[test]
+    fn the_innermost_symbol_is_the_smallest_holding_the_span_and_the_first_of_equal_ones() {
+        let laminar = symbols(&[
+            (0, 100, None),
+            (10, 50, None),
+            (20, 30, None),
+            (60, 70, None),
+            (10, 50, None),
+            (25, 25, None),
+            (200, 210, Some(0)),
+            (205, 208, None),
+        ]);
+        let overlapping = symbols(&[(0, 20, None), (10, 30, None), (12, 14, None)]);
+
+        for file in [laminar, overlapping] {
+            let nesting = FileNesting::new(&file);
+            for start in 0..215 {
+                for end in start..(start + 60).min(215) {
+                    let span = Span::new(start, end);
+                    let scanned = smallest_holding(&file, span, |_| true);
+                    assert_eq!(nesting.innermost(&file, span), scanned, "{span:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spans_that_overlap_without_holding_are_nested_by_a_scan() {
+        let file = symbols(&[(0, 20, None), (10, 30, None), (12, 14, None)]);
+
+        let nesting = FileNesting::new(&file);
+
+        assert!(nesting.overlapping);
+        assert_eq!(parents(&nesting), [None, None, Some(0)]);
+    }
+
+    #[test]
+    fn an_owner_that_would_close_a_cycle_is_no_parent() {
+        let file = symbols(&[(0, 100, Some(1)), (10, 20, None)]);
+
+        let nesting = FileNesting::new(&file);
+
+        assert_eq!(parents(&nesting), [None, Some(0)]);
+    }
 }

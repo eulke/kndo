@@ -1,4 +1,4 @@
-use crate::graph::{CodeGraph, GraphFile, ResolvedEdge};
+use crate::graph::{CodeGraph, GraphFile, Nesting, ResolvedEdge};
 use kndo_model::{
     AmbiguityReason, DeclIdx, FileIR, FileId, ImportResolution, ImportShape, ImportTiming,
     LivenessRule, ManifestIncomplete, ProjectPath, Receiver, RefIdx, Resolution, ResolutionStats,
@@ -604,6 +604,7 @@ pub fn assemble_and_resolve(
         .collect();
 
     CodeGraph {
+        nesting: Nesting::new(&files),
         files,
         path_to_file,
         project_files: all_paths.to_vec(),

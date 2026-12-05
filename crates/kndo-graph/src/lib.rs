@@ -16,7 +16,7 @@ pub mod source;
 pub use cache::{
     CacheConfig, CacheKey, CacheStats, CachedFile, DiskIrCache, IrCache, MemoryIrCache,
 };
-pub use graph::{CodeGraph, GraphFile, ResolvedEdge};
+pub use graph::{CodeGraph, GraphFile, Nesting, ResolvedEdge};
 pub use project::{BuiltGraphParts, GraphBuilder, GraphError, PackResolveInput, PackResolver};
 pub use query::{EdgeView, ImpactResult, NodeDescription, NodeRef, SearchHit, Usage, Usages};
 pub use source::{DiskSource, FileSource, GitSource, MemorySource};

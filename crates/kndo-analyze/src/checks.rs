@@ -1858,7 +1858,7 @@ fn collect_unit_external_imports_for_undeclared<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kndo_graph::GraphFile;
+    use kndo_graph::{GraphFile, Nesting};
     use kndo_model::{FileIR, Import, ImportShape, LanguageSemantics, Span, Symbol, UnitId};
 
     fn make_graph_with_file(
@@ -1890,6 +1890,7 @@ mod tests {
         let mut path_to_file = BTreeMap::new();
         path_to_file.insert(ProjectPath::new(path), FileId(0));
         CodeGraph {
+            nesting: Nesting::new(std::slice::from_ref(&gf)),
             files: vec![gf],
             path_to_file,
             project_files: vec![ProjectPath::new(path)],

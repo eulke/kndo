@@ -11,7 +11,8 @@
 //! one analysis instead of one layer per `kndo fix` round. A parse-error span
 //! has no known enclosing symbol, so it stays evidence.
 //!
-//! Code nested in an unused symbol, such as the constructor of an unused class,
+//! Code nested in an unused symbol, such as the constructor of an unused class
+//! or a function declared in an unused function (see `kndo_graph::Nesting`),
 //! is removed with it, so it is unused code too, unless it is used: then so is
 //! the code it is nested in, which cannot go without it, and so is what they
 //! refer to. A member declared outside its type's body, as in a Rust `impl`
@@ -81,7 +82,7 @@ impl UnusedCode {
         if self.symbols.is_empty() {
             return self.finding_for(file, None);
         }
-        self.finding_for(file, innermost_symbol(graph, file, span))
+        self.finding_for(file, graph.innermost_symbol(file, span))
     }
 
     /// Whether used code has an ambiguous reference that can target `sid`, as
@@ -216,7 +217,6 @@ pub fn compute_unused_code(
     let unused_from = |from: Option<SymbolId>| {
         from.filter(|&s| has_any_live_file && nearest_unused(graph, s, &unused, &is_used).is_some())
     };
-    let nested = nested_symbols(graph, &candidates);
     for candidate in &candidates {
         let Some(sid) = candidate.symbol else {
             continue;
@@ -250,7 +250,8 @@ pub fn compute_unused_code(
         // Code that cannot outlive the candidate: what is nested in it and
         // its members declared outside its body. Used, it keeps the
         // candidate; unused, it releases the candidate when it is used,
-        // without being what the candidate's finding depends on.
+        // without being what the candidate's finding depends on. Code nested
+        // in an unused member is that member's to weigh.
         let outside_body = graph
             .type_members
             .get(&sid)
@@ -262,12 +263,14 @@ pub fn compute_unused_code(
                     && (!has_any_live_file || liveness.is_file_alive(member.file))
             });
         let mut members: Vec<SymbolId> = Vec::new();
-        for member in outside_body.chain(nested_in(&nested, sid)) {
+        let mut inside: Vec<SymbolId> = outside_body.chain(graph.nested_symbols(sid)).collect();
+        while let Some(member) = inside.pop() {
             if has_live_use {
                 break;
             }
             match unused_from(Some(member)) {
-                Some(from) => members.push(from),
+                Some(from) if from == member => members.push(from),
+                Some(_) => inside.extend(graph.nested_symbols(member)),
                 None => has_live_use = true,
             }
         }
@@ -289,23 +292,12 @@ pub fn compute_unused_code(
     }
 
     // Greatest fixed point. A symbol out of the set is used code, and so is
-    // what it and the code nested in it refer to.
-    let mut now_used: HashSet<SymbolId> = HashSet::new();
+    // what it and the code nested in it refer to: `uses` holds those
+    // references under the unused symbol they sit in.
     while let Some(dropped) = queue.pop_front() {
-        let mut stack = vec![dropped];
-        while let Some(sid) = stack.pop() {
-            if !now_used.insert(sid) {
-                continue;
-            }
-            for &target in uses.get(&sid).into_iter().flatten() {
-                if unused.remove(&target) {
-                    queue.push_back(target);
-                }
-            }
-            for &member in nested.get(&sid).into_iter().flatten() {
-                if !unused.contains(&member) && !is_used(member) {
-                    stack.push(member);
-                }
+        for &target in uses.get(&dropped).into_iter().flatten() {
+            if unused.remove(&target) {
+                queue.push_back(target);
             }
         }
     }
@@ -313,7 +305,8 @@ pub fn compute_unused_code(
     // The candidate whose finding removes the code at `span` in `file`.
     let unused_at = |file: FileId, span: Span| match file_candidate_of.get(&file) {
         Some(&index) => Some(index),
-        None => innermost_symbol(graph, file, span)
+        None => graph
+            .innermost_symbol(file, span)
             .and_then(|s| nearest_unused(graph, s, &unused, &is_used))
             .and_then(|s| candidate_of.get(&s).copied()),
     };
@@ -403,7 +396,6 @@ pub fn compute_unused_code(
         &used_importers,
         &unused,
         &is_used,
-        &nested,
     )
 }
 
@@ -416,7 +408,7 @@ fn nearest_unused(
     is_used: &impl Fn(SymbolId) -> bool,
 ) -> Option<SymbolId> {
     let mut current = sid;
-    // An owner encloses its members, so the chain ends; the bound guards a malformed IR.
+    // Nesting has no cycle, so the chain ends; the bound guards against one.
     for _ in 0..=graph.file(sid.file).ir.symbols.len() {
         if unused.contains(&current) {
             return Some(current);
@@ -424,55 +416,9 @@ fn nearest_unused(
         if is_used(current) {
             return None;
         }
-        let owner = graph.symbol(current).owner?;
-        current = SymbolId::new(current.file, owner);
+        current = graph.enclosing_symbol(current)?;
     }
     None
-}
-
-/// The innermost symbol whose span holds `span` in `file`.
-fn innermost_symbol(graph: &CodeGraph, file: FileId, span: Span) -> Option<SymbolId> {
-    graph
-        .file(file)
-        .ir
-        .symbols
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.span.start <= span.start && span.end <= s.span.end)
-        .min_by_key(|(_, s)| s.span.end.saturating_sub(s.span.start))
-        .map(|(i, _)| SymbolId::new(file, DeclIdx(i as u32)))
-}
-
-/// Every symbol nested in `sid`, at any depth, as `nested` lists them.
-fn nested_in(nested: &HashMap<SymbolId, Vec<SymbolId>>, sid: SymbolId) -> Vec<SymbolId> {
-    let mut found = Vec::new();
-    let mut stack: Vec<SymbolId> = nested.get(&sid).cloned().unwrap_or_default();
-    while let Some(inner) = stack.pop() {
-        found.push(inner);
-        stack.extend(nested.get(&inner).into_iter().flatten());
-    }
-    found
-}
-
-/// The symbols directly nested in each symbol, in the files with a candidate.
-fn nested_symbols(graph: &CodeGraph, candidates: &[Candidate]) -> HashMap<SymbolId, Vec<SymbolId>> {
-    let files: HashSet<FileId> = candidates
-        .iter()
-        .filter(|c| c.symbol.is_some())
-        .map(|c| c.file)
-        .collect();
-    let mut nested: HashMap<SymbolId, Vec<SymbolId>> = HashMap::new();
-    for file in files {
-        for (i, sym) in graph.file(file).ir.symbols.iter().enumerate() {
-            if let Some(owner) = sym.owner {
-                nested
-                    .entry(SymbolId::new(file, owner))
-                    .or_default()
-                    .push(SymbolId::new(file, DeclIdx(i as u32)));
-            }
-        }
-    }
-    nested
 }
 
 /// The `unused` finding the check could produce for each file and symbol, in
@@ -622,7 +568,6 @@ fn build_unused_code(
     used_importers: &HashMap<usize, Vec<FileId>>,
     unused: &HashSet<SymbolId>,
     is_used: &impl Fn(SymbolId) -> bool,
-    nested: &HashMap<SymbolId, Vec<SymbolId>>,
 ) -> UnusedCode {
     let mut out = UnusedCode::default();
     for (index, (candidate, on)) in candidates.iter().zip(dependencies).enumerate() {
@@ -672,13 +617,13 @@ fn build_unused_code(
             }
             Some(sid) if unused.contains(&sid) => {
                 out.symbols.insert(sid, index);
-                let mut stack: Vec<SymbolId> = nested.get(&sid).cloned().unwrap_or_default();
+                let mut stack: Vec<SymbolId> = graph.nested_symbols(sid).collect();
                 while let Some(member) = stack.pop() {
                     if unused.contains(&member) || is_used(member) {
                         continue;
                     }
                     out.symbols.insert(member, index);
-                    stack.extend(nested.get(&member).into_iter().flatten());
+                    stack.extend(graph.nested_symbols(member));
                 }
             }
             _ => {}
@@ -691,7 +636,7 @@ fn build_unused_code(
 mod tests {
     use super::*;
     use crate::liveness::compute_liveness;
-    use kndo_graph::{GraphFile, ResolvedEdge};
+    use kndo_graph::{GraphFile, Nesting, ResolvedEdge};
     use kndo_model::{
         AmbiguityReason, FileIR, FileRole, FindingId, Import, ImportShape, ImportTiming,
         LanguageSemantics, LivenessRule, ProjectPath, Receiver, RefIdx, RefKind, Reference,
@@ -726,6 +671,7 @@ mod tests {
                     subtypes: HashMap::new(),
                     external_supertypes: HashMap::new(),
                     language_rules: Vec::new(),
+                    nesting: Nesting::default(),
                     stats: Default::default(),
                     cache_stats: Default::default(),
                 },
@@ -790,6 +736,7 @@ mod tests {
             if let Some(owner) = owner {
                 self.graph.type_members.entry(owner).or_default().push(sid);
             }
+            self.graph.nesting = Nesting::new(&self.graph.files);
             sid
         }
 

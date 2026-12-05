@@ -4893,3 +4893,51 @@ fn an_export_the_user_keeps_still_exposes_the_types_in_its_signature() {
         assert!(internal_only.is_empty(), "{config}: {internal_only:?}");
     }
 }
+
+#[test]
+fn a_kept_function_keeps_the_function_it_is_nested_in_and_what_it_calls() {
+    let ts = |keep: &str| {
+        format!(
+            "export function main() {{ return 3; }}\nfunction outer() {{\n{keep}  \
+             function retainedInner() {{ return downstream(); }}\n  return 18;\n}}\n\
+             function downstream() {{ return 23; }}\n"
+        )
+    };
+    let suppressed = ts("  // kndo-ignore: unused -- registered with external host\n");
+    let exempt = ts("");
+    let package = r#"{"name":"fixture","private":true,"main":"index.ts"}"#;
+    let pyproject = "[project]\nname = \"edge\"\nversion = \"0.1.0\"\n\n\
+                     [project.scripts]\nedge = \"app.main:main\"\n";
+    let python = "def main():\n    return 42\n\ndef _outer():\n    \
+                  # kndo-ignore: unused -- documentation hook\n    def _keep():\n        \
+                  return _target() + 3\n    return 6\n\ndef _target():\n    return 12\n";
+    let projects: [Vec<(&str, &str)>; 3] = [
+        vec![("package.json", package), ("index.ts", &suppressed)],
+        vec![
+            ("package.json", package),
+            ("index.ts", &exempt),
+            (
+                "kndo.toml",
+                "[overrides]\nexempt_symbols = [\"*#retainedInner\"]\n",
+            ),
+        ],
+        vec![
+            ("pyproject.toml", pyproject),
+            ("app/__init__.py", ""),
+            ("app/main.py", python),
+        ],
+    ];
+    for files in projects {
+        let ws = Kndo::from_memory(files.clone()).unwrap();
+
+        let report = ws.check(CheckOptions::default());
+
+        let unused: Vec<String> = report
+            .findings
+            .iter()
+            .filter(|f| f.check == Check::Unused)
+            .map(|f| f.message.clone())
+            .collect();
+        assert!(unused.is_empty(), "{:?}: {unused:?}", files.last());
+    }
+}

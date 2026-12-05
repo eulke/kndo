@@ -7,7 +7,7 @@ use kndo_analyze::{
     undeclared_dependencies, unresolved_imports, unused_dependencies,
 };
 use kndo_graph::cache::CacheStats;
-use kndo_graph::{CodeGraph, GraphFile, ResolvedEdge};
+use kndo_graph::{CodeGraph, GraphFile, Nesting, ResolvedEdge};
 use kndo_model::{
     ApiSurface, BoundaryRule, CallMatcher, Check, Confidence, DeclIdx, DepScope, DependencySpec,
     FileIR, FileId, FileRole, ImpliedDepRule, Import, ImportResolution, ImportShape, ImportTiming,
@@ -48,6 +48,7 @@ fn empty_graph() -> CodeGraph {
         subtypes: HashMap::new(),
         external_supertypes: HashMap::new(),
         language_rules: Vec::new(),
+        nesting: Nesting::default(),
         stats: ResolutionStats::default(),
         cache_stats: CacheStats::default(),
     }
@@ -107,6 +108,7 @@ fn add_file(graph: &mut CodeGraph, gf: GraphFile) {
     graph.files.push(gf);
     graph.file_imports.push(Vec::new());
     graph.file_imported_by.push(Vec::new());
+    graph.nesting = Nesting::new(&graph.files);
 }
 
 fn wire_hierarchy(graph: &mut CodeGraph) {
