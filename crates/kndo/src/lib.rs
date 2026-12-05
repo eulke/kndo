@@ -17,7 +17,7 @@ pub use config::{ProjectConfig, parse_project_config, parse_rule_pack};
 #[cfg(feature = "analyze")]
 pub use fix::{
     FixOptions, FixPreview, FixVerification, LineDelta, SyntaxErrors, certain_enough_to_edit,
-    dependency_fixes, drop_fixes_missing_dependencies, used_importers,
+    dependency_fixes, drop_fixes_missing_dependencies, remaining_findings, used_importers,
 };
 #[cfg(feature = "analyze")]
 pub use keep::{KeepPlan, KeepRefused};

@@ -497,6 +497,60 @@ pub fn used_importers(ws: &Workspace, findings: &[Finding], finding: &Finding) -
     importers
 }
 
+/// The findings of `findings`, the report `written` was planned from, that
+/// stay once `written` is on disk: all but those whose fix is written and
+/// those whose subject sits in a file deleted or code removed. Analysing
+/// the edited project again finds these, ids and all, so `kndo fix` says
+/// what is left without that second analysis.
+pub fn remaining_findings(ws: &Workspace, findings: &[Finding], written: &[Fix]) -> Vec<Finding> {
+    let fixed: HashSet<&FindingId> = written.iter().map(|fix| &fix.finding_id).collect();
+    let ops = || written.iter().flat_map(|fix| &fix.ops);
+    let deleted: HashSet<&ProjectPath> = ops()
+        .filter_map(|op| match op {
+            FileOp::DeleteFile { path } => Some(path),
+            FileOp::Edit(_) => None,
+        })
+        .collect();
+    let removals: Vec<&TextEdit> = ops()
+        .filter_map(|op| match op {
+            FileOp::Edit(edit) if edit.replacement.trim().is_empty() => Some(edit),
+            _ => None,
+        })
+        .collect();
+    let removed = |path: &ProjectPath, span: Option<Span>| {
+        deleted.contains(path)
+            || span.is_some_and(|span| {
+                removals.iter().any(|edit| {
+                    &edit.path == path && edit.span.start <= span.start && span.end <= edit.span.end
+                })
+            })
+    };
+    let inside_removed_code = |finding: &Finding| match &finding.subject {
+        Subject::File { path } => deleted.contains(path),
+        Subject::Cycle { files } => files.iter().any(|path| deleted.contains(path)),
+        Subject::Symbol { path, .. } => removed(path, symbol_span(ws, finding).map(|(_, s)| s)),
+        Subject::Import { path, specifier } => {
+            let file = ws.graph.file_by_path(path);
+            let import = file.and_then(|file| {
+                file.ir.imports.iter().find(|import| {
+                    &import.specifier == specifier
+                        && finding.lines.map(|lines| lines.start)
+                            == Some(file.line_of(import.span.start))
+                })
+            });
+            removed(path, import.map(|import| import.span))
+        }
+        Subject::Dependency { .. } | Subject::Unit { .. } | Subject::Dir { .. } | Subject::Repo => {
+            false
+        }
+    };
+    findings
+        .iter()
+        .filter(|f| !fixed.contains(&f.id) && !inside_removed_code(f))
+        .cloned()
+        .collect()
+}
+
 /// Apply `opts` in either preview (`dry_run = true`) or write (`dry_run = false`) mode,
 /// supporting fixed-point `--cascade` cleanup backed by the incremental IR cache.
 pub fn apply_fixes(

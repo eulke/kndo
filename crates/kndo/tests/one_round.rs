@@ -1,17 +1,18 @@
 //! One analysis says everything a round of fixes leaves behind: after writing
 //! every fix planned for the first report, in one round, a second analysis of
-//! the edited project holds exactly the first report's findings, minus the
-//! ones whose fix was written, minus the ones whose subject sat inside code a
-//! written fix removed. Nothing new, nothing else missing, and no fix removes
-//! what code that stays still uses, nor leaves an import that stays naming
-//! nothing. Each project pairs a fix with the checks its edit could change,
-//! and runs as `kndo fix` and as `kndo fix --unsafe`.
+//! the edited project holds exactly what `remaining_findings` reads from the
+//! first report, ids and all: its findings minus the ones whose fix was
+//! written, minus the ones whose subject sat inside code a written fix
+//! removed. Nothing new, nothing else missing, and no fix removes what code
+//! that stays still uses, nor leaves an import that stays naming nothing.
+//! Each project pairs a fix with the checks its edit could change, and runs
+//! as `kndo fix` and as `kndo fix --unsafe`.
 #![cfg(test)]
 
 use kndo::analyze::CheckOptions;
 use kndo::{
-    Check, Confidence, DiskSource, FileOp, Finding, FindingId, Fix, FixOptions, FixOutcome,
-    ImportResolution, ImportShape, Kndo, LineSpan, Report, Subject, Visibility, Workspace,
+    Check, Confidence, DiskSource, Finding, FindingId, Fix, FixOptions, FixOutcome,
+    ImportResolution, ImportShape, Kndo, Report, Visibility, Workspace, remaining_findings,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -30,6 +31,8 @@ fn open(dir: &Path) -> Workspace {
 struct Round {
     first: Report,
     written: FixOutcome,
+    /// What the library says the round leaves, read from `first`.
+    remaining: Vec<Finding>,
     second: Report,
     dangling: Vec<String>,
 }
@@ -71,6 +74,7 @@ fn one_round(files: &[(&str, &str)], include_unsafe: bool) -> Round {
     let written = ws
         .apply_selected_fixes(&first.findings, &fixes, false)
         .unwrap();
+    let remaining = remaining_findings(&ws, &first.findings, &written.applied);
     let edited = open(dir.path());
     let second = edited.check(CheckOptions::default());
     let after = import_bindings(&edited);
@@ -82,6 +86,7 @@ fn one_round(files: &[(&str, &str)], include_unsafe: bool) -> Round {
     Round {
         first,
         written,
+        remaining,
         second,
         dangling,
     }
@@ -114,70 +119,16 @@ fn import_bindings(ws: &Workspace) -> BTreeMap<String, bool> {
     bindings
 }
 
-/// The bytes of `lines` in `text` from their first non-blank byte to the
-/// end of their last non-blank one.
-fn non_blank_bytes(text: &str, lines: LineSpan) -> (usize, usize) {
-    let mut start = 0;
-    let mut end = 0;
-    let mut at = 0;
-    for (number, line) in (1..).zip(text.split_inclusive('\n')) {
-        if number == lines.start {
-            start = at + (line.len() - line.trim_start().len());
-        }
-        if number == lines.end {
-            end = at + line.trim_end().len();
-        }
-        at += line.len();
-    }
-    (start, end)
-}
-
-/// Whether `finding`'s subject sat inside code a written fix removed: a file
-/// a fix deleted, or lines whose every non-blank byte one removal (an edit
-/// whose replacement is blank) covered, read from `files` as written before
-/// the round. A cycle goes with any of its files.
-fn inside_removed_code(finding: &Finding, written: &[Fix], files: &[(&str, &str)]) -> bool {
-    let ops = || written.iter().flat_map(|fix| &fix.ops);
-    let deleted = |path: &kndo::ProjectPath| {
-        ops().any(|op| matches!(op, FileOp::DeleteFile { path: p } if p == path))
-    };
-    match &finding.subject {
-        Subject::File { path } => deleted(path),
-        Subject::Cycle { files: cycle } => cycle.iter().any(deleted),
-        Subject::Symbol { path, .. } | Subject::Import { path, .. } => {
-            let text = files.iter().find(|(p, _)| *p == path.as_str());
-            let (Some(lines), Some((_, text))) = (finding.lines, text) else {
-                return deleted(path);
-            };
-            let (start, end) = non_blank_bytes(text, lines);
-            deleted(path)
-                || ops().any(|op| {
-                    matches!(op, FileOp::Edit(edit) if &edit.path == path
-                        && edit.replacement.trim().is_empty()
-                        && edit.span.start as usize <= start
-                        && end <= edit.span.end as usize)
-                })
-        }
-        _ => false,
-    }
-}
-
 fn describe(f: &Finding) -> String {
     format!("{} {}: {}", f.check.as_str(), f.subject.render(), f.message)
 }
 
-/// Asserts the invariant of this file on `round`, made from `files`.
-fn assert_holds(round: &Round, files: &[(&str, &str)], mode: &str) {
+/// Asserts the invariant of this file on `round`.
+fn assert_holds(round: &Round, mode: &str) {
     let written = &round.written.applied;
     let fixed: BTreeSet<&FindingId> = written.iter().map(|fix| &fix.finding_id).collect();
-    let gone = |f: &Finding| fixed.contains(&f.id) || inside_removed_code(f, written, files);
-    let expected: BTreeSet<&FindingId> = round
-        .first
-        .findings
-        .iter()
-        .filter(|f| !gone(f))
-        .map(|f| &f.id)
-        .collect();
+    let expected: BTreeSet<&FindingId> = round.remaining.iter().map(|f| &f.id).collect();
+    let gone = |f: &Finding| !expected.contains(&f.id);
     let second: BTreeSet<&FindingId> = round.second.findings.iter().map(|f| &f.id).collect();
     let new: Vec<String> = round
         .second
@@ -223,9 +174,9 @@ fn assert_holds(round: &Round, files: &[(&str, &str)], mode: &str) {
 /// asserts the invariant on each, and returns both rounds.
 fn assert_one_round_holds(files: &[(&str, &str)]) -> (Round, Round) {
     let safe = one_round(files, false);
-    assert_holds(&safe, files, "kndo fix");
+    assert_holds(&safe, "kndo fix");
     let unsafe_too = one_round(files, true);
-    assert_holds(&unsafe_too, files, "kndo fix --unsafe");
+    assert_holds(&unsafe_too, "kndo fix --unsafe");
     (safe, unsafe_too)
 }
 
