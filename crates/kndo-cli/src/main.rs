@@ -992,7 +992,13 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
             match ctx.format {
                 OutputFormat::Json => write_json(serde_json::to_string_pretty(&hits))?,
                 _ => {
-                    let doc = views::misc::find_doc(&query, &hits);
+                    let doc = views::graph::find_doc(views::graph::FindViewCtx {
+                        query: &query,
+                        kind: kind.as_deref(),
+                        limit,
+                        hits: &hits,
+                        rerun: &views::check::Rerun::new(&root),
+                    });
                     emit_doc(&doc, ctx.format, ctx.color, "kndo find")?;
                 }
             }

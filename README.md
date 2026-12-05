@@ -101,7 +101,7 @@ kndo impact src/client.ts#Client
 | `kndo health [PATH]` | How far references resolved, by kind and by language, and what there is to clean |
 | `kndo baseline [PATH]` | Snapshot current findings to `.kndo/baseline.json` for gradual adoption |
 | `kndo explore [PATH]` | Interactive full-screen code-graph and findings TUI browser |
-| `kndo find <QUERY>` | Search files and symbols (`--kind`, `--limit`) |
+| `kndo find <QUERY>` | Search files and symbols by name: kind, name and `path:line` per match (`--kind`, `--limit`) |
 | `kndo describe <SEL>` | Inspect one file or symbol (`path`, `path#name`, `path#Owner.name`) |
 | `kndo uses <SEL>` | Direct outgoing dependencies of a file or symbol |
 | `kndo used-by <SEL>` | Direct incoming callers/references to a file or symbol |

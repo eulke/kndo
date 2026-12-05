@@ -556,6 +556,96 @@ fn color_flags_and_no_color_env_are_honored() {
     );
 }
 
+/// A project whose `Client` is used from two files, its own file, and a
+/// test file.
+fn create_links_repo() -> TempDir {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    let files = [
+        (
+            "package.json",
+            r#"{ "name": "links-demo", "version": "1.0.0", "devDependencies": { "vitest": "2.0.0" } }"#,
+        ),
+        (
+            "src/client.ts",
+            "export class Client {\n    send(): number {\n        return 1;\n    }\n}\n\n\
+             export function makeClient(): Client {\n    return new Client();\n}\n",
+        ),
+        (
+            "src/app.ts",
+            "import { Client, makeClient } from \"./client\";\n\n\
+             export function run(): number {\n    const a: Client = makeClient();\n    \
+             const b: Client = new Client();\n    return a.send() + b.send();\n}\n\n\
+             export function check(c: Client): number {\n    return c.send();\n}\n",
+        ),
+        (
+            "src/admin.ts",
+            "import { Client } from \"./client\";\n\n\
+             export function audit(c: Client): number {\n    return c.send();\n}\n",
+        ),
+        (
+            "src/client.test.ts",
+            "import { Client } from \"./client\";\nimport { run } from \"./app\";\n\
+             import { audit } from \"./admin\";\nimport { check } from \"./app\";\n\n\
+             export function sends(): number {\n    const c = new Client();\n    \
+             return c.send() + run() + audit(c) + check(c);\n}\n",
+        ),
+    ];
+    for (path, text) in files {
+        fs::write(root.join(path), text).expect("write fixture");
+    }
+    dir
+}
+
+#[test]
+fn find_names_each_match_and_who_refers_to_the_first() {
+    let dir = create_links_repo();
+    let root = dir.path();
+
+    let page = run_kndo(root, &["find", "send"], &[]);
+    let page = String::from_utf8_lossy(&page.stdout);
+    assert!(page.starts_with("2 symbols match `send`\n"), "{page}");
+    assert_eq!(cells(&page, "method"), "Client.send src/client.ts:2");
+    assert_eq!(cells(&page, "function"), "sends src/client.test.ts:6");
+    assert_eq!(
+        cells(&page, "kndo used-by src/client.ts#Client.send"),
+        "who refers to the method"
+    );
+
+    // At the limit the page counts the first matches and offers more.
+    let limited = run_kndo(
+        root,
+        &["find", "send", "--limit", "1", "--root", "src/.."],
+        &[],
+    );
+    let limited = String::from_utf8_lossy(&limited.stdout);
+    assert!(
+        limited.starts_with("the first 1 symbol that matches `send`\n"),
+        "{limited}"
+    );
+    assert!(
+        limited.contains("kndo used-by src/client.ts#Client.send --root src/.."),
+        "{limited}"
+    );
+    assert_eq!(
+        cells(&limited, "kndo find send --root src/.. --limit 2"),
+        "see past the first 1"
+    );
+
+    let none = run_kndo(root, &["find", "zzz"], &[]);
+    assert!(none.status.success());
+    let none = String::from_utf8_lossy(&none.stdout);
+    assert_eq!(
+        none,
+        "nothing matches `zzz`\n  try part of the name; find matches any path or name that contains it\n"
+    );
+    let kind = run_kndo(root, &["find", "zzz", "--kind", "class"], &[]);
+    let kind = String::from_utf8_lossy(&kind.stdout);
+    assert!(kind.starts_with("no class matches `zzz`\n"), "{kind}");
+    assert_eq!(cells(&kind, "kndo find zzz"), "look in every kind");
+}
+
 #[test]
 fn health_cautions_only_where_it_shows_why() {
     let dir = TempDir::new().expect("tempdir");

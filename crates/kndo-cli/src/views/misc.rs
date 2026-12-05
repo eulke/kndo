@@ -1,9 +1,9 @@
-//! Surco `Doc` views for `init`, `packs`, `baseline`, `find`, `describe`, `uses`, `used-by`.
+//! Surco `Doc` views for `init`, `packs`, `baseline`, `describe`, `uses`, `used-by`.
 
 use crate::views::counted;
 use kndo::format::format_detect_spec;
 use kndo::rule_packs::{self, LoadedLocalPack, PackInspect, PackSummary};
-use kndo::{EdgeView, NodeDescription, SearchHit};
+use kndo::{EdgeView, NodeDescription};
 use std::collections::HashSet;
 use std::path::Path;
 use surco_core::components::{
@@ -317,40 +317,6 @@ pub fn baseline_doc(saved: &Path, finding_count: usize) -> Doc {
             "kndo check --baseline",
             "compare future edits against this baseline",
         ))
-}
-
-/// Build the Surco `Doc` for `kndo find`.
-pub fn find_doc(query: &str, hits: &[SearchHit]) -> Doc {
-    let headline = Headline::done(format!("{} for \"{query}\"", counted(hits.len(), "match")));
-    let doc = Doc::new().with(headline);
-
-    if hits.is_empty() {
-        return doc.with(Noted::new(Mark::Absent, "no matches"));
-    }
-
-    let mut table = Table::new(vec![
-        Column::new("selector", Holds::Words),
-        Column::new("kind", Holds::Words),
-        Column::new("lines", Holds::Rest),
-    ]);
-
-    for h in hits {
-        let lines_str = match h.lines {
-            Some(l) => format!("L{}-{}", l.start, l.end),
-            None => String::new(),
-        };
-        table = table.row(Row::new(vec![
-            Cell::toned(Tone::Strong, h.selector.as_str()),
-            Cell::toned(Tone::Muted, h.kind.as_str()),
-            Cell::toned(Tone::Muted, lines_str),
-        ]));
-    }
-
-    let next = Next::one(
-        format!("kndo describe {}", hits[0].selector),
-        "inspect visibility, lines & edges",
-    );
-    doc.with(table).with(next)
 }
 
 /// Build the Surco `Doc` for `kndo describe`.

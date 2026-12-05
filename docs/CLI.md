@@ -133,8 +133,9 @@ Saves the current finding IDs to `.kndo/baseline.json`. Commit this file to adop
 
 ### Graph Navigation
 
-All navigation commands accept selectors of the form `path`, `path#Symbol`, or `path#Owner.member` (plus `--root <PATH>` and global `--format text|json|markdown|html`):
+All navigation commands accept selectors of the form `path`, `path#Symbol`, or `path#Owner.member` (plus `--root <PATH>` and global `--format text|json|markdown|html`). A place in a file reads `path:43`, or `path:43-58` for a range.
 
+- `find` says how many files and symbols match, then one row per match: its kind, its name inside its file (`Surface.curtain`), and `path:line`, in rank order. `next` offers `kndo used-by` for the first match; at `--limit` it counts the first matches and offers a larger limit. With no match it says so and what to try.
 - `trace` renders a dependency flowchart (`--dig` expands node labels to full selectors).
 - `impact` renders a transitive blast-radius tree (capped at 60 nodes unless `--dig` is passed).
 

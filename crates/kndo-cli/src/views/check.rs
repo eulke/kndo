@@ -105,11 +105,21 @@ impl Rerun {
     }
 
     /// A graph query (`uses`, `used-by`, `impact`) about `selector` in this project.
-    fn graph(&self, command: &str, selector: &str) -> String {
+    pub(crate) fn graph(&self, command: &str, selector: &str) -> String {
         match self.at() {
             Some(root) => format!("kndo {command} {} --root {root}", shell_word(selector)),
             None => format!("kndo {command} {}", shell_word(selector)),
         }
+    }
+
+    /// `kndo find` for `query` in this project, among symbols of `kind`
+    /// when one is named, showing up to `limit` matches.
+    pub(crate) fn find(&self, query: &str, kind: Option<&str>, limit: Option<usize>) -> String {
+        let mut said = vec![format!("kndo find {}", shell_word(query))];
+        said.extend(self.at().map(|root| format!("--root {root}")));
+        said.extend(kind.map(|kind| format!("--kind {}", shell_word(kind))));
+        said.extend(limit.map(|limit| format!("--limit {limit}")));
+        said.join(" ")
     }
 
     /// `git diff` over this project.

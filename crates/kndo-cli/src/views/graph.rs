@@ -1,13 +1,118 @@
-//! `kndo trace` and `kndo impact` Surco `Doc` views (`Diagram` and `Element::Tree`).
+//! The graph commands as Surco `Doc`s: `kndo find`, `trace` and `impact`.
+//!
+//! A place in a file reads `path:43`, or `path:43-58` for a range.
 
-use crate::views::counted;
-use kndo::{FileId, ImpactResult, NodeRef, ProjectPath, SymbolId, Workspace};
+use crate::views::check::Rerun;
+use crate::views::{counted, one_row};
+use kndo::{FileId, ImpactResult, NodeRef, ProjectPath, SearchHit, SymbolId, Workspace};
 use std::collections::{HashSet, VecDeque};
-use surco_core::components::{Headline, Labelled, Next};
+use surco_core::components::{Cell, Column, Headline, Holds, Labelled, Next, Row, Table, Title};
 use surco_core::diagram::{Diagram, Direction, Flowchart, Node as DiagramNode, Stroke};
 use surco_core::element::{TreeNode, tree};
 use surco_core::{Block, Depth, Doc, Line};
 use surco_tokens::{Syntax, Tone};
+
+/// What `kndo find` was asked, what it found, and how the reader ran it.
+pub struct FindViewCtx<'a> {
+    pub query: &'a str,
+    /// `--kind`, when the reader named one.
+    pub kind: Option<&'a str>,
+    /// `--limit`: the most matches the library returned.
+    pub limit: usize,
+    /// The matches in the library's rank order.
+    pub hits: &'a [SearchHit],
+    pub rerun: &'a Rerun,
+}
+
+/// Build the Surco `Doc` for `kndo find`: how many matched, then one row per
+/// match with its kind, its name inside its file, and where it is.
+pub fn find_doc(ctx: FindViewCtx<'_>) -> Doc {
+    let Some(first) = ctx.hits.first() else {
+        return no_match(&ctx);
+    };
+    let files = ctx.hits.iter().filter(|hit| is_file(hit)).count();
+    let symbols = ctx.hits.len() - files;
+    let matched = match (files, symbols) {
+        (0, symbols) => counted(symbols, "symbol"),
+        (files, 0) => counted(files, "file"),
+        (files, symbols) => format!(
+            "{} and {}",
+            counted(files, "file"),
+            counted(symbols, "symbol")
+        ),
+    };
+    let verb = match ctx.hits.len() {
+        1 => "matches",
+        _ => "match",
+    };
+    // At the limit the library may have left matches out, so the count is
+    // of the first ones.
+    let said = match ctx.hits.len() == ctx.limit {
+        true => format!("the first {matched} that {verb} `{}`", ctx.query),
+        false => format!("{matched} {verb} `{}`", ctx.query),
+    };
+    let title = Title::named(Line::new().plain(said));
+    let table = Table::new(vec![
+        Column::new("kind", Holds::Words),
+        Column::new("name", Holds::Words),
+        Column::new("place", Holds::Prose),
+    ])
+    .rows(ctx.hits.iter().map(|hit| {
+        Row::new(vec![
+            Cell::toned(Tone::Muted, hit.kind.as_str()),
+            Cell::plain(name_in_file(hit)),
+            Cell::plain(match hit.lines {
+                Some(lines) => format!("{}:{}", hit.path, lines.start),
+                None => String::new(),
+            }),
+        ])
+    }));
+    let said = match is_file(first) {
+        true => "who imports the file".to_string(),
+        false => format!("who refers to the {}", first.kind),
+    };
+    let mut next = Next::new().step(ctx.rerun.graph("used-by", &first.selector), said);
+    if ctx.hits.len() == ctx.limit {
+        next = next.step(
+            ctx.rerun.find(ctx.query, ctx.kind, Some(ctx.limit * 2)),
+            format!("see past the first {}", ctx.limit),
+        );
+    }
+    Doc::new().with(title).with(table).with(next)
+}
+
+/// No match says so, how `kndo find` matches, and, under `--kind`, how to
+/// look in every kind.
+fn no_match(ctx: &FindViewCtx<'_>) -> Doc {
+    let nothing = match ctx.kind {
+        Some(kind) => format!("no {kind} matches `{}`", ctx.query),
+        None => format!("nothing matches `{}`", ctx.query),
+    };
+    let doc = Doc::new()
+        .with(Title::named(Line::new().plain(nothing)))
+        .with(one_row(
+            "try part of the name; find matches any path or name that contains it".to_string(),
+        ));
+    match ctx.kind {
+        Some(_) => doc.with(Next::one(
+            ctx.rerun.find(ctx.query, None, None),
+            "look in every kind",
+        )),
+        None => doc,
+    }
+}
+
+fn is_file(hit: &SearchHit) -> bool {
+    hit.lines.is_none() && hit.selector == hit.path.as_str()
+}
+
+/// A match as its file names it: `Owner.name` for a symbol, the path for a file.
+fn name_in_file(hit: &SearchHit) -> &str {
+    hit.selector
+        .strip_prefix(hit.path.as_str())
+        .and_then(|rest| rest.strip_prefix('#'))
+        .unwrap_or(&hit.selector)
+}
 
 /// Build the Surco `Doc` for `kndo trace <from> <to>`.
 pub fn trace_doc(ws: &Workspace, from: &str, to: &str, path: &[String], depth: Depth) -> Doc {
