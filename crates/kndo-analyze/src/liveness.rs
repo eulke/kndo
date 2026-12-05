@@ -24,12 +24,14 @@ enum AmbigSite {
         file: FileId,
         unit: Option<UnitId>,
         eco: Option<&'static str>,
+        enclosing: Option<SymbolId>,
         via_import_files: Option<SmallVec<[FileId; 2]>>,
     },
     Member {
         file: FileId,
         unit: Option<UnitId>,
         eco: Option<&'static str>,
+        enclosing: Option<SymbolId>,
         target_types: Option<SmallVec<[SymbolId; 2]>>,
         target_files: Option<SmallVec<[FileId; 2]>>,
         is_namespace_or_unbound: bool,
@@ -46,6 +48,15 @@ impl AmbigSite {
             | Self::Member {
                 file, unit, eco, ..
             } => (file, unit, eco),
+        }
+    }
+
+    /// The declaration whose body or signature contains the site, `None` at top
+    /// level. A parse-error span has no reliable one, so it reports `None` too.
+    fn enclosing(&self) -> Option<SymbolId> {
+        match *self {
+            Self::Unread { .. } => None,
+            Self::Bare { enclosing, .. } | Self::Member { enclosing, .. } => enclosing,
         }
     }
 }
@@ -127,6 +138,20 @@ impl Liveness {
         cross_file_only: bool,
         prod_only: bool,
     ) -> bool {
+        self.any_ambiguous_site(graph, sid, cross_file_only, prod_only, |_, _| true)
+    }
+
+    /// Like [`Self::is_ambiguous_symbol`], but counts only the sites for which
+    /// `counts(file, enclosing)` is true, so a caller can pass over sites in
+    /// code it already knows to be unused.
+    pub fn any_ambiguous_site(
+        &self,
+        graph: &CodeGraph,
+        sid: SymbolId,
+        cross_file_only: bool,
+        prod_only: bool,
+        mut counts: impl FnMut(FileId, Option<SymbolId>) -> bool,
+    ) -> bool {
         let sym = graph.symbol(sid);
         let Some(sites) = self.ambiguous_sites.get(sym.name.as_str()) else {
             return false;
@@ -158,8 +183,9 @@ impl Liveness {
             let sf = graph.file(site_file);
             match site {
                 AmbigSite::Unread { .. } => {
-                    if site_file == sid.file
-                        || cross_file_visibility_allows(graph, g, sym, sf, site_unit)
+                    if (site_file == sid.file
+                        || cross_file_visibility_allows(graph, g, sym, sf, site_unit))
+                        && counts(site_file, site.enclosing())
                     {
                         return true;
                     }
@@ -173,7 +199,10 @@ impl Liveness {
                         continue;
                     }
                     if site_file == sid.file {
-                        return true;
+                        if counts(site_file, site.enclosing()) {
+                            return true;
+                        }
+                        continue;
                     }
                     if !cross_file_visibility_allows(graph, g, sym, sf, site_unit) {
                         continue;
@@ -184,7 +213,9 @@ impl Liveness {
                     {
                         continue;
                     }
-                    return true;
+                    if counts(site_file, site.enclosing()) {
+                        return true;
+                    }
                 }
                 AmbigSite::Member {
                     target_types,
@@ -204,7 +235,10 @@ impl Liveness {
                         {
                             continue;
                         }
-                        return true;
+                        if counts(site_file, site.enclosing()) {
+                            return true;
+                        }
+                        continue;
                     }
                     if let Some(tf) = target_files {
                         if !tf.contains(&sid.file) {
@@ -215,7 +249,10 @@ impl Liveness {
                         {
                             continue;
                         }
-                        return true;
+                        if counts(site_file, site.enclosing()) {
+                            return true;
+                        }
+                        continue;
                     }
                     if site_file != sid.file
                         && !cross_file_visibility_allows(graph, g, sym, sf, site_unit)
@@ -229,7 +266,9 @@ impl Liveness {
                     {
                         continue;
                     }
-                    return true;
+                    if counts(site_file, site.enclosing()) {
+                        return true;
+                    }
                 }
             }
         }
@@ -1052,6 +1091,7 @@ pub fn compute_liveness(graph: &CodeGraph, packs: &[RulePack]) -> Liveness {
             if res.is_ambiguous() {
                 let r = &f.ir.references[i];
                 let name = &r.name;
+                let enclosing = r.enclosing.map(|d| SymbolId::new(f.id, d));
                 if runtime_overlay.is_builtin_type_or_value(f.semantics.ecosystem, name.as_str())
                     || runtime_overlay.is_universal_member(f.semantics.ecosystem, name.as_str())
                 {
@@ -1071,6 +1111,7 @@ pub fn compute_liveness(graph: &CodeGraph, packs: &[RulePack]) -> Liveness {
                             file: f.id,
                             unit: f.unit,
                             eco: f.semantics.ecosystem,
+                            enclosing,
                             via_import_files,
                         }
                     }
@@ -1108,6 +1149,7 @@ pub fn compute_liveness(graph: &CodeGraph, packs: &[RulePack]) -> Liveness {
                             file: f.id,
                             unit: f.unit,
                             eco: f.semantics.ecosystem,
+                            enclosing,
                             target_types,
                             target_files,
                             is_namespace_or_unbound,
