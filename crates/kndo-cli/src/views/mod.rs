@@ -106,19 +106,13 @@ pub fn format_subject_short(subject: &Subject, lines: Option<LineSpan>) -> Strin
     match subject {
         Subject::File { path } => path.to_string(),
         Subject::Symbol {
-            path,
-            owner,
-            name,
-            nth,
+            path, owner, name, ..
         } => {
+            // The overload index (`nth`) names nothing a reader can see; the
+            // line tells two overloads apart.
             let sym = match owner {
                 Some(o) => format!("{o}.{name}"),
                 None => name.to_string(),
-            };
-            let sym = if *nth > 0 {
-                format!("{sym}[{nth}]")
-            } else {
-                sym
             };
             match lines {
                 Some(l) => format!("{path} › {sym}:{}", l.start),

@@ -202,10 +202,64 @@ fn check_depths_cycle_diagram_and_formats() {
     );
     assert_eq!(glance.status.code(), Some(0));
     let glance_out = String::from_utf8_lossy(&glance.stdout);
-    assert!(glance_out.contains("resolved"), "{glance_out}");
-    assert!(glance_out.contains("unusedLegacyHelper"), "{glance_out}");
-    assert!(glance_out.contains("safe fix"), "{glance_out}");
-    assert!(glance_out.contains("next"), "{glance_out}");
+    let glance_lines: Vec<&str> = glance_out.lines().collect();
+    // A verdict first, then how much of the graph resolved.
+    assert!(
+        glance_lines[0].contains("finished") && glance_lines[0].contains("--fail-on none"),
+        "{glance_out}"
+    );
+    assert!(glance_lines[1].contains("resolved"), "{glance_out}");
+    // Safe fixes are summed up per check and closed by the command that shows them.
+    assert!(
+        glance_out.contains("fix now · 2 warnings have a safe fix"),
+        "{glance_out}"
+    );
+    let tally = glance_lines
+        .iter()
+        .position(|l| l.contains("unused") && l.contains("remove code nothing uses"))
+        .unwrap_or_else(|| panic!("missing unused tally row: {glance_out}"));
+    assert!(
+        glance_lines[tally].trim_end().ends_with("lines"),
+        "{glance_out}"
+    );
+    assert_eq!(glance_lines[tally + 1].trim(), "kndo fix --dry-run");
+    assert!(
+        !glance_out.contains("unusedLegacyHelper"),
+        "the summary names no finding it can fix: {glance_out}"
+    );
+    // Warnings without a safe fix are listed whole, two lines each.
+    assert!(
+        glance_out.contains("review · 4 warnings kndo has no safe fix for"),
+        "{glance_out}"
+    );
+    assert!(
+        glance_out.contains("acme-web › next · unused-dependency · probable · unsafe fix"),
+        "{glance_out}"
+    );
+    assert!(glance_out.contains("kndo explore"), "{glance_out}");
+
+    // --only lists every finding of the checks it names as two-line rows.
+    let only = run_kndo(
+        root,
+        &["check", ".", "--only", "unused", "--fail-on", "none"],
+        &[("LC_ALL", "en_US.UTF-8")],
+    );
+    let only_out = String::from_utf8_lossy(&only.stdout);
+    let only_lines: Vec<&str> = only_out.lines().collect();
+    assert!(only_lines[0].contains("2 unused"), "{only_out}");
+    let helper = only_lines
+        .iter()
+        .position(|l| l.contains("`unusedLegacyHelper`"))
+        .unwrap_or_else(|| panic!("missing unusedLegacyHelper row: {only_out}"));
+    assert!(
+        only_lines[helper + 1].contains("src/auth/token.ts:")
+            && only_lines[helper + 1].contains(" · unused · certain · safe fix"),
+        "second line holds place, check, confidence and fix: {only_out}"
+    );
+    assert!(
+        only_out.contains("kndo check --only unused --full"),
+        "{only_out}"
+    );
 
     // --full (Problem + source snippet + ^^^ underline)
     let full = run_kndo(
@@ -248,6 +302,10 @@ fn check_depths_cycle_diagram_and_formats() {
     assert!(
         dig_out.contains("kndo baseline"),
         "missing baseline next step: {dig_out}"
+    );
+    assert!(
+        dig_out.contains("  resolved  ") && !dig_out.contains("decided"),
+        "one name for resolution: {dig_out}"
     );
 
     // --only cycle and --only cyclic produce cycle Diagram view
@@ -300,6 +358,114 @@ fn check_depths_cycle_diagram_and_formats() {
     assert!(
         html_out.contains("<html") && html_out.contains("--s-ground"),
         "expected Surco HTML page: {html_out}"
+    );
+}
+
+#[test]
+fn check_verdict_follows_fail_on_and_full_opens_each_warning() {
+    let dir = create_sample_repo();
+    let root = dir.path();
+    let first_line = |out: &std::process::Output| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    let failed = run_kndo(root, &["check", ".", "--fail-on", "warning"], &[]);
+    assert_eq!(failed.status.code(), Some(1));
+    let verdict = first_line(&failed);
+    assert!(
+        verdict.contains("failed") && verdict.contains("at or above --fail-on warning"),
+        "{verdict}"
+    );
+
+    let below = run_kndo(root, &["check", ".", "--fail-on", "error"], &[]);
+    assert_eq!(below.status.code(), Some(0));
+    let verdict = first_line(&below);
+    assert!(
+        verdict.contains("finished") && verdict.contains("none reach --fail-on error"),
+        "{verdict}"
+    );
+
+    // --full opens each warning: its source, who uses it, the fix, how to keep it, its id.
+    let json = run_kndo(root, &["check", ".", "--format", "json"], &[]);
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).expect("report json");
+    let helper = report["findings"]
+        .as_array()
+        .and_then(|all| {
+            all.iter()
+                .find(|f| f["subject"]["name"] == "unusedLegacyHelper")
+        })
+        .expect("unusedLegacyHelper finding");
+    let id = helper["id"].as_str().expect("finding id");
+    let full = run_kndo(root, &["check", ".", "--full", "--fail-on", "none"], &[]);
+    let full_out = String::from_utf8_lossy(&full.stdout);
+    let fact = |label: &str| {
+        full_out
+            .lines()
+            .find(|l| l.trim_start().starts_with(label))
+            .unwrap_or_else(|| panic!("missing `{label}` fact: {full_out}"))
+            .to_string()
+    };
+    assert!(
+        fact("used by").contains("nothing in the graph"),
+        "{full_out}"
+    );
+    assert!(
+        full_out.lines().any(|l| l.trim_start().starts_with("fix ")
+            && l.contains("remove unused function `unusedLegacyHelper` · lines 5 to 7 · −3")),
+        "{full_out}"
+    );
+    assert!(
+        full_out
+            .lines()
+            .any(|l| l.trim_start().starts_with("unsafe fix ")
+                && l.contains("remove unused dependency `next`")),
+        "an unsafe fix is labelled as one: {full_out}"
+    );
+    assert!(
+        fact("keep it").contains("kndo-ignore: unused -- why it stays"),
+        "{full_out}"
+    );
+    assert!(
+        full_out
+            .lines()
+            .any(|l| l.trim_start().starts_with("id ") && l.trim_end().ends_with(id)),
+        "missing id {id}: {full_out}"
+    );
+    assert!(full_out.contains("no fix"), "{full_out}");
+}
+
+#[test]
+fn check_without_findings_is_two_lines() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"clean","version":"1.0.0","main":"index.ts"}"#,
+    )
+    .expect("write package.json");
+    fs::write(
+        root.join("index.ts"),
+        "export function main(): number {\n  return 1;\n}\n",
+    )
+    .expect("write index.ts");
+
+    let out = run_kndo(root, &["check", "."], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(
+        lines[0].contains("finished")
+            && lines[0].contains("no findings at or above --fail-on info"),
+        "{text}"
+    );
+    assert!(
+        lines[1].contains("% resolved · 1 file · 1 symbol"),
+        "{text}"
     );
 }
 
@@ -608,14 +774,27 @@ export default function Page(): number {
     assert_eq!(diff_out.status.code(), Some(1));
     let diff_str = String::from_utf8_lossy(&diff_out.stdout);
     assert!(diff_str.contains("+1 added"), "{diff_str}");
-    assert!(diff_str.contains("extra_unused.ts"), "{diff_str}");
+    let diff_lines: Vec<&str> = diff_str.lines().collect();
+    let added = diff_lines
+        .iter()
+        .position(|l| l.contains("file `src/auth/extra_unused.ts` is never imported"))
+        .unwrap_or_else(|| panic!("missing added finding row: {diff_str}"));
+    assert!(
+        diff_lines[added + 1].trim() == "src/auth/extra_unused.ts · unused · certain",
+        "an added finding reads as the same two-line row as in check: {diff_str}"
+    );
 
-    // `--full` renders Info findings in `info (...)` section rather than mislabeling as `warning`
+    // `--full` keeps Info findings as rows rather than mislabeling them as `warning`
     let full = run_kndo(root, &["check", ".", "--full", "--fail-on", "none"], &[]);
     assert_eq!(full.status.code(), Some(0));
     let full_str = String::from_utf8_lossy(&full.stdout);
-    assert!(full_str.contains("info ("), "{full_str}");
     assert!(full_str.contains("onlyUsedInside"), "{full_str}");
+    assert!(
+        !full_str
+            .lines()
+            .any(|l| l.contains("warning") && l.contains("onlyUsedInside")),
+        "{full_str}"
+    );
 }
 
 #[test]
@@ -1170,7 +1349,8 @@ fn adversarial_xss_filenames_and_identifiers_escaped_in_html_and_markdown() {
     )
     .expect("write hostile ts");
 
-    for extra in [&[][..], &["--full"][..]] {
+    // The summary names no finding, so the listings that print paths carry the payload.
+    for extra in [&["--only", "unused"][..], &["--full"][..]] {
         let mut html_args = vec![
             "check",
             ".",

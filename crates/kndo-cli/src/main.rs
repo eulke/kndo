@@ -608,7 +608,7 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                             &ws,
                             &d,
                             &format!("diff {base_ref}"),
-                            t0.elapsed().as_millis(),
+                            t0.elapsed(),
                             ctx.depth,
                         );
                         emit_doc(&doc, ctx.format, ctx.color, "kndo check --diff")?;
@@ -624,13 +624,8 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                     OutputFormat::Json => write_json(serde_json::to_string_pretty(&d))?,
                     OutputFormat::Sarif => write_stdout_line(&format::render_diff_sarif(&d))?,
                     _ => {
-                        let doc = views::check::diff_doc(
-                            &ws,
-                            &d,
-                            "baseline",
-                            t0.elapsed().as_millis(),
-                            ctx.depth,
-                        );
+                        let doc =
+                            views::check::diff_doc(&ws, &d, "baseline", t0.elapsed(), ctx.depth);
                         emit_doc(&doc, ctx.format, ctx.color, "kndo check --baseline")?;
                     }
                 }
@@ -652,15 +647,26 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                 OutputFormat::Json => write_json(serde_json::to_string_pretty(&report))?,
                 OutputFormat::Sarif => write_stdout_line(&format::render_report_sarif(&report))?,
                 _ => {
+                    let rerun = check_rerun(CheckRerun {
+                        path: &path,
+                        only: parse_only(only.as_deref())?,
+                        packs: &packs,
+                        min_confidence: min_conf,
+                        since: since.as_deref(),
+                        staged,
+                        coverage: &coverage,
+                        crap_threshold,
+                    });
                     let doc = views::check::check_doc(views::check::CheckViewCtx {
                         ws: &ws,
                         report: &report,
                         depth: ctx.depth,
-                        elapsed_ms: t0.elapsed().as_millis(),
+                        elapsed: t0.elapsed(),
                         no_cache: ctx.no_cache,
                         min_confidence: min_conf,
-                        only: only.as_deref(),
+                        fail_on: fail_sev,
                         check_options: &view_check_opts,
+                        rerun: &rerun,
                     });
                     emit_doc(&doc, ctx.format, ctx.color, "kndo check")?;
                 }
@@ -1292,8 +1298,16 @@ fn render_init_toml(detected: &[&str]) -> String {
 }
 
 fn parse_check_options(only: Option<&str>) -> Result<CheckOptions, String> {
+    match only {
+        Some(_) => Ok(CheckOptions::only(parse_only(only)?)),
+        None => Ok(CheckOptions::default()),
+    }
+}
+
+/// The checks `--only` names, in the order typed (`cycle` reads as `cyclic`).
+fn parse_only(only: Option<&str>) -> Result<Vec<Check>, String> {
     let Some(raw) = only else {
-        return Ok(CheckOptions::default());
+        return Ok(Vec::new());
     };
     let mut selected = Vec::new();
     for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -1308,5 +1322,51 @@ fn parse_check_options(only: Option<&str>) -> Result<CheckOptions, String> {
             .ok_or_else(|| format!("unknown check `{part}`"))?;
         selected.push(check);
     }
-    Ok(CheckOptions::only(selected))
+    Ok(selected)
+}
+
+/// The `kndo check` flags a page repeats in the commands it prints.
+struct CheckRerun<'a> {
+    path: &'a std::path::Path,
+    only: Vec<Check>,
+    packs: &'a [String],
+    min_confidence: Confidence,
+    since: Option<&'a str>,
+    staged: bool,
+    coverage: &'a [PathBuf],
+    crap_threshold: Option<f64>,
+}
+
+/// How to run `kndo check` and `kndo fix` again on what this run saw: the
+/// flags that change which findings come back, and the subset `fix` takes.
+fn check_rerun(ran: CheckRerun<'_>) -> views::check::Rerun {
+    use views::check::shell_word;
+    let mut shared: Vec<String> = ran
+        .packs
+        .iter()
+        .map(|pack| format!("--pack {}", shell_word(pack)))
+        .collect();
+    if ran.min_confidence != Confidence::Possible {
+        shared.push(format!("--min-confidence {}", ran.min_confidence.as_str()));
+    }
+    if let Some(since) = ran.since {
+        shared.push(format!("--since {}", shell_word(since)));
+    }
+    let mut check_flags = shared.clone();
+    if ran.staged {
+        check_flags.push("--staged".to_string());
+    }
+    check_flags.extend(
+        ran.coverage
+            .iter()
+            .map(|path| format!("--coverage {}", shell_word(&path.to_string_lossy()))),
+    );
+    if let Some(threshold) = ran.crap_threshold {
+        check_flags.push(format!("--crap-threshold {threshold}"));
+    }
+    let mut rerun = views::check::Rerun::new(ran.path);
+    rerun.only = ran.only;
+    rerun.check_flags = check_flags;
+    rerun.fix_flags = shared;
+    rerun
 }
