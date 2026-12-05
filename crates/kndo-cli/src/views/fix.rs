@@ -24,11 +24,10 @@ use crate::views::finding::{
     RowLayout, UNCERTAIN, finding_row, fix_verb, kind_and_name, name_of, path_of, place_of, plural,
     signed_delta,
 };
-use kndo::fix::RUN_AGAIN;
 use kndo::{
     Check, Confidence, FileOp, Finding, FindingId, Fix, FixOutcome, FixPreview, FixSafety,
-    FixVerification, LineDelta, PlannedFix, ProjectPath, Report, Severity, SkippedFix, Triage,
-    Workspace, certain_enough_to_edit, drop_fixes_missing_dependencies,
+    FixVerification, LineDelta, PlannedFix, ProjectPath, Report, Severity, SkipKind, SkippedFix,
+    Triage, Workspace, certain_enough_to_edit, drop_fixes_missing_dependencies,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
@@ -710,7 +709,7 @@ fn next(ctx: &FixViewCtx<'_>) -> Next {
     let overlapped = outcome
         .skipped
         .iter()
-        .filter(|skip| skip.reason.ends_with(RUN_AGAIN))
+        .filter(|skip| skip.kind == SkipKind::Overlap)
         .count();
     if overlapped > 0 && !outcome.dry_run {
         next.push(
@@ -1406,6 +1405,52 @@ export function helperUsed(): number {
             FixVerification::Rejected { .. }
         ));
         assert!(bad_preview.verification.verified_detail().is_none());
+    }
+
+    /// The page offers another run for the fixes skipped as overlapping,
+    /// told by their kind, whatever their reason says.
+    #[test]
+    fn fix_page_offers_another_run_for_the_fixes_that_overlapped() {
+        let ws = sample_ts_workspace();
+        let report = ws.check(kndo::analyze::CheckOptions::default());
+        let triage = Triage::new(&report, Vec::new());
+        let finding_id = report.findings.first().expect("a finding").id.clone();
+        let skipped = |kind, reason: &str| SkippedFix {
+            finding_id: finding_id.clone(),
+            title: "remove unused function `neverCalled`".to_string(),
+            kind,
+            reason: reason.to_string(),
+        };
+        let outcome = FixOutcome {
+            skipped: vec![
+                skipped(SkipKind::Overlap, "overlaps another edit"),
+                skipped(SkipKind::SyntaxGuard, "the guard rejected it"),
+            ],
+            ..FixOutcome::default()
+        };
+        let rerun = Rerun::new(std::path::Path::new("."));
+        let doc = fix_doc(&FixViewCtx {
+            name: "demo".to_string(),
+            report: &report,
+            triage: &triage,
+            fixes: &[],
+            gated_unsafe: &[],
+            outcome: &outcome,
+            syntax_guard: &SyntaxGuardSummary::default(),
+            user_skipped: &[],
+            remaining: Some(&[]),
+            in_git: false,
+            depth: Depth::Glance,
+            elapsed: Duration::ZERO,
+            rerun: &rerun,
+        });
+        let page = crate::views::render_doc(
+            &doc,
+            crate::views::DocSurface::Markdown,
+            surco_cli::ColorWhen::Never,
+            "",
+        );
+        assert!(page.contains("write the 1 that overlapped"), "{page}");
     }
 
     #[test]

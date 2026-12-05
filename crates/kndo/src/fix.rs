@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static FIX_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// How a skip that another run of `kndo fix` writes ends its reason.
-pub const RUN_AGAIN: &str = "run `kndo fix` again";
+const RUN_AGAIN: &str = "run `kndo fix` again";
 
 /// Configuration controlling deterministic autofix planning and execution.
 pub struct FixOptions {

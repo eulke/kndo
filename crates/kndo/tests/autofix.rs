@@ -1000,6 +1000,9 @@ fn overlapping_removals_that_break_syntax_once_joined_skip_the_second() {
              once joined with the removal it overlaps; run `kndo fix` again"
         ]
     );
+    assert_eq!(outcome.skipped[0].kind, kndo::SkipKind::Overlap);
+    let json = serde_json::to_value(&outcome.skipped[0]).unwrap();
+    assert_eq!(json["kind"], "overlap");
     let on_disk = std::fs::read_to_string(dir.path().join("src/index.ts")).unwrap();
     assert_eq!(on_disk, "export const v = (2);\n");
 }
@@ -1096,12 +1099,22 @@ fn a_fix_the_guard_turns_back_deletes_no_file() {
     assert!(outcome.files_deleted.is_empty(), "{outcome:?}");
     assert!(dir.path().join("gone.ts").exists());
     assert_eq!(read(&dir, "index.ts"), "const KEEP=1;\n");
-    let reasons: Vec<&str> = outcome.skipped.iter().map(|s| s.reason.as_str()).collect();
+    let reasons: Vec<(kndo::SkipKind, &str)> = outcome
+        .skipped
+        .iter()
+        .map(|s| (s.kind, s.reason.as_str()))
+        .collect();
     assert_eq!(
         reasons,
         [
-            "syntax guard rejected edit in `index.ts` (0 -> 1 parse errors)",
-            "needs the fix for `gone.ts`, which is not written"
+            (
+                kndo::SkipKind::SyntaxGuard,
+                "syntax guard rejected edit in `index.ts` (0 -> 1 parse errors)"
+            ),
+            (
+                kndo::SkipKind::MissingDependency,
+                "needs the fix for `gone.ts`, which is not written"
+            )
         ]
     );
 }
