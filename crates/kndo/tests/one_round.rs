@@ -528,6 +528,38 @@ fn typescript_leaks_and_duplicates_count_only_code_that_stays() {
     );
 }
 
+/// version-skew × unused-dependency: a declaration nothing imports goes, so
+/// it skews no version of the package another unit uses.
+#[test]
+fn typescript_an_unused_dependency_skews_no_version() {
+    let manifest = |name: &str, version: &str| {
+        format!(
+            "{{\n  \"name\": \"{name}\",\n  \"private\": true,\n  \"main\": \"src/index.ts\",\n  \
+             \"dependencies\": {{\n    \"left-pad\": \"{version}\"\n  }}\n}}\n"
+        )
+    };
+    let (a, b) = (manifest("a", "1.0.0"), manifest("b", "1.3.0"));
+    let files = [
+        (
+            "package.json",
+            "{\n  \"name\": \"one-round\",\n  \"private\": true,\n  \"workspaces\": [\"packages/*\"]\n}\n",
+        ),
+        ("packages/a/package.json", a.as_str()),
+        (
+            "packages/a/src/index.ts",
+            "import leftPad from 'left-pad';\n\n\
+             export function main(): string {\n  return leftPad('a', 3);\n}\n",
+        ),
+        ("packages/b/package.json", b.as_str()),
+        (
+            "packages/b/src/index.ts",
+            "export function main(): number {\n  return 1;\n}\n",
+        ),
+    ];
+    let (_, unsafe_too) = assert_one_round_holds(&files);
+    assert!(unsafe_too.wrote_fix_for("b -> left-pad"));
+}
+
 /// unused × unused: a type used through a re-export keeps the module it is
 /// nested in, so no fix removes the module from under the re-export.
 #[test]

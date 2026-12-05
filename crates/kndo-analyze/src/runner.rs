@@ -78,17 +78,19 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
     let overrides = OverrideSet::from_packs(&opts.packs);
     let liveness = compute_liveness(graph, &opts.packs);
     let unused = compute_unused_code(graph, &liveness, &opts.packs);
-    let internal_only = match opts.checks.contains(&Check::InternalOnly)
-        && !overrides.is_check_disabled(Check::InternalOnly)
-    {
+    let runs = |check| opts.checks.contains(&check) && !overrides.is_check_disabled(check);
+    let not_kept = |f: &&Finding| !overrides.is_exempt(graph, f) && !is_suppressed(graph, f);
+    let internal_only = match runs(Check::InternalOnly) {
         true => checks::internal_only(graph, &liveness, &unused),
         false => Vec::new(),
     };
-    // The internal-only findings the user does not keep, which kndo narrows.
-    let narrowed: Vec<&Finding> = internal_only
-        .iter()
-        .filter(|f| !overrides.is_exempt(graph, f) && !is_suppressed(graph, f))
-        .collect();
+    let unused_dependencies = match runs(Check::UnusedDependency) {
+        true => checks::unused_dependencies(graph, &unused, &opts.packs),
+        false => Vec::new(),
+    };
+    // What the user does not keep, which kndo narrows or removes.
+    let narrowed: Vec<&Finding> = internal_only.iter().filter(not_kept).collect();
+    let removed: Vec<&Finding> = unused_dependencies.iter().filter(not_kept).collect();
     let mut raw: Vec<Finding> = Vec::new();
 
     for &check in &opts.checks {
@@ -102,16 +104,14 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
                 raw.extend(checks::test_only(graph, &liveness, &unused, &opts.packs))
             }
             Check::Cyclic => raw.extend(checks::cyclic(graph)),
-            Check::UnusedDependency => {
-                raw.extend(checks::unused_dependencies(graph, &unused, &opts.packs));
-            }
+            Check::UnusedDependency => raw.extend(unused_dependencies.iter().cloned()),
             Check::UndeclaredDependency => {
                 raw.extend(checks::undeclared_dependencies(graph, &opts.packs));
             }
             Check::UnresolvedImport => {
                 raw.extend(checks::unresolved_imports(graph, &opts.packs));
             }
-            Check::VersionSkew => raw.extend(checks::version_skew(graph)),
+            Check::VersionSkew => raw.extend(checks::version_skew(graph, &removed)),
             Check::PrivateTypeLeak => {
                 raw.extend(checks::private_type_leak(graph, &liveness, &narrowed));
             }

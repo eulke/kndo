@@ -1214,14 +1214,21 @@ pub fn unresolved_imports(graph: &CodeGraph, packs: &[RulePack]) -> Vec<Finding>
 }
 
 /// Workspace units declaring the same external package with different version specifiers.
-pub fn version_skew(graph: &CodeGraph) -> Vec<Finding> {
+/// A declaration `removed` reports as an unused dependency goes, so it skews
+/// nothing that lasts.
+pub fn version_skew(graph: &CodeGraph, removed: &[&Finding]) -> Vec<Finding> {
     let mut by_pkg: BTreeMap<SmolStr, BTreeMap<SmolStr, Vec<SmolStr>>> = BTreeMap::new();
     for (u_idx, unit) in graph.units.iter().enumerate() {
         if has_colocated_primary_unit(graph, u_idx, unit) {
             continue;
         }
         for dep in &unit.dependencies {
-            if dep.is_workspace_local {
+            if dep.is_workspace_local
+                || removed.iter().any(|f| {
+                    matches!(&f.subject, Subject::Dependency { unit: u, package }
+                        if *u == unit.name && *package == dep.name)
+                })
+            {
                 continue;
             }
             if let Some(ver) = &dep.version {
