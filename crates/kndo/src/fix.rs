@@ -3,6 +3,10 @@
 //! Zero language coupling: delegates language-specific edits to `Language::propose_symbol_fix`
 //! / `Language::propose_import_type_fix` and manifest edits to `ManifestReader::propose_remove_dep`,
 //! then verifies every modified file with Tree-sitter's syntax guard before touching disk.
+//!
+//! The planner writes a fix only together with fixes that remove the code of every finding
+//! its finding `depends_on`, so one round leaves no finding the report did not name and never
+//! removes what code that stays uses.
 
 use crate::analyze::CheckOptions;
 use crate::{

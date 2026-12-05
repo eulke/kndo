@@ -90,11 +90,11 @@ When new findings have a safe fix, `next` offers `kndo fix --cascade <path>`. Af
 
 | Check | Languages / Scope | Edit performed |
 |---|---|---|
-| `unused` (file) | All languages (non-generated, `Certain`) | Deletes the unreachable file (disable with `--no-delete-files`) |
+| `unused` (file) | All languages (non-generated, `Certain`) | Deletes the unreachable file (disable with `--no-delete-files`). A file that used code still imports gets no fix: remove that import first |
 | `unused` (symbol) | TS/JS, Rust, Go, Python, Java, Kotlin, Swift | Removes undecorated top-level/method declaration together with contiguous doc-comments (`///`, `/** ... */`, `//`, `#`) |
 | `unused` (CSS) | CSS | Removes unused `--custom-property`, `@keyframes`, or `.class` rule (only when sole selector — shared `.live, .dead` rules are never touched) |
-| `internal-only` | TS/JS, Rust, Java, Kotlin, Swift | Narrows visibility (`export fn` → `fn`, `pub` → private or `pub(crate)`, `public` → package-private/`internal`) |
-| `cyclic` (type-only edge) | TypeScript / JS | Converts `import { Foo } from './a'` → `import type { Foo } from './a'` when every direct reference across that cycle edge is in a type position |
+| `internal-only` | TS/JS, Rust, Java, Kotlin, Swift (`Certain`) | Narrows visibility (`export fn` → `fn`, `pub` → private or `pub(crate)`, `public` → package-private/`internal`), to the file when only the file uses the symbol once the unused code its finding depends on goes |
+| `cyclic` (type-only edge) | TypeScript / JS | Converts `import { Foo } from './a'` → `import type { Foo } from './a'` when every direct reference across that cycle edge is in a type position and the cycle's files load no other cycle without it |
 
 ### `Unsafe` (requires `--unsafe`)
 
@@ -105,6 +105,8 @@ When new findings have a safe fix, `next` offers `kndo fix --cascade <path>`. Af
 | `internal-only` (Go) | Go | Renames `Foo` → `foo` at the declaration and every resolved package reference site (only when no collision or keyword conflict exists) |
 | `private-type-leak` | TS/JS, Rust, Java, Kotlin, Swift | Promotes the leaked private type to public (`export`, `pub`, `public`) |
 
+A finding that lists `depends_on` gets its fix written only together with a fix that removes the code of each finding it depends on, its own or one that removes the code it sits in, and that fix is as unsafe as the safest such fix: kndo never removes what code that stays still uses.
+
 ### Intentionally Diagnostic-Only (Never Autofixed)
 
 - `cyclic` (runtime value cycles), `duplicate`, `test-only`, `undeclared-dependency`, `unresolved-import`, `version-skew`, `untested`, `crap`, `boundary`, `metric`, `pattern` — these require an architectural or domain decision rather than a mechanical edit.
@@ -113,6 +115,6 @@ When new findings have a safe fix, `next` offers `kndo fix --cascade <path>`. Af
 
 ## How `--cascade` Works
 
-Deleting one dead piece of code often exposes more dead code (for example, deleting an unreachable file `src/orphan.ts` in Round 1 reveals that `left-pad` in `package.json` is now an `unused-dependency` in Round 2).
+One analysis already reports what fixing it leaves behind: code and files only unused code uses or imports, dependencies only unused code imports, and types only an internal-only signature exposes, each listing in `depends_on` the findings it goes with. A round of fixes leaves no finding the first report did not name. A round can still skip a fix, for example an edit that overlaps another one in the same file.
 
 With `--cascade`, `kndo` re-opens the workspace using `.kndo/cache/ir-v1.bin` (~15–30 ms warm rebuild) and repeats until no more eligible fixes remain (capped at 10 iterations for safety).
