@@ -1,0 +1,223 @@
+//! Keep a finding: write the inline `kndo-ignore` comment that says a reader
+//! looked at it and chose to leave the code as it is.
+//!
+//! The comment goes on a new line of its own above the finding's first line,
+//! indented like that line, so the analyzer reads it as the line before the
+//! finding. A whole-file finding is refused, though the analyzer would read
+//! line 1 for it: a comment there would also keep whatever is declared on
+//! line 2, and the reader could not tell the two apart.
+//!
+//! The edit runs through the autofix writer ([`crate::fix::apply_selected_fixes`])
+//! after three checks on the edited bytes, any of which refuses the keep and
+//! writes nothing: the grammar reads the new text as a comment and not as
+//! part of a string, kndo reads it back as a suppression for this finding on
+//! that line, and the writer's syntax guard finds no more parse errors than
+//! before.
+
+use crate::Workspace;
+use crate::fix::{apply_selected_fixes, language_for_path};
+use kndo_model::{
+    Check, FileOp, Finding, FindingId, Fix, FixOutcome, FixSafety, ProjectPath, Span, TextEdit,
+};
+use kndo_syntax::Comment;
+use kndo_syntax::unread::collect_suppressions;
+use smol_str::SmolStr;
+use std::fmt;
+
+/// Where the comment that keeps one finding goes, before the reader gives a
+/// reason. Made by [`Workspace::keep_at`], written by [`Workspace::keep`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keep {
+    finding_id: FindingId,
+    check: Check,
+    path: ProjectPath,
+    line: u32,
+    at: u32,
+    indent: String,
+    newline: &'static str,
+    comment: Comment,
+    category: SmolStr,
+}
+
+/// Why kndo writes no keep comment for a finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeepRefused {
+    /// The finding has no line in a file a comment can go above: a
+    /// dependency in a manifest, a whole file, a directory, a unit.
+    NoLine,
+    /// kndo writes no comments in this file's language.
+    NoComment { path: ProjectPath },
+    /// The reason is empty, spans lines, or would end the comment.
+    Reason(String),
+    /// The edited file failed a check, or could not be read or written.
+    Unverified(String),
+}
+
+impl fmt::Display for KeepRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoLine => f.write_str("this finding has no line a comment can go above"),
+            Self::NoComment { path } => write!(f, "kndo writes no comments in `{path}`"),
+            Self::Reason(why) | Self::Unverified(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for KeepRefused {}
+
+impl Keep {
+    /// The file the comment goes in.
+    pub fn path(&self) -> &ProjectPath {
+        &self.path
+    }
+
+    /// The 1-based line the comment takes; the code below moves down one.
+    pub fn line(&self) -> u32 {
+        self.line
+    }
+
+    /// The comment as written for `reason`, without its indent:
+    /// `// kndo-ignore: unused -- why it stays`.
+    pub fn comment(&self, reason: &str) -> String {
+        let closes = self
+            .comment
+            .closes
+            .map(|c| format!(" {c}"))
+            .unwrap_or_default();
+        format!(
+            "{} kndo-ignore: {} -- {}{closes}",
+            self.comment.opens,
+            self.category,
+            reason.trim()
+        )
+    }
+
+    fn reason_refused(&self, reason: &str) -> Option<String> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Some("a keep needs a reason".to_string());
+        }
+        if reason.contains(['\n', '\r']) {
+            return Some("a reason is one line".to_string());
+        }
+        if let Some(closes) = self.comment.closes
+            && reason.contains(closes)
+        {
+            return Some(format!(
+                "a reason cannot hold `{closes}`, which ends the comment"
+            ));
+        }
+        None
+    }
+}
+
+/// Where the comment keeping `finding` goes, or why there is none.
+pub(crate) fn keep_at(ws: &Workspace, finding: &Finding) -> Result<Keep, KeepRefused> {
+    let (Some(path), Some(lines)) = (finding.subject.path(), finding.lines) else {
+        return Err(KeepRefused::NoLine);
+    };
+    let comment = language_for_path(ws, path)
+        .and_then(|l| l.comment())
+        .ok_or_else(|| KeepRefused::NoComment { path: path.clone() })?;
+    let source = ws
+        .source
+        .read_file(path)
+        .map_err(|e| KeepRefused::Unverified(format!("cannot read `{path}`: {e}")))?;
+    let text = String::from_utf8_lossy(&source);
+    let mut at = 0usize;
+    let mut found = None;
+    for (n, line) in text.split_inclusive('\n').enumerate() {
+        if n + 1 == lines.start as usize {
+            found = Some(line);
+            break;
+        }
+        at += line.len();
+    }
+    let line = found.ok_or(KeepRefused::NoLine)?;
+    let indent: String = line
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    Ok(Keep {
+        finding_id: finding.id.clone(),
+        check: finding.check,
+        path: path.clone(),
+        line: lines.start,
+        at: at as u32,
+        indent,
+        newline: if line.ends_with("\r\n") { "\r\n" } else { "\n" },
+        comment,
+        category: finding
+            .rule_id
+            .clone()
+            .unwrap_or_else(|| SmolStr::new(finding.check.as_str())),
+    })
+}
+
+/// Check the edit `keep` makes with `reason`, then write it.
+pub(crate) fn keep(ws: &Workspace, keep: &Keep, reason: &str) -> Result<FixOutcome, KeepRefused> {
+    if let Some(why) = keep.reason_refused(reason) {
+        return Err(KeepRefused::Reason(why));
+    }
+    let comment = keep.comment(reason);
+    let written = format!("{}{comment}{}", keep.indent, keep.newline);
+    let language = language_for_path(ws, &keep.path).ok_or_else(|| KeepRefused::NoComment {
+        path: keep.path.clone(),
+    })?;
+    let mut after = ws
+        .source
+        .read_file(&keep.path)
+        .map_err(|e| KeepRefused::Unverified(format!("cannot read `{}`: {e}", keep.path)))?;
+    let at = keep.at as usize;
+    if at > after.len() {
+        return Err(KeepRefused::Unverified(format!(
+            "`{}` changed since kndo read it",
+            keep.path
+        )));
+    }
+    after.splice(at..at, written.bytes());
+
+    let starts = at + keep.indent.len();
+    let span = Span::new(starts as u32, (starts + comment.len()) as u32);
+    match language.reads_comment(&keep.path, &after, span) {
+        None => {
+            return Err(KeepRefused::Unverified(format!(
+                "kndo cannot parse `{}` to check the comment",
+                keep.path
+            )));
+        }
+        Some(false) => {
+            return Err(KeepRefused::Unverified(format!(
+                "line {} of `{}` is inside code or a string, where a comment would change it",
+                keep.line, keep.path
+            )));
+        }
+        Some(true) => {}
+    }
+    if !collect_suppressions(&after)
+        .iter()
+        .any(|s| s.line == keep.line && s.category == keep.category)
+    {
+        return Err(KeepRefused::Unverified(format!(
+            "kndo would not read `{comment}` as a keep for this finding"
+        )));
+    }
+
+    let fix = Fix {
+        finding_id: keep.finding_id.clone(),
+        check: keep.check,
+        title: format!("keep at {}:{}", keep.path, keep.line),
+        safety: FixSafety::Safe,
+        ops: vec![FileOp::Edit(TextEdit {
+            path: keep.path.clone(),
+            span: Span::new(keep.at, keep.at),
+            replacement: written,
+        })],
+    };
+    let outcome = apply_selected_fixes(ws, &[fix], false)
+        .map_err(|e| KeepRefused::Unverified(e.to_string()))?;
+    match outcome.skipped.first() {
+        Some(skipped) => Err(KeepRefused::Unverified(skipped.reason.clone())),
+        None => Ok(outcome),
+    }
+}

@@ -9,11 +9,15 @@ pub mod config;
 pub mod fix;
 pub mod format;
 #[cfg(feature = "analyze")]
+pub mod keep;
+#[cfg(feature = "analyze")]
 pub mod triage;
 
 pub use config::{ProjectConfig, parse_project_config, parse_rule_pack};
 #[cfg(feature = "analyze")]
 pub use fix::{FixOptions, FixPreview, FixVerification, LineDelta, certain_enough_to_edit};
+#[cfg(feature = "analyze")]
+pub use keep::{Keep, KeepRefused};
 #[cfg(feature = "analyze")]
 pub use kndo_analyze as analyze;
 pub use kndo_graph::{
@@ -728,6 +732,21 @@ impl Workspace {
         content: &[u8],
     ) -> Option<Result<&'static str, String>> {
         fix::manifest_reader_for_path(self, path)?.validate_manifest(path, content)
+    }
+
+    /// Where the inline `kndo-ignore` comment that keeps `finding` goes, or
+    /// why there is no line for one (see [`keep`]).
+    #[cfg(feature = "analyze")]
+    pub fn keep_at(&self, finding: &Finding) -> Result<Keep, KeepRefused> {
+        keep::keep_at(self, finding)
+    }
+
+    /// Write the comment `at` describes, with `reason` after its check. The
+    /// edited file is parsed again first, and nothing is written when it
+    /// fails a check (see [`keep`]).
+    #[cfg(feature = "analyze")]
+    pub fn keep(&self, at: &Keep, reason: &str) -> Result<FixOutcome, KeepRefused> {
+        keep::keep(self, at, reason)
     }
 
     /// Re-open this disk-backed workspace preserving cache config and rule packs.

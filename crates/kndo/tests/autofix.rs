@@ -657,3 +657,177 @@ export function runA(): number {
     let total: usize = Pile::ALL.iter().map(|&pile| triage.count(pile)).sum();
     assert_eq!(total, report.findings.len());
 }
+
+/// A TypeScript project with an unused method in a class, an unused
+/// dependency and a stylesheet, for the keep tests.
+fn keep_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"keep","private":true,"main":"src/index.ts","dependencies":{"left-pad":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/index.ts"),
+        "import { Shape } from './shape';\nexport function main() { return new Shape().area(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/shape.ts"),
+        "export class Shape {\n  area(): number {\n    return 1;\n  }\n\n  \
+         perimeter(): number {\n    return 4;\n  }\n}\n\n\
+         export const banner = `\nkept text\n`;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/look.css"),
+        "/* a note\n   that spans lines */\n.card { color: red; }\n",
+    )
+    .unwrap();
+    dir
+}
+
+fn open(dir: &std::path::Path) -> kndo::Workspace {
+    Kndo::builder()
+        .source(DiskSource::new(dir).unwrap())
+        .no_cache()
+        .build()
+        .unwrap()
+}
+
+/// A finding kndo did not raise, on `path` at `line`, to test where a keep
+/// comment would land.
+fn finding_at(path: &str, line: u32) -> kndo::Finding {
+    kndo::Finding::new(
+        Check::Unused,
+        kndo::Severity::Warning,
+        kndo::Confidence::Probable,
+        Subject::File {
+            path: ProjectPath::new(path),
+        },
+        Some(kndo::LineSpan::new(line, line)),
+        "made up",
+    )
+}
+
+#[test]
+fn keep_writes_the_comment_above_the_finding_and_the_finding_leaves_the_report() {
+    let dir = keep_repo();
+    let ws = open(dir.path());
+    let report = ws.check(CheckOptions::default());
+    let perimeter = report
+        .findings
+        .iter()
+        .find(|f| f.check == Check::Unused && f.message.contains("perimeter"))
+        .expect("`perimeter` is reported unused");
+
+    let at = ws.keep_at(perimeter).unwrap();
+    assert_eq!((at.path().as_str(), at.line()), ("src/shape.ts", 6));
+    assert_eq!(
+        at.comment("kept for the plugin API"),
+        "// kndo-ignore: unused -- kept for the plugin API"
+    );
+    let outcome = ws.keep(&at, "  kept for the plugin API ").unwrap();
+    assert_eq!(
+        outcome.files_modified,
+        vec![ProjectPath::new("src/shape.ts")]
+    );
+
+    let written = std::fs::read_to_string(dir.path().join("src/shape.ts")).unwrap();
+    assert!(
+        written.contains(
+            "  }\n\n  // kndo-ignore: unused -- kept for the plugin API\n  perimeter(): number {"
+        ),
+        "the comment sits on its own line above the method, indented like it:\n{written}"
+    );
+    let after = ws
+        .reopen_after_edits()
+        .unwrap()
+        .check(CheckOptions::default());
+    assert!(
+        after.findings.iter().all(|f| f.id != perimeter.id),
+        "the kept finding leaves the report"
+    );
+    assert_eq!(after.findings.len(), report.findings.len() - 1);
+}
+
+#[test]
+fn keep_refuses_a_finding_with_no_line_and_writes_nothing() {
+    let dir = keep_repo();
+    let ws = open(dir.path());
+    let report = ws.check(CheckOptions::default());
+    let dependency = report
+        .findings
+        .iter()
+        .find(|f| matches!(f.subject, Subject::Dependency { .. }))
+        .expect("`left-pad` is reported unused");
+    assert_eq!(ws.keep_at(dependency), Err(kndo::KeepRefused::NoLine));
+
+    let mut whole_file = finding_at("src/shape.ts", 1);
+    whole_file.lines = None;
+    assert_eq!(ws.keep_at(&whole_file), Err(kndo::KeepRefused::NoLine));
+    assert_eq!(
+        ws.keep_at(&finding_at("README.md", 1)),
+        Err(kndo::KeepRefused::NoComment {
+            path: ProjectPath::new("README.md")
+        })
+    );
+}
+
+#[test]
+fn keep_refuses_an_empty_or_multi_line_reason_and_writes_nothing() {
+    let dir = keep_repo();
+    let ws = open(dir.path());
+    let before = std::fs::read_to_string(dir.path().join("src/shape.ts")).unwrap();
+    let at = ws.keep_at(&finding_at("src/shape.ts", 6)).unwrap();
+    for reason in ["", "   ", "first line\nsecond line"] {
+        assert!(
+            matches!(ws.keep(&at, reason), Err(kndo::KeepRefused::Reason(_))),
+            "reason {reason:?} is refused"
+        );
+    }
+    let css = ws.keep_at(&finding_at("src/look.css", 3)).unwrap();
+    assert_eq!(
+        ws.keep(&css, "ends */ early").unwrap_err().to_string(),
+        "a reason cannot hold `*/`, which ends the comment"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/shape.ts")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn keep_refuses_an_edit_that_does_not_parse_clean_or_lands_in_a_string() {
+    let dir = keep_repo();
+    let ws = open(dir.path());
+    let css_before = std::fs::read_to_string(dir.path().join("src/look.css")).unwrap();
+    let ts_before = std::fs::read_to_string(dir.path().join("src/shape.ts")).unwrap();
+
+    // Line 2 sits inside a block comment: the new comment's `*/` ends it
+    // early and leaves the rest of the note as broken CSS.
+    let inside_note = ws.keep_at(&finding_at("src/look.css", 2)).unwrap();
+    let refused = ws.keep(&inside_note, "kept").unwrap_err();
+    assert!(
+        matches!(&refused, kndo::KeepRefused::Unverified(why) if why.contains("syntax guard")),
+        "expected the syntax guard to refuse, got {refused}"
+    );
+
+    // Line 13 sits inside a template string: a comment there changes the text.
+    let inside_string = ws.keep_at(&finding_at("src/shape.ts", 13)).unwrap();
+    let refused = ws.keep(&inside_string, "kept").unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "line 13 of `src/shape.ts` is inside code or a string, where a comment would change it"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/look.css")).unwrap(),
+        css_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/shape.ts")).unwrap(),
+        ts_before
+    );
+}
