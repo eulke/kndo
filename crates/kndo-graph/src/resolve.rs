@@ -542,7 +542,7 @@ pub fn assemble_and_resolve(
     let mut incoming_refs: HashMap<SymbolId, Vec<ResolvedEdge>> = HashMap::new();
 
     for (ef, refs_out) in extracted.iter().zip(&all_ref_resolutions) {
-        stats.add(&ResolutionStats::of_file(&ef.ir, refs_out));
+        stats.add(&ResolutionStats::from_file(&ef.ir, refs_out));
         for (r_idx, res) in refs_out.iter().enumerate() {
             let Resolution::Project(targets) = res else {
                 continue;

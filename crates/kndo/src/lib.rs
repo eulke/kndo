@@ -545,7 +545,7 @@ impl Workspace {
                 .map_or(file.ir.language.clone(), |language| {
                     SmolStr::new_static(language.name())
                 });
-            let resolution = ResolutionStats::of_file(&file.ir, &file.ref_resolutions);
+            let resolution = ResolutionStats::from_file(&file.ir, &file.ref_resolutions);
             if let Some(seen) = by_language
                 .iter_mut()
                 .find(|seen| seen.language == language)

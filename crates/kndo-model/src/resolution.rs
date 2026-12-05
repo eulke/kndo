@@ -90,7 +90,7 @@ impl ResolutionStats {
     /// What one file adds to the totals: nothing for a generated file; else
     /// the locals it discarded, the spans it could not read, and each of its
     /// `references` by how it resolved.
-    pub fn of_file(ir: &FileIR, references: &[Resolution]) -> Self {
+    pub fn from_file(ir: &FileIR, references: &[Resolution]) -> Self {
         let mut stats = Self::default();
         if ir.role.is_generated() {
             return stats;
