@@ -79,7 +79,7 @@ impl UnusedCode {
             .iter()
             .enumerate()
             .filter(|(_, s)| s.span.start <= span.start && span.end <= s.span.end)
-            .min_by_key(|(_, s)| s.span.end - s.span.start)
+            .min_by_key(|(_, s)| s.span.end.saturating_sub(s.span.start))
             .map(|(i, _)| SymbolId::new(file, DeclIdx(i as u32)));
         self.finding_for(file, innermost)
     }
@@ -115,7 +115,8 @@ pub(crate) fn unused_names(dependencies: &[&Finding]) -> String {
     let mut subjects: Vec<&Subject> = dependencies.iter().map(|f| &f.subject).collect();
     subjects.sort();
     let mut names: Vec<String> = subjects.into_iter().map(short_name).collect();
-    names.dedup();
+    let mut seen = HashSet::new();
+    names.retain(|n| seen.insert(n.clone()));
     let shown: Vec<String> = names.iter().take(NAMED).map(|n| format!("`{n}`")).collect();
     let list = match (shown.split_last(), names.len().saturating_sub(NAMED)) {
         (None, _) => String::new(),
