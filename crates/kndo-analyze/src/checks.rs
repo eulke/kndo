@@ -1,12 +1,13 @@
 use crate::liveness::Liveness;
 use crate::packs::{ImpliedDepsIndex, OverrideSet, RuntimeOverlay};
-use crate::unused_code::{UnusedCode, unused_names};
+use crate::unused_code::{UnusedCode, dependency_names, unused_names};
 use kndo_graph::{CodeGraph, ResolvedEdge};
 use kndo_model::{
     ApiSurface, Check, Confidence, DeclIdx, DepScope, DependencySpec, FileId, FileRole, Finding,
-    ImportResolution, ImportShape, ImportTiming, ManifestRole, ProjectPath, ReachColors, Receiver,
-    RefKind, RelationKind, Resolution, RulePack, Severity, Subject, Symbol, SymbolId, SymbolKind,
-    TypeExpr, TypeExprKind, UnitKind, UnitSpec, Visibility, VisibilityModel, WorkspaceDepPolicy,
+    FindingId, ImportResolution, ImportShape, ImportTiming, ManifestRole, ProjectPath, ReachColors,
+    Receiver, RefKind, RelationKind, Resolution, RulePack, Severity, Subject, Symbol, SymbolId,
+    SymbolKind, TypeExpr, TypeExprKind, UnitKind, UnitSpec, Visibility, VisibilityModel,
+    WorkspaceDepPolicy,
 };
 use smol_str::SmolStr;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -230,6 +231,7 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness, unused: &UnusedCode
         }
     }
 
+    let mut reported: Vec<SymbolId> = Vec::new();
     for f in &graph.files {
         let in_non_prod_unit = f.unit.is_some_and(|u| {
             matches!(
@@ -279,13 +281,6 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness, unused: &UnusedCode
             }
             if reexported_named.contains(&(f.id, sym.name.clone()))
                 || reexported_syms.contains(&sid)
-            {
-                continue;
-            }
-            if sym.kind.is_type_like()
-                && is_exposed_in_exported_api(graph, f.id, DeclIdx(i as u32), |s| {
-                    unused.finding_for(s.file, Some(s)).is_none()
-                })
             {
                 continue;
             }
@@ -339,10 +334,98 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness, unused: &UnusedCode
                     finding.depend_on(dependencies);
                 }
                 out.push(finding);
+                reported.push(sid);
             }
         }
     }
+    drop_exposed_types(graph, unused, &mut reported, &mut out);
     out
+}
+
+/// Drops the findings for types that an exported symbol names in its
+/// signature, unless that symbol is unused or internal-only itself, since
+/// narrowing it leaves the type unexposed: a greatest fixed point. A type
+/// such a symbol exposes depends on its finding, names it, and is never more
+/// confident than it. `reported[i]` is the subject of `out[i]`.
+fn drop_exposed_types(
+    graph: &CodeGraph,
+    unused: &UnusedCode,
+    reported: &mut Vec<SymbolId>,
+    out: &mut Vec<Finding>,
+) {
+    let mut internal: HashSet<SymbolId> = reported.iter().copied().collect();
+    loop {
+        let exposed: Vec<SymbolId> = internal
+            .iter()
+            .copied()
+            .filter(|&sid| {
+                graph.symbol(sid).kind.is_type_like()
+                    && is_exposed_in_exported_api(graph, sid.file, sid.index, |s| {
+                        !internal.contains(&s) && unused.finding_for(s.file, Some(s)).is_none()
+                    })
+            })
+            .collect();
+        if exposed.is_empty() {
+            break;
+        }
+        for sid in &exposed {
+            internal.remove(sid);
+        }
+    }
+    let mut kept = reported.iter().map(|sid| internal.contains(sid));
+    out.retain(|_| kept.next().unwrap_or(false));
+    reported.retain(|sid| internal.contains(sid));
+
+    let exposers: Vec<Vec<usize>> = reported
+        .iter()
+        .map(|&sid| {
+            let exposes = |s: SymbolId| {
+                s != sid
+                    && s.file == sid.file
+                    && is_exposed_in_exported_api(graph, sid.file, sid.index, |t| t == s)
+            };
+            match graph.symbol(sid).kind.is_type_like() {
+                true => (0..reported.len())
+                    .filter(|&j| reported.get(j).is_some_and(|&s| exposes(s)))
+                    .collect(),
+                false => Vec::new(),
+            }
+        })
+        .collect();
+    for (i, on) in exposers.iter().enumerate() {
+        let on: Vec<&Finding> = on.iter().filter_map(|&j| out.get(j)).collect();
+        if on.is_empty() {
+            continue;
+        }
+        let message = format!(" and exposed by {}", dependency_names(&on, "internal-only"));
+        let ids: Vec<FindingId> = on.iter().map(|f| f.id.clone()).collect();
+        if let Some(finding) = out.get_mut(i) {
+            finding.message.push_str(&message);
+            finding.depends_on.extend(ids);
+            finding.depends_on.sort();
+            finding.depends_on.dedup();
+        }
+    }
+    // Along a chain of exposers each pass lowers at least one finding.
+    for _ in 0..=out.len() {
+        let mut lowered = false;
+        for (i, on) in exposers.iter().enumerate() {
+            let least = on
+                .iter()
+                .filter_map(|&j| out.get(j))
+                .map(|f| f.confidence)
+                .max();
+            if let (Some(least), Some(finding)) = (least, out.get_mut(i))
+                && finding.confidence < least
+            {
+                finding.confidence = least;
+                lowered = true;
+            }
+        }
+        if !lowered {
+            break;
+        }
+    }
 }
 
 /// What the re-exports of an unused file reach, as `internal_only` indexes them.

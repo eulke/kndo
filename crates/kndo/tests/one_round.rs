@@ -9,8 +9,8 @@
 
 use kndo::analyze::CheckOptions;
 use kndo::{
-    DiskSource, FileOp, Finding, FindingId, Fix, FixOptions, FixOutcome, Kndo, LineSpan, Report,
-    Subject, Workspace,
+    Confidence, DiskSource, FileOp, Finding, FindingId, Fix, FixOptions, FixOutcome, Kndo,
+    LineSpan, Report, Subject, Workspace,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -335,6 +335,45 @@ fn typescript_an_unused_file_goes_only_with_its_importers() {
     assert!(safe.wrote_fix_for("src/older.ts"));
     assert!(!safe.wrote_fix_for("src/stale.ts"));
     assert!(!safe.wrote_fix_for("src/run.ts#forStale"));
+}
+
+/// internal-only × internal-only: a type only the signature of an
+/// internal-only function exposes is internal-only too, and both narrow in
+/// one round. internal-only × unused: an export only an unused function in a
+/// file with an unresolved import uses is probable, and nothing narrows it.
+#[test]
+fn typescript_internal_only_exports_narrow_in_one_round() {
+    let files = [
+        (
+            "package.json",
+            "{\n  \"name\": \"one-round\",\n  \"private\": true,\n  \"main\": \"src/main.ts\"\n}\n",
+        ),
+        (
+            "src/main.ts",
+            "import { area } from './shape';\nimport { kept } from './old';\n\n\
+             export function main(): number {\n  return area() + kept();\n}\n",
+        ),
+        (
+            "src/shape.ts",
+            "export interface Shape {\n  side: number;\n}\n\n\
+             export function makeShape(): Shape {\n  return { side: 2 };\n}\n\n\
+             export function helper(): number {\n  return 3;\n}\n\n\
+             export function area(): number {\n  return makeShape().side * helper();\n}\n",
+        ),
+        (
+            "src/old.ts",
+            "import { helper } from './shape';\nimport { gone } from './missing';\n\n\
+             export function kept(): number {\n  return 1;\n}\n\n\
+             function legacy(): number {\n  return helper() + gone();\n}\n",
+        ),
+    ];
+    let (safe, _) = assert_one_round_holds(&files);
+    assert!(safe.wrote_fix_for("src/shape.ts#makeShape"));
+    assert!(safe.wrote_fix_for("src/shape.ts#Shape"));
+    let helper = safe.finding("src/shape.ts#helper").unwrap();
+    assert_eq!(helper.confidence, Confidence::Probable);
+    assert!(!safe.wrote_fix_for("src/old.ts#legacy"));
+    assert!(!safe.wrote_fix_for("src/shape.ts#helper"));
 }
 
 /// unused × unused: a type used through a re-export keeps the module it is

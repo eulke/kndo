@@ -1932,11 +1932,20 @@ fn runs() {
         .filter(|f| f.check == Check::InternalOnly)
         .map(|f| f.subject.render())
         .collect();
-    assert!(
-        !internal_only
+    // `make_exposed` is internal-only itself, so narrowing it leaves the type it
+    // returns unexposed: the two narrow together.
+    let internal_only_finding = |name: &str| {
+        report
+            .findings
             .iter()
-            .any(|s| s == "crates/app/src/main.rs#ExposedRet"),
-        "ExposedRet (returned by pub fn make_exposed) must NOT be internal-only: {internal_only:?}"
+            .find(|f| f.check == Check::InternalOnly && f.subject.render() == name)
+            .unwrap_or_else(|| panic!("{name} must be internal-only: {internal_only:?}"))
+    };
+    let make_exposed = internal_only_finding("crates/app/src/main.rs#make_exposed");
+    assert_eq!(
+        internal_only_finding("crates/app/src/main.rs#ExposedRet").depends_on,
+        std::slice::from_ref(&make_exposed.id),
+        "ExposedRet, returned by pub fn make_exposed, narrows only with it"
     );
     assert!(
         internal_only

@@ -109,11 +109,17 @@ impl UnusedCode {
 /// Names the unused code in `dependencies` for a message: "`a`, `b`, `c` and
 /// 2 more, which are unused".
 pub(crate) fn unused_names(dependencies: &[&Finding]) -> String {
+    dependency_names(dependencies, "unused")
+}
+
+/// Names the code in `dependencies` for a message, with what it is: "`a`,
+/// `b`, `c` and 2 more, which are internal-only".
+pub(crate) fn dependency_names(dependencies: &[&Finding], what: &str) -> String {
     let mut subjects: Vec<&Subject> = dependencies.iter().map(|f| &f.subject).collect();
     subjects.sort();
     let (list, count) = name_list(subjects.into_iter().map(short_name).collect());
     let verb = if count == 1 { "is" } else { "are" };
-    format!("{list}, which {verb} unused")
+    format!("{list}, which {verb} {what}")
 }
 
 /// `names` for a message, in order and without repeats: "`a`, `b`, `c` and

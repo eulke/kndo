@@ -293,8 +293,9 @@ pub struct Finding {
     pub rule_id: Option<SmolStr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack: Option<SmolStr>,
-    /// The `unused` findings this one holds only because of: what its subject
-    /// is used by is itself unused. Sorted, without repeats.
+    /// The findings this one holds only because of: what uses, imports or
+    /// exposes its subject is itself unused, or internal-only. A fix for this
+    /// one is written only with the fixes for these. Sorted, without repeats.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<FindingId>,
 }
