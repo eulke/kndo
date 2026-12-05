@@ -8,7 +8,9 @@
 //! Each project pairs a fix with the checks its edit could change, and runs
 //! as `kndo fix` and as `kndo fix --unsafe`. It holds only where kndo finds
 //! an entry point: without one any reference counts as use, so code only
-//! removed code used first shows in the second analysis.
+//! removed code used first shows in the second analysis. It does not hold
+//! for a call two members could answer: once a fix removes one of them the
+//! call resolves, and what follows from it first shows in the second.
 #![cfg(test)]
 
 use kndo::analyze::CheckOptions;
