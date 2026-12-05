@@ -987,7 +987,7 @@ fn html_css_and_ts_cross_language_graph_and_dead_styles() {
     ])
     .unwrap();
 
-    // `index.html` links directly to `styles/app.css#btn`, and `styles/app.css` uses `styles/tokens.css#--brand`!
+    // `index.html` links directly to `styles/app.css#btn`, and the `.btn` rule uses `styles/tokens.css#--brand`!
     let btn_users = ws.used_by("styles/app.css#btn").expect("btn symbol");
     assert_eq!(
         btn_users.len(),
@@ -1002,9 +1002,9 @@ fn html_css_and_ts_cross_language_graph_and_dead_styles() {
     assert_eq!(
         token_users.len(),
         1,
-        "expected app.css using --brand, got {token_users:?}"
+        "expected .btn using --brand, got {token_users:?}"
     );
-    assert_eq!(token_users[0].from, "styles/app.css");
+    assert_eq!(token_users[0].from, "styles/app.css#btn");
 
     let report = ws.check(CheckOptions::default());
     let unused: Vec<_> = report
@@ -5053,5 +5053,74 @@ fn a_file_only_unused_code_imports_is_unused_in_the_first_report() {
         let holder = finding_on(&report, Check::Unused, holder);
         let file = finding_on(&report, Check::Unused, file);
         assert_eq!(file.depends_on, std::slice::from_ref(&holder.id));
+    }
+}
+
+#[test]
+fn a_decorator_or_a_rule_goes_with_the_code_it_belongs_to() {
+    let package = r#"{"name":"fixture","private":true,"main":"index.ts"}"#;
+    let pyproject = "[project]\nname = \"edge\"\nversion = \"0.1.0\"\n\n\
+                     [project.scripts]\nedge = \"app.main:main\"\n";
+    let cases: [(Vec<(&str, &str)>, &[(&str, &str)]); 3] = [
+        (
+            vec![
+                ("package.json", package),
+                (
+                    "index.ts",
+                    "export function main() { return new Old().live(); }\n\
+                     class Old {\n  @methodMark\n  work() { return 1; }\n  live() { return 2; }\n}\n\
+                     function methodMark(_v: unknown, _c: ClassMethodDecoratorContext) {}\n",
+                ),
+            ],
+            &[("index.ts#methodMark", "index.ts#Old.work")],
+        ),
+        (
+            vec![
+                ("pyproject.toml", pyproject),
+                ("app/__init__.py", ""),
+                (
+                    "app/main.py",
+                    "def main():\n    return 42\n\ndef _decorate(fn):\n    return fn\n\n\
+                     @_decorate\ndef _dead():\n    return 3\n",
+                ),
+            ],
+            &[("app/main.py#_decorate", "app/main.py#_dead")],
+        ),
+        (
+            vec![
+                (
+                    "index.html",
+                    "<!doctype html><html lang=\"en\"><head>\
+                     <link rel=\"stylesheet\" href=\"main.css\"></head>\
+                     <body><div class=\"alive\">ok</div></body></html>\n",
+                ),
+                (
+                    "main.css",
+                    ":root {\n  --active: 7px;\n  --stale: 20px;\n}\n\
+                     .alive { width: var(--active); }\n\
+                     .ghost { width: var(--stale); animation: fade 1s; }\n\
+                     @keyframes fade { from { opacity: 0; } to { opacity: 1; } }\n",
+                ),
+            ],
+            &[
+                ("main.css#--stale", "main.css#ghost"),
+                ("main.css#fade", "main.css#ghost"),
+            ],
+        ),
+    ];
+    for (files, held) in cases {
+        let ws = Kndo::from_memory(files).unwrap();
+
+        let report = ws.check(CheckOptions::default());
+
+        for &(subject, holder) in held {
+            let holder = finding_on(&report, Check::Unused, holder);
+            let finding = finding_on(&report, Check::Unused, subject);
+            assert_eq!(
+                finding.depends_on,
+                std::slice::from_ref(&holder.id),
+                "{subject}"
+            );
+        }
     }
 }

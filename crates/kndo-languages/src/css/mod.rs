@@ -1,11 +1,14 @@
 use kndo_model::{
-    FileIR, FileRole, Import, ImportResolution, ImportShape, ImportTiming, LanguageSemantics,
-    Marker, ProjectPath, Receiver, RefKind, Reference, Span, TypeExpr, Visibility, VisibilityModel,
+    DeclIdx, FileIR, FileRole, Import, ImportResolution, ImportShape, ImportTiming,
+    LanguageSemantics, Marker, ProjectPath, Receiver, RefKind, Reference, Span, TypeExpr,
+    Visibility, VisibilityModel,
 };
 use kndo_syntax::extract::{node_span, node_text};
 use kndo_syntax::{CompiledQueries, Language, QuerySetSource, ResolveContext, SyntaxProfile};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use tree_sitter::Node;
 
@@ -141,7 +144,7 @@ impl Language for CssLanguage {
     }
 
     fn extractor_version(&self) -> u32 {
-        2
+        3
     }
 
     fn needs_syntax_recovery(&self, source: &[u8]) -> bool {
@@ -335,6 +338,7 @@ impl Language for CssLanguage {
         // and fallback `var(--token)` references safely by appending to `ir.references`.
         collect_css_animation_refs(root, source, ir);
         tag_css_at_rule_markers(root, source, ir);
+        enclose_rule_refs(root, ir);
     }
 
     fn propose_symbol_fix(
@@ -527,6 +531,66 @@ fn collect_css_animation_refs(node: Node<'_>, source: &[u8], ir: &mut FileIR) {
     let mut c = node.walk();
     for ch in node.named_children(&mut c) {
         collect_css_animation_refs(ch, source, ir);
+    }
+}
+
+/// A rule whose only selector names one class goes with that class: `kndo
+/// fix` deletes the whole rule (see `propose_symbol_fix`), so what its
+/// declarations refer to is code of the class. In nested rules the
+/// innermost one's class wins.
+fn enclose_rule_refs(root: Node<'_>, ir: &mut FileIR) {
+    let decl_at: HashMap<(u32, u32), DeclIdx> = ir
+        .symbols
+        .iter()
+        .enumerate()
+        .map(|(i, s)| ((s.span.start, s.span.end), DeclIdx(i as u32)))
+        .collect();
+    let mut rules: Vec<(Span, DeclIdx)> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
+        let selectors = children.iter().find(|n| n.kind() == "selectors");
+        let block = children.iter().find(|n| n.kind() == "block");
+        if node.kind() == "rule_set"
+            && let (Some(selectors), Some(block)) = (selectors, block)
+            && selectors.named_child_count() == 1
+        {
+            let mut classes = Vec::new();
+            let mut inside = vec![*selectors];
+            while let Some(n) = inside.pop() {
+                let at = (n.start_byte() as u32, n.end_byte() as u32);
+                match (n.kind(), decl_at.get(&at)) {
+                    ("class_selector", Some(&decl)) => classes.push(decl),
+                    _ => {
+                        let mut c = n.walk();
+                        inside.extend(n.named_children(&mut c));
+                    }
+                }
+            }
+            if let [class] = classes.as_slice() {
+                rules.push((node_span(*block), *class));
+            }
+        }
+        stack.extend(children);
+    }
+    // Larger blocks first, so a rule nested in another encloses last.
+    rules.sort_by_key(|(span, _)| Reverse(span.end.saturating_sub(span.start)));
+    let mut free: Vec<usize> = (0..ir.references.len())
+        .filter(|&i| ir.references.get(i).is_some_and(|r| r.enclosing.is_none()))
+        .collect();
+    free.sort_by_key(|&i| ir.references.get(i).map(|r| r.span.start));
+    for (block, class) in rules {
+        let start_of = |i: &usize| ir.references.get(*i).map_or(0, |r| r.span.start);
+        let from = free.partition_point(|i| start_of(i) < block.start);
+        let to = free.partition_point(|i| start_of(i) < block.end);
+        for &i in free.get(from..to).into_iter().flatten() {
+            if let Some(r) = ir.references.get_mut(i)
+                && block.encloses(r.span)
+            {
+                r.enclosing = Some(class);
+            }
+        }
     }
 }
 
