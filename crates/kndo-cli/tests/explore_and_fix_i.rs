@@ -619,7 +619,7 @@ sys.exit(0 if rc != 0 else 1)
 #[cfg(unix)]
 fn assert_mid_session_closed_pty_exits_promptly(cwd: &Path, args: &[&str], label: &str) {
     let py = r#"
-import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
 
 exe, cwd, label = sys.argv[1], sys.argv[2], sys.argv[3]
 cmd_args = sys.argv[4:]
@@ -633,6 +633,10 @@ env["LC_ALL"] = "en_US.UTF-8"
 def child_setup():
     os.setsid()
     fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    # Closing the master hangs up the session. With SIGHUP at its default the kernel
+    # kills kndo before its closed-PTY guard runs, and an inherited SIG_IGN would make
+    # the outcome depend on the caller. Ignore it so the test exercises kndo's guard.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
 proc = subprocess.Popen(
     [exe] + cmd_args,
