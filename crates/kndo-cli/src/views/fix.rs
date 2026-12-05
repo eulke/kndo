@@ -26,8 +26,8 @@ use crate::views::finding::{
 };
 use kndo::{
     Check, Confidence, FileOp, Finding, FindingId, Fix, FixOutcome, FixPreview, FixSafety,
-    FixVerification, LineDelta, PlannedFix, ProjectPath, Report, Severity, SkipKind, SkippedFix,
-    Triage, Workspace, certain_enough_to_edit, drop_fixes_missing_dependencies,
+    FixVerification, LineDelta, NoFix, PlannedFix, ProjectPath, Report, Severity, SkipKind,
+    SkippedFix, Triage, Workspace, drop_fixes_missing_dependencies,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
@@ -558,7 +558,7 @@ fn append_skipped(mut doc: Doc, ctx: &FixViewCtx<'_>) -> Doc {
 fn uncertain_groups(report: &Report, triage: &Triage) -> Vec<(String, String)> {
     let mut groups: Vec<((Check, Confidence), Vec<&Finding>)> = Vec::new();
     for (at, finding) in report.findings.iter().enumerate() {
-        if triage.fix(at).is_some() || certain_enough_to_edit(finding) {
+        if triage.planned(at) != Err(&NoFix::Uncertain) {
             continue;
         }
         let key = (finding.check, finding.confidence);
@@ -1422,7 +1422,7 @@ export function helperUsed(): number {
     fn page_for(outcome: &FixOutcome, remaining: impl Fn(&Report) -> Vec<Finding>) -> String {
         let ws = sample_ts_workspace();
         let report = ws.check(kndo::analyze::CheckOptions::default());
-        let triage = Triage::new(&report, Vec::new());
+        let triage = Triage::new(&report, Vec::new(), Default::default());
         let remaining = remaining(&report);
         let rerun = Rerun::new(std::path::Path::new("."));
         let doc = fix_doc(&FixViewCtx {

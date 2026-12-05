@@ -618,11 +618,9 @@ export function runA(): number {
         .build()
         .unwrap();
     let report = ws.check(CheckOptions::default());
-    let fixes = ws
-        .plan_fixes_for_report(&report, &FixOptions::default())
-        .unwrap();
+    let plan = kndo::FixPlan::new(&ws, &report, &FixOptions::default()).unwrap();
 
-    let triage = ws.triage(&report, fixes);
+    let triage = ws.triage(&report, &plan);
 
     let fix_now: Vec<(Check, usize, LineDelta)> = triage
         .pile(Pile::FixNow)
@@ -1491,4 +1489,70 @@ fn what_is_left_keeps_a_metric_as_it_was() {
         .map(|f| f.id)
         .collect();
     assert_eq!(left, [metric.id]);
+}
+
+/// The plan says why each finding without a fix has none: a file this
+/// run keeps, a function whose fix needs that file gone, and a cycle kndo
+/// has no edit for.
+#[test]
+fn the_plan_says_why_a_finding_has_no_fix() {
+    let (_dir, ws) = project(&[
+        (
+            "package.json",
+            r#"{"name":"needs","private":true,"main":"src/main.ts"}"#,
+        ),
+        (
+            "src/main.ts",
+            "import { other } from './h';\nimport { a } from './a';\n\
+             export function main(): number { return other() + a(); }\n",
+        ),
+        (
+            "src/a.ts",
+            "import { b } from './b';\nexport function a(): number { return b(); }\n",
+        ),
+        (
+            "src/b.ts",
+            "import { a } from './a';\nexport function b(): number { return a(); }\n",
+        ),
+        (
+            "src/h.ts",
+            "export function other(): number { return 3; }\n\
+             export function legacy(): number { return 5; }\n",
+        ),
+        (
+            "src/stale.ts",
+            "import { legacy } from './h';\nexport function stale(): number { return legacy(); }\n",
+        ),
+    ]);
+    let report = ws.check(CheckOptions::default());
+    let opts = FixOptions {
+        delete_files: false,
+        ..FixOptions::default()
+    };
+    let plan = kndo::FixPlan::new(&ws, &report, &opts).unwrap();
+    let mut reasons: Vec<(String, &kndo::NoFix)> = report
+        .findings
+        .iter()
+        .filter_map(|f| Some((f.subject.render(), plan.no_fix.get(&f.id)?)))
+        .collect();
+    reasons.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        reasons,
+        [
+            ("src/a.ts -> src/b.ts".to_string(), &kndo::NoFix::NoEdit),
+            (
+                "src/h.ts#legacy".to_string(),
+                &kndo::NoFix::MissingDependency
+            ),
+            ("src/stale.ts".to_string(), &kndo::NoFix::KeepsFiles),
+        ]
+    );
+    assert!(plan.fixes.is_empty(), "{:?}", plan.fixes);
+    let triage = ws.triage(&report, &plan);
+    let at = report
+        .findings
+        .iter()
+        .position(|f| f.subject.render() == "src/stale.ts")
+        .unwrap();
+    assert_eq!(triage.planned(at), Err(&kndo::NoFix::KeepsFiles));
 }

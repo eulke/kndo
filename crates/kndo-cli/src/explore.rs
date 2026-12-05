@@ -34,8 +34,8 @@ use crate::views::fix::{FixCard, Proposal};
 use crate::views::graph::{EdgeDirection, impact_doc, usages_doc};
 use kndo::analyze::CheckOptions;
 use kndo::{
-    Confidence, Finding, Fix, KeepPlan, LineSpan, Pile, ProjectPath, Report, Severity, SymbolKind,
-    Triage, Visibility, Workspace, dependency_fixes,
+    Confidence, Finding, Fix, FixPlan, KeepPlan, LineSpan, NoFix, Pile, ProjectPath, Report,
+    Severity, SymbolKind, Triage, Visibility, Workspace, dependency_fixes,
 };
 use std::collections::{HashMap, HashSet};
 use surco_cli::interact::DiffAction;
@@ -180,10 +180,8 @@ impl Analysis {
     fn new(ws: Workspace) -> Self {
         let report = ws.check(CheckOptions::default());
         let every = all_fixes_options(&CheckOptions::default(), Confidence::Possible);
-        let fixes = ws
-            .plan_fixes_for_report(&report, &every)
-            .unwrap_or_default();
-        let triage = ws.triage(&report, fixes);
+        let plan = FixPlan::new(&ws, &report, &every).unwrap_or_default();
+        let triage = ws.triage(&report, &plan);
         let mut piles = vec![Pile::Noted; report.findings.len()];
         for group in triage.groups() {
             for &at in &group.findings {
@@ -541,18 +539,16 @@ impl ExploreApp {
         if self.refuse_if_stale() {
             return;
         }
-        let Some((at, f)) = self.selected_finding() else {
+        let Some((at, _)) = self.selected_finding() else {
             return;
         };
-        let Some(planned) = self.analysis.triage.fix(at) else {
-            self.status = Some(Noted::new(
-                Mark::Skipped,
-                format!(
-                    "no fix · {}",
-                    no_fix_reason(&self.analysis.ws, &self.analysis.report.findings, f)
-                ),
-            ));
-            return;
+        let planned = match self.analysis.triage.planned(at) {
+            Ok(planned) => planned,
+            Err(no_fix) => {
+                let said = format!("no fix · {}", no_fix_reason(no_fix));
+                self.status = Some(Noted::new(Mark::Skipped, said));
+                return;
+            }
         };
         let planned_fixes: Vec<Fix> = (0..self.analysis.report.findings.len())
             .filter_map(|at| self.analysis.triage.fix(at))
@@ -564,13 +560,8 @@ impl ExploreApp {
             &planned_fixes,
             &planned.fix,
         ) else {
-            self.status = Some(Noted::new(
-                Mark::Skipped,
-                format!(
-                    "no fix · {}",
-                    no_fix_reason(&self.analysis.ws, &self.analysis.report.findings, f)
-                ),
-            ));
+            let said = format!("no fix · {}", no_fix_reason(&NoFix::MissingDependency));
+            self.status = Some(Noted::new(Mark::Skipped, said));
             return;
         };
         let fixes = [with.remove(0)];
@@ -1155,7 +1146,7 @@ impl ExploreApp {
         let detail = self.analysis.finding_detail();
         let mut sources = HashMap::new();
         let problem = detail.problem(f, &mut sources);
-        let facts = detail.facts(f, self.analysis.triage.fix(at), &problem);
+        let facts = detail.facts(f, self.analysis.triage.planned(at), &problem);
         let doc = match f.severity {
             Severity::Info => Doc::new().with(Block::Lines(finding_row(
                 f,

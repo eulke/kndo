@@ -19,8 +19,8 @@ use crate::{
 use kndo_graph::GraphFile;
 use kndo_model::{
     Check, Confidence, DeclIdx, FileId, FileOp, Finding, FindingId, Fix, FixOutcome, FixSafety,
-    ImportResolution, ImportTiming, LineSpan, ProjectPath, RefKind, Report, Resolution, SkipKind,
-    SkippedFix, Span, Subject, Symbol, SymbolId, TextEdit, Visibility,
+    ImportResolution, ImportTiming, LineSpan, NoFix, ProjectPath, RefKind, Report, Resolution,
+    SkipKind, SkippedFix, Span, Subject, Symbol, SymbolId, TextEdit, Visibility,
 };
 use kndo_syntax::{ImportFixRequest, Language, ManifestReader, SymbolFixRequest};
 use smol_str::SmolStr;
@@ -66,7 +66,7 @@ pub fn plan_fixes(ws: &Workspace, opts: &FixOptions) -> Result<Vec<Fix>, KndoErr
 
 /// The findings `opts` plans fixes for: the report at its confidence and
 /// paths.
-fn planned_report(ws: &Workspace, opts: &FixOptions) -> Report {
+pub fn planned_report(ws: &Workspace, opts: &FixOptions) -> Report {
     let mut report = ws.check(clone_check_options(&opts.check_options));
     filter_report_by_confidence(&mut report, opts.min_confidence);
     if let Some(ref only_paths) = opts.only_paths {
@@ -79,9 +79,62 @@ fn planned_report(ws: &Workspace, opts: &FixOptions) -> Report {
 /// narrows an export only when it is certain nothing else reaches it, so a
 /// probable or possible `unused` or `internal-only` finding gets no fix
 /// however it is planned.
-pub fn certain_enough_to_edit(finding: &Finding) -> bool {
+fn certain_enough_to_edit(finding: &Finding) -> bool {
     !matches!(finding.check, Check::Unused | Check::InternalOnly)
         || finding.confidence == Confidence::Certain
+}
+
+/// What kndo plans for one report: the fixes [`FixOptions`] lets a run
+/// write, the unsafe fixes it leaves out, and why each finding without a
+/// fix has none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FixPlan {
+    /// The fixes a run may write, in report order.
+    pub fixes: Vec<Fix>,
+    /// The unsafe fixes a run leaves out without `include_unsafe`.
+    pub gated_unsafe: Vec<Fix>,
+    /// Why kndo plans no fix, by finding, for each finding without one.
+    pub no_fix: HashMap<FindingId, NoFix>,
+}
+
+impl FixPlan {
+    /// Plans the fixes for `report` that `opts` allows, without modifying
+    /// any files or analysing the project again. A fix is kept only with
+    /// fixes that remove the code of every finding it depends on (see
+    /// [`drop_fixes_missing_dependencies`]).
+    pub fn new(ws: &Workspace, report: &Report, opts: &FixOptions) -> Result<Self, KndoError> {
+        let mut source_cache: HashMap<ProjectPath, Vec<u8>> = HashMap::new();
+        let all_files = ws.source.list_files().unwrap_or_default();
+        let mut fixes = Vec::new();
+        let mut no_fix = HashMap::new();
+        for finding in &report.findings {
+            let planned = plan_fix(
+                ws,
+                &report.findings,
+                finding,
+                opts,
+                &all_files,
+                &mut source_cache,
+            );
+            match planned {
+                Ok(fix) => fixes.push(fix),
+                Err(reason) => {
+                    no_fix.insert(finding.id.clone(), reason);
+                }
+            }
+        }
+        for dropped in drop_fixes_missing_dependencies(ws, &report.findings, &mut fixes) {
+            no_fix.insert(dropped.finding_id, NoFix::MissingDependency);
+        }
+        let (fixes, gated_unsafe) = fixes
+            .into_iter()
+            .partition(|fix| fix.safety == FixSafety::Safe || opts.include_unsafe);
+        Ok(Self {
+            fixes,
+            gated_unsafe,
+            no_fix,
+        })
+    }
 }
 
 /// Plan deterministic fixes eligible under `opts` for an already-computed `report`
@@ -91,112 +144,116 @@ pub fn plan_fixes_for_report(
     report: &Report,
     opts: &FixOptions,
 ) -> Result<Vec<Fix>, KndoError> {
-    let mut source_cache: HashMap<ProjectPath, Vec<u8>> = HashMap::new();
-    let all_files = ws.source.list_files().unwrap_or_default();
-    let mut fixes = Vec::new();
+    Ok(FixPlan::new(ws, report, opts)?.fixes)
+}
 
-    for finding in &report.findings {
-        let proposed = match (finding.check, &finding.subject) {
-            (Check::Unused, Subject::File { path }) => {
-                plan_delete_file(ws, &report.findings, finding, path, opts.delete_files)
+/// The fix for `finding`, one of `findings`, or why kndo plans none.
+fn plan_fix(
+    ws: &Workspace,
+    findings: &[Finding],
+    finding: &Finding,
+    opts: &FixOptions,
+    all_files: &[ProjectPath],
+    source_cache: &mut HashMap<ProjectPath, Vec<u8>>,
+) -> Result<Fix, NoFix> {
+    // Code goes, or an export narrows, only when nothing else reaches it.
+    let editable = || {
+        if !certain_enough_to_edit(finding) {
+            return Err(NoFix::Uncertain);
+        }
+        let importers = used_importers(ws, findings, finding);
+        match importers.is_empty() {
+            true => Ok(()),
+            false => Err(NoFix::UsedImports { importers }),
+        }
+    };
+    let proposed = match (finding.check, &finding.subject) {
+        (Check::Unused, Subject::File { path }) => {
+            if !opts.delete_files {
+                return Err(NoFix::KeepsFiles);
             }
-            (
-                Check::Unused,
-                Subject::Symbol {
-                    path,
-                    owner,
-                    name,
-                    nth,
-                },
-            ) => {
-                if !certain_enough_to_edit(finding)
-                    || !used_importers(ws, &report.findings, finding).is_empty()
-                {
-                    None
-                } else {
-                    plan_symbol_fix(
-                        ws,
-                        finding,
-                        path,
-                        owner.as_deref(),
-                        name.as_str(),
-                        *nth,
-                        None,
-                        &mut source_cache,
-                    )
-                }
-            }
-            (
-                Check::InternalOnly,
-                Subject::Symbol {
-                    path,
-                    owner,
-                    name,
-                    nth,
-                },
-            ) => {
-                if !certain_enough_to_edit(finding)
-                    || !used_importers(ws, &report.findings, finding).is_empty()
-                {
-                    None
-                } else {
-                    let target_vis = infer_internal_target_visibility(
-                        ws,
-                        &report.findings,
-                        finding,
-                        path,
-                        owner.as_deref(),
-                        name.as_str(),
-                        *nth,
-                    );
-                    plan_symbol_fix(
-                        ws,
-                        finding,
-                        path,
-                        owner.as_deref(),
-                        name.as_str(),
-                        *nth,
-                        Some(target_vis),
-                        &mut source_cache,
-                    )
-                }
-            }
-            (
-                Check::PrivateTypeLeak,
-                Subject::Symbol {
-                    path,
-                    owner,
-                    name,
-                    nth,
-                },
-            ) => plan_private_type_leak_fix(
+            editable()?;
+            plan_delete_file(ws, finding, path)
+        }
+        (
+            Check::Unused,
+            Subject::Symbol {
+                path,
+                owner,
+                name,
+                nth,
+            },
+        ) => {
+            editable()?;
+            plan_symbol_fix(
                 ws,
                 finding,
                 path,
                 owner.as_deref(),
                 name.as_str(),
                 *nth,
-                &mut source_cache,
-            ),
-            (Check::Cyclic, Subject::Cycle { files }) => {
-                plan_cycle_type_import_fix(ws, finding, files, &mut source_cache)
-            }
-            (Check::UnusedDependency, Subject::Dependency { unit, package }) => {
-                plan_remove_dep_fix(ws, finding, unit, package, &all_files, &mut source_cache)
-            }
-            _ => None,
-        };
-
-        if let Some(fix) = proposed
-            && !fix.ops.is_empty()
-        {
-            fixes.push(fix);
+                None,
+                source_cache,
+            )
         }
-    }
-
-    drop_fixes_missing_dependencies(ws, &report.findings, &mut fixes);
-    fixes.retain(|fix| fix.safety == FixSafety::Safe || opts.include_unsafe);
-    Ok(fixes)
+        (
+            Check::InternalOnly,
+            Subject::Symbol {
+                path,
+                owner,
+                name,
+                nth,
+            },
+        ) => {
+            editable()?;
+            let target_vis = infer_internal_target_visibility(
+                ws,
+                findings,
+                finding,
+                path,
+                owner.as_deref(),
+                name.as_str(),
+                *nth,
+            );
+            plan_symbol_fix(
+                ws,
+                finding,
+                path,
+                owner.as_deref(),
+                name.as_str(),
+                *nth,
+                Some(target_vis),
+                source_cache,
+            )
+        }
+        (
+            Check::PrivateTypeLeak,
+            Subject::Symbol {
+                path,
+                owner,
+                name,
+                nth,
+            },
+        ) => plan_private_type_leak_fix(
+            ws,
+            finding,
+            path,
+            owner.as_deref(),
+            name.as_str(),
+            *nth,
+            source_cache,
+        ),
+        (Check::Cyclic, Subject::Cycle { files }) => {
+            plan_cycle_type_import_fix(ws, finding, files, source_cache)
+        }
+        (Check::UnusedDependency, Subject::Dependency { unit, package }) => {
+            plan_remove_dep_fix(ws, finding, unit, package, all_files, source_cache)
+        }
+        _ => None,
+    };
+    proposed
+        .filter(|fix| !fix.ops.is_empty())
+        .ok_or(NoFix::NoEdit)
 }
 
 /// Whether `edit` only takes code out: it leaves nothing but whitespace.
@@ -503,7 +560,7 @@ fn removes(ws: &Workspace, finding: &Finding, path: &ProjectPath, span: Span) ->
 /// none of the findings it depends on removes: an import of the file an
 /// `unused` finding deletes, one that names the symbol it removes, or one in
 /// another file that names the symbol an `internal-only` finding narrows.
-pub fn used_importers(ws: &Workspace, findings: &[Finding], finding: &Finding) -> Vec<ProjectPath> {
+fn used_importers(ws: &Workspace, findings: &[Finding], finding: &Finding) -> Vec<ProjectPath> {
     let imports: Vec<(FileId, Span)> = match (finding.check, &finding.subject) {
         (Check::Unused, Subject::File { path }) => {
             let Some(file) = ws.graph.file_by_path(path) else {
@@ -743,8 +800,8 @@ pub fn apply_fixes(
     dry_run: bool,
 ) -> Result<FixOutcome, KndoError> {
     let report = planned_report(ws, opts);
-    let fixes = plan_fixes_for_report(ws, &report, opts)?;
-    apply_selected_fixes(ws, &report.findings, &fixes, dry_run)
+    let plan = FixPlan::new(ws, &report, opts)?;
+    apply_selected_fixes(ws, &report.findings, &plan.fixes, dry_run)
 }
 
 /// Write `fixes`, planned from `findings`, or preview them when `dry_run`.
@@ -1486,13 +1543,6 @@ fn verify_contained_disk_path(
     Ok(cur)
 }
 
-/// Preview the unified diff of a single `Fix` (used by interactive mode `-i`).
-pub fn preview_single_fix(ws: &Workspace, fix: &Fix) -> Result<String, KndoError> {
-    // No findings: the fix's own edits, whatever it depends on.
-    let outcome = apply_selected_fixes(ws, &[], std::slice::from_ref(fix), true)?;
-    Ok(outcome.unified_diff)
-}
-
 /// Post-edit syntax or manifest verification result for a [`FixPreview`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FixVerification {
@@ -1869,19 +1919,7 @@ fn extract_preview_hunk(
 
 // --- Per-check planners ---
 
-fn plan_delete_file(
-    ws: &Workspace,
-    findings: &[Finding],
-    finding: &Finding,
-    path: &ProjectPath,
-    allow_delete: bool,
-) -> Option<Fix> {
-    if !allow_delete
-        || !certain_enough_to_edit(finding)
-        || !used_importers(ws, findings, finding).is_empty()
-    {
-        return None;
-    }
+fn plan_delete_file(ws: &Workspace, finding: &Finding, path: &ProjectPath) -> Option<Fix> {
     let f = ws.graph.file_by_path(path)?;
     if f.ir.role.is_generated() {
         return None;

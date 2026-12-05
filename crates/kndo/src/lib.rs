@@ -16,8 +16,8 @@ pub mod triage;
 pub use config::{ProjectConfig, parse_project_config, parse_rule_pack};
 #[cfg(feature = "analyze")]
 pub use fix::{
-    FixOptions, FixPreview, FixVerification, LineDelta, SyntaxErrors, certain_enough_to_edit,
-    dependency_fixes, drop_fixes_missing_dependencies, remaining_findings, used_importers,
+    FixOptions, FixPlan, FixPreview, FixVerification, LineDelta, SyntaxErrors, dependency_fixes,
+    drop_fixes_missing_dependencies, planned_report, remaining_findings,
 };
 #[cfg(feature = "analyze")]
 pub use keep::{KeepPlan, KeepRefused};
@@ -695,18 +695,21 @@ impl Workspace {
     }
 
     /// Sort the findings of `report` into piles by what they ask of a reader,
-    /// given the `fixes` planned for them (see [`triage`]).
+    /// given what `plan` planned for them, its unsafe fixes left out
+    /// included (see [`triage`]).
     #[cfg(feature = "analyze")]
-    pub fn triage(&self, report: &Report, fixes: Vec<Fix>) -> Triage {
+    pub fn triage(&self, report: &Report, plan: &FixPlan) -> Triage {
         let mut source_cache = std::collections::HashMap::new();
-        let planned = fixes
-            .into_iter()
+        let planned = plan
+            .fixes
+            .iter()
+            .chain(&plan.gated_unsafe)
             .map(|fix| PlannedFix {
-                lines: fix::line_delta(self, &fix, &mut source_cache),
-                fix,
+                lines: fix::line_delta(self, fix, &mut source_cache),
+                fix: fix.clone(),
             })
             .collect();
-        Triage::new(report, planned)
+        Triage::new(report, planned, plan.no_fix.clone())
     }
 
     /// Apply deterministic autofixes planned from one analysis (`dry_run = true` previews the
@@ -726,12 +729,6 @@ impl Workspace {
         dry_run: bool,
     ) -> Result<FixOutcome, KndoError> {
         fix::apply_selected_fixes(self, findings, fixes, dry_run)
-    }
-
-    /// Preview the unified diff for one planned `Fix` without touching disk.
-    #[cfg(feature = "analyze")]
-    pub fn preview_single_fix(&self, f: &Fix) -> Result<String, KndoError> {
-        fix::preview_single_fix(self, f)
     }
 
     /// Inspect one planned `Fix`, returning its primary before/after hunk,

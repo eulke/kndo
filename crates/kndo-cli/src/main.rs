@@ -6,7 +6,7 @@ mod views;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use kndo::analyze::{Baseline, CheckOptions, CoverageMap};
 use kndo::{
-    CacheConfig, Check, Confidence, DiskSource, FindingId, Fix, FixOptions, FixOutcome, FixSafety,
+    CacheConfig, Check, Confidence, DiskSource, FindingId, FixOptions, FixOutcome, FixPlan,
     GitSource, Kndo, ProjectPath, RulePack, Severity, Workspace, format, rule_packs,
 };
 use std::collections::HashSet;
@@ -687,43 +687,47 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                 }
                 None => None,
             };
-            let plan_options = FixPlanOptions {
+            let opts = FixOptions {
                 check_options,
                 min_confidence: min_confidence.into_confidence(),
-                only_paths,
                 include_unsafe,
                 delete_files: !no_delete_files,
+                only_paths,
             };
 
             let rerun = fix_rerun(FixRerun {
                 path: &path,
                 only: parse_only(only.as_deref())?,
                 packs: &packs,
-                min_confidence: plan_options.min_confidence,
+                min_confidence: opts.min_confidence,
                 since: since.as_deref(),
                 include_unsafe,
                 no_delete_files,
             });
             let page = ctx.format != OutputFormat::Json;
 
-            let plan = plan_options.plan(&ws)?;
-            let triage = plan.triage(&ws);
-            let gated_unsafe =
-                views::fix::FixEntry::from_triage(&ws, &plan.report, &triage, |fix| {
-                    !plan_options.allows(fix)
-                });
+            let report = kndo::planned_report(&ws, &opts);
+            let plan = FixPlan::new(&ws, &report, &opts).map_err(|e| e.to_string())?;
+            let triage = ws.triage(&report, &plan);
+            let gated: HashSet<&FindingId> = plan
+                .gated_unsafe
+                .iter()
+                .map(|fix| &fix.finding_id)
+                .collect();
+            let gated_unsafe = views::fix::FixEntry::from_triage(&ws, &report, &triage, |fix| {
+                gated.contains(&fix.finding_id)
+            });
             let mut user_skipped: Vec<(ProjectPath, String)> = Vec::new();
             let mut unasked = Vec::new();
             let chosen = match interactive {
-                false => plan.eligible.clone(),
+                false => plan.fixes.clone(),
                 true => {
                     let mut host = CrosstermHost::detect().with_color(ctx.color);
-                    let proposals =
-                        views::fix::Proposal::from_fixes(&ws, &plan.report, &plan.eligible)?;
+                    let proposals = views::fix::Proposal::from_fixes(&ws, &report, &plan.fixes)?;
                     let review = views::fix::review_fixes_interactively(
                         &mut host,
                         &ws,
-                        &plan.report.findings,
+                        &report.findings,
                         &proposals,
                     )?;
                     if review.cancelled {
@@ -736,7 +740,7 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                 }
             };
             let mut outcome = ws
-                .apply_selected_fixes(&plan.report.findings, &chosen, dry_run)
+                .apply_selected_fixes(&report.findings, &chosen, dry_run)
                 .map_err(|e| e.to_string())?;
             outcome.skipped.extend(unasked);
 
@@ -746,7 +750,7 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
             }
             let applied: HashSet<&FindingId> =
                 outcome.applied.iter().map(|fix| &fix.finding_id).collect();
-            let fixes = views::fix::FixEntry::from_triage(&ws, &plan.report, &triage, |fix| {
+            let fixes = views::fix::FixEntry::from_triage(&ws, &report, &triage, |fix| {
                 applied.contains(&fix.finding_id)
             });
             let (syntax_guard, remaining) = match dry_run {
@@ -758,14 +762,14 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                     views::fix::SyntaxGuardSummary::written(&ws, &outcome.applied),
                     Some(kndo::remaining_findings(
                         &ws,
-                        &plan.report.findings,
+                        &report.findings,
                         &outcome.applied,
                     )),
                 ),
             };
             let doc = views::fix::fix_doc(&views::fix::FixViewCtx {
                 name: views::workspace_name(&ws),
-                report: &plan.report,
+                report: &report,
                 triage: &triage,
                 fixes: &fixes,
                 gated_unsafe: &gated_unsafe,
@@ -1046,67 +1050,6 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
             explore::run_explore(ws, ctx.color)?;
             Ok(false)
         }
-    }
-}
-
-/// The flags that decide which fixes `kndo fix` plans.
-struct FixPlanOptions {
-    check_options: CheckOptions,
-    min_confidence: Confidence,
-    only_paths: Option<HashSet<ProjectPath>>,
-    include_unsafe: bool,
-    delete_files: bool,
-}
-
-/// What `kndo fix` plans from one analysis: the findings it read, the fixes
-/// this run may write, and the unsafe fixes it leaves out without
-/// `--unsafe`.
-struct FixPlan {
-    report: kndo::Report,
-    eligible: Vec<Fix>,
-    gated_unsafe: Vec<Fix>,
-}
-
-impl FixPlanOptions {
-    /// Whether this run may write `fix`: every safe fix, and unsafe ones
-    /// only with `--unsafe`.
-    fn allows(&self, fix: &Fix) -> bool {
-        fix.safety == FixSafety::Safe || self.include_unsafe
-    }
-
-    fn plan(&self, ws: &Workspace) -> Result<FixPlan, String> {
-        let mut report = ws.check(clone_check_options(&self.check_options));
-        kndo::filter_report_by_confidence(&mut report, self.min_confidence);
-        if let Some(paths) = &self.only_paths {
-            kndo::filter_report_by_paths(&mut report, paths);
-        }
-        let all_fixes = FixOptions {
-            check_options: clone_check_options(&self.check_options),
-            min_confidence: self.min_confidence,
-            include_unsafe: true,
-            delete_files: self.delete_files,
-            only_paths: self.only_paths.clone(),
-        };
-        let (eligible, gated_unsafe) = ws
-            .plan_fixes_for_report(&report, &all_fixes)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .partition(|fix| self.allows(fix));
-        Ok(FixPlan {
-            report,
-            eligible,
-            gated_unsafe,
-        })
-    }
-}
-
-impl FixPlan {
-    /// The findings in their piles, with the lines each fix planned, written
-    /// or not, would change. Read before anything is written, since it reads
-    /// the files as they stand.
-    fn triage(&self, ws: &Workspace) -> kndo::Triage {
-        let fixes = self.eligible.iter().chain(&self.gated_unsafe).cloned();
-        ws.triage(&self.report, fixes.collect())
     }
 }
 

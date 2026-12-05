@@ -16,7 +16,7 @@
 
 use crate::fix::LineDelta;
 pub use kndo_model::Pile;
-use kndo_model::{Check, Finding, FindingId, Fix, FixSafety, Report, Severity, Subject};
+use kndo_model::{Check, Finding, FindingId, Fix, FixSafety, NoFix, Report, Severity, Subject};
 use smol_str::SmolStr;
 use std::collections::HashMap;
 
@@ -75,7 +75,8 @@ impl Group {
     }
 }
 
-/// Every finding of a report in its pile, with the fix planned for it.
+/// Every finding of a report in its pile, with the fix planned for it or
+/// why there is none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Triage {
     /// In print order: by pile, then by where each group's first finding
@@ -83,12 +84,20 @@ pub struct Triage {
     groups: Vec<Group>,
     /// The planned fix of each finding, by the finding's index.
     fixes: Vec<Option<PlannedFix>>,
+    /// Why no fix is planned for each finding without one, by the
+    /// finding's index.
+    no_fix: Vec<Option<NoFix>>,
 }
+
+/// Why no fix is planned for a finding the planner said nothing about.
+static NO_EDIT: NoFix = NoFix::NoEdit;
 
 impl Triage {
     /// Sorts the findings of `report` into piles, given the fixes planned
-    /// for them. A fix for a finding `report` does not hold is dropped.
-    pub fn new(report: &Report, fixes: Vec<PlannedFix>) -> Self {
+    /// for them and why the others have none, by finding; one the planner
+    /// said nothing about has no edit. A fix for a finding `report` does
+    /// not hold is dropped.
+    pub fn new(report: &Report, fixes: Vec<PlannedFix>, no_fix: HashMap<FindingId, NoFix>) -> Self {
         let at_of: HashMap<&FindingId, usize> = report
             .findings
             .iter()
@@ -150,9 +159,19 @@ impl Triage {
         }
         groups.sort_by_key(|group| group.pile);
 
+        let no_fix = report
+            .findings
+            .iter()
+            .zip(&planned)
+            .map(|(f, fix)| match fix {
+                Some(_) => None,
+                None => Some(no_fix.get(&f.id).cloned().unwrap_or(NoFix::NoEdit)),
+            })
+            .collect();
         Self {
             groups,
             fixes: planned,
+            no_fix,
         }
     }
 
@@ -174,6 +193,19 @@ impl Triage {
     /// The fix planned for the finding at `finding` in the report, if any.
     pub fn fix(&self, finding: usize) -> Option<&PlannedFix> {
         self.fixes.get(finding)?.as_ref()
+    }
+
+    /// The fix planned for the finding at `finding` in the report, or why
+    /// there is none.
+    pub fn planned(&self, finding: usize) -> Result<&PlannedFix, &NoFix> {
+        match self.fix(finding) {
+            Some(planned) => Ok(planned),
+            None => Err(self
+                .no_fix
+                .get(finding)
+                .and_then(Option::as_ref)
+                .unwrap_or(&NO_EDIT)),
+        }
     }
 
     /// Lines the fixes planned for `group`'s findings would add and remove.
@@ -346,7 +378,7 @@ mod tests {
             test_only,
         ]);
 
-        let triage = Triage::new(&report, fixes);
+        let triage = Triage::new(&report, fixes, HashMap::new());
 
         let total: usize = Pile::ALL.iter().map(|&pile| triage.count(pile)).sum();
         assert_eq!(total, report.findings.len());
@@ -403,7 +435,7 @@ mod tests {
             ),
         ]);
 
-        let triage = Triage::new(&report, Vec::new());
+        let triage = Triage::new(&report, Vec::new(), HashMap::new());
 
         assert_eq!(triage.count(Pile::Review), 2);
         assert_eq!(triage.count(Pile::OneCause), 0);
@@ -439,7 +471,7 @@ mod tests {
         ];
         let report = report(vec![a, b, c]);
 
-        let triage = Triage::new(&report, fixes);
+        let triage = Triage::new(&report, fixes, HashMap::new());
 
         let tallies: Vec<(Check, usize, LineDelta)> = triage
             .pile(Pile::FixNow)
@@ -478,7 +510,7 @@ mod tests {
             import("crates/tui/tests/walked/d.rs", "crate"),
         ]);
 
-        let triage = Triage::new(&report, Vec::new());
+        let triage = Triage::new(&report, Vec::new(), HashMap::new());
         let cause = triage.pile(Pile::OneCause).next().expect("one cause group");
 
         assert_eq!(

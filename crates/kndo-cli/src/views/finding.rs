@@ -8,8 +8,8 @@
 
 use crate::views::finding_label;
 use kndo::{
-    Check, DeclIdx, Finding, FixSafety, LineDelta, PlannedFix, ProjectPath, Severity, Subject,
-    SymbolId, Workspace, certain_enough_to_edit, used_importers,
+    Check, DeclIdx, Finding, FixSafety, LineDelta, NoFix, PlannedFix, ProjectPath, Severity,
+    Subject, SymbolId, Workspace,
 };
 use surco_core::figures;
 use surco_core::width::{INDENT, cell_width};
@@ -191,24 +191,22 @@ pub fn changed_lines(delta: LineDelta) -> String {
     }
 }
 
-/// Why kndo plans no fix for `f`, one of `findings`.
-pub fn no_fix_reason(ws: &Workspace, findings: &[Finding], f: &Finding) -> String {
-    if !certain_enough_to_edit(f) {
-        return UNCERTAIN.to_string();
+/// Why kndo plans no fix for a finding, said for a reader.
+pub fn no_fix_reason(no_fix: &NoFix) -> String {
+    match no_fix {
+        NoFix::Uncertain => UNCERTAIN.to_string(),
+        NoFix::UsedImports { importers } => {
+            let names: Vec<String> = importers.iter().map(|p| format!("`{p}`")).collect();
+            format!(
+                "remove the {} in {} first",
+                plural(importers.len(), "import", "imports"),
+                names.join(", ")
+            )
+        }
+        NoFix::MissingDependency => "kndo fixes it only with what it depends on".to_string(),
+        NoFix::KeepsFiles => "this run deletes no files".to_string(),
+        NoFix::NoEdit => "kndo has no edit for this finding".to_string(),
     }
-    let importers = used_importers(ws, findings, f);
-    if !importers.is_empty() {
-        let names: Vec<String> = importers.iter().map(|p| format!("`{p}`")).collect();
-        return format!(
-            "remove the {} in {} first",
-            plural(importers.len(), "import", "imports"),
-            names.join(", ")
-        );
-    }
-    if !f.depends_on.is_empty() {
-        return "kndo fixes it only with what it depends on".to_string();
-    }
-    "kndo has no edit for this finding".to_string()
 }
 
 /// Why kndo plans no fix for a finding it is not certain enough to edit.

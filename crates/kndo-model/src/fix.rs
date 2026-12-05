@@ -65,6 +65,25 @@ pub struct Fix {
     pub ops: Vec<FileOp>,
 }
 
+/// Why kndo plans no fix for a finding.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum NoFix {
+    /// It is not certain enough to edit: kndo removes code or narrows an
+    /// export only when it is certain nothing else reaches it.
+    Uncertain,
+    /// Imports in these files, in code that stays, still name what its fix
+    /// would remove or narrow.
+    UsedImports { importers: Vec<ProjectPath> },
+    /// A finding it depends on has no fix to write with it.
+    MissingDependency,
+    /// Its fix deletes a file, and the plan deletes none.
+    KeepsFiles,
+    /// kndo has no edit for it.
+    NoEdit,
+}
+
 /// Why a planned fix was not written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

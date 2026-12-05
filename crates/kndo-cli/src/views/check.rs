@@ -21,10 +21,10 @@ use crate::views::{
 };
 use kndo::analyze::CheckOptions;
 use kndo::{
-    Check, Confidence, DiffReport, FileOp, FileRole, Finding, FindingId, Fix, FixOptions,
-    FixSafety, Group, ImportResolution, ImportShape, ImportTiming, NodeRef, Pile, PlannedFix,
-    ProjectPath, Receiver, RefKind, Report, Resolution, Severity, Span, Subject, SymbolId, Triage,
-    Workspace,
+    Check, Confidence, DiffReport, FileOp, FileRole, Finding, FindingId, Fix, FixOptions, FixPlan,
+    FixSafety, Group, ImportResolution, ImportShape, ImportTiming, NoFix, NodeRef, Pile,
+    PlannedFix, ProjectPath, Receiver, RefKind, Report, Resolution, Severity, Span, Subject,
+    SymbolId, Triage, Workspace,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -174,17 +174,16 @@ pub struct CheckViewCtx<'a> {
 
 /// Build the Surco `Doc` for `kndo check`.
 pub fn check_doc(ctx: CheckViewCtx<'_>) -> Doc {
-    let fixes = ctx
-        .ws
-        .plan_fixes_for_report(
-            ctx.report,
-            &all_fixes_options(ctx.check_options, ctx.min_confidence),
-        )
-        .unwrap_or_default();
+    let plan = FixPlan::new(
+        ctx.ws,
+        ctx.report,
+        &all_fixes_options(ctx.check_options, ctx.min_confidence),
+    )
+    .unwrap_or_default();
     if is_cycle_only_focus(&ctx.rerun.only, &ctx.report.findings) {
-        return cycle_focus_doc(&ctx, fixes);
+        return cycle_focus_doc(&ctx, &plan);
     }
-    let triage = ctx.ws.triage(ctx.report, fixes);
+    let triage = ctx.ws.triage(ctx.report, &plan);
     let mut doc = Doc::new()
         .with(verdict(&ctx))
         .with(resolution_summary(ctx.report));
@@ -381,7 +380,12 @@ impl<'a> Page<'a> {
                 plural(count, "has", "have")
             ),
             Pile::FixNow => format!("{} a safe fix", plural(count, "has", "have")),
-            Pile::Review if members.iter().all(|f| !kndo::certain_enough_to_edit(f)) => {
+            Pile::Review
+                if groups
+                    .iter()
+                    .flat_map(|group| &group.findings)
+                    .all(|&at| self.triage.planned(at) == Err(&NoFix::Uncertain)) =>
+            {
                 format!(
                     "kndo is not certain about, so it will not edit {}",
                     if one { "it" } else { "them" }
@@ -486,7 +490,7 @@ impl<'a> Page<'a> {
                 }
                 let detail = self.finding_detail();
                 let problem = detail.problem(f, sources);
-                let facts = detail.facts(f, self.triage.fix(at), &problem);
+                let facts = detail.facts(f, self.triage.planned(at), &problem);
                 doc = doc.with(problem).with(facts);
             }
         }
@@ -704,7 +708,7 @@ impl FindingDetail<'_> {
     pub(crate) fn facts(
         &self,
         f: &Finding,
-        fix: Option<&PlannedFix>,
+        planned: Result<&PlannedFix, &NoFix>,
         problem: &Problem,
     ) -> Labelled {
         let lead = match &problem.at {
@@ -722,18 +726,15 @@ impl FindingDetail<'_> {
                 )
                 .row(label("uses"), Some(self.edge_fact(uses, "uses", &node)));
         }
-        facts = match fix {
-            Some(planned) => {
+        facts = match planned {
+            Ok(planned) => {
                 let word = match planned.fix.safety {
                     FixSafety::Safe => "fix",
                     FixSafety::Unsafe => "unsafe fix",
                 };
                 facts.row(label(word), Some(self.fix_summary(planned)))
             }
-            None => facts.row(
-                label("no fix"),
-                Some(no_fix_reason(self.ws, self.findings, f)),
-            ),
+            Err(no_fix) => facts.row(label("no fix"), Some(no_fix_reason(no_fix))),
         };
         if let Ok(plan) = self.ws.plan_keep(f) {
             facts = facts.row(
@@ -1044,14 +1045,16 @@ struct CycleEdgeDetail {
     safe_fix: bool,
 }
 
-fn cycle_focus_doc(ctx: &CheckViewCtx<'_>, fixes: Vec<Fix>) -> Doc {
+fn cycle_focus_doc(ctx: &CheckViewCtx<'_>, plan: &FixPlan) -> Doc {
     let ws = ctx.ws;
     let findings = &ctx.report.findings;
-    let fix_safety_by_id: HashMap<FindingId, FixSafety> = fixes
+    let fix_safety_by_id: HashMap<FindingId, FixSafety> = plan
+        .fixes
         .iter()
         .map(|fix| (fix.finding_id.clone(), fix.safety))
         .collect();
-    let safe_fix_count = fixes
+    let safe_fix_count = plan
+        .fixes
         .iter()
         .filter(|fix| fix.safety == FixSafety::Safe)
         .count();
@@ -1157,7 +1160,7 @@ fn cycle_focus_doc(ctx: &CheckViewCtx<'_>, fixes: Vec<Fix>) -> Doc {
     }
 
     if ctx.depth.reaches(Depth::Full) {
-        let triage = ws.triage(ctx.report, fixes);
+        let triage = ws.triage(ctx.report, plan);
         let page = Page::new(ctx, &triage, Listing::Full);
         let mut sources = Sources::new();
         for pile in Pile::ALL {
