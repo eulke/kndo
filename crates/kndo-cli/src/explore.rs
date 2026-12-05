@@ -28,7 +28,7 @@ use crate::views::finding::{
     Rowed, cause_said, finding_row, finds, marked, named, no_fix_said, plural,
 };
 use crate::views::fix::{FixCard, Proposal};
-use crate::views::graph::{Toward, impact_doc, links_doc};
+use crate::views::graph::{EdgeDirection, impact_doc, usages_doc};
 use kndo::analyze::CheckOptions;
 use kndo::{
     Confidence, Finding, Fix, Keep, LineSpan, Pile, ProjectPath, Report, Severity, SymbolKind,
@@ -1142,11 +1142,11 @@ impl ExploreApp {
         let ws = &self.now.ws;
         let doc = match self.detail {
             Detail::Uses => ws
-                .links_from(&selector)
-                .map(|links| links_doc(&links, Toward::Uses, Depth::Full)),
+                .usages_in(&selector)
+                .map(|usages| usages_doc(&usages, EdgeDirection::Uses, Depth::Full)),
             Detail::UsedBy => ws
-                .links_to(&selector)
-                .map(|links| links_doc(&links, Toward::UsedBy, Depth::Full)),
+                .usages_of(&selector)
+                .map(|usages| usages_doc(&usages, EdgeDirection::UsedBy, Depth::Full)),
             Detail::Impact => ws
                 .impact(&selector)
                 .map(|res| impact_doc(ws, &selector, &res, Depth::Full)),

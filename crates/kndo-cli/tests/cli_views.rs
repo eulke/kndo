@@ -560,7 +560,7 @@ fn color_flags_and_no_color_env_are_honored() {
 
 /// A project whose `Client` is used from two files, its own file, and a
 /// test file.
-fn create_links_repo() -> TempDir {
+fn create_usages_repo() -> TempDir {
     let dir = TempDir::new().expect("tempdir");
     let root = dir.path();
     fs::create_dir_all(root.join("src")).expect("mkdir src");
@@ -602,7 +602,7 @@ fn create_links_repo() -> TempDir {
 
 #[test]
 fn used_by_groups_references_by_file_and_counts_tests_apart() {
-    let dir = create_links_repo();
+    let dir = create_usages_repo();
     let root = dir.path();
 
     let page = run_kndo(root, &["used-by", "src/client.ts#Client"], &[]);
@@ -680,7 +680,7 @@ fn used_by_groups_references_by_file_and_counts_tests_apart() {
 
 #[test]
 fn find_names_each_match_and_who_refers_to_the_first() {
-    let dir = create_links_repo();
+    let dir = create_usages_repo();
     let root = dir.path();
 
     let page = run_kndo(root, &["find", "send"], &[]);

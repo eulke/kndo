@@ -412,7 +412,7 @@ impl Client {
 }
 
 #[test]
-fn links_tell_each_reference_by_file_symbol_line_and_test() {
+fn usages_name_each_reference_by_file_symbol_line_and_test() {
     let ws = Kndo::from_memory([
         (
             "Cargo.toml",
@@ -436,11 +436,13 @@ fn links_tell_each_reference_by_file_symbol_line_and_test() {
     ])
     .unwrap();
 
-    let to_new = ws.links_to("src/client.rs#Client.new").expect("Client.new");
+    let to_new = ws
+        .usages_of("src/client.rs#Client.new")
+        .expect("Client.new");
     assert_eq!(to_new.node, "src/client.rs#Client.new");
     assert_eq!(to_new.file.as_str(), "src/client.rs");
     let mut told: Vec<(String, Option<String>, Option<u32>, bool)> = to_new
-        .links
+        .usages
         .iter()
         .map(|l| (l.file.to_string(), l.symbol.clone(), l.line, l.in_test))
         .collect();
@@ -458,23 +460,23 @@ fn links_tell_each_reference_by_file_symbol_line_and_test() {
         ]
     );
 
-    // `used_by` and `uses` list the same links as selectors.
+    // `used_by` and `uses` list the same usages as selectors.
     let used_by: Vec<String> = ws
         .used_by("src/client.rs#Client.new")
         .expect("Client.new")
         .into_iter()
         .map(|e| format!("{}:{}", e.from, e.line))
         .collect();
-    let linked: Vec<String> = to_new
-        .links
+    let listed_usages: Vec<String> = to_new
+        .usages
         .iter()
         .map(|l| format!("{}:{}", l.selector(), l.line.unwrap_or(1)))
         .collect();
-    assert_eq!(used_by, linked);
+    assert_eq!(used_by, listed_usages);
 
-    let from_connect = ws.links_from("src/lib.rs#connect").expect("connect");
+    let from_connect = ws.usages_in("src/lib.rs#connect").expect("connect");
     let symbols: Vec<_> = from_connect
-        .links
+        .usages
         .iter()
         .map(|l| (l.file.as_str(), l.symbol.as_deref()))
         .collect();
@@ -483,12 +485,12 @@ fn links_tell_each_reference_by_file_symbol_line_and_test() {
         "{symbols:?}"
     );
 
-    // A file's links are its imports, with no line.
-    let importers = ws.links_to("src/client.rs").expect("client.rs");
-    assert!(!importers.links.is_empty());
+    // A file's usages are its imports, with no line.
+    let importers = ws.usages_of("src/client.rs").expect("client.rs");
+    assert!(!importers.usages.is_empty());
     assert!(
         importers
-            .links
+            .usages
             .iter()
             .all(|l| l.symbol.is_none() && l.line.is_none())
     );

@@ -1021,9 +1021,12 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                     write_json(serde_json::to_string_pretty(&edges))?;
                 }
                 _ => {
-                    let links = ws.links_from(&selector).ok_or_else(not_found)?;
-                    let doc =
-                        views::graph::links_doc(&links, views::graph::Toward::Uses, ctx.depth);
+                    let usages = ws.usages_in(&selector).ok_or_else(not_found)?;
+                    let doc = views::graph::usages_doc(
+                        &usages,
+                        views::graph::EdgeDirection::Uses,
+                        ctx.depth,
+                    );
                     emit_doc(&doc, ctx.format, ctx.color, "kndo uses")?;
                 }
             }
@@ -1038,9 +1041,12 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                     write_json(serde_json::to_string_pretty(&edges))?;
                 }
                 _ => {
-                    let links = ws.links_to(&selector).ok_or_else(not_found)?;
-                    let doc =
-                        views::graph::links_doc(&links, views::graph::Toward::UsedBy, ctx.depth);
+                    let usages = ws.usages_of(&selector).ok_or_else(not_found)?;
+                    let doc = views::graph::usages_doc(
+                        &usages,
+                        views::graph::EdgeDirection::UsedBy,
+                        ctx.depth,
+                    );
                     emit_doc(&doc, ctx.format, ctx.color, "kndo used-by")?;
                 }
             }

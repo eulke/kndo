@@ -24,11 +24,11 @@ pub struct EdgeView {
     pub line: u32,
 }
 
-/// One direct reference to or from a node, told by what stands at its far
-/// end: what refers, for [`CodeGraph::links_to`], or what is referred to,
-/// for [`CodeGraph::links_from`].
+/// One direct reference to or from a node, named by the file and symbol at
+/// its far end: what refers, for [`CodeGraph::usages_of`], or what is
+/// referred to, for [`CodeGraph::usages_in`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Link {
+pub struct Usage {
     /// The file at the far end.
     pub file: ProjectPath,
     /// The symbol at the far end, as `name` or `Owner.name`; `None` for the
@@ -41,7 +41,7 @@ pub struct Link {
     pub in_test: bool,
 }
 
-impl Link {
+impl Usage {
     /// The far end as a selector: `path`, or `path#name`.
     pub fn selector(&self) -> String {
         match &self.symbol {
@@ -53,12 +53,12 @@ impl Link {
 
 /// Every direct reference to or from one node.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Links {
+pub struct Usages {
     /// The node, as a selector.
     pub node: String,
     /// The file the node is in.
     pub file: ProjectPath,
-    pub links: Vec<Link>,
+    pub usages: Vec<Usage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,22 +207,22 @@ impl CodeGraph {
 
     /// Direct outgoing dependencies (imports for a file; resolved references for a symbol).
     pub fn uses(&self, selector: &str) -> Option<Vec<EdgeView>> {
-        let links = self.links_from(selector)?;
-        let edges = links.links.iter().map(|link| EdgeView {
-            from: links.node.clone(),
-            to: link.selector(),
-            line: link.line.unwrap_or(1),
+        let usages = self.usages_in(selector)?;
+        let edges = usages.usages.iter().map(|usage| EdgeView {
+            from: usages.node.clone(),
+            to: usage.selector(),
+            line: usage.line.unwrap_or(1),
         });
         Some(edges.collect())
     }
 
     /// Direct incoming references (importers for a file; callers/users for a symbol).
     pub fn used_by(&self, selector: &str) -> Option<Vec<EdgeView>> {
-        let links = self.links_to(selector)?;
-        let edges = links.links.iter().map(|link| EdgeView {
-            from: link.selector(),
-            to: links.node.clone(),
-            line: link.line.unwrap_or(1),
+        let usages = self.usages_of(selector)?;
+        let edges = usages.usages.iter().map(|usage| EdgeView {
+            from: usage.selector(),
+            to: usages.node.clone(),
+            line: usage.line.unwrap_or(1),
         });
         Some(edges.collect())
     }
@@ -230,77 +230,77 @@ impl CodeGraph {
     /// What the node `selector` names refers to directly, in the order
     /// [`CodeGraph::uses`] lists it: the files a file imports, or the
     /// symbols a symbol's references resolved to.
-    pub fn links_from(&self, selector: &str) -> Option<Links> {
-        let links = match self.resolve_selector(selector)? {
-            NodeRef::File(fid) => Links {
+    pub fn usages_in(&self, selector: &str) -> Option<Usages> {
+        let usages = match self.resolve_selector(selector)? {
+            NodeRef::File(fid) => Usages {
                 node: self.file(fid).path.to_string(),
                 file: self.file(fid).path.clone(),
-                links: self.file_imports[fid.index()]
+                usages: self.file_imports[fid.index()]
                     .iter()
-                    .map(|&(to, _)| self.file_link(to))
+                    .map(|&(to, _)| self.file_usage(to))
                     .collect(),
             },
             NodeRef::Symbol(sid) => {
                 let f = self.file(sid.file);
-                Links {
+                Usages {
                     node: self.format_symbol(sid),
                     file: f.path.clone(),
-                    links: self
+                    usages: self
                         .outgoing_for(sid)
                         .iter()
-                        .map(|e| Link {
+                        .map(|e| Usage {
                             line: Some(f.line_of(e.span.start)),
-                            ..self.symbol_link(e.to_symbol)
+                            ..self.symbol_usage(e.to_symbol)
                         })
                         .collect(),
                 }
             }
         };
-        Some(links)
+        Some(usages)
     }
 
     /// What refers directly to the node `selector` names, in the order
     /// [`CodeGraph::used_by`] lists it: the files that import a file, or
     /// the symbols (or top-level code) whose references resolved to a symbol.
-    pub fn links_to(&self, selector: &str) -> Option<Links> {
-        let links = match self.resolve_selector(selector)? {
-            NodeRef::File(fid) => Links {
+    pub fn usages_of(&self, selector: &str) -> Option<Usages> {
+        let usages = match self.resolve_selector(selector)? {
+            NodeRef::File(fid) => Usages {
                 node: self.file(fid).path.to_string(),
                 file: self.file(fid).path.clone(),
-                links: self.file_imported_by[fid.index()]
+                usages: self.file_imported_by[fid.index()]
                     .iter()
-                    .map(|&from| self.file_link(from))
+                    .map(|&from| self.file_usage(from))
                     .collect(),
             },
-            NodeRef::Symbol(sid) => Links {
+            NodeRef::Symbol(sid) => Usages {
                 node: self.format_symbol(sid),
                 file: self.file(sid.file).path.clone(),
-                links: self
+                usages: self
                     .incoming_for(sid)
                     .iter()
                     .map(|e| {
                         let line = Some(self.file(e.from_file).line_of(e.span.start));
                         match e.from_symbol {
-                            Some(from) => Link {
+                            Some(from) => Usage {
                                 line,
-                                ..self.symbol_link(from)
+                                ..self.symbol_usage(from)
                             },
-                            None => Link {
+                            None => Usage {
                                 line,
-                                ..self.file_link(e.from_file)
+                                ..self.file_usage(e.from_file)
                             },
                         }
                     })
                     .collect(),
             },
         };
-        Some(links)
+        Some(usages)
     }
 
-    /// A link whose far end is the file `fid` itself.
-    fn file_link(&self, fid: FileId) -> Link {
+    /// A usage whose far end is the file `fid` itself.
+    fn file_usage(&self, fid: FileId) -> Usage {
         let f = self.file(fid);
-        Link {
+        Usage {
             file: f.path.clone(),
             symbol: None,
             line: None,
@@ -308,11 +308,11 @@ impl CodeGraph {
         }
     }
 
-    /// A link whose far end is the symbol `sid`.
-    fn symbol_link(&self, sid: SymbolId) -> Link {
-        Link {
+    /// A usage whose far end is the symbol `sid`.
+    fn symbol_usage(&self, sid: SymbolId) -> Usage {
+        Usage {
             symbol: Some(self.symbol_name(sid)),
-            ..self.file_link(sid.file)
+            ..self.file_usage(sid.file)
         }
     }
 

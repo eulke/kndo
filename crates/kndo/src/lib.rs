@@ -22,9 +22,9 @@ pub use keep::{Keep, KeepRefused};
 pub use kndo_analyze as analyze;
 pub use kndo_graph::{
     CacheConfig, CacheKey, CacheStats, CachedFile, CodeGraph, DiskIrCache, DiskSource, EdgeView,
-    FileSource, GitSource, GraphBuilder, GraphError, ImpactResult, IrCache, Link, Links,
-    MemoryIrCache, MemorySource, NodeDescription, NodeRef, PackResolveInput, PackResolver,
-    SearchHit,
+    FileSource, GitSource, GraphBuilder, GraphError, ImpactResult, IrCache, MemoryIrCache,
+    MemorySource, NodeDescription, NodeRef, PackResolveInput, PackResolver, SearchHit, Usage,
+    Usages,
 };
 pub use kndo_languages::rule_packs;
 pub use kndo_model::*;
@@ -510,16 +510,16 @@ impl Workspace {
         self.graph.used_by(selector)
     }
 
-    /// What `selector` refers to directly, told by file and symbol
-    /// ([`CodeGraph::links_from`]).
-    pub fn links_from(&self, selector: &str) -> Option<Links> {
-        self.graph.links_from(selector)
+    /// What `selector` refers to directly, by file and symbol
+    /// ([`CodeGraph::usages_in`]).
+    pub fn usages_in(&self, selector: &str) -> Option<Usages> {
+        self.graph.usages_in(selector)
     }
 
-    /// What refers directly to `selector`, told by file and symbol
-    /// ([`CodeGraph::links_to`]).
-    pub fn links_to(&self, selector: &str) -> Option<Links> {
-        self.graph.links_to(selector)
+    /// What refers directly to `selector`, by file and symbol
+    /// ([`CodeGraph::usages_of`]).
+    pub fn usages_of(&self, selector: &str) -> Option<Usages> {
+        self.graph.usages_of(selector)
     }
 
     pub fn trace(&self, from: &str, to: &str) -> Option<Vec<String>> {

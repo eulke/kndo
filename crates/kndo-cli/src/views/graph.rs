@@ -6,8 +6,8 @@
 use crate::views::check::Rerun;
 use crate::views::{counted, one_row};
 use kndo::{
-    FileId, ImpactResult, LineSpan, Link, Links, NodeDescription, NodeRef, ProjectPath, SearchHit,
-    SymbolId, Workspace,
+    FileId, ImpactResult, LineSpan, NodeDescription, NodeRef, ProjectPath, SearchHit, SymbolId,
+    Usage, Usages, Workspace,
 };
 use std::collections::{HashSet, VecDeque};
 use surco_core::components::{
@@ -184,9 +184,9 @@ fn place(path: &str, lines: LineSpan) -> String {
     }
 }
 
-/// Which way `kndo used-by` and `kndo uses` read a node's links.
+/// Which way `kndo used-by` and `kndo uses` read a node's edges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Toward {
+pub enum EdgeDirection {
     /// `kndo used-by`: what refers to the node, each line in the file that
     /// refers.
     UsedBy,
@@ -207,14 +207,14 @@ const SHOWN_SYMBOLS: usize = 3;
 /// tests show, the node's own file as one line, and the rest are counted;
 /// `--full` lists every group, outside tests first, and for `used-by` the
 /// line of every reference.
-pub fn links_doc(links: &Links, toward: Toward, depth: Depth) -> Doc {
-    let groups = groups(links);
-    let mut doc = Doc::new().with(Title::named(links_title(links, toward, &groups)));
+pub fn usages_doc(usages: &Usages, direction: EdgeDirection, depth: Depth) -> Doc {
+    let groups = groups(usages);
+    let mut doc = Doc::new().with(Title::named(usages_title(usages, direction, &groups)));
     if groups.is_empty() {
         return doc;
     }
-    let whole_files = links.links.iter().all(|link| link.line.is_none());
-    if toward == Toward::UsedBy || groups.iter().any(|group| group.in_test) {
+    let whole_files = usages.usages.iter().all(|usage| usage.line.is_none());
+    if direction == EdgeDirection::UsedBy || groups.iter().any(|group| group.in_test) {
         doc = doc.with(one_row(test_split(&groups, whole_files)));
     }
     let full = depth.reaches(Depth::Full);
@@ -225,7 +225,7 @@ pub fn links_doc(links: &Links, toward: Toward, depth: Depth) -> Doc {
         (false, false) => outside.iter().take(SHOWN_FILES).copied().collect(),
         (false, true) => inside.iter().take(SHOWN_FILES).copied().collect(),
     };
-    let lines = toward == Toward::UsedBy;
+    let lines = direction == EdgeDirection::UsedBy;
     for group in &shown {
         doc = group.drawn(doc, full, lines);
     }
@@ -238,7 +238,7 @@ pub fn links_doc(links: &Links, toward: Toward, depth: Depth) -> Doc {
             .iter()
             .filter(|group| !shown.iter().any(|shown| shown.file == group.file));
         left.fold((0, 0), |(files, references), group| {
-            (files + 1, references + group.links.len())
+            (files + 1, references + group.usages.len())
         })
     };
     let some_shown = |in_test: bool| shown.iter().any(|group| group.in_test == in_test);
@@ -254,7 +254,7 @@ pub fn links_doc(links: &Links, toward: Toward, depth: Depth) -> Doc {
             (true, true) => format!("{files} more test {}", plural_word(files, "file")),
             (true, false) => counted(files, "test file"),
         };
-        // Outside tests is worth saying only where some links are in them.
+        // Outside tests is worth saying only where some usages are in them.
         let files = match (in_test, inside.is_empty()) {
             (false, false) => format!("{files} outside tests"),
             _ => files,
@@ -268,10 +268,12 @@ pub fn links_doc(links: &Links, toward: Toward, depth: Depth) -> Doc {
     let symbols_left = shown
         .iter()
         .any(|group| !group.own && group.symbols.len() > SHOWN_SYMBOLS);
-    let more = match (whole_files, toward) {
+    let more = match (whole_files, direction) {
         (true, _) => (!said.is_empty()).then_some("lists every file"),
-        (false, Toward::UsedBy) => Some("lists every reference with its line"),
-        (false, Toward::Uses) => (!said.is_empty() || symbols_left).then_some("lists every symbol"),
+        (false, EdgeDirection::UsedBy) => Some("lists every reference with its line"),
+        (false, EdgeDirection::Uses) => {
+            (!said.is_empty() || symbols_left).then_some("lists every symbol")
+        }
     };
     if let Some(more) = more {
         let hint = match said.pop() {
@@ -288,23 +290,23 @@ pub fn links_doc(links: &Links, toward: Toward, depth: Depth) -> Doc {
 
 /// `path › Symbol · used by 74 references in 21 files`; for a file,
 /// `path · imported by 21 files`.
-fn links_title(links: &Links, toward: Toward, groups: &[Group<'_>]) -> Line {
-    let node = match links.node.split_once('#') {
+fn usages_title(usages: &Usages, direction: EdgeDirection, groups: &[Group<'_>]) -> Line {
+    let node = match usages.node.split_once('#') {
         Some((path, symbol)) => format!("{path} › {symbol}"),
-        None => links.node.clone(),
+        None => usages.node.clone(),
     };
     let files = counted(groups.len(), "file");
-    let references = links.links.len();
-    let whole_files = links.links.iter().all(|link| link.line.is_none());
-    let said = match (toward, references, whole_files) {
-        (Toward::UsedBy, 0, _) => "nothing refers to it".to_string(),
-        (Toward::Uses, 0, _) => "refers to nothing in the project".to_string(),
-        (Toward::UsedBy, _, true) => format!("imported by {files}"),
-        (Toward::Uses, _, true) => format!("imports {files}"),
-        (Toward::UsedBy, references, false) => {
+    let references = usages.usages.len();
+    let whole_files = usages.usages.iter().all(|usage| usage.line.is_none());
+    let said = match (direction, references, whole_files) {
+        (EdgeDirection::UsedBy, 0, _) => "nothing refers to it".to_string(),
+        (EdgeDirection::Uses, 0, _) => "refers to nothing in the project".to_string(),
+        (EdgeDirection::UsedBy, _, true) => format!("imported by {files}"),
+        (EdgeDirection::Uses, _, true) => format!("imports {files}"),
+        (EdgeDirection::UsedBy, references, false) => {
             format!("used by {} in {files}", counted(references, "reference"))
         }
-        (Toward::Uses, references, false) => {
+        (EdgeDirection::Uses, references, false) => {
             let symbols: usize = groups.iter().map(|group| group.symbols.len()).sum();
             let times = match references {
                 1 => "once".to_string(),
@@ -328,7 +330,7 @@ fn test_split(groups: &[Group<'_>], whole_files: bool) -> String {
     let side = |in_test: bool| {
         let side = groups.iter().filter(|group| group.in_test == in_test);
         side.fold((0, 0), |(files, references), group| {
-            (files + 1, references + group.links.len())
+            (files + 1, references + group.usages.len())
         })
     };
     let said = |(files, references): (usize, usize), place: &str| match (files, whole_files) {
@@ -350,32 +352,32 @@ fn plural_word(n: usize, singular: &str) -> String {
     }
 }
 
-/// The links at one far file, and the symbols there they come from or go to.
+/// The usages at one far file, and the symbols there they come from or go to.
 struct Group<'a> {
     file: &'a ProjectPath,
     in_test: bool,
     /// The far file is the node's own.
     own: bool,
-    links: Vec<&'a Link>,
-    /// Each symbol with the lines of its links, most links first.
+    usages: Vec<&'a Usage>,
+    /// Each symbol with the lines of its usages, most usages first.
     symbols: Vec<(&'a str, Vec<u32>)>,
 }
 
-/// The node's links grouped by far file: most links first, then by path.
-fn groups(links: &Links) -> Vec<Group<'_>> {
+/// The node's usages grouped by far file: most usages first, then by path.
+fn groups(usages: &Usages) -> Vec<Group<'_>> {
     let mut groups: Vec<Group> = Vec::new();
-    for link in &links.links {
-        match groups.iter_mut().find(|group| *group.file == link.file) {
-            Some(group) => group.add(link),
+    for usage in &usages.usages {
+        match groups.iter_mut().find(|group| *group.file == usage.file) {
+            Some(group) => group.add(usage),
             None => {
                 let mut group = Group {
-                    file: &link.file,
-                    in_test: link.in_test,
-                    own: link.file == links.file,
-                    links: Vec::new(),
+                    file: &usage.file,
+                    in_test: usage.in_test,
+                    own: usage.file == usages.file,
+                    usages: Vec::new(),
                     symbols: Vec::new(),
                 };
-                group.add(link);
+                group.add(usage);
                 groups.push(group);
             }
         }
@@ -390,18 +392,18 @@ fn groups(links: &Links) -> Vec<Group<'_>> {
                 .then(a.1.first().cmp(&b.1.first()))
         });
     }
-    groups.sort_by(|a, b| b.links.len().cmp(&a.links.len()).then(a.file.cmp(b.file)));
+    groups.sort_by(|a, b| b.usages.len().cmp(&a.usages.len()).then(a.file.cmp(b.file)));
     groups
 }
 
 impl<'a> Group<'a> {
-    /// Adds `link`, and its line under the symbol it comes from or goes to.
-    fn add(&mut self, link: &'a Link) {
-        self.links.push(link);
-        let Some(line) = link.line else {
+    /// Adds `usage`, and its line under the symbol it comes from or goes to.
+    fn add(&mut self, usage: &'a Usage) {
+        self.usages.push(usage);
+        let Some(line) = usage.line else {
             return;
         };
-        let symbol = link.symbol.as_deref().unwrap_or("top-level code");
+        let symbol = usage.symbol.as_deref().unwrap_or("top-level code");
         match self.symbols.iter_mut().find(|(name, _)| *name == symbol) {
             Some((_, lines)) => lines.push(line),
             None => self.symbols.push((symbol, vec![line])),
@@ -409,11 +411,11 @@ impl<'a> Group<'a> {
     }
 
     /// The group under `doc`: its file and count as a heading, then its
-    /// symbols with how many links each. With `lines`, the first symbol says
-    /// where its first link is, or with `--full` every symbol gives every
+    /// symbols with how many usages each. With `lines`, the first symbol says
+    /// where its first usage is, or with `--full` every symbol gives every
     /// line. By default the node's own file is the heading alone.
     fn drawn(&self, doc: Doc, full: bool, lines: bool) -> Doc {
-        let count = self.links.len();
+        let count = self.usages.len();
         let heading = match (self.symbols.is_empty(), self.own) {
             (true, _) => self.file.to_string(),
             (false, true) => format!("{} · {count}, its own file", self.file),
