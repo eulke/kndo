@@ -5002,7 +5002,7 @@ fn a_file_only_unused_code_imports_is_unused_in_the_first_report() {
                      [project.scripts]\nedge = \"app.main:main\"\n";
     // A required file, a dynamically imported one, and a package whose
     // `__init__` re-exports, which the flood keeps alive whatever is bound.
-    let cases: [(Vec<(&str, &str)>, &str, &str); 3] = [
+    let cases = [
         (
             vec![
                 ("package.json", package),
@@ -5061,7 +5061,7 @@ fn a_decorator_or_a_rule_goes_with_the_code_it_belongs_to() {
     let package = r#"{"name":"fixture","private":true,"main":"index.ts"}"#;
     let pyproject = "[project]\nname = \"edge\"\nversion = \"0.1.0\"\n\n\
                      [project.scripts]\nedge = \"app.main:main\"\n";
-    let cases: [(Vec<(&str, &str)>, &[(&str, &str)]); 3] = [
+    let cases = [
         (
             vec![
                 ("package.json", package),
@@ -5072,7 +5072,7 @@ fn a_decorator_or_a_rule_goes_with_the_code_it_belongs_to() {
                      function methodMark(_v: unknown, _c: ClassMethodDecoratorContext) {}\n",
                 ),
             ],
-            &[("index.ts#methodMark", "index.ts#Old.work")],
+            vec![("index.ts#methodMark", "index.ts#Old.work")],
         ),
         (
             vec![
@@ -5084,7 +5084,7 @@ fn a_decorator_or_a_rule_goes_with_the_code_it_belongs_to() {
                      @_decorate\ndef _dead():\n    return 3\n",
                 ),
             ],
-            &[("app/main.py#_decorate", "app/main.py#_dead")],
+            vec![("app/main.py#_decorate", "app/main.py#_dead")],
         ),
         (
             vec![
@@ -5102,7 +5102,7 @@ fn a_decorator_or_a_rule_goes_with_the_code_it_belongs_to() {
                      @keyframes fade { from { opacity: 0; } to { opacity: 1; } }\n",
                 ),
             ],
-            &[
+            vec![
                 ("main.css#--stale", "main.css#ghost"),
                 ("main.css#fade", "main.css#ghost"),
             ],
@@ -5113,7 +5113,7 @@ fn a_decorator_or_a_rule_goes_with_the_code_it_belongs_to() {
 
         let report = ws.check(CheckOptions::default());
 
-        for &(subject, holder) in held {
+        for (subject, holder) in held {
             let holder = finding_on(&report, Check::Unused, holder);
             let finding = finding_on(&report, Check::Unused, subject);
             assert_eq!(
