@@ -206,6 +206,7 @@ pub fn no_fix_reason(no_fix: &NoFix) -> String {
         NoFix::MissingDependency => "kndo fixes it only with what it depends on".to_string(),
         NoFix::KeepsFiles => "this run deletes no files".to_string(),
         NoFix::NoEdit => "kndo has no edit for this finding".to_string(),
+        NoFix::Resolved => "the fixes of the findings that resolve it end it".to_string(),
     }
 }
 

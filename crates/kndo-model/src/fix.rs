@@ -82,6 +82,9 @@ pub enum NoFix {
     KeepsFiles,
     /// kndo has no edit for it.
     NoEdit,
+    /// Other findings resolve it (`Finding::resolved_by`): their fixes end
+    /// it, so it gets none of its own.
+    Resolved,
 }
 
 /// Why a planned fix was not written.

@@ -156,6 +156,12 @@ fn plan_fix(
     all_files: &[ProjectPath],
     source_cache: &mut HashMap<ProjectPath, Vec<u8>>,
 ) -> Result<Fix, NoFix> {
+    // The fixes of the findings that resolve it end it. A fix of its own
+    // would change code for them to change again: promoting a type an
+    // export leaks, when that export is the one to remove or narrow.
+    if !finding.resolved_by.is_empty() {
+        return Err(NoFix::Resolved);
+    }
     // Code goes, or an export narrows, only when nothing else reaches it.
     let editable = || {
         if !certain_enough_to_edit(finding) {

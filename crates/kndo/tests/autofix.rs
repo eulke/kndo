@@ -1494,6 +1494,78 @@ fn what_is_left_keeps_a_metric_as_it_was() {
 /// The plan says why each finding without a fix has none: a file this
 /// run keeps, a function whose fix needs that file gone, and a cycle kndo
 /// has no edit for.
+/// A leak through an export that is itself reported is resolved by that
+/// finding's fix. Promoting the leaked type instead would export a type only
+/// that export exposes, which the next analysis reports as internal-only.
+#[test]
+fn a_finding_other_findings_resolve_gets_no_fix_of_its_own() {
+    let (dir, ws) = project(&[
+        (
+            "package.json",
+            r#"{"name":"fixture","version":"1.0.0","main":"src/index.ts"}"#,
+        ),
+        (
+            "src/index.ts",
+            "import { run } from './run';
+import { kept } from './old';
+             export function main(): number {
+  return run() + kept();
+}
+",
+        ),
+        (
+            "src/old.ts",
+            "import { make } from './run';
+import { gone } from './missing';
+             export function kept(): number {
+  return 0;
+}
+             function legacy(): number {
+  return make().n + gone();
+}
+",
+        ),
+        (
+            "src/run.ts",
+            "interface Shape { n: number }
+export function make(): Shape {
+  return { n: 0 };
+}
+             export function run(): number {
+  return make().n;
+}
+",
+        ),
+    ]);
+    let report = ws.check(CheckOptions::default());
+    let leak = report
+        .findings
+        .iter()
+        .find(|f| f.check == kndo::Check::PrivateTypeLeak)
+        .unwrap();
+    let narrowing = report
+        .findings
+        .iter()
+        .find(|f| f.check == kndo::Check::InternalOnly)
+        .unwrap();
+    assert_eq!(leak.resolved_by, std::slice::from_ref(&narrowing.id));
+    // `legacy` is only probably unused, so `make` is not narrowed this run.
+    let opts = FixOptions {
+        include_unsafe: true,
+        ..FixOptions::default()
+    };
+    let plan = kndo::FixPlan::new(&ws, &report, &opts).unwrap();
+    assert_eq!(plan.no_fix.get(&leak.id), Some(&kndo::NoFix::Resolved));
+    assert!(plan.fixes.is_empty(), "{:?}", plan.fixes);
+    let before = std::fs::read_to_string(dir.path().join("src/run.ts")).unwrap();
+    ws.apply_selected_fixes(&report.findings, &plan.fixes, false)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/run.ts")).unwrap(),
+        before
+    );
+}
+
 #[test]
 fn the_plan_says_why_a_finding_has_no_fix() {
     let (_dir, ws) = project(&[

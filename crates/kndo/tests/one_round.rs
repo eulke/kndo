@@ -137,16 +137,11 @@ fn assert_holds(round: &Round, mode: &str) {
         .filter(|f| !expected.contains(&f.id))
         .map(describe)
         .collect();
-    // pending: remaining_findings reads resolved_by. Until it does, a finding
-    // whose `resolved_by` all went this round is gone rather than missing.
-    let resolved = |f: &Finding| {
-        !f.resolved_by.is_empty() && f.resolved_by.iter().all(|id| !expected.contains(id))
-    };
     let missing: Vec<String> = round
         .first
         .findings
         .iter()
-        .filter(|f| expected.contains(&f.id) && !second.contains(&f.id) && !resolved(f))
+        .filter(|f| expected.contains(&f.id) && !second.contains(&f.id))
         .map(describe)
         .collect();
     // A fix whose finding depends on code that stays removes what it uses.
@@ -506,10 +501,7 @@ fn typescript_leaks_and_duplicates_end_with_the_code_that_holds_them() {
     let safe = one_round(&files, false);
     assert_holds(&safe, "kndo fix");
     let unsafe_too = one_round(&files, true);
-    // pending: the writer writes no fix for a finding whose resolved_by it
-    // writes too. Until then `--unsafe` promotes `Shape` for the leak through
-    // `makeShape` while narrowing `makeShape`, which leaves `Shape` internal-only.
-    // assert_holds(&unsafe_too, "kndo fix --unsafe");
+    assert_holds(&unsafe_too, "kndo fix --unsafe");
     let resolved_by = |check: Check| -> Vec<(String, Vec<&FindingId>)> {
         safe.first
             .findings
@@ -544,6 +536,15 @@ fn typescript_leaks_and_duplicates_end_with_the_code_that_holds_them() {
             .any(|fix| &fix.finding_id == narrowing)
     );
     assert!(unsafe_too.wrote_fix_for("src/box.ts#makeBox"));
+    // Narrowing `makeShape` ends its leak, so no run promotes `Shape` for it.
+    let ended = id_of(Check::PrivateTypeLeak, "src/shape.ts#makeShape");
+    assert!(
+        unsafe_too
+            .written
+            .applied
+            .iter()
+            .all(|fix| &fix.finding_id != ended)
+    );
     assert_eq!(
         resolved_by(Check::Duplicate),
         [(
