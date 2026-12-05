@@ -377,7 +377,7 @@ fn check_verdict_follows_fail_on_and_full_opens_each_warning() {
     assert_eq!(failed.status.code(), Some(1));
     let verdict = first_line(&failed);
     assert!(
-        verdict.contains("failed") && verdict.contains("at or above --fail-on warning"),
+        verdict.contains("failed") && verdict.contains("reach --fail-on warning"),
         "{verdict}"
     );
 
@@ -459,8 +459,7 @@ fn check_without_findings_is_two_lines() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 2, "{text}");
     assert!(
-        lines[0].contains("finished")
-            && lines[0].contains("no findings at or above --fail-on info"),
+        lines[0].contains("finished") && lines[0].contains("no findings reach --fail-on info"),
         "{text}"
     );
     assert!(

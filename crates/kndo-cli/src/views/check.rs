@@ -214,11 +214,11 @@ fn verdict(ctx: &CheckViewCtx<'_>) -> Headline {
                 .count();
             match (reached, findings.len()) {
                 (0, 0) => Headline::new(Mark::Done, name, "finished")
-                    .fact(format!("no findings at or above {flag}")),
+                    .fact(format!("no findings reach {flag}")),
                 (0, all) => Headline::new(Mark::Caution, name, "finished")
                     .fact(format!("{all} {}, none reach {flag}", noun(all))),
                 (reached, _) => Headline::new(Mark::Failed, name, "failed")
-                    .fact(format!("{reached} {} at or above {flag}", noun(reached))),
+                    .fact(format!("{reached} {} reach {flag}", noun(reached))),
             }
         }
         None => match findings.len() {
