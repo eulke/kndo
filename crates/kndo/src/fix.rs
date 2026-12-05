@@ -367,21 +367,9 @@ pub fn apply_selected_fixes(
                 syntax_err_reason = Some(format!("invalid byte boundary in `{path}`"));
                 break;
             };
-            if let Some(orig_errs) = orig_error_counts.get(path).copied().flatten()
-                && let Some(lang) = language_for_path(ws, path)
-                && let Some(after_errs) = lang.count_syntax_errors(path, &after)
-                && after_errs > orig_errs
-            {
-                syntax_err_reason = Some(format!(
-                    "syntax guard rejected edit in `{path}` ({orig_errs} -> {after_errs} parse errors)"
-                ));
-                break;
-            } else if language_for_path(ws, path).is_none()
-                && let Some(reader) = manifest_reader_for_path(ws, path)
-                && let Some(Err(err)) = reader.validate_manifest(path, &after)
-            {
-                syntax_err_reason =
-                    Some(format!("manifest guard rejected edit in `{path}`: {err}"));
+            let orig_errs = orig_error_counts.get(path).copied().flatten();
+            if let Err(reason) = verify_edited_syntax(ws, path, orig_errs, &after) {
+                syntax_err_reason = Some(reason);
                 break;
             }
             candidate_buffers.push((path.clone(), after));
@@ -438,13 +426,7 @@ pub fn apply_selected_fixes(
     if !dry_run {
         let root = ws.root_dir().ok_or(KndoError::NoDiskRoot)?;
         for (path, after) in writes {
-            let abs = verify_contained_disk_path(root, path).map_err(|reason| {
-                KndoError::Io(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    reason,
-                ))
-            })?;
-            atomic_write(&abs, after)?;
+            write_contained_file(root, path, after)?;
         }
         for path in &outcome.files_deleted {
             let abs = verify_contained_disk_path(root, path).map_err(|reason| {
@@ -460,6 +442,50 @@ pub fn apply_selected_fixes(
     }
 
     Ok(outcome)
+}
+
+/// The syntax guard every edit passes before it is written: `after`, the
+/// edited bytes of `path`, is refused when the file's grammar finds more
+/// parse errors in it than `errors_before`, or when the file has no grammar
+/// and its manifest reader rejects it. `Err` holds the reason.
+pub(crate) fn verify_edited_syntax(
+    ws: &Workspace,
+    path: &ProjectPath,
+    errors_before: Option<usize>,
+    after: &[u8],
+) -> Result<(), String> {
+    if let Some(before) = errors_before
+        && let Some(lang) = language_for_path(ws, path)
+        && let Some(errors_after) = lang.count_syntax_errors(path, after)
+        && errors_after > before
+    {
+        return Err(format!(
+            "syntax guard rejected edit in `{path}` ({before} -> {errors_after} parse errors)"
+        ));
+    }
+    if language_for_path(ws, path).is_none()
+        && let Some(reader) = manifest_reader_for_path(ws, path)
+        && let Some(Err(err)) = reader.validate_manifest(path, after)
+    {
+        return Err(format!("manifest guard rejected edit in `{path}`: {err}"));
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to `path` under `root` atomically, checking right before
+/// the write that the path stays inside `root`.
+pub(crate) fn write_contained_file(
+    root: &Path,
+    path: &ProjectPath,
+    bytes: &[u8],
+) -> Result<(), KndoError> {
+    let abs = verify_contained_disk_path(root, path).map_err(|reason| {
+        KndoError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            reason,
+        ))
+    })?;
+    atomic_write(&abs, bytes)
 }
 
 fn verify_contained_disk_path(

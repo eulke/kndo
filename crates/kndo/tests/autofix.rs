@@ -729,11 +729,7 @@ fn keep_writes_the_comment_above_the_finding_and_the_finding_leaves_the_report()
         plan.comment("kept for the plugin API"),
         "// kndo-ignore: unused -- kept for the plugin API"
     );
-    let outcome = ws.apply_keep(&plan, "  kept for the plugin API ").unwrap();
-    assert_eq!(
-        outcome.files_modified,
-        vec![ProjectPath::new("src/shape.ts")]
-    );
+    ws.apply_keep(&plan, "  kept for the plugin API ").unwrap();
 
     let written = std::fs::read_to_string(dir.path().join("src/shape.ts")).unwrap();
     assert!(

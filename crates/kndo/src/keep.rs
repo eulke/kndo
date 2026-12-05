@@ -9,18 +9,17 @@
 //! above already holds a `kndo-ignore` comment is refused too: a new line
 //! between that comment and its code would cut the older keep off.
 //!
-//! The edit runs through the autofix writer ([`crate::fix::apply_selected_fixes`])
-//! after three checks on the edited bytes, any of which refuses the keep and
-//! writes nothing: the grammar reads the new text as a comment and not as
-//! part of a string, kndo reads it back as a suppression for this finding on
-//! that line, and the writer's syntax guard finds no more parse errors than
-//! before.
+//! Three checks run on the edited bytes, and any of them refuses the keep
+//! and writes nothing: the grammar reads the new text as a comment and not
+//! as part of a string, kndo reads it back as a suppression for this finding
+//! on that line, and the syntax guard every `kndo fix` edit passes finds no
+//! more parse errors than before. The file is then written the way `kndo
+//! fix` writes one. A keep is not a fix, so it shares those two steps of the
+//! autofix writer and nothing else.
 
-use crate::Workspace;
-use crate::fix::{apply_selected_fixes, language_for_path};
-use kndo_model::{
-    Check, FileOp, Finding, FindingId, Fix, FixOutcome, FixSafety, ProjectPath, Span, TextEdit,
-};
+use crate::fix::{language_for_path, verify_edited_syntax, write_contained_file};
+use crate::{KndoError, Workspace};
+use kndo_model::{Finding, ProjectPath, Span};
 use kndo_syntax::Comment;
 use kndo_syntax::unread::collect_suppressions;
 use smol_str::SmolStr;
@@ -30,8 +29,6 @@ use std::fmt;
 /// reason. Made by [`Workspace::plan_keep`], written by [`Workspace::apply_keep`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeepPlan {
-    finding_id: FindingId,
-    check: Check,
     path: ProjectPath,
     line: u32,
     offset: u32,
@@ -179,8 +176,6 @@ pub(crate) fn plan_keep(ws: &Workspace, finding: &Finding) -> Result<KeepPlan, K
         .take_while(|c| *c == ' ' || *c == '\t')
         .collect();
     Ok(KeepPlan {
-        finding_id: finding.id.clone(),
-        check: finding.check,
         path: path.clone(),
         line: lines.start,
         offset: at as u32,
@@ -194,28 +189,25 @@ pub(crate) fn plan_keep(ws: &Workspace, finding: &Finding) -> Result<KeepPlan, K
 }
 
 /// Check the edit `plan` makes with `reason`, then write it.
-pub(crate) fn apply_keep(
-    ws: &Workspace,
-    plan: &KeepPlan,
-    reason: &str,
-) -> Result<FixOutcome, KeepRefused> {
+pub(crate) fn apply_keep(ws: &Workspace, plan: &KeepPlan, reason: &str) -> Result<(), KeepRefused> {
     plan.validate_reason(reason)?;
     let comment = plan.comment(reason);
     let written = format!("{}{comment}{}", plan.indent, plan.newline);
     let language = language_for_path(ws, &plan.path).ok_or_else(|| KeepRefused::NoComment {
         path: plan.path.clone(),
     })?;
-    let mut after = ws
+    let before = ws
         .source
         .read_file(&plan.path)
         .map_err(|e| KeepRefused::Unverified(format!("cannot read `{}`: {e}", plan.path)))?;
     let at = plan.offset as usize;
-    if at > after.len() {
+    if at > before.len() {
         return Err(KeepRefused::Unverified(format!(
             "`{}` changed since kndo read it",
             plan.path
         )));
     }
+    let mut after = before.clone();
     after.splice(at..at, written.bytes());
 
     let starts = at + plan.indent.len();
@@ -244,21 +236,11 @@ pub(crate) fn apply_keep(
         )));
     }
 
-    let fix = Fix {
-        finding_id: plan.finding_id.clone(),
-        check: plan.check,
-        title: format!("keep at {}:{}", plan.path, plan.line),
-        safety: FixSafety::Safe,
-        ops: vec![FileOp::Edit(TextEdit {
-            path: plan.path.clone(),
-            span: Span::new(plan.offset, plan.offset),
-            replacement: written,
-        })],
-    };
-    let outcome = apply_selected_fixes(ws, &[fix], false)
-        .map_err(|e| KeepRefused::Unverified(e.to_string()))?;
-    match outcome.skipped.first() {
-        Some(skipped) => Err(KeepRefused::Unverified(skipped.reason.clone())),
-        None => Ok(outcome),
-    }
+    let root = ws
+        .root_dir()
+        .ok_or_else(|| KeepRefused::Unverified(KndoError::NoDiskRoot.to_string()))?;
+    let errors_before = language.count_syntax_errors(&plan.path, &before);
+    verify_edited_syntax(ws, &plan.path, errors_before, &after).map_err(KeepRefused::Unverified)?;
+    write_contained_file(root, &plan.path, &after)
+        .map_err(|e| KeepRefused::Unverified(e.to_string()))
 }

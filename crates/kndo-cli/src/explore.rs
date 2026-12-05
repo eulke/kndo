@@ -622,7 +622,7 @@ impl ExploreApp {
 
     fn write_keep(&mut self, plan: &KeepPlan, reason: &str) {
         match self.now.ws.apply_keep(plan, reason) {
-            Ok(_) => {
+            Ok(()) => {
                 let said = format!(
                     "kept with `{}` above {}:{}",
                     plan.comment(reason),

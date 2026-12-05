@@ -741,7 +741,7 @@ impl Workspace {
     /// edited file is parsed again first, and nothing is written when it
     /// fails a check (see [`keep`]).
     #[cfg(feature = "analyze")]
-    pub fn apply_keep(&self, plan: &KeepPlan, reason: &str) -> Result<FixOutcome, KeepRefused> {
+    pub fn apply_keep(&self, plan: &KeepPlan, reason: &str) -> Result<(), KeepRefused> {
         keep::apply_keep(self, plan, reason)
     }
 
