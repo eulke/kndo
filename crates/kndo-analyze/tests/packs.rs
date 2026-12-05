@@ -964,7 +964,7 @@ fn file_role_seeding_checks_and_propagation_work_agnostically() {
         "Fixture unresolved import must NOT degrade Production confidence"
     );
 
-    let test_only_res = test_only(&g, &liveness, &[]);
+    let test_only_res = test_only(&g, &liveness, &compute_unused_code(&g, &liveness, &[]), &[]);
     assert!(
         test_only_res.is_empty(),
         "Non-prod roles must not emit test_only: {test_only_res:?}"
@@ -2074,7 +2074,12 @@ fn m2_iter2_regression_cyclic_aliases_exempt_paths_nested_inherits_stdlib_and_fi
     add_file(&mut g_ext, f_test);
     add_file(&mut g_ext, f_ext_only);
     let liv_ext = compute_liveness(&g_ext, &[]);
-    let to_res = test_only(&g_ext, &liv_ext, &[]);
+    let to_res = test_only(
+        &g_ext,
+        &liv_ext,
+        &compute_unused_code(&g_ext, &liv_ext, &[]),
+        &[],
+    );
     assert!(
         to_res.is_empty(),
         "Production ext_only sharing unit with Test file must not get TestOnly: {to_res:?}"
@@ -2653,7 +2658,7 @@ fn fn1_scoped_ambiguous_names_respects_units_visibility_ecosystems_and_modes() {
         "dependent unit `unit_c` member ambiguity MUST suppress `Bag.depExportedMember`: {unused_names:?}"
     );
 
-    let test_only_res = test_only(&g, &liv, &[]);
+    let test_only_res = test_only(&g, &liv, &compute_unused_code(&g, &liv, &[]), &[]);
     assert!(
         test_only_res
             .iter()
@@ -2661,7 +2666,7 @@ fn fn1_scoped_ambiguous_names_respects_units_visibility_ecosystems_and_modes() {
         "test-only ambiguity must NOT suppress `TestOnly` check: {test_only_res:?}"
     );
 
-    let internal_res = internal_only(&g, &liv);
+    let internal_res = internal_only(&g, &liv, &compute_unused_code(&g, &liv, &[]));
     assert!(
         internal_res
             .iter()

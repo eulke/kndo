@@ -552,8 +552,9 @@ mod tests {
     use crate::liveness::compute_liveness;
     use kndo_graph::{GraphFile, ResolvedEdge};
     use kndo_model::{
-        AmbiguityReason, FileIR, FindingId, LanguageSemantics, ProjectPath, Receiver, RefIdx,
-        RefKind, Reference, Resolution, Span, Suppression, Symbol, UnreadSpan, Visibility,
+        AmbiguityReason, FileIR, FileRole, FindingId, LanguageSemantics, ProjectPath, Receiver,
+        RefIdx, RefKind, Reference, Resolution, Span, Suppression, Symbol, UnreadSpan, Visibility,
+        VisibilityModel,
     };
     use std::collections::BTreeMap;
 
@@ -967,6 +968,75 @@ mod tests {
         assert_eq!(
             finding(&unused, "helper").unwrap().confidence,
             Confidence::Probable
+        );
+    }
+
+    #[test]
+    fn test_only_counts_no_ambiguous_call_from_unused_code() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        let helper = fx.function(main, "helper");
+        let other = fx.function(main, "other");
+        let caller = fx.function(main, "caller");
+        fx.refer_ambiguously(main, Some(caller), "helper", Receiver::None);
+        let tests = fx.file("tests/main.x", false);
+        fx.graph.files[tests.index()].ir.role = FileRole::Test;
+        let check = fx.root(tests, "check");
+        fx.refer(tests, Some(check), helper);
+        fx.refer(tests, Some(check), other);
+
+        let liveness = compute_liveness(&fx.graph, &[]);
+        let unused = compute_unused_code(&fx.graph, &liveness, &[]);
+        let test_only = crate::checks::test_only(&fx.graph, &liveness, &unused, &[]);
+
+        let caller = finding(&unused, "caller").unwrap();
+        let messages: Vec<(&str, &[FindingId])> = test_only
+            .iter()
+            .map(|f| (f.message.as_str(), f.depends_on.as_slice()))
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                (
+                    "function `helper` is only used by tests and by `caller`, which is unused",
+                    std::slice::from_ref(&caller.id)
+                ),
+                ("function `other` is only used by tests", &[][..]),
+            ]
+        );
+    }
+
+    #[test]
+    fn internal_only_counts_no_reference_from_unused_code_in_another_file() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        let start = fx.root(main, "main");
+        let old = fx.function(main, "old");
+        let lib = fx.file("src/lib.x", false);
+        fx.graph.files[lib.index()].semantics.visibility_model = VisibilityModel::ExplicitExport;
+        let api = fx.root(lib, "api");
+        let helper = fx.root(lib, "helper");
+        fx.refer(main, Some(start), api);
+        fx.refer(lib, Some(api), helper);
+        fx.refer(main, Some(old), helper);
+
+        let liveness = compute_liveness(&fx.graph, &[]);
+        let unused = compute_unused_code(&fx.graph, &liveness, &[]);
+        let internal_only = crate::checks::internal_only(&fx.graph, &liveness, &unused);
+
+        let old = finding(&unused, "old").unwrap();
+        let messages: Vec<(&str, &[FindingId])> = internal_only
+            .iter()
+            .map(|f| (f.message.as_str(), f.depends_on.as_slice()))
+            .collect();
+        assert_eq!(
+            messages,
+            [(
+                "function `helper` is exported but only used inside `src/lib.x` and by `old`, \
+                 which is unused",
+                std::slice::from_ref(&old.id)
+            )]
         );
     }
 

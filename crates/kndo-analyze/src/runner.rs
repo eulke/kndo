@@ -86,8 +86,10 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
         }
         match check {
             Check::Unused => raw.extend(unused.findings().iter().cloned()),
-            Check::InternalOnly => raw.extend(checks::internal_only(graph, &liveness)),
-            Check::TestOnly => raw.extend(checks::test_only(graph, &liveness, &opts.packs)),
+            Check::InternalOnly => raw.extend(checks::internal_only(graph, &liveness, &unused)),
+            Check::TestOnly => {
+                raw.extend(checks::test_only(graph, &liveness, &unused, &opts.packs))
+            }
             Check::Cyclic => raw.extend(checks::cyclic(graph)),
             Check::UnusedDependency => {
                 raw.extend(checks::unused_dependencies(graph, &opts.packs));

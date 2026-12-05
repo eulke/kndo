@@ -1,6 +1,7 @@
 use crate::liveness::Liveness;
 use crate::packs::{ImpliedDepsIndex, OverrideSet, RuntimeOverlay};
-use kndo_graph::CodeGraph;
+use crate::unused_code::{UnusedCode, unused_names};
+use kndo_graph::{CodeGraph, ResolvedEdge};
 use kndo_model::{
     ApiSurface, Check, Confidence, DeclIdx, DepScope, DependencySpec, FileId, FileRole, Finding,
     ImportResolution, ImportShape, ImportTiming, ManifestRole, ProjectPath, ReachColors, Receiver,
@@ -45,7 +46,13 @@ pub(crate) fn incomplete_scopes(graph: &CodeGraph, packs: &[RulePack]) -> (Vec<b
 }
 
 /// Production symbols & files reachable ONLY from tests, honoring `[runtime]` entries from active rule packs.
-pub fn test_only(graph: &CodeGraph, liveness: &Liveness, packs: &[RulePack]) -> Vec<Finding> {
+/// An ambiguous production reference keeps a symbol only from code that is not unused.
+pub fn test_only(
+    graph: &CodeGraph,
+    liveness: &Liveness,
+    unused: &UnusedCode,
+    packs: &[RulePack],
+) -> Vec<Finding> {
     let mut out = Vec::new();
     let has_prod = graph
         .files
@@ -96,15 +103,16 @@ pub fn test_only(graph: &CodeGraph, liveness: &Liveness, packs: &[RulePack]) -> 
                 || graph
                     .symbol_owner(sid)
                     .is_some_and(|o| liveness.is_test_root(o));
+            let mut dependencies = Vec::new();
             if sc == ReachColors::TEST
                 && !liveness.is_exempt(sid)
                 && !is_explicit_test
-                && !liveness.is_ambiguous_symbol(graph, sid, false, true)
+                && !unused.is_ambiguous_symbol(graph, liveness, sid, false, true, &mut dependencies)
             {
                 let owner_name = graph
                     .symbol_owner(sid)
                     .map(|o| graph.symbol(o).name.clone());
-                out.push(Finding::new(
+                let mut finding = Finding::new(
                     Check::TestOnly,
                     Severity::Info,
                     confidence,
@@ -116,7 +124,17 @@ pub fn test_only(graph: &CodeGraph, liveness: &Liveness, packs: &[RulePack]) -> 
                     },
                     Some(f.line_span(sym.span)),
                     format!("{} `{}` is only used by tests", sym.kind.as_str(), sym.name),
-                ));
+                );
+                if !dependencies.is_empty() {
+                    finding.message = format!(
+                        "{} `{}` is only used by tests and by {}",
+                        sym.kind.as_str(),
+                        sym.name,
+                        unused_names(&dependencies)
+                    );
+                    finding.depend_on(dependencies);
+                }
+                out.push(finding);
             }
         }
     }
@@ -127,7 +145,9 @@ pub fn test_only(graph: &CodeGraph, liveness: &Liveness, packs: &[RulePack]) -> 
 /// from any other file) and are NOT part of a published public surface.
 ///
 /// Built directly on real resolved `incoming_refs` — zero receiver-guessing heuristics!
-pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
+/// Unused code keeps nothing exported: what refers to a symbol from it, re-exports
+/// it or names it in a signature goes away with it.
+pub fn internal_only(graph: &CodeGraph, liveness: &Liveness, unused: &UnusedCode) -> Vec<Finding> {
     let mut out = Vec::new();
     // Pre-index symbols explicitly re-exported by name from another file (`export { X } from`,
     // `pub use foo::X`) — including transitively through intermediate barrel files — so narrowing
@@ -136,35 +156,33 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
     let mut reexported_syms: HashSet<SymbolId> = HashSet::new();
     let mut visited_named: HashSet<(FileId, SmolStr)> = HashSet::new();
     let mut visited_all: HashSet<FileId> = HashSet::new();
+    let mut unused_reexports: Vec<UnusedReexports> = Vec::new();
     for f in &graph.files {
-        for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
-            let ImportResolution::Files(targets) = res else {
-                continue;
-            };
-            if let ImportShape::Reexport(bs) = &imp.shape {
-                for &t in targets {
-                    for b in bs {
-                        if b.imported == "*" {
-                            collect_all_reexported_target_syms(
-                                graph,
-                                t,
-                                &mut visited_named,
-                                &mut visited_all,
-                                &mut reexported_syms,
-                            );
-                        } else {
-                            reexported_named.insert((t, b.imported.clone()));
-                            collect_reexported_target_syms(
-                                graph,
-                                t,
-                                b.imported.as_str(),
-                                &mut visited_named,
-                                &mut visited_all,
-                                &mut reexported_syms,
-                            );
-                        }
-                    }
-                }
+        // An unused file's re-exports go with it, so they keep nothing.
+        match unused.finding_for(f.id, None) {
+            None => collect_file_reexports(
+                graph,
+                f.id,
+                &mut reexported_named,
+                &mut reexported_syms,
+                &mut visited_named,
+                &mut visited_all,
+            ),
+            Some(finding) => {
+                let mut reexports = UnusedReexports {
+                    finding,
+                    named: HashSet::new(),
+                    syms: HashSet::new(),
+                };
+                collect_file_reexports(
+                    graph,
+                    f.id,
+                    &mut reexports.named,
+                    &mut reexports.syms,
+                    &mut HashSet::new(),
+                    &mut HashSet::new(),
+                );
+                unused_reexports.push(reexports);
             }
         }
     }
@@ -255,7 +273,8 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
             {
                 continue;
             }
-            if liveness.is_ambiguous_symbol(graph, sid, true, false) {
+            let mut dependencies = Vec::new();
+            if unused.is_ambiguous_symbol(graph, liveness, sid, true, false, &mut dependencies) {
                 continue;
             }
             if reexported_named.contains(&(f.id, sym.name.clone()))
@@ -263,7 +282,10 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
             {
                 continue;
             }
-            if sym.kind.is_type_like() && is_exposed_in_exported_api(graph, f.id, DeclIdx(i as u32))
+            if sym.kind.is_type_like()
+                && is_exposed_in_exported_api(graph, f.id, DeclIdx(i as u32), |s| {
+                    unused.finding_for(s.file, Some(s)).is_none()
+                })
             {
                 continue;
             }
@@ -271,14 +293,17 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
             if incoming.is_empty() {
                 continue;
             }
-            let used_outside_file = incoming.iter().any(|e| e.from_file != f.id)
+            let from_elsewhere = |e: &ResolvedEdge| {
+                e.from_file != f.id && unused.finding_for(e.from_file, e.from_symbol).is_none()
+            };
+            let used_outside_file = incoming.iter().any(from_elsewhere)
                 || graph.type_members.get(&sid).is_some_and(|members| {
                     members
                         .iter()
-                        .any(|&mid| graph.incoming_for(mid).iter().any(|e| e.from_file != f.id))
+                        .any(|&mid| graph.incoming_for(mid).iter().any(from_elsewhere))
                 });
             if !used_outside_file {
-                out.push(Finding::new(
+                let mut finding = Finding::new(
                     Check::InternalOnly,
                     Severity::Info,
                     Confidence::Certain,
@@ -295,11 +320,123 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness) -> Vec<Finding> {
                         sym.name,
                         f.path
                     ),
-                ));
+                );
+                internal_only_dependencies(
+                    graph,
+                    unused,
+                    &unused_reexports,
+                    sid,
+                    &mut dependencies,
+                );
+                if !dependencies.is_empty() {
+                    finding.message = format!(
+                        "{} `{}` is exported but only used inside `{}` and by {}",
+                        sym.kind.as_str(),
+                        sym.name,
+                        f.path,
+                        unused_names(&dependencies)
+                    );
+                    finding.depend_on(dependencies);
+                }
+                out.push(finding);
             }
         }
     }
     out
+}
+
+/// What the re-exports of an unused file reach, as `internal_only` indexes them.
+struct UnusedReexports<'a> {
+    finding: &'a Finding,
+    named: HashSet<(FileId, SmolStr)>,
+    syms: HashSet<SymbolId>,
+}
+
+/// Adds the `unused` findings of the unused code an `internal-only` finding for
+/// `sid` relies on: code in another file that refers to it or to a member of
+/// it, re-exports it, or names it in an exported signature.
+fn internal_only_dependencies<'a>(
+    graph: &CodeGraph,
+    unused: &'a UnusedCode,
+    unused_reexports: &[UnusedReexports<'a>],
+    sid: SymbolId,
+    dependencies: &mut Vec<&'a Finding>,
+) {
+    let members = graph.type_members.get(&sid).into_iter().flatten();
+    for e in graph
+        .incoming_for(sid)
+        .iter()
+        .chain(members.flat_map(|&mid| graph.incoming_for(mid)))
+    {
+        if e.from_file != sid.file {
+            dependencies.extend(unused.finding_for(e.from_file, e.from_symbol));
+        }
+    }
+    let sym = graph.symbol(sid);
+    for reexports in unused_reexports {
+        if reexports.named.contains(&(sid.file, sym.name.clone())) || reexports.syms.contains(&sid)
+        {
+            dependencies.push(reexports.finding);
+        }
+    }
+    if sym.kind.is_type_like() {
+        // Only exported code can expose it, in its file or through a type edge.
+        let file = graph.file(sid.file);
+        let exposing = (0..file.ir.symbols.len())
+            .map(|j| SymbolId::new(sid.file, DeclIdx(j as u32)))
+            .chain(graph.incoming_for(sid).iter().filter_map(|e| e.from_symbol))
+            .filter(|&s| s != sid && graph.symbol(s).visibility == Visibility::Exported);
+        for s in exposing {
+            if let Some(finding) = unused.finding_for(s.file, Some(s))
+                && is_exposed_in_exported_api(graph, sid.file, sid.index, |t| t == s)
+            {
+                dependencies.push(finding);
+            }
+        }
+    }
+}
+
+/// Indexes what the `Reexport` imports of `file_id` re-export: the (file, name)
+/// pairs they name and the symbols they reach through intermediate barrels.
+fn collect_file_reexports(
+    graph: &CodeGraph,
+    file_id: FileId,
+    reexported_named: &mut HashSet<(FileId, SmolStr)>,
+    reexported_syms: &mut HashSet<SymbolId>,
+    visited_named: &mut HashSet<(FileId, SmolStr)>,
+    visited_all: &mut HashSet<FileId>,
+) {
+    let f = graph.file(file_id);
+    for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
+        let ImportResolution::Files(targets) = res else {
+            continue;
+        };
+        if let ImportShape::Reexport(bs) = &imp.shape {
+            for &t in targets {
+                for b in bs {
+                    if b.imported == "*" {
+                        collect_all_reexported_target_syms(
+                            graph,
+                            t,
+                            visited_named,
+                            visited_all,
+                            reexported_syms,
+                        );
+                    } else {
+                        reexported_named.insert((t, b.imported.clone()));
+                        collect_reexported_target_syms(
+                            graph,
+                            t,
+                            b.imported.as_str(),
+                            visited_named,
+                            visited_all,
+                            reexported_syms,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn collect_reexported_target_syms(
@@ -450,7 +587,13 @@ fn collect_type_expr_names_simple(ty: &TypeExpr, out: &mut HashSet<String>) {
 /// trait/supertype relation, or type bound of any OTHER exported symbol in the same file
 /// (including transitively through same-file type aliases), so narrowing its visibility
 /// would break compilation / create a private-type leak.
-fn is_exposed_in_exported_api(graph: &CodeGraph, file_id: FileId, decl: DeclIdx) -> bool {
+/// Only the exported symbols `counts` accepts expose it.
+fn is_exposed_in_exported_api(
+    graph: &CodeGraph,
+    file_id: FileId,
+    decl: DeclIdx,
+    counts: impl Fn(SymbolId) -> bool,
+) -> bool {
     let f = graph.file(file_id);
     let sym = &f.ir.symbols[decl.index()];
     let name = sym.name.as_str();
@@ -458,7 +601,10 @@ fn is_exposed_in_exported_api(graph: &CodeGraph, file_id: FileId, decl: DeclIdx)
 
     let mut exposed_names: HashSet<String> = HashSet::new();
     for (j, other) in f.ir.symbols.iter().enumerate() {
-        if j == decl.index() || other.visibility != Visibility::Exported {
+        if j == decl.index()
+            || other.visibility != Visibility::Exported
+            || !counts(SymbolId::new(file_id, DeclIdx(j as u32)))
+        {
             continue;
         }
         if let Some(t) = &other.declared_type {
@@ -477,7 +623,10 @@ fn is_exposed_in_exported_api(graph: &CodeGraph, file_id: FileId, decl: DeclIdx)
         }
     }
     for rel in &f.ir.relations {
-        if rel.from != decl && f.ir.symbols[rel.from.index()].visibility == Visibility::Exported {
+        if rel.from != decl
+            && f.ir.symbols[rel.from.index()].visibility == Visibility::Exported
+            && counts(SymbolId::new(file_id, rel.from))
+        {
             collect_type_expr_names_simple(&rel.target, &mut exposed_names);
         }
     }
@@ -517,6 +666,7 @@ fn is_exposed_in_exported_api(graph: &CodeGraph, file_id: FileId, decl: DeclIdx)
             if let Some(from_sym) = edge.from_symbol
                 && from_sym != sid
                 && graph.symbol(from_sym).visibility == Visibility::Exported
+                && counts(from_sym)
             {
                 let from_f = graph.file(edge.from_file);
                 if (edge.from_file == file_id || (from_f.unit == f.unit && from_f.unit.is_some()))
