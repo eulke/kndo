@@ -60,6 +60,8 @@ Findings follow in four piles, sorted by what they ask of you. A pile with nothi
 
 A finding always reads as two lines: the message, then `path:line`, the owner (`› Type`) when it has one, the check, the confidence, and `safe fix`/`unsafe fix` when kndo planned one. Every command the page prints repeats the path and the flags you passed.
 
+A reference from code that is itself `unused` does not count as use. A finding that holds only because of such code says so (``function `window_of` is only used by `windowed`, which is unused``), is never more confident than the `unused` findings it names, and lists their ids in `depends_on` under `--format json`.
+
 - **`--only <checks>`**: every finding of those checks as two-line rows, under the same piles.
 - **`--full`**: every pile opened. Warnings and errors show their source (`-->`/`^^^`), then `used by` and `uses` (with the `kndo used-by`/`kndo uses` command), the `fix` or why there is `no fix`, the inline `kndo-ignore` comment that would `keep it` (when the finding has a line to put it above), and the stable `id`. A `one cause` group shows its source once and then one `path:line` per finding. Info findings stay two-line rows; a duplicate's message says where the other body is.
 - **`--dig`**: everything `--full` prints, plus the `graph & resolution` section (files, packs, references, resolved) and the id on every row.

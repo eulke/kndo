@@ -116,7 +116,7 @@ All commands accept global `--full`, `--dig`, `--format text|json|markdown|html`
 
 | Check | What it detects | `kndo fix` support |
 |---|---|---|
-| `unused` | Unreachable files, declarations, and CSS rules/tokens | **Safe** (files, undecorated symbols, CSS) · **Unsafe** (fields, enum variants, decorated) |
+| `unused` | Unreachable files, declarations, and CSS rules/tokens, including code only other unused code refers to | **Safe** (files, undecorated symbols, CSS) · **Unsafe** (fields, enum variants, decorated) |
 | `internal-only` | Exported symbols only used inside their own file | **Safe** (TS/JS, Rust, Java, Kotlin, Swift) · **Unsafe** (Go package-wide unexport rename) |
 | `cyclic` | Load-time import cycles (excludes `import type` and lazy imports) | **Safe** when a cycle edge is used only in type positions (`import` → `import type`) |
 | `unused-dependency` | Declared dependencies never imported or invoked in scripts/tools/features | **Unsafe** (surgical removal in `package.json`, `Cargo.toml`, `pyproject.toml`) |
@@ -131,6 +131,8 @@ All commands accept global `--full`, `--dig`, `--format text|json|markdown|html`
 | `boundary` | Declarative `[[boundaries]]` import/package/public-entry violations | Diagnostic |
 | `metric` | Declarative `[[metrics]]` thresholds (`fan-out`, `fan-in`, `blast-radius`, `cyclomatic`, `param-count`, `unit-deps`, `file-count`, `count`) | Diagnostic |
 | `pattern` | Declarative `[[patterns]]` rules (`forbid_calls`, `match_symbol` + `require`, `forbid_extensions`, `max_name_len`) | Diagnostic |
+
+A reference from unused code is not evidence of use, so one run reports what removing that code would leave behind: the declarations, exports, test-only symbols and dependencies that only unused code uses. Such a finding names that code in its message and lists those `unused` findings in `depends_on`.
 
 Details on safety levels, syntax guard, and cascade behavior: **[docs/AUTOFIX.md](docs/AUTOFIX.md)**.
 
