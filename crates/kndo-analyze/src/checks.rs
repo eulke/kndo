@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 /// Precompute which files and units contain unresolved source imports or syntax unread spans,
 /// so dead-code / test-only checks honestly degrade confidence from `Certain` to `Probable`
 /// whenever graph coverage in that scope is incomplete.
-fn incomplete_scopes(graph: &CodeGraph, packs: &[RulePack]) -> (Vec<bool>, Vec<bool>) {
+pub(crate) fn incomplete_scopes(graph: &CodeGraph, packs: &[RulePack]) -> (Vec<bool>, Vec<bool>) {
     let overlay = RuntimeOverlay::from_packs(packs);
     let mut file_incomplete = vec![false; graph.files.len()];
     let mut unit_incomplete = vec![false; graph.units.len()];
@@ -42,110 +42,6 @@ fn incomplete_scopes(graph: &CodeGraph, packs: &[RulePack]) -> (Vec<bool>, Vec<b
         }
     }
     (file_incomplete, unit_incomplete)
-}
-
-/// Unused files and unused symbols, honoring `[runtime]` entries from active rule packs.
-pub fn unused(graph: &CodeGraph, liveness: &Liveness, packs: &[RulePack]) -> Vec<Finding> {
-    let mut out = Vec::new();
-    let (file_incomplete, unit_incomplete) = incomplete_scopes(graph, packs);
-    let has_any_live_file = graph.files.iter().any(|f| liveness.is_file_alive(f.id));
-    let live_namespaces: HashSet<&[SmolStr]> = graph
-        .files
-        .iter()
-        .filter(|f| liveness.is_file_alive(f.id) && !f.ir.namespace.is_empty())
-        .map(|f| f.ir.namespace.as_slice())
-        .collect();
-
-    for f in &graph.files {
-        // Generated or binary-skipped files belong to their generator, not dead-code analysis.
-        if f.ir.role.is_generated() {
-            continue;
-        }
-        let confidence = if file_incomplete[f.id.index()]
-            || f.unit.is_some_and(|u| unit_incomplete[u.index()])
-        {
-            Confidence::Probable
-        } else {
-            Confidence::Certain
-        };
-
-        // 1. Whole-file unused verdict (only when the project has at least one root).
-        //    Skip symbol-less package documentation files sharing a live namespace (e.g. `doc.go`).
-        if has_any_live_file && !liveness.is_file_alive(f.id) {
-            if f.ir.symbols.is_empty()
-                && !f.ir.namespace.is_empty()
-                && live_namespaces.contains(f.ir.namespace.as_slice())
-            {
-                continue;
-            }
-            out.push(Finding::new(
-                Check::Unused,
-                Severity::Warning,
-                confidence,
-                Subject::File {
-                    path: f.path.clone(),
-                },
-                None,
-                format!(
-                    "file `{}` is never imported or reached from any entry",
-                    f.path
-                ),
-            ));
-            // Don't flood with per-symbol findings inside an already-unused file.
-            continue;
-        }
-
-        // 2. Per-symbol unused verdict.
-        let mut nth_counts: HashMap<(Option<SmolStr>, SmolStr), u32> = HashMap::new();
-        for (i, sym) in f.ir.symbols.iter().enumerate() {
-            let sid = SymbolId::new(f.id, DeclIdx(i as u32));
-            let owner_name = graph
-                .symbol_owner(sid)
-                .map(|o| graph.symbol(o).name.clone());
-            let nth_entry = nth_counts
-                .entry((owner_name.clone(), sym.name.clone()))
-                .or_insert(0);
-            let nth = *nth_entry;
-            *nth_entry += 1;
-
-            if liveness.is_symbol_alive(sid) || liveness.is_exempt(sid) || liveness.is_witness(sid)
-            {
-                continue;
-            }
-            // If this symbol has direct resolved incoming edges from ANY live file, it's alive.
-            if graph
-                .incoming_for(sid)
-                .iter()
-                .any(|e| liveness.is_file_alive(e.from_file) || !has_any_live_file)
-            {
-                continue;
-            }
-            // Degrade gracefully when a reachable file has an ambiguous reference or parse error
-            // that can plausibly target this symbol!
-            if liveness.is_ambiguous_symbol(graph, sid, false, false) {
-                continue;
-            }
-            // Do not accuse constructors separately from their owner type.
-            if sym.kind == SymbolKind::Constructor {
-                continue;
-            }
-
-            out.push(Finding::new(
-                Check::Unused,
-                Severity::Warning,
-                confidence,
-                Subject::Symbol {
-                    path: f.path.clone(),
-                    owner: owner_name,
-                    name: sym.name.clone(),
-                    nth,
-                },
-                Some(f.line_span(sym.span)),
-                format!("{} `{}` is never used", sym.kind.as_str(), sym.name),
-            ));
-        }
-    }
-    out
 }
 
 /// Production symbols & files reachable ONLY from tests, honoring `[runtime]` entries from active rule packs.

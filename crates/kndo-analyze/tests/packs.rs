@@ -3,8 +3,8 @@
 
 use kndo_analyze::runner::run_checks;
 use kndo_analyze::{
-    CheckOptions, compute_liveness, private_type_leak, test_only, undeclared_dependencies,
-    unresolved_imports, unused, unused_dependencies,
+    CheckOptions, compute_liveness, compute_unused_code, private_type_leak, test_only,
+    undeclared_dependencies, unresolved_imports, unused_dependencies,
 };
 use kndo_graph::cache::CacheStats;
 use kndo_graph::{CodeGraph, GraphFile, ResolvedEdge};
@@ -950,7 +950,7 @@ fn file_role_seeding_checks_and_propagation_work_agnostically() {
         "Non-trait-impl dead Module must stay unused"
     );
 
-    let unused_res = unused(&g, &liveness, &[]);
+    let unused_res = compute_unused_code(&g, &liveness, &[]).findings().to_vec();
     let unused_syms: Vec<String> = unused_res.iter().map(|f| f.subject.render()).collect();
     assert!(unused_syms.contains(&"cli/main.src#DeadExecType".to_string()));
     assert!(unused_syms.contains(&"cli/main.src#CliCmd.dead_f".to_string()));
@@ -2625,7 +2625,7 @@ fn fn1_scoped_ambiguous_names_respects_units_visibility_ecosystems_and_modes() {
     wire_hierarchy(&mut g);
 
     let liv = compute_liveness(&g, &[]);
-    let unused_res = unused(&g, &liv, &[]);
+    let unused_res = compute_unused_code(&g, &liv, &[]).findings().to_vec();
     let unused_names: Vec<String> = unused_res.iter().map(|f| f.subject.render()).collect();
 
     assert!(

@@ -1,0 +1,999 @@
+//! The code the `unused` check reports, computed once per run and read by
+//! every check that weighs references: `unused`, `test-only`, `internal-only`
+//! and `unused-dependency`.
+//!
+//! A reference is evidence of use only when the code it sits in is not itself
+//! unused. The unused symbols are therefore a greatest fixed point: start from
+//! every symbol the liveness flood left unreached in a live file (not exempt,
+//! not a witness, not a constructor) and drop a symbol once code outside the
+//! set refers to it, through a resolved edge or an ambiguous reference that can
+//! target it, until nothing changes. A dead chain or a dead cycle comes out of
+//! one analysis instead of one layer per `kndo fix` round. A parse-error span
+//! has no known enclosing symbol, so it stays evidence.
+//!
+//! Code nested in an unused symbol, such as the constructor of an unused class,
+//! is removed with it, so it is unused code too. A symbol the user keeps with
+//! `kndo-ignore` or a pack exemption is not unused code: it stays in the
+//! source, so what it refers to stays used. Its own finding is still produced
+//! so the runner counts it as suppressed. An unused file the user keeps is not
+//! unused code either.
+//!
+//! A finding that holds only because the code using its subject is unused
+//! lists those `unused` findings in `depends_on`, names them in its message,
+//! and is never more confident than they are.
+
+use crate::checks::incomplete_scopes;
+use crate::liveness::Liveness;
+use crate::packs::OverrideSet;
+use crate::runner::is_suppressed;
+use kndo_graph::CodeGraph;
+use kndo_model::{
+    Check, Confidence, DeclIdx, FileId, Finding, RulePack, Severity, Subject, SymbolId, SymbolKind,
+};
+use smol_str::SmolStr;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+/// Unused files and symbols with their `unused` findings.
+#[derive(Debug, Clone, Default)]
+pub struct UnusedCode {
+    /// Every `unused` finding, kept ones included, in file and declaration order.
+    findings: Vec<Finding>,
+    /// Index into `findings` of each unused file the user does not keep.
+    files: HashMap<FileId, usize>,
+    /// Index into `findings` of each unused symbol the user does not keep, and
+    /// of the nearest such symbol for code nested in one.
+    symbols: HashMap<SymbolId, usize>,
+}
+
+impl UnusedCode {
+    /// Every `unused` finding, including the ones the runner then suppresses.
+    pub fn findings(&self) -> &[Finding] {
+        &self.findings
+    }
+
+    /// The `unused` finding that removes the code at `symbol` in `file` (`None`
+    /// for top-level code): the file's when the file is unused, else the
+    /// symbol's or the one of the unused symbol it is nested in. `None` when
+    /// that code is used or kept.
+    pub fn finding_for(&self, file: FileId, symbol: Option<SymbolId>) -> Option<&Finding> {
+        let index = match self.files.get(&file) {
+            Some(index) => Some(index),
+            None => symbol.and_then(|s| self.symbols.get(&s)),
+        };
+        index.and_then(|&i| self.findings.get(i))
+    }
+
+    /// Whether used code has an ambiguous reference that can target `sid`, as
+    /// [`Liveness::is_ambiguous_symbol`] scopes it. The findings of the unused
+    /// code with such a reference go into `dependencies`.
+    pub fn is_ambiguous_symbol<'a>(
+        &'a self,
+        graph: &CodeGraph,
+        liveness: &Liveness,
+        sid: SymbolId,
+        cross_file_only: bool,
+        prod_only: bool,
+        dependencies: &mut Vec<&'a Finding>,
+    ) -> bool {
+        liveness.any_ambiguous_site(graph, sid, cross_file_only, prod_only, |file, enclosing| {
+            match self.finding_for(file, enclosing) {
+                Some(finding) => {
+                    dependencies.push(finding);
+                    false
+                }
+                None => true,
+            }
+        })
+    }
+}
+
+/// Names the unused code in `dependencies` for a message: "`a`, `b`, `c` and
+/// 2 more, which are unused".
+pub(crate) fn unused_names(dependencies: &[&Finding]) -> String {
+    const NAMED: usize = 3;
+    let mut subjects: Vec<&Subject> = dependencies.iter().map(|f| &f.subject).collect();
+    subjects.sort();
+    let mut names: Vec<String> = subjects.into_iter().map(short_name).collect();
+    names.dedup();
+    let shown: Vec<String> = names.iter().take(NAMED).map(|n| format!("`{n}`")).collect();
+    let list = match (shown.split_last(), names.len().saturating_sub(NAMED)) {
+        (None, _) => String::new(),
+        (Some((only, [])), _) => only.clone(),
+        (Some((last, rest)), 0) => format!("{} and {last}", rest.join(", ")),
+        (Some(_), more) => format!("{} and {more} more", shown.join(", ")),
+    };
+    let verb = if names.len() == 1 { "is" } else { "are" };
+    format!("{list}, which {verb} unused")
+}
+
+fn short_name(subject: &Subject) -> String {
+    match subject {
+        Subject::Symbol {
+            owner: Some(owner),
+            name,
+            ..
+        } => format!("{owner}.{name}"),
+        Subject::Symbol { name, .. } => name.to_string(),
+        other => other.render(),
+    }
+}
+
+/// One finding the `unused` check may produce: a whole file (`symbol` is
+/// `None`) or a symbol the flood left unreached.
+struct Candidate {
+    file: FileId,
+    symbol: Option<SymbolId>,
+    finding: Finding,
+    kept: bool,
+}
+
+/// The code a candidate is referred to from, gathered before the fixed point.
+#[derive(Default)]
+struct UsedBy {
+    /// Symbols that refer to it and are unused code when the search starts.
+    symbols: Vec<SymbolId>,
+    /// Files the flood never reached that refer to it.
+    dead_files: Vec<FileId>,
+}
+
+/// Computes the unused files and symbols of `graph` and their findings.
+pub fn compute_unused_code(
+    graph: &CodeGraph,
+    liveness: &Liveness,
+    packs: &[RulePack],
+) -> UnusedCode {
+    let overrides = OverrideSet::from_packs(packs);
+    // A pack that disables `unused` keeps every finding of it, so nothing is
+    // unused code and every reference counts, as before this rule.
+    let keeps_all = overrides.is_check_disabled(Check::Unused);
+    let is_kept =
+        |f: &Finding| keeps_all || is_suppressed(graph, f) || overrides.is_exempt(graph, f);
+    let has_any_live_file = graph.files.iter().any(|f| liveness.is_file_alive(f.id));
+    let candidates = collect_candidates(graph, liveness, packs, has_any_live_file, &is_kept);
+
+    let candidate_of: HashMap<SymbolId, usize> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.symbol.map(|s| (s, i)))
+        .collect();
+    let file_candidate_of: HashMap<FileId, usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.symbol.is_none() && !c.kept)
+        .map(|(i, c)| (c.file, i))
+        .collect();
+    let kept_symbols: HashSet<SymbolId> = candidates
+        .iter()
+        .filter(|c| c.kept)
+        .filter_map(|c| c.symbol)
+        .collect();
+    // Code whose references always count: reached by the flood, or kept.
+    let is_used = |sid: SymbolId| {
+        liveness.is_symbol_alive(sid) || liveness.is_exempt(sid) || kept_symbols.contains(&sid)
+    };
+    let mut unused: HashSet<SymbolId> = candidates
+        .iter()
+        .filter(|c| !c.kept)
+        .filter_map(|c| c.symbol)
+        .collect();
+
+    // What refers to each candidate, against the starting set. A candidate
+    // that used code refers to drops out of the set right away.
+    let mut used_by: HashMap<SymbolId, UsedBy> = HashMap::new();
+    let mut uses: HashMap<SymbolId, Vec<SymbolId>> = HashMap::new();
+    let mut queue: VecDeque<SymbolId> = VecDeque::new();
+    // Without a live file the flood anchors nothing, so every symbol would be
+    // unused code; there any reference counts as use, as before this rule.
+    let unused_from = |from: Option<SymbolId>| {
+        from.filter(|&s| has_any_live_file && nearest_unused(graph, s, &unused, &is_used).is_some())
+    };
+    for candidate in &candidates {
+        let Some(sid) = candidate.symbol else {
+            continue;
+        };
+        let mut found = UsedBy::default();
+        let mut has_live_use = false;
+        for e in graph.incoming_for(sid) {
+            if has_any_live_file && !liveness.is_file_alive(e.from_file) {
+                found.dead_files.push(e.from_file);
+                continue;
+            }
+            match unused_from(e.from_symbol) {
+                Some(from) => found.symbols.push(from),
+                None => {
+                    has_live_use = true;
+                    break;
+                }
+            }
+        }
+        if !has_live_use {
+            has_live_use = liveness.any_ambiguous_site(graph, sid, false, false, |_, enclosing| {
+                match unused_from(enclosing) {
+                    Some(from) => {
+                        found.symbols.push(from);
+                        false
+                    }
+                    None => true,
+                }
+            });
+        }
+        if has_live_use {
+            if !candidate.kept {
+                queue.push_back(sid);
+            }
+            continue;
+        }
+        if !candidate.kept {
+            for &from in &found.symbols {
+                uses.entry(from).or_default().push(sid);
+            }
+        }
+        used_by.insert(sid, found);
+    }
+    for sid in &queue {
+        unused.remove(sid);
+    }
+
+    // Greatest fixed point. A symbol out of the set is used code once no
+    // symbol it is nested in is still unused; from then on what it and the
+    // code nested in it refer to is used too.
+    let nested = nested_symbols(graph, &candidates);
+    let mut now_used: HashSet<SymbolId> = HashSet::new();
+    while let Some(dropped) = queue.pop_front() {
+        if nearest_unused(graph, dropped, &unused, &is_used).is_some() {
+            continue;
+        }
+        let mut stack = vec![dropped];
+        while let Some(sid) = stack.pop() {
+            if !now_used.insert(sid) {
+                continue;
+            }
+            for &target in uses.get(&sid).into_iter().flatten() {
+                if unused.remove(&target) {
+                    queue.push_back(target);
+                }
+            }
+            for &member in nested.get(&sid).into_iter().flatten() {
+                if !unused.contains(&member) && !is_used(member) {
+                    stack.push(member);
+                }
+            }
+        }
+    }
+
+    // `None` for a candidate that is not reported, else the candidates its
+    // finding depends on.
+    let mut dependencies: Vec<Option<Vec<usize>>> = Vec::with_capacity(candidates.len());
+    for candidate in &candidates {
+        let Some(sid) = candidate.symbol else {
+            dependencies.push(Some(Vec::new()));
+            continue;
+        };
+        let reported = unused.contains(&sid) || candidate.kept;
+        let Some(found) = used_by.get(&sid).filter(|_| reported) else {
+            dependencies.push(None);
+            continue;
+        };
+        let mut depends_on: Vec<usize> = Vec::new();
+        let mut has_live_use = false;
+        for &from in &found.symbols {
+            match nearest_unused(graph, from, &unused, &is_used) {
+                Some(nearest) if nearest == sid => {}
+                Some(nearest) => depends_on.extend(candidate_of.get(&nearest).copied()),
+                None => has_live_use = true,
+            }
+        }
+        if has_live_use {
+            dependencies.push(None);
+            continue;
+        }
+        depends_on.extend(
+            found
+                .dead_files
+                .iter()
+                .filter_map(|f| file_candidate_of.get(f).copied()),
+        );
+        depends_on.sort_unstable();
+        depends_on.dedup();
+        dependencies.push(Some(depends_on));
+    }
+
+    let candidates = propagate_confidence(candidates, &dependencies);
+    build_unused_code(
+        graph,
+        &candidates,
+        &dependencies,
+        &unused,
+        &is_used,
+        &nested,
+    )
+}
+
+/// The nearest unused symbol `sid` is or is nested in, stopping at used code.
+fn nearest_unused(
+    graph: &CodeGraph,
+    sid: SymbolId,
+    unused: &HashSet<SymbolId>,
+    is_used: &impl Fn(SymbolId) -> bool,
+) -> Option<SymbolId> {
+    let mut current = sid;
+    // An owner encloses its members, so the chain ends; the bound guards a malformed IR.
+    for _ in 0..=graph.file(sid.file).ir.symbols.len() {
+        if unused.contains(&current) {
+            return Some(current);
+        }
+        if is_used(current) {
+            return None;
+        }
+        let owner = graph.symbol(current).owner?;
+        current = SymbolId::new(current.file, owner);
+    }
+    None
+}
+
+/// The symbols directly nested in each symbol, in the files with a candidate.
+fn nested_symbols(graph: &CodeGraph, candidates: &[Candidate]) -> HashMap<SymbolId, Vec<SymbolId>> {
+    let files: HashSet<FileId> = candidates
+        .iter()
+        .filter(|c| c.symbol.is_some())
+        .map(|c| c.file)
+        .collect();
+    let mut nested: HashMap<SymbolId, Vec<SymbolId>> = HashMap::new();
+    for file in files {
+        for (i, sym) in graph.file(file).ir.symbols.iter().enumerate() {
+            if let Some(owner) = sym.owner {
+                nested
+                    .entry(SymbolId::new(file, owner))
+                    .or_default()
+                    .push(SymbolId::new(file, DeclIdx(i as u32)));
+            }
+        }
+    }
+    nested
+}
+
+/// The `unused` finding the check could produce for each file and symbol, in
+/// file and declaration order, before any reference is weighed.
+fn collect_candidates(
+    graph: &CodeGraph,
+    liveness: &Liveness,
+    packs: &[RulePack],
+    has_any_live_file: bool,
+    is_kept: &impl Fn(&Finding) -> bool,
+) -> Vec<Candidate> {
+    let mut candidates = Vec::new();
+    let (file_incomplete, unit_incomplete) = incomplete_scopes(graph, packs);
+    let live_namespaces: HashSet<&[SmolStr]> = graph
+        .files
+        .iter()
+        .filter(|f| liveness.is_file_alive(f.id) && !f.ir.namespace.is_empty())
+        .map(|f| f.ir.namespace.as_slice())
+        .collect();
+
+    for f in &graph.files {
+        // Generated or binary-skipped files belong to their generator, not dead-code analysis.
+        if f.ir.role.is_generated() {
+            continue;
+        }
+        let incomplete = file_incomplete.get(f.id.index()) == Some(&true)
+            || f.unit
+                .is_some_and(|u| unit_incomplete.get(u.index()) == Some(&true));
+        let confidence = if incomplete {
+            Confidence::Probable
+        } else {
+            Confidence::Certain
+        };
+
+        // 1. Whole-file unused verdict (only when the project has at least one root).
+        //    Skip symbol-less package documentation files sharing a live namespace (e.g. `doc.go`).
+        if has_any_live_file && !liveness.is_file_alive(f.id) {
+            if f.ir.symbols.is_empty()
+                && !f.ir.namespace.is_empty()
+                && live_namespaces.contains(f.ir.namespace.as_slice())
+            {
+                continue;
+            }
+            let finding = Finding::new(
+                Check::Unused,
+                Severity::Warning,
+                confidence,
+                Subject::File {
+                    path: f.path.clone(),
+                },
+                None,
+                format!(
+                    "file `{}` is never imported or reached from any entry",
+                    f.path
+                ),
+            );
+            candidates.push(Candidate {
+                file: f.id,
+                symbol: None,
+                kept: is_kept(&finding),
+                finding,
+            });
+            // Don't flood with per-symbol findings inside an already-unused file.
+            continue;
+        }
+
+        // 2. Per-symbol candidates.
+        let mut nth_counts: HashMap<(Option<SmolStr>, SmolStr), u32> = HashMap::new();
+        for (i, sym) in f.ir.symbols.iter().enumerate() {
+            let sid = SymbolId::new(f.id, DeclIdx(i as u32));
+            let owner_name = graph
+                .symbol_owner(sid)
+                .map(|o| graph.symbol(o).name.clone());
+            let nth_entry = nth_counts
+                .entry((owner_name.clone(), sym.name.clone()))
+                .or_insert(0);
+            let nth = *nth_entry;
+            *nth_entry += 1;
+
+            // Constructors go with their owner type rather than on their own.
+            if liveness.is_symbol_alive(sid)
+                || liveness.is_exempt(sid)
+                || liveness.is_witness(sid)
+                || sym.kind == SymbolKind::Constructor
+            {
+                continue;
+            }
+            let finding = Finding::new(
+                Check::Unused,
+                Severity::Warning,
+                confidence,
+                Subject::Symbol {
+                    path: f.path.clone(),
+                    owner: owner_name,
+                    name: sym.name.clone(),
+                    nth,
+                },
+                Some(f.line_span(sym.span)),
+                format!("{} `{}` is never used", sym.kind.as_str(), sym.name),
+            );
+            candidates.push(Candidate {
+                file: f.id,
+                symbol: Some(sid),
+                kept: is_kept(&finding),
+                finding,
+            });
+        }
+    }
+    candidates
+}
+
+/// Lowers each candidate's confidence to that of the least confident candidate
+/// it depends on, through chains and cycles.
+fn propagate_confidence(
+    mut candidates: Vec<Candidate>,
+    dependencies: &[Option<Vec<usize>>],
+) -> Vec<Candidate> {
+    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, on) in dependencies.iter().enumerate() {
+        for &d in on.iter().flatten() {
+            dependents.entry(d).or_default().push(i);
+        }
+    }
+    let mut queue: VecDeque<usize> = dependents.keys().copied().collect();
+    while let Some(d) = queue.pop_front() {
+        let Some(confidence) = candidates.get(d).map(|c| c.finding.confidence) else {
+            continue;
+        };
+        for &i in dependents.get(&d).into_iter().flatten() {
+            if let Some(candidate) = candidates.get_mut(i)
+                && candidate.finding.confidence < confidence
+            {
+                candidate.finding.confidence = confidence;
+                queue.push_back(i);
+            }
+        }
+    }
+    candidates
+}
+
+/// The findings of the reported candidates, and where each unused file and
+/// symbol, and the code nested in one, finds its finding.
+fn build_unused_code(
+    graph: &CodeGraph,
+    candidates: &[Candidate],
+    dependencies: &[Option<Vec<usize>>],
+    unused: &HashSet<SymbolId>,
+    is_used: &impl Fn(SymbolId) -> bool,
+    nested: &HashMap<SymbolId, Vec<SymbolId>>,
+) -> UnusedCode {
+    let mut out = UnusedCode::default();
+    for (candidate, on) in candidates.iter().zip(dependencies) {
+        let Some(on) = on else {
+            continue;
+        };
+        let mut finding = candidate.finding.clone();
+        if let Some(sid) = candidate.symbol
+            && !on.is_empty()
+        {
+            let on: Vec<&Finding> = on
+                .iter()
+                .filter_map(|&d| candidates.get(d))
+                .map(|c| &c.finding)
+                .collect();
+            let sym = graph.symbol(sid);
+            finding.message = format!(
+                "{} `{}` is only used by {}",
+                sym.kind.as_str(),
+                sym.name,
+                unused_names(&on)
+            );
+            finding.depend_on(on);
+        }
+        let index = out.findings.len();
+        out.findings.push(finding);
+        match candidate.symbol {
+            None if !candidate.kept => {
+                out.files.insert(candidate.file, index);
+            }
+            Some(sid) if unused.contains(&sid) => {
+                out.symbols.insert(sid, index);
+                let mut stack: Vec<SymbolId> = nested.get(&sid).cloned().unwrap_or_default();
+                while let Some(member) = stack.pop() {
+                    if unused.contains(&member) || is_used(member) {
+                        continue;
+                    }
+                    out.symbols.insert(member, index);
+                    stack.extend(nested.get(&member).into_iter().flatten());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::liveness::compute_liveness;
+    use kndo_graph::{GraphFile, ResolvedEdge};
+    use kndo_model::{
+        AmbiguityReason, FileIR, FindingId, LanguageSemantics, ProjectPath, Receiver, RefIdx,
+        RefKind, Reference, Resolution, Span, Suppression, Symbol, UnreadSpan, Visibility,
+    };
+    use std::collections::BTreeMap;
+
+    /// A project whose launched files are its roots. Each symbol takes one
+    /// line of its own, ten bytes a line.
+    struct Fixture {
+        graph: CodeGraph,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                graph: CodeGraph {
+                    files: Vec::new(),
+                    path_to_file: BTreeMap::new(),
+                    project_files: Vec::new(),
+                    units: Vec::new(),
+                    manifest_incomplete: Vec::new(),
+                    launched_files: Vec::new(),
+                    outgoing_refs: HashMap::new(),
+                    incoming_refs: HashMap::new(),
+                    file_imports: Vec::new(),
+                    file_imported_by: Vec::new(),
+                    type_members: HashMap::new(),
+                    resolved_owner: HashMap::new(),
+                    supertypes: HashMap::new(),
+                    subtypes: HashMap::new(),
+                    external_supertypes: HashMap::new(),
+                    language_rules: Vec::new(),
+                    stats: Default::default(),
+                    cache_stats: Default::default(),
+                },
+            }
+        }
+
+        fn file(&mut self, path: &str, launched: bool) -> FileId {
+            let id = FileId(self.graph.files.len() as u32);
+            let path = ProjectPath::new(path);
+            self.graph.files.push(GraphFile {
+                id,
+                path: path.clone(),
+                unit: None,
+                ir: FileIR::empty("lang_a"),
+                import_resolutions: Vec::new(),
+                ref_resolutions: Vec::new(),
+                semantics: LanguageSemantics::default(),
+                line_starts: (0..400).map(|line| line * 10).collect(),
+            });
+            self.graph.path_to_file.insert(path.clone(), id);
+            self.graph.project_files.push(path);
+            self.graph.file_imports.push(Vec::new());
+            self.graph.file_imported_by.push(Vec::new());
+            if launched {
+                self.graph.launched_files.push(id);
+            }
+            id
+        }
+
+        fn symbol(
+            &mut self,
+            file: FileId,
+            name: &str,
+            kind: SymbolKind,
+            owner: Option<SymbolId>,
+        ) -> SymbolId {
+            let ir = &mut self.graph.files[file.index()].ir;
+            let index = ir.symbols.len() as u32;
+            let span = Span::new(index * 10, index * 10 + 5);
+            ir.symbols.push(Symbol {
+                name: SmolStr::new(name),
+                kind,
+                visibility: Visibility::File,
+                owner: owner.map(|o| o.index),
+                owner_type: None,
+                exported_as: None,
+                additional_exports: Vec::new(),
+                span,
+                name_span: span,
+                declared_type: None,
+                params: Vec::new(),
+                return_type: None,
+                type_params: Vec::new(),
+                init_ref: None,
+                markers: Vec::new(),
+                body_lines: 1,
+                body_fingerprint: None,
+                cyclomatic: 1,
+                is_static: false,
+            });
+            let sid = SymbolId::new(file, DeclIdx(index));
+            if let Some(owner) = owner {
+                self.graph.type_members.entry(owner).or_default().push(sid);
+            }
+            sid
+        }
+
+        fn function(&mut self, file: FileId, name: &str) -> SymbolId {
+            self.symbol(file, name, SymbolKind::Function, None)
+        }
+
+        /// A root the flood starts from.
+        fn root(&mut self, file: FileId, name: &str) -> SymbolId {
+            let sid = self.function(file, name);
+            self.graph.files[file.index()].ir.symbols[sid.index.index()].visibility =
+                Visibility::Exported;
+            sid
+        }
+
+        fn reference(
+            &mut self,
+            file: FileId,
+            from: Option<SymbolId>,
+            name: &str,
+            receiver: Receiver,
+            resolution: Resolution,
+        ) -> RefIdx {
+            let f = &mut self.graph.files[file.index()];
+            let index = RefIdx(f.ir.references.len() as u32);
+            f.ir.references.push(Reference {
+                name: SmolStr::new(name),
+                kind: RefKind::Call,
+                enclosing: from.map(|s| s.index),
+                receiver,
+                arity: None,
+                local_target: None,
+                via_import: None,
+                span: Span::new(1, 2),
+            });
+            f.ref_resolutions.push(resolution);
+            index
+        }
+
+        fn refer(&mut self, file: FileId, from: Option<SymbolId>, to: SymbolId) {
+            let name = self.graph.symbol(to).name.clone();
+            let ref_index = self.reference(file, from, &name, Receiver::None, Resolution::one(to));
+            let edge = ResolvedEdge {
+                from_file: file,
+                from_symbol: from,
+                ref_index,
+                to_symbol: to,
+                span: Span::new(1, 2),
+            };
+            if let Some(from) = from {
+                self.graph
+                    .outgoing_refs
+                    .entry(from)
+                    .or_default()
+                    .push(edge.clone());
+            }
+            self.graph.incoming_refs.entry(to).or_default().push(edge);
+        }
+
+        fn refer_ambiguously(
+            &mut self,
+            file: FileId,
+            from: Option<SymbolId>,
+            name: &str,
+            receiver: Receiver,
+        ) {
+            let resolution = Resolution::Ambiguous {
+                reason: AmbiguityReason::UntypedReceiver,
+                candidates: Default::default(),
+            };
+            self.reference(file, from, name, receiver, resolution);
+        }
+
+        fn keep(&mut self, sid: SymbolId) {
+            let line = self
+                .graph
+                .file(sid.file)
+                .line_of(self.graph.symbol(sid).span.start);
+            self.graph.files[sid.file.index()]
+                .ir
+                .suppressions
+                .push(Suppression {
+                    category: SmolStr::new("unused"),
+                    line,
+                    span: Span::new(0, 0),
+                });
+        }
+
+        fn unused(&self) -> UnusedCode {
+            compute_unused_code(&self.graph, &compute_liveness(&self.graph, &[]), &[])
+        }
+    }
+
+    fn finding<'a>(unused: &'a UnusedCode, name: &str) -> Option<&'a Finding> {
+        unused
+            .findings()
+            .iter()
+            .find(|f| matches!(&f.subject, Subject::Symbol { name: n, .. } if n == name))
+    }
+
+    fn reported(unused: &UnusedCode) -> Vec<String> {
+        let mut names: Vec<String> = unused
+            .findings()
+            .iter()
+            .map(|f| f.subject.render())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_chain_of_unused_functions_is_reported_in_one_analysis() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        let a = fx.function(main, "a");
+        let b = fx.function(main, "b");
+        let c = fx.function(main, "c");
+        fx.refer(main, Some(a), b);
+        fx.refer(main, Some(b), c);
+
+        let unused = fx.unused();
+
+        assert_eq!(
+            reported(&unused),
+            ["src/main.x#a", "src/main.x#b", "src/main.x#c"]
+        );
+        let a = finding(&unused, "a").unwrap();
+        let b = finding(&unused, "b").unwrap();
+        let c = finding(&unused, "c").unwrap();
+        assert!(a.depends_on.is_empty());
+        assert_eq!(a.message, "function `a` is never used");
+        assert_eq!(b.depends_on, std::slice::from_ref(&a.id));
+        assert_eq!(c.depends_on, std::slice::from_ref(&b.id));
+        assert_eq!(
+            c.message,
+            "function `c` is only used by `b`, which is unused"
+        );
+    }
+
+    #[test]
+    fn a_chain_that_used_code_refers_to_stays_used() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        let a = fx.function(main, "a");
+        let b = fx.function(main, "b");
+        let c = fx.function(main, "c");
+        fx.refer(main, Some(a), b);
+        fx.refer(main, Some(b), c);
+        // Top-level code the flood does not follow still uses `a`.
+        fx.refer_ambiguously(main, None, "a", Receiver::None);
+
+        assert!(fx.unused().findings().is_empty());
+    }
+
+    #[test]
+    fn without_a_live_file_any_reference_is_use() {
+        let mut fx = Fixture::new();
+        let lib = fx.file("src/lib.x", false);
+        let a = fx.function(lib, "a");
+        let b = fx.function(lib, "b");
+        fx.refer(lib, Some(a), b);
+
+        assert_eq!(reported(&fx.unused()), ["src/lib.x#a"]);
+    }
+
+    #[test]
+    fn a_dead_cycle_is_reported_with_each_side_depending_on_the_other() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        let a = fx.function(main, "a");
+        let b = fx.function(main, "b");
+        fx.refer(main, Some(a), b);
+        fx.refer(main, Some(b), a);
+
+        let unused = fx.unused();
+
+        let a = finding(&unused, "a").unwrap();
+        let b = finding(&unused, "b").unwrap();
+        assert_eq!(a.depends_on, std::slice::from_ref(&b.id));
+        assert_eq!(b.depends_on, std::slice::from_ref(&a.id));
+    }
+
+    #[test]
+    fn a_function_only_its_own_body_refers_to_is_never_used() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        let recurse = fx.function(main, "recurse");
+        fx.refer_ambiguously(main, Some(recurse), "recurse", Receiver::None);
+
+        let unused = fx.unused();
+
+        let recurse = finding(&unused, "recurse").unwrap();
+        assert!(recurse.depends_on.is_empty());
+        assert_eq!(recurse.message, "function `recurse` is never used");
+    }
+
+    #[test]
+    fn a_kept_symbol_in_a_chain_keeps_what_it_refers_to() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        let a = fx.function(main, "a");
+        let kept = fx.function(main, "kept");
+        let c = fx.function(main, "c");
+        fx.refer(main, Some(a), kept);
+        fx.refer(main, Some(kept), c);
+        fx.keep(kept);
+
+        let unused = fx.unused();
+
+        assert_eq!(reported(&unused), ["src/main.x#a", "src/main.x#kept"]);
+        let a = finding(&unused, "a").unwrap();
+        assert_eq!(
+            finding(&unused, "kept").unwrap().depends_on,
+            std::slice::from_ref(&a.id)
+        );
+        assert!(unused.finding_for(main, Some(c)).is_none());
+    }
+
+    #[test]
+    fn a_symbol_only_an_unused_file_refers_to_depends_on_that_file() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        let helper = fx.function(main, "helper");
+        let old = fx.file("src/old.x", false);
+        let caller = fx.function(old, "caller");
+        fx.refer(old, Some(caller), helper);
+
+        let unused = fx.unused();
+
+        let file = unused.finding_for(old, None).unwrap();
+        assert_eq!(file.subject.render(), "src/old.x");
+        let helper = finding(&unused, "helper").unwrap();
+        assert_eq!(helper.depends_on, std::slice::from_ref(&file.id));
+        assert_eq!(
+            helper.message,
+            "function `helper` is only used by `src/old.x`, which is unused"
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_call_inside_an_unused_function_is_no_use() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        let shape = fx.symbol(main, "Shape", SymbolKind::Type, None);
+        let area = fx.symbol(main, "area", SymbolKind::Method, Some(shape));
+        let caller = fx.function(main, "caller");
+        fx.refer_ambiguously(main, Some(caller), "area", Receiver::Unknown);
+
+        let unused = fx.unused();
+
+        let caller = finding(&unused, "caller").unwrap();
+        let area_finding = finding(&unused, "area").unwrap();
+        assert_eq!(area_finding.depends_on, std::slice::from_ref(&caller.id));
+        assert_eq!(
+            unused.finding_for(main, Some(area)).map(|f| &f.id),
+            Some(&area_finding.id)
+        );
+    }
+
+    #[test]
+    fn a_constructor_of_an_unused_type_goes_with_it() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        let shape = fx.symbol(main, "Shape", SymbolKind::Type, None);
+        let new = fx.symbol(main, "new", SymbolKind::Constructor, Some(shape));
+        let helper = fx.function(main, "helper");
+        fx.refer(main, Some(new), helper);
+
+        let unused = fx.unused();
+
+        let shape = finding(&unused, "Shape").unwrap();
+        assert_eq!(
+            finding(&unused, "helper").unwrap().depends_on,
+            std::slice::from_ref(&shape.id)
+        );
+        assert_eq!(
+            unused.finding_for(main, Some(new)).map(|f| &f.id),
+            Some(&shape.id)
+        );
+
+        // Once the type is used, so is what its constructor refers to.
+        fx.refer_ambiguously(main, None, "Shape", Receiver::None);
+        assert!(fx.unused().findings().is_empty());
+    }
+
+    #[test]
+    fn a_probable_finding_makes_what_depends_on_it_probable() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        let helper = fx.function(main, "helper");
+        let partial = fx.file("src/partial.x", true);
+        fx.root(partial, "start");
+        // A span the parser could not read leaves this file's analysis incomplete.
+        fx.graph.files[partial.index()].ir.unread.push(UnreadSpan {
+            span: Span::new(0, 1),
+            names: Vec::new(),
+        });
+        let a = fx.function(partial, "a");
+        let b = fx.function(partial, "b");
+        fx.refer(partial, Some(a), b);
+        fx.refer(partial, Some(b), helper);
+
+        let unused = fx.unused();
+
+        assert_eq!(
+            finding(&unused, "a").unwrap().confidence,
+            Confidence::Probable
+        );
+        assert_eq!(
+            finding(&unused, "helper").unwrap().confidence,
+            Confidence::Probable
+        );
+    }
+
+    #[test]
+    fn dependencies_are_sorted_and_named_three_at_most() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        let helper = fx.function(main, "helper");
+        for name in ["d", "b", "a", "c"] {
+            let caller = fx.function(main, name);
+            fx.refer(main, Some(caller), helper);
+        }
+
+        let first = fx.unused();
+        let helper = finding(&first, "helper").unwrap();
+
+        let mut ids: Vec<FindingId> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|n| finding(&first, n).unwrap().id.clone())
+            .collect();
+        ids.sort();
+        assert_eq!(helper.depends_on, ids);
+        assert_eq!(
+            helper.message,
+            "function `helper` is only used by `a`, `b`, `c` and 1 more, which are unused"
+        );
+        assert_eq!(fx.unused().findings(), first.findings());
+    }
+}

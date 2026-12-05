@@ -602,7 +602,8 @@ impl Workspace {
     #[cfg(feature = "analyze")]
     pub fn health(&self) -> Health {
         let liveness = analyze::compute_liveness(&self.graph, &self.resolved_packs);
-        analyze::compute_health(&self.graph, &liveness, &self.resolved_packs)
+        let unused = analyze::compute_unused_code(&self.graph, &liveness, &self.resolved_packs);
+        analyze::compute_health(&self.graph, &unused)
     }
 
     #[cfg(feature = "analyze")]

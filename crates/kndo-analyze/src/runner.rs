@@ -2,6 +2,7 @@ use crate::checks;
 use crate::coverage::{self, CoverageMap, DEFAULT_CRAP_THRESHOLD};
 use crate::liveness::{Liveness, compute_liveness};
 use crate::packs::{self, OverrideSet};
+use crate::unused_code::{UnusedCode, compute_unused_code};
 use kndo_graph::CodeGraph;
 use kndo_model::{Check, Finding, Health, Report, RulePack, sort_findings};
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,6 +77,7 @@ impl CheckOptions {
 pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
     let overrides = OverrideSet::from_packs(&opts.packs);
     let liveness = compute_liveness(graph, &opts.packs);
+    let unused = compute_unused_code(graph, &liveness, &opts.packs);
     let mut raw: Vec<Finding> = Vec::new();
 
     for &check in &opts.checks {
@@ -83,7 +85,7 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
             continue;
         }
         match check {
-            Check::Unused => raw.extend(checks::unused(graph, &liveness, &opts.packs)),
+            Check::Unused => raw.extend(unused.findings().iter().cloned()),
             Check::InternalOnly => raw.extend(checks::internal_only(graph, &liveness)),
             Check::TestOnly => raw.extend(checks::test_only(graph, &liveness, &opts.packs)),
             Check::Cyclic => raw.extend(checks::cyclic(graph)),
@@ -153,7 +155,7 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
         *counts.entry(f.check).or_insert(0) += 1;
     }
 
-    let health = compute_health(graph, &liveness, &opts.packs);
+    let health = compute_health(graph, &unused);
     Report {
         findings,
         suppressed,
@@ -162,8 +164,8 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
     }
 }
 
-pub fn compute_health(graph: &CodeGraph, liveness: &Liveness, packs: &[RulePack]) -> Health {
-    let unused_findings = checks::unused(graph, liveness, packs);
+pub fn compute_health(graph: &CodeGraph, unused: &UnusedCode) -> Health {
+    let unused_findings = unused.findings();
     let unused_files = unused_findings
         .iter()
         .filter(|f| matches!(f.subject, kndo_model::Subject::File { .. }))
@@ -185,7 +187,7 @@ pub fn compute_health(graph: &CodeGraph, liveness: &Liveness, packs: &[RulePack]
     }
 }
 
-fn is_suppressed(graph: &CodeGraph, finding: &Finding) -> bool {
+pub(crate) fn is_suppressed(graph: &CodeGraph, finding: &Finding) -> bool {
     let Some(path) = finding.subject.path() else {
         return false;
     };
