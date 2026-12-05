@@ -326,7 +326,8 @@ pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
         }
     }
     if let Some(remaining) = ctx.remaining {
-        doc = append_remaining(doc, remaining);
+        let touched = !outcome.files_modified.is_empty() || !outcome.files_deleted.is_empty();
+        doc = append_remaining(doc, remaining, touched);
     }
     if full && !outcome.unified_diff.trim().is_empty() {
         doc = doc
@@ -586,8 +587,9 @@ fn uncertain_groups(report: &Report, triage: &Triage) -> Vec<(String, String)> {
 }
 
 /// What the written fixes leave: how many findings, and the warnings and
-/// errors among them, which were all there before.
-fn append_remaining(doc: Doc, findings: &[Finding]) -> Doc {
+/// errors among them, which were all there before. A metric is kept as it
+/// was measured, so once `touched` code it is said to be measured again.
+fn append_remaining(doc: Doc, findings: &[Finding], touched: bool) -> Doc {
     let heading = match findings.len() {
         0 => "what is left · no findings".to_string(),
         n => format!(
@@ -596,12 +598,20 @@ fn append_remaining(doc: Doc, findings: &[Finding]) -> Doc {
             severity_counts(findings)
         ),
     };
+    let mut said: Vec<Line> = unchanged_summary(findings)
+        .into_iter()
+        .map(|said| Line::new().plain(INDENT).push(Tone::Muted, said))
+        .collect();
+    if touched && findings.iter().any(|f| f.check == Check::Metric) {
+        said.push(Line::new().plain(INDENT).push(
+            Tone::Muted,
+            "a metric is measured again by the next `kndo check`",
+        ));
+    }
     let doc = doc.with(Block::Heading(heading));
-    match unchanged_summary(findings) {
-        Some(said) => doc.with(Block::Lines(vec![
-            Line::new().plain(INDENT).push(Tone::Muted, said),
-        ])),
-        None => doc,
+    match said.is_empty() {
+        true => doc,
+        false => doc.with(Block::Lines(said)),
     }
 }
 
@@ -1407,16 +1417,49 @@ export function helperUsed(): number {
         assert!(bad_preview.verification.verified_detail().is_none());
     }
 
+    /// The fix page, in Markdown, for `outcome` and what it leaves of the
+    /// sample's report.
+    fn page_for(outcome: &FixOutcome, remaining: impl Fn(&Report) -> Vec<Finding>) -> String {
+        let ws = sample_ts_workspace();
+        let report = ws.check(kndo::analyze::CheckOptions::default());
+        let triage = Triage::new(&report, Vec::new());
+        let remaining = remaining(&report);
+        let rerun = Rerun::new(std::path::Path::new("."));
+        let doc = fix_doc(&FixViewCtx {
+            name: "demo".to_string(),
+            report: &report,
+            triage: &triage,
+            fixes: &[],
+            gated_unsafe: &[],
+            outcome,
+            syntax_guard: &SyntaxGuardSummary::default(),
+            user_skipped: &[],
+            remaining: Some(&remaining),
+            in_git: false,
+            depth: Depth::Glance,
+            elapsed: Duration::ZERO,
+            rerun: &rerun,
+        });
+        crate::views::render_doc(
+            &doc,
+            crate::views::DocSurface::Markdown,
+            surco_cli::ColorWhen::Never,
+            "",
+        )
+    }
+
     /// The page offers another run for the fixes skipped as overlapping,
     /// told by their kind, whatever their reason says.
     #[test]
     fn fix_page_offers_another_run_for_the_fixes_that_overlapped() {
-        let ws = sample_ts_workspace();
-        let report = ws.check(kndo::analyze::CheckOptions::default());
-        let triage = Triage::new(&report, Vec::new());
-        let finding_id = report.findings.first().expect("a finding").id.clone();
         let skipped = |kind, reason: &str| SkippedFix {
-            finding_id: finding_id.clone(),
+            finding_id: kndo::FindingId::derive(
+                Check::Unused,
+                None,
+                &Subject::File {
+                    path: ProjectPath::new("src/dead.ts"),
+                },
+            ),
             title: "remove unused function `neverCalled`".to_string(),
             kind,
             reason: reason.to_string(),
@@ -1428,29 +1471,30 @@ export function helperUsed(): number {
             ],
             ..FixOutcome::default()
         };
-        let rerun = Rerun::new(std::path::Path::new("."));
-        let doc = fix_doc(&FixViewCtx {
-            name: "demo".to_string(),
-            report: &report,
-            triage: &triage,
-            fixes: &[],
-            gated_unsafe: &[],
-            outcome: &outcome,
-            syntax_guard: &SyntaxGuardSummary::default(),
-            user_skipped: &[],
-            remaining: Some(&[]),
-            in_git: false,
-            depth: Depth::Glance,
-            elapsed: Duration::ZERO,
-            rerun: &rerun,
-        });
-        let page = crate::views::render_doc(
-            &doc,
-            crate::views::DocSurface::Markdown,
-            surco_cli::ColorWhen::Never,
-            "",
-        );
+        let page = page_for(&outcome, |_| Vec::new());
         assert!(page.contains("write the 1 that overlapped"), "{page}");
+    }
+
+    /// What is left keeps a metric as it was, and says so once the write
+    /// changed code.
+    #[test]
+    fn fix_page_says_a_metric_is_measured_again() {
+        let metric = |report: &Report| {
+            let mut finding = report.findings.first().expect("a finding").clone();
+            finding.check = Check::Metric;
+            vec![finding]
+        };
+        let said = "a metric is measured again by the next `kndo check`";
+        let untouched = page_for(&FixOutcome::default(), metric);
+        assert!(!untouched.contains(said), "{untouched}");
+        let written = FixOutcome {
+            files_modified: vec![ProjectPath::new("src/calc.ts")],
+            ..FixOutcome::default()
+        };
+        let touched = page_for(&written, metric);
+        assert!(touched.contains(said), "{touched}");
+        let no_metric = page_for(&written, |report| report.findings.clone());
+        assert!(!no_metric.contains(said), "{no_metric}");
     }
 
     #[test]

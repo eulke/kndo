@@ -1350,3 +1350,145 @@ fn a_leak_fix_promotes_every_type_its_finding_names() {
     let after = open(dir.path()).check(CheckOptions::only([Check::PrivateTypeLeak]));
     assert!(after.findings.is_empty(), "{:?}", after.findings);
 }
+
+/// Writes every fix planned for `files` and returns the ids of what
+/// `remaining_findings` says is left and of what a fresh analysis of the
+/// edited project finds, each sorted with its repeats.
+fn remaining_and_fresh(files: &[(&str, &str)]) -> (Vec<FindingId>, Vec<FindingId>) {
+    remaining_and_fresh_after(files, |ws, report| {
+        ws.plan_fixes_for_report(report, &FixOptions::default())
+            .unwrap()
+    })
+}
+
+/// [`remaining_and_fresh`] for the fixes `plan` makes.
+fn remaining_and_fresh_after(
+    files: &[(&str, &str)],
+    plan: impl Fn(&kndo::Workspace, &kndo::Report) -> Vec<Fix>,
+) -> (Vec<FindingId>, Vec<FindingId>) {
+    let (dir, ws) = project(files);
+    let report = ws.check(CheckOptions::default());
+    let fixes = plan(&ws, &report);
+    let written = ws
+        .apply_selected_fixes(&report.findings, &fixes, false)
+        .unwrap();
+    assert!(!written.applied.is_empty(), "{written:?}");
+    let mut remaining: Vec<FindingId> =
+        kndo::remaining_findings(&ws, &report.findings, &written.applied)
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+    let mut fresh: Vec<FindingId> = open(dir.path())
+        .check(CheckOptions::default())
+        .findings
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    remaining.sort();
+    fresh.sort();
+    (remaining, fresh)
+}
+
+/// A pattern finding counts in `nth` the calls in its enclosing function,
+/// not declarations, so it stands where its line says: the second call in
+/// a removed function goes with it.
+#[test]
+fn what_is_left_finds_a_pattern_by_its_line() {
+    let (remaining, fresh) = remaining_and_fresh(&[
+        (
+            "package.json",
+            r#"{"name":"pattern","private":true,"main":"index.ts"}"#,
+        ),
+        (
+            ".kndo/packs/calls.toml",
+            "[[patterns]]\nid = \"no-eval\"\nseverity = \"warning\"\nforbid_calls = [\"eval\"]\n",
+        ),
+        (
+            "index.ts",
+            "function dead() {\n  eval(\"1\");\n  eval(\"2\");\n}\n\n\
+             function alive() {\n  eval(\"3\");\n}\n\nalive();\n",
+        ),
+    ]);
+    assert_eq!(remaining, fresh);
+}
+
+/// Two imports of one specifier on one line share an id; the one in a
+/// removed function goes with it and the other stays.
+#[test]
+fn what_is_left_tells_two_imports_of_one_specifier_apart() {
+    let text = "import { foo } from \"./missing\"; function dead() { return require(\"./missing\"); }\n\
+                console.log(foo);\n";
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"demo","version":"1.0.0","main":"index.ts","private":true}"#,
+        ),
+        ("index.ts", text),
+    ];
+    // `dead` is only `probable` beside an import kndo cannot resolve, so
+    // its removal is written by hand.
+    let (remaining, fresh) = remaining_and_fresh_after(&files, |_, report| {
+        let dead = report
+            .findings
+            .iter()
+            .find(|f| f.subject.render().ends_with("dead"))
+            .expect("an unused `dead`");
+        let start = text.find("function dead").unwrap() as u32;
+        let end = text.find('\n').unwrap() as u32;
+        vec![fix_for(dead, vec![edit("index.ts", start, end, "")])]
+    });
+    assert_eq!(remaining.len(), 1, "{remaining:?}");
+    assert_eq!(remaining, fresh);
+}
+
+/// A finding whose `resolved_by` findings are all gone goes too, through
+/// any chain of them; one with a member that stays, or one this report
+/// does not hold, stays.
+#[test]
+fn what_is_left_drops_a_finding_once_all_that_resolves_it_is_gone() {
+    let (_dir, ws) = project(&[("index.ts", "const KEEP=1;\n")]);
+    let fixed = file_finding("fixed.ts");
+    let staying = file_finding("staying.ts");
+    let outside = file_finding("outside.ts");
+    let finding = |path: &str, resolved_by: &[&kndo::Finding]| {
+        let mut f = file_finding(path);
+        f.check = Check::Cyclic;
+        f.resolve_by(resolved_by.iter().copied());
+        f
+    };
+    let by_fixed = finding("a.ts", &[&fixed]);
+    let by_chain = finding("b.ts", &[&by_fixed]);
+    let by_both = finding("c.ts", &[&fixed, &staying]);
+    let by_outside = finding("d.ts", &[&outside]);
+    let findings = [
+        fixed.clone(),
+        staying.clone(),
+        by_fixed,
+        by_chain,
+        by_both.clone(),
+        by_outside.clone(),
+    ];
+    let written = [fix_for(&fixed, vec![edit("index.ts", 11, 12, "2")])];
+    let left: Vec<FindingId> = kndo::remaining_findings(&ws, &findings, &written)
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(left, [staying.id, by_both.id, by_outside.id]);
+}
+
+/// A metric is kept as it was, whatever the write removed: the next
+/// `kndo check` measures it again.
+#[test]
+fn what_is_left_keeps_a_metric_as_it_was() {
+    let (_dir, ws) = project(&[("index.ts", "const KEEP=1;\n"), ("gone.ts", "")]);
+    let mut metric = file_finding("gone.ts");
+    metric.check = Check::Metric;
+    let unused = file_finding("gone.ts");
+    let findings = [metric.clone(), unused.clone()];
+    let written = [fix_for(&unused, vec![delete("gone.ts")])];
+    let left: Vec<FindingId> = kndo::remaining_findings(&ws, &findings, &written)
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(left, [metric.id]);
+}

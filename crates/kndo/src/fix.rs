@@ -562,64 +562,176 @@ pub fn used_importers(ws: &Workspace, findings: &[Finding], finding: &Finding) -
 }
 
 /// The findings of `findings`, the report `written` was planned from, that
-/// stay once `written` is on disk: all but those whose fix is written and
-/// those whose subject sits in a file deleted or code removed. Analysing
-/// the edited project again finds these, ids and all, so `kndo fix` says
-/// what is left without that second analysis.
+/// stay once `written` is on disk, repeats and all, as analysing the edited
+/// project again finds them: all but those whose fix is written, those
+/// whose code sits in a file deleted or code removed, and those whose
+/// `resolved_by` findings are all gone, through any chain of them. So
+/// `kndo fix` says what is left without that second analysis.
+///
+/// A finding stands where its lines say when its subject's `nth` counts
+/// something other than declarations. Findings of one import subject share
+/// an id, one for each import of the specifier or one for them all: each
+/// stands for the import on its line, and one whose import goes stays
+/// while an import of the specifier that no other stands for stays. A
+/// metric finding is kept as it was: the next `kndo check` measures it
+/// again.
 pub fn remaining_findings(ws: &Workspace, findings: &[Finding], written: &[Fix]) -> Vec<Finding> {
     let fixed: HashSet<&FindingId> = written.iter().map(|fix| &fix.finding_id).collect();
-    let ops = || written.iter().flat_map(|fix| &fix.ops);
-    let deleted: HashSet<&ProjectPath> = ops()
-        .filter_map(|op| match op {
-            FileOp::DeleteFile { path } => Some(path),
-            FileOp::Edit(_) => None,
+    let mut deleted: HashSet<&ProjectPath> = HashSet::new();
+    let mut removals: HashMap<&ProjectPath, WrittenEdits<'_>> = HashMap::new();
+    for fix in written {
+        for op in &fix.ops {
+            match op {
+                FileOp::DeleteFile { path } => {
+                    deleted.insert(path);
+                }
+                FileOp::Edit(edit) if is_removal(edit) => {
+                    removals
+                        .entry(&edit.path)
+                        .or_default()
+                        .push((edit.clone(), &fix.finding_id));
+                }
+                FileOp::Edit(_) => {}
+            }
+        }
+    }
+    let removed: HashMap<&ProjectPath, Vec<Span>> = removals
+        .into_iter()
+        .map(|(path, edits)| {
+            let spans = joined_removals(&edits).into_iter().map(|(r, _)| r.span);
+            (path, spans.collect())
         })
         .collect();
-    let removals: Vec<&TextEdit> = ops()
-        .filter_map(|op| match op {
-            FileOp::Edit(edit) if edit.replacement.trim().is_empty() => Some(edit),
-            _ => None,
-        })
-        .collect();
-    let removed = |path: &ProjectPath, span: Option<Span>| {
+    let is_removed = |path: &ProjectPath, span: Option<Span>| {
         deleted.contains(path)
             || span.is_some_and(|span| {
-                removals.iter().any(|edit| {
-                    &edit.path == path && edit.span.start <= span.start && span.end <= edit.span.end
-                })
+                span.start < span.end
+                    && removed.get(path).is_some_and(|spans| {
+                        spans
+                            .iter()
+                            .any(|r| r.start <= span.start && span.end <= r.end)
+                    })
             })
     };
-    let inside_removed_code = |finding: &Finding| match &finding.subject {
-        Subject::File { path } => deleted.contains(path),
-        Subject::Cycle { files } => files.iter().any(|path| deleted.contains(path)),
-        Subject::Symbol {
-            path,
-            owner,
-            name,
-            nth,
-        } => removed(
-            path,
-            find_symbol(ws, path, owner.as_deref(), name, *nth).map(|(_, _, sym)| sym.span),
-        ),
-        Subject::Import { path, specifier } => {
-            let file = ws.graph.file_by_path(path);
-            let import = file.and_then(|file| {
-                file.ir.imports.iter().find(|import| {
-                    &import.specifier == specifier
-                        && finding.lines.map(|lines| lines.start)
-                            == Some(file.line_of(import.span.start))
-                })
-            });
-            removed(path, import.map(|import| import.span))
+
+    let mut bytes = HashMap::new();
+    let mut stays: Vec<bool> = findings
+        .iter()
+        .map(|f| match &f.subject {
+            _ if f.check == Check::Metric => true,
+            _ if fixed.contains(&f.id) => false,
+            Subject::Cycle { files } => !files.iter().any(|path| deleted.contains(path)),
+            // Settled below, a subject at a time.
+            Subject::Import { .. } => true,
+            _ => match finding_span(ws, f, &mut bytes) {
+                Some((path, span)) => !is_removed(path, span),
+                None => true,
+            },
+        })
+        .collect();
+
+    let mut imports: BTreeMap<&FindingId, Vec<usize>> = BTreeMap::new();
+    for (at, f) in findings.iter().enumerate() {
+        if matches!(f.subject, Subject::Import { .. })
+            && f.check != Check::Metric
+            && !fixed.contains(&f.id)
+        {
+            imports.entry(&f.id).or_default().push(at);
         }
-        Subject::Dependency { .. } | Subject::Unit { .. } | Subject::Dir { .. } | Subject::Repo => {
-            false
+    }
+    for group in imports.values() {
+        let Some(Subject::Import { path, specifier }) = group
+            .first()
+            .and_then(|&at| findings.get(at))
+            .map(|f| &f.subject)
+        else {
+            continue;
+        };
+        let Some(file) = ws.graph.file_by_path(path) else {
+            continue;
+        };
+        let occurrences: Vec<Span> = file
+            .ir
+            .imports
+            .iter()
+            .filter(|import| &import.specifier == specifier)
+            .map(|import| import.span)
+            .collect();
+        // The import each finding of the group stands for: the first on its
+        // line that no finding before it took.
+        let mut taken = vec![false; occurrences.len()];
+        let claims: Vec<Option<usize>> = group
+            .iter()
+            .map(|&at| {
+                let line = findings.get(at)?.lines?.start;
+                let claim = (0..occurrences.len()).find(|&i| {
+                    taken.get(i) == Some(&false)
+                        && occurrences
+                            .get(i)
+                            .is_some_and(|span| file.line_of(span.start) == line)
+                })?;
+                if let Some(slot) = taken.get_mut(claim) {
+                    *slot = true;
+                }
+                Some(claim)
+            })
+            .collect();
+        let survives = |i: usize| {
+            occurrences
+                .get(i)
+                .is_some_and(|&span| !is_removed(path, Some(span)))
+        };
+        let mut unclaimed_survivors = (0..occurrences.len())
+            .filter(|&i| taken.get(i) == Some(&false) && survives(i))
+            .count();
+        for (&at, claim) in group.iter().zip(claims) {
+            let stays_here = match claim {
+                Some(i) if survives(i) => true,
+                _ if unclaimed_survivors > 0 => {
+                    unclaimed_survivors -= 1;
+                    true
+                }
+                _ => false,
+            };
+            if let Some(slot) = stays.get_mut(at) {
+                *slot = stays_here;
+            }
         }
-    };
+    }
+
+    // A finding resolved only by findings that are all gone goes too; one
+    // this report does not hold is not known to go.
+    let held: HashSet<&FindingId> = findings.iter().map(|f| &f.id).collect();
+    loop {
+        let staying: HashSet<&FindingId> = findings
+            .iter()
+            .zip(&stays)
+            .filter(|(_, stays)| **stays)
+            .map(|(f, _)| &f.id)
+            .collect();
+        let mut changed = false;
+        for (f, stays) in findings.iter().zip(stays.iter_mut()) {
+            if *stays
+                && f.check != Check::Metric
+                && !f.resolved_by.is_empty()
+                && f.resolved_by
+                    .iter()
+                    .all(|r| held.contains(r) && !staying.contains(r))
+            {
+                *stays = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     findings
         .iter()
-        .filter(|f| !fixed.contains(&f.id) && !inside_removed_code(f))
-        .cloned()
+        .zip(stays)
+        .filter(|(_, stays)| *stays)
+        .map(|(f, _)| f.clone())
         .collect()
 }
 

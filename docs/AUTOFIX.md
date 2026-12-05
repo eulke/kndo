@@ -48,7 +48,7 @@ A dry run opens with `◌ <project> · dry run · 40 safe fixes in 30 files · n
 - `left out` names the unsafe fixes a run without `--unsafe` does not write; `skipped` names the fixes kndo could not write, with the reason.
 - `next` gives the commands to write them, decide each one (`-i`), or read the whole diff (`--dry-run --full`), with your path and flags.
 
-After writing, the page opens with `✓ <project> · finished · 40 fixes written in 30 files`, and `what is left` says how many findings the fixes leave: the findings of the one analysis the fixes were planned from, minus those the written fixes answer and those whose code a written fix removes. kndo does not analyse the project again to say it; `kndo check` afterwards reports the same findings. A dry run writes nothing and has no `what is left`.
+After writing, the page opens with `✓ <project> · finished · 40 fixes written in 30 files`, and `what is left` says how many findings the fixes leave: the findings of the one analysis the fixes were planned from, minus those the written fixes answer, those whose code a written fix removes, and those that held only because of findings that are all gone. kndo does not analyse the project again to say it; `kndo check` afterwards reports the same findings, repeats and all. The one exception is a metric: it is kept as it was measured, and a metric is measured again by the next `kndo check`, which the page says once the write changed code. A dry run writes nothing and has no `what is left`.
 
 ```text
 what is left · 273 findings: 86 warnings, 187 info
