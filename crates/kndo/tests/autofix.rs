@@ -456,7 +456,7 @@ dependencies = [
 }
 
 #[test]
-fn cascade_fixed_point_cleans_dead_file_then_newly_unused_dependency() {
+fn cascade_cleans_dead_file_and_the_dependency_only_it_imports_in_one_round() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     std::fs::write(
@@ -478,8 +478,8 @@ fn cascade_fixed_point_cleans_dead_file_then_newly_unused_dependency() {
         "import chalk from 'chalk';\nexport function main() { return chalk.green('ok'); }\n",
     )
     .unwrap();
-    // Round 1 deletes unreachable `src/orphan.ts` (which was the sole importer of `left-pad`).
-    // Round 2 detects `left-pad` is now an `UnusedDependency` and removes it from `package.json`!
+    // Unreachable `src/orphan.ts` is the sole importer of `left-pad`, so the first analysis
+    // reports both, and one round deletes the file and removes the dependency.
     std::fs::write(
         dir.path().join("src/orphan.ts"),
         "import leftPad from 'left-pad';\nexport function unused() { return leftPad('a', 3); }\n",
@@ -503,19 +503,18 @@ fn cascade_fixed_point_cleans_dead_file_then_newly_unused_dependency() {
         )
         .unwrap();
 
-    assert!(
-        outcome.iterations >= 2,
-        "expected cascade to run >= 2 iterations, got {}",
-        outcome.iterations
+    assert_eq!(
+        outcome.iterations, 1,
+        "expected one round to clean everything"
     );
     assert!(
         !dir.path().join("src/orphan.ts").exists(),
-        "orphan.ts should be deleted in round 1"
+        "orphan.ts should be deleted"
     );
     let pkg_after = std::fs::read_to_string(dir.path().join("package.json")).unwrap();
     assert!(
         !pkg_after.contains("left-pad"),
-        "round 2 cascade should remove newly-unused left-pad:\n{pkg_after}"
+        "the round should remove left-pad, only orphan.ts imported it:\n{pkg_after}"
     );
     assert!(
         serde_json::from_str::<serde_json::Value>(&pkg_after).is_ok(),

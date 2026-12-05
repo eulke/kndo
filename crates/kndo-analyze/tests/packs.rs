@@ -326,7 +326,8 @@ fn unused_dependencies_resolves_cross_unit_files_without_affecting_undeclared() 
     add_file(&mut g, hoisted_f);
     add_file(&mut g, app_f);
 
-    let unused_deps = unused_dependencies(&g, &[]);
+    let liveness = compute_liveness(&g, &[]);
+    let unused_deps = unused_dependencies(&g, &compute_unused_code(&g, &liveness, &[]), &[]);
     let names: Vec<String> = unused_deps.iter().map(|f| f.subject.render()).collect();
     assert_eq!(names, vec!["app -> unused-dep"]);
 

@@ -28,7 +28,8 @@ use crate::packs::OverrideSet;
 use crate::runner::is_suppressed;
 use kndo_graph::CodeGraph;
 use kndo_model::{
-    Check, Confidence, DeclIdx, FileId, Finding, RulePack, Severity, Subject, SymbolId, SymbolKind,
+    Check, Confidence, DeclIdx, FileId, Finding, RulePack, Severity, Span, Subject, SymbolId,
+    SymbolKind,
 };
 use smol_str::SmolStr;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -61,6 +62,24 @@ impl UnusedCode {
             None => symbol.and_then(|s| self.symbols.get(&s)),
         };
         index.and_then(|&i| self.findings.get(i))
+    }
+
+    /// The `unused` finding that removes the code at `span` in `file`, as
+    /// [`Self::finding_for`] gives it for the innermost symbol around `span`.
+    pub fn finding_at(&self, graph: &CodeGraph, file: FileId, span: Span) -> Option<&Finding> {
+        if self.symbols.is_empty() {
+            return self.finding_for(file, None);
+        }
+        let innermost = graph
+            .file(file)
+            .ir
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.span.start <= span.start && span.end <= s.span.end)
+            .min_by_key(|(_, s)| s.span.end - s.span.start)
+            .map(|(i, _)| SymbolId::new(file, DeclIdx(i as u32)));
+        self.finding_for(file, innermost)
     }
 
     /// Whether used code has an ambiguous reference that can target `sid`, as
@@ -553,7 +572,7 @@ mod tests {
     use kndo_graph::{GraphFile, ResolvedEdge};
     use kndo_model::{
         AmbiguityReason, FileIR, FileRole, FindingId, LanguageSemantics, ProjectPath, Receiver,
-        RefIdx, RefKind, Reference, Resolution, Span, Suppression, Symbol, UnreadSpan, Visibility,
+        RefIdx, RefKind, Reference, Resolution, Suppression, Symbol, UnreadSpan, Visibility,
         VisibilityModel,
     };
     use std::collections::BTreeMap;
@@ -1038,6 +1057,22 @@ mod tests {
                 std::slice::from_ref(&old.id)
             )]
         );
+    }
+
+    #[test]
+    fn code_inside_an_unused_function_goes_with_its_finding() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        fx.function(main, "old");
+
+        let unused = fx.unused();
+
+        let old = finding(&unused, "old").unwrap();
+        let at = |start, end| unused.finding_at(&fx.graph, main, Span::new(start, end));
+        assert_eq!(at(11, 13).map(|f| &f.id), Some(&old.id));
+        assert!(at(1, 2).is_none(), "inside used `main`");
+        assert!(at(20, 21).is_none(), "top-level code");
     }
 
     #[test]

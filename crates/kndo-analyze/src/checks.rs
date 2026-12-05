@@ -790,10 +790,18 @@ fn has_colocated_primary_unit(graph: &CodeGraph, u_idx: usize, unit: &UnitSpec) 
 
 /// Dependencies declared in a unit's manifest that no file in that unit imports,
 /// honoring cross-unit `ImportResolution::Files` targets and `[[implied_deps]]` from active rule packs.
-pub fn unused_dependencies(graph: &CodeGraph, packs: &[RulePack]) -> Vec<Finding> {
+/// An import in unused code goes away with it, so it does not count.
+pub fn unused_dependencies(
+    graph: &CodeGraph,
+    unused: &UnusedCode,
+    packs: &[RulePack],
+) -> Vec<Finding> {
     let mut out = Vec::new();
-    let unit_imported = collect_unit_external_imports(graph);
-    let cross_unit_files = collect_cross_unit_file_imports(graph);
+    let mut unused_code_imported = UnusedCodeImports::new();
+    let mut unused_code_cross_unit_files = UnusedCodeImports::new();
+    let unit_imported = collect_unit_external_imports(graph, unused, &mut unused_code_imported);
+    let cross_unit_files =
+        collect_cross_unit_file_imports(graph, unused, &mut unused_code_cross_unit_files);
     let overrides = OverrideSet::from_packs(packs);
     let implied = ImpliedDepsIndex::from_packs(graph, packs, &overrides);
 
@@ -844,15 +852,19 @@ pub fn unused_dependencies(graph: &CodeGraph, packs: &[RulePack]) -> Vec<Finding
             {
                 continue;
             }
-            let check_unit = |idx: usize, d: &kndo_model::DependencySpec| -> bool {
-                let is_imported = unit_imported.get(&idx).is_some_and(|set| {
+            let check_imports = |idx: usize,
+                                 d: &kndo_model::DependencySpec,
+                                 imported: Option<&BTreeSet<SmolStr>>,
+                                 cross_unit: Option<&BTreeSet<SmolStr>>|
+             -> bool {
+                let is_imported = imported.is_some_and(|set| {
                     set.iter()
                         .any(|imp| d.matches_import(imp.as_str(), unit.subpackage_separator))
                 });
                 if is_imported {
                     return true;
                 }
-                let is_cross_unit_file = cross_unit_files.get(&idx).is_some_and(|set| {
+                let is_cross_unit_file = cross_unit.is_some_and(|set| {
                     set.iter().any(|imp| {
                         dep_matches_import_ci(d, imp.as_str(), unit.subpackage_separator)
                     })
@@ -868,8 +880,8 @@ pub fn unused_dependencies(graph: &CodeGraph, packs: &[RulePack]) -> Vec<Finding
                     idx,
                     d,
                     unit.subpackage_separator,
-                    unit_imported.get(&idx),
-                    cross_unit_files.get(&idx),
+                    imported,
+                    cross_unit,
                 ) {
                     return true;
                 }
@@ -891,6 +903,9 @@ pub fn unused_dependencies(graph: &CodeGraph, packs: &[RulePack]) -> Vec<Finding
                     dep_norm.starts_with(&format!("{tool_norm}_"))
                 })
             };
+            let check_unit = |idx: usize, d: &kndo_model::DependencySpec| {
+                check_imports(idx, d, unit_imported.get(&idx), cross_unit_files.get(&idx))
+            };
 
             let is_used = same_name_deps.iter().any(|d| {
                 check_unit(u_idx, d)
@@ -909,7 +924,7 @@ pub fn unused_dependencies(graph: &CodeGraph, packs: &[RulePack]) -> Vec<Finding
                 } else {
                     Confidence::Probable
                 };
-                out.push(Finding::new(
+                let mut finding = Finding::new(
                     Check::UnusedDependency,
                     Severity::Warning,
                     confidence,
@@ -922,7 +937,41 @@ pub fn unused_dependencies(graph: &CodeGraph, packs: &[RulePack]) -> Vec<Finding
                         "dependency `{}` declared in unit `{}` is never imported",
                         dep.name, unit.name
                     ),
-                ));
+                );
+                // The unused code whose imports alone would have used it.
+                let mut dependencies: Vec<&Finding> = Vec::new();
+                for d in &same_name_deps {
+                    let inherited = unit.dep_policy == WorkspaceDepPolicy::InheritRootDevDeps
+                        && d.scope == DepScope::Dev;
+                    let units = descendant_units.iter().filter(|_| inherited);
+                    for &idx in std::iter::once(&u_idx).chain(units) {
+                        for (name, findings) in unused_code_imported.get(&idx).into_iter().flatten()
+                        {
+                            let one = BTreeSet::from([name.clone()]);
+                            if check_imports(idx, d, Some(&one), None) {
+                                dependencies.extend(findings);
+                            }
+                        }
+                        for (name, findings) in
+                            unused_code_cross_unit_files.get(&idx).into_iter().flatten()
+                        {
+                            let one = BTreeSet::from([name.clone()]);
+                            if check_imports(idx, d, None, Some(&one)) {
+                                dependencies.extend(findings);
+                            }
+                        }
+                    }
+                }
+                if !dependencies.is_empty() {
+                    finding.message = format!(
+                        "dependency `{}` declared in unit `{}` is only imported by {}",
+                        dep.name,
+                        unit.name,
+                        unused_names(&dependencies)
+                    );
+                    finding.depend_on(dependencies);
+                }
+                out.push(finding);
             }
         }
     }
@@ -1457,7 +1506,15 @@ fn dep_matches_import_ci(dep: &DependencySpec, imported: &str, sep: Option<char>
     matches_tok(dep.name.as_str()) || dep.import_names.iter().any(|n| matches_tok(n.as_str()))
 }
 
-fn collect_cross_unit_file_imports(graph: &CodeGraph) -> HashMap<usize, BTreeSet<SmolStr>> {
+/// What unused code imports, per unit: each name with the `unused` findings of
+/// the code importing it.
+type UnusedCodeImports<'a> = HashMap<usize, BTreeMap<SmolStr, Vec<&'a Finding>>>;
+
+fn collect_cross_unit_file_imports<'a>(
+    graph: &CodeGraph,
+    unused: &'a UnusedCode,
+    in_unused_code: &mut UnusedCodeImports<'a>,
+) -> HashMap<usize, BTreeSet<SmolStr>> {
     let mut map: HashMap<usize, BTreeSet<SmolStr>> = HashMap::new();
     for f in &graph.files {
         let Some(uid) = f.unit else {
@@ -1468,6 +1525,8 @@ fn collect_cross_unit_file_imports(graph: &CodeGraph) -> HashMap<usize, BTreeSet
             let ImportResolution::Files(targets) = res else {
                 continue;
             };
+            let unused_code = unused.finding_at(graph, f.id, imp.span);
+            let mut names = BTreeSet::new();
             for &t in targets {
                 let tf = graph.file(t);
                 let Some(target_uid) = tf.unit else {
@@ -1480,7 +1539,10 @@ fn collect_cross_unit_file_imports(graph: &CodeGraph) -> HashMap<usize, BTreeSet
                 if target_unit.ecosystem != unit.ecosystem {
                     continue;
                 }
-                let entry = map.entry(uid.index()).or_default();
+                let entry = match unused_code {
+                    None => map.entry(uid.index()).or_default(),
+                    Some(_) => &mut names,
+                };
                 entry.insert(target_unit.name.clone());
                 if let Some(mp) = &target_unit.module_path {
                     entry.insert(mp.clone());
@@ -1492,21 +1554,44 @@ fn collect_cross_unit_file_imports(graph: &CodeGraph) -> HashMap<usize, BTreeSet
                     entry.insert(imp.specifier.clone());
                 }
             }
+            if let Some(finding) = unused_code {
+                let imported = in_unused_code.entry(uid.index()).or_default();
+                for name in names {
+                    imported.entry(name).or_default().push(finding);
+                }
+            }
         }
     }
     map
 }
 
-fn collect_unit_external_imports(graph: &CodeGraph) -> HashMap<usize, BTreeSet<SmolStr>> {
+fn collect_unit_external_imports<'a>(
+    graph: &CodeGraph,
+    unused: &'a UnusedCode,
+    in_unused_code: &mut UnusedCodeImports<'a>,
+) -> HashMap<usize, BTreeSet<SmolStr>> {
     let mut map: HashMap<usize, BTreeSet<SmolStr>> = HashMap::new();
     for f in &graph.files {
         let Some(uid) = f.unit else {
             continue;
         };
         let entry = map.entry(uid.index()).or_default();
-        for res in &f.import_resolutions {
+        let mut import_in_unused_code = |pkg: &SmolStr, finding: &'a Finding| {
+            in_unused_code
+                .entry(uid.index())
+                .or_default()
+                .entry(pkg.clone())
+                .or_default()
+                .push(finding);
+        };
+        for (imp, res) in f.ir.imports.iter().zip(&f.import_resolutions) {
             if let ImportResolution::ExternalPackage(pkg) = res {
-                entry.insert(pkg.clone());
+                match unused.finding_at(graph, f.id, imp.span) {
+                    None => {
+                        entry.insert(pkg.clone());
+                    }
+                    Some(finding) => import_in_unused_code(pkg, finding),
+                }
             }
         }
         // Also count direct qualifier references to declared dependencies resolved via
@@ -1527,7 +1612,13 @@ fn collect_unit_external_imports(graph: &CodeGraph) -> HashMap<usize, BTreeSet<S
                     .iter()
                     .any(|d| dep_matches_import_ci(d, pkg, unit.subpackage_separator))
             {
-                entry.insert(SmolStr::new(pkg));
+                let enclosing = r.enclosing.map(|d| SymbolId::new(f.id, d));
+                match unused.finding_for(f.id, enclosing) {
+                    None => {
+                        entry.insert(SmolStr::new(pkg));
+                    }
+                    Some(finding) => import_in_unused_code(&SmolStr::new(pkg), finding),
+                }
             }
         }
     }
@@ -1708,7 +1799,7 @@ mod tests {
         );
 
         assert!(
-            unused_dependencies(&graph, &[]).is_empty(),
+            unused_dependencies(&graph, &UnusedCode::default(), &[]).is_empty(),
             "optional import should still credit declared dependency"
         );
         assert!(

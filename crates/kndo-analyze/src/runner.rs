@@ -92,7 +92,7 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
             }
             Check::Cyclic => raw.extend(checks::cyclic(graph)),
             Check::UnusedDependency => {
-                raw.extend(checks::unused_dependencies(graph, &opts.packs));
+                raw.extend(checks::unused_dependencies(graph, &unused, &opts.packs));
             }
             Check::UndeclaredDependency => {
                 raw.extend(checks::undeclared_dependencies(graph, &opts.packs));
