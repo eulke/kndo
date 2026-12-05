@@ -599,6 +599,84 @@ fn create_links_repo() -> TempDir {
 }
 
 #[test]
+fn used_by_groups_references_by_file_and_counts_tests_apart() {
+    let dir = create_links_repo();
+    let root = dir.path();
+
+    let page = run_kndo(root, &["used-by", "src/client.ts#Client"], &[]);
+    assert!(page.status.success());
+    let page = String::from_utf8_lossy(&page.stdout);
+    let mut lines = page.lines();
+    assert_eq!(
+        lines.next(),
+        Some("src/client.ts › Client · used by 8 references in 4 files")
+    );
+    assert_eq!(
+        lines.next(),
+        Some("  7 outside tests in 3 files · 1 in tests in 1 file")
+    );
+    // One group per referring file outside tests, largest first; the
+    // node's own file is one line.
+    let at = |line: &str| {
+        page.lines()
+            .position(|row| row == line)
+            .unwrap_or_else(|| panic!("no line {line:?} in:\n{page}"))
+    };
+    assert!(at("src/app.ts · 4") < at("src/client.ts · 2, its own file"));
+    assert!(at("src/client.ts · 2, its own file") < at("src/admin.ts · 1"));
+    assert_eq!(cells(&page, "run"), "3 references first at :4");
+    assert_eq!(cells(&page, "check"), "1 reference");
+    assert!(!page.contains("makeClient"), "{page}");
+    assert!(!page.contains("client.test.ts"), "{page}");
+    assert!(
+        page.ends_with("… 1 test file, 1 reference · --full lists every reference with its line\n"),
+        "{page}"
+    );
+
+    // --full lists every group, tests last, with every reference's line.
+    let full = run_kndo(root, &["used-by", "src/client.ts#Client", "--full"], &[]);
+    let full = String::from_utf8_lossy(&full.stdout);
+    assert_eq!(cells(&full, "run"), "3 references :4 :5 :5");
+    assert_eq!(cells(&full, "makeClient"), "2 references :7 :8");
+    assert_eq!(cells(&full, "sends"), "1 reference :7");
+    assert!(!full.contains('…'), "{full}");
+
+    // `uses` reads the other way; its lines are in its own file, so the
+    // page names how many references go to each symbol.
+    let uses = run_kndo(root, &["uses", "src/app.ts#run"], &[]);
+    let uses = String::from_utf8_lossy(&uses.stdout);
+    assert!(
+        uses.starts_with("src/app.ts › run · refers 6 times to 3 symbols in 1 file\n"),
+        "{uses}"
+    );
+    assert_eq!(cells(&uses, "Client.send"), "2 references");
+
+    // A file is used by the files that import it.
+    let file = run_kndo(root, &["used-by", "src/client.ts"], &[]);
+    let file = String::from_utf8_lossy(&file.stdout);
+    assert!(
+        file.starts_with(
+            "src/client.ts · imported by 3 files\n  2 files outside tests · 1 file in tests\n"
+        ),
+        "{file}"
+    );
+    assert!(
+        file.ends_with("… 1 test file · --full lists every file\n"),
+        "{file}"
+    );
+
+    // JSON keeps one edge per reference.
+    let json = run_kndo(
+        root,
+        &["used-by", "src/client.ts#Client", "--format", "json"],
+        &[],
+    );
+    let edges: serde_json::Value = serde_json::from_slice(&json.stdout).expect("edges JSON");
+    assert_eq!(edges.as_array().map(Vec::len), Some(8));
+    assert!(edges[0].get("from").is_some() && edges[0].get("line").is_some());
+}
+
+#[test]
 fn find_names_each_match_and_who_refers_to_the_first() {
     let dir = create_links_repo();
     let root = dir.path();

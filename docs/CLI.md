@@ -136,8 +136,12 @@ Saves the current finding IDs to `.kndo/baseline.json`. Commit this file to adop
 All navigation commands accept selectors of the form `path`, `path#Symbol`, or `path#Owner.member` (plus `--root <PATH>` and global `--format text|json|markdown|html`). A place in a file reads `path:43`, or `path:43-58` for a range.
 
 - `find` says how many files and symbols match, then one row per match: its kind, its name inside its file (`Surface.curtain`), and `path:line`, in rank order. `next` offers `kndo used-by` for the first match; at `--limit` it counts the first matches and offers a larger limit. With no match it says so and what to try.
+- `used-by` opens with the node and how many references it has in how many files, then how many come from outside tests and from tests (by the referring file's role). One group per referring file follows, largest first: the file and its count, then the referring symbols with their counts and where the first one is. By default the largest three files outside tests show, the node's own file as one line, and a last line counts the files and references left out, tests included. `--full` lists every file, outside tests first, with the line of every reference. A file selector lists the files that import it.
+- `uses` reads the other way: the files and symbols the node refers to, with how many references go to each. Its lines are in the node's own file, so the page leaves them out (`--format json` keeps them); `--full` lists every file and symbol.
 - `trace` renders a dependency flowchart (`--dig` expands node labels to full selectors).
 - `impact` renders a transitive blast-radius tree (capped at 60 nodes unless `--dig` is passed).
+
+`--format json` keeps each command's data as it was: `find` the matches, `used-by`/`uses` one `{from, to, line}` edge per reference.
 
 ```sh
 kndo find Router --kind type --limit 20

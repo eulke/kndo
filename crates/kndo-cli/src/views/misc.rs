@@ -1,9 +1,9 @@
-//! Surco `Doc` views for `init`, `packs`, `baseline`, `describe`, `uses`, `used-by`.
+//! Surco `Doc` views for `init`, `packs`, `baseline` and `describe`.
 
 use crate::views::counted;
+use kndo::NodeDescription;
 use kndo::format::format_detect_spec;
 use kndo::rule_packs::{self, LoadedLocalPack, PackInspect, PackSummary};
-use kndo::{EdgeView, NodeDescription};
 use std::collections::HashSet;
 use std::path::Path;
 use surco_core::components::{
@@ -367,49 +367,4 @@ pub fn describe_doc(desc: &NodeDescription) -> Doc {
         );
 
     doc.with(next)
-}
-
-/// Build the Surco `Doc` for `kndo uses` or `kndo used-by`.
-pub fn edges_doc(selector: &str, edges: &[EdgeView], incoming: bool) -> Doc {
-    let unit_word = if incoming { "caller" } else { "dependency" };
-    let headline = Headline::running(selector).fact(counted(edges.len(), unit_word));
-
-    let doc = Doc::new().with(headline);
-
-    if edges.is_empty() {
-        return doc.with(Noted::new(Mark::Absent, "none"));
-    }
-
-    let mut table = Table::new(vec![
-        Column::new("from", Holds::Words),
-        Column::new("to", Holds::Words),
-        Column::new("line", Holds::Rest),
-    ]);
-
-    for e in edges {
-        table = table.row(Row::new(vec![
-            Cell::plain(e.from.as_str()),
-            Cell::toned(Tone::Strong, e.to.as_str()),
-            Cell::toned(Tone::Muted, format!("L{}", e.line)),
-        ]));
-    }
-
-    let next = if incoming {
-        Next::one(
-            format!("kndo impact {selector}"),
-            "compute transitive blast radius",
-        )
-    } else if let Some(first) = edges.first() {
-        Next::one(
-            format!("kndo trace {selector} {}", first.to),
-            "trace shortest path to first dependency",
-        )
-    } else {
-        Next::one(
-            format!("kndo describe {selector}"),
-            "inspect visibility, lines & edges",
-        )
-    };
-
-    doc.with(table).with(next)
 }

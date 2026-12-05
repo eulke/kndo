@@ -1020,13 +1020,16 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
         }
         Command::Uses { selector, root } => {
             let ws = open_workspace(&root, ctx.no_cache)?;
-            let edges = ws
-                .uses(&selector)
-                .ok_or_else(|| format!("not found: {selector}"))?;
+            let not_found = || format!("not found: {selector}");
             match ctx.format {
-                OutputFormat::Json => write_json(serde_json::to_string_pretty(&edges))?,
+                OutputFormat::Json => {
+                    let edges = ws.uses(&selector).ok_or_else(not_found)?;
+                    write_json(serde_json::to_string_pretty(&edges))?;
+                }
                 _ => {
-                    let doc = views::misc::edges_doc(&selector, &edges, false);
+                    let links = ws.links_from(&selector).ok_or_else(not_found)?;
+                    let doc =
+                        views::graph::links_doc(&links, views::graph::Toward::Uses, ctx.depth);
                     emit_doc(&doc, ctx.format, ctx.color, "kndo uses")?;
                 }
             }
@@ -1034,13 +1037,16 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
         }
         Command::UsedBy { selector, root } => {
             let ws = open_workspace(&root, ctx.no_cache)?;
-            let edges = ws
-                .used_by(&selector)
-                .ok_or_else(|| format!("not found: {selector}"))?;
+            let not_found = || format!("not found: {selector}");
             match ctx.format {
-                OutputFormat::Json => write_json(serde_json::to_string_pretty(&edges))?,
+                OutputFormat::Json => {
+                    let edges = ws.used_by(&selector).ok_or_else(not_found)?;
+                    write_json(serde_json::to_string_pretty(&edges))?;
+                }
                 _ => {
-                    let doc = views::misc::edges_doc(&selector, &edges, true);
+                    let links = ws.links_to(&selector).ok_or_else(not_found)?;
+                    let doc =
+                        views::graph::links_doc(&links, views::graph::Toward::UsedBy, ctx.depth);
                     emit_doc(&doc, ctx.format, ctx.color, "kndo used-by")?;
                 }
             }
