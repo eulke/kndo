@@ -1,0 +1,20 @@
+[pack]
+id = "gin"
+name = "Gin"
+description = "Gin web router and handler conventions"
+ecosystem = "go"
+
+[pack.detect]
+any_dependencies = ["github.com/gin-gonic/gin"]
+
+[[liveness]]
+id = "gin:handler"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "*Handler"
+
+[[liveness]]
+id = "gin:setup-router"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "SetupRouter"

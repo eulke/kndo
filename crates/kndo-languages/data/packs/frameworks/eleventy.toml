@@ -1,0 +1,20 @@
+[pack]
+id = "eleventy"
+name = "Eleventy"
+description = "Eleventy (.eleventy.js / eleventy.config.*) configuration files"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["@11ty/eleventy"]
+
+[[files]]
+id = "eleventy:dotfile"
+pattern = "*.eleventy.js"
+role = "tooling"
+effect = "tooling-root"
+
+[[files]]
+id = "eleventy:config"
+pattern = "*eleventy.config.*"
+role = "tooling"
+effect = "tooling-root"

@@ -1,0 +1,20 @@
+[pack]
+id = "pre-commit"
+name = "pre-commit"
+description = "pre-commit hook and additional_dependencies tool invocations"
+
+[pack.detect]
+any_files = [".pre-commit-config.yaml", ".pre-commit-config.yml"]
+
+[[files]]
+id = "pre-commit:config"
+pattern = "*.pre-commit-config.y*ml"
+role = "tooling"
+effect = "tooling-root"
+
+[[configs]]
+id = "pre-commit:hooks"
+files = [".pre-commit-config.yaml", ".pre-commit-config.yml"]
+extractor = "yaml"
+paths = ["repos.*.hooks.*.id", "repos.*.hooks.*.additional_dependencies.*"]
+emit = "tool-invocation"

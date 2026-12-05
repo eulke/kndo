@@ -1,0 +1,35 @@
+[pack]
+id = "postcss"
+name = "PostCSS"
+description = "PostCSS config files, package.json#postcss, and plugin implied deps"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["postcss"]
+
+[[files]]
+id = "postcss:config"
+pattern = "*postcss.config.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[configs]]
+id = "postcss:pkg-json"
+files = ["package.json", "**/package.json"]
+extractor = "json"
+paths = ["postcss"]
+emit = "tool-invocation"
+emit_value = "postcss"
+
+[[configs]]
+id = "postcss:config-imports"
+files = ["*postcss.config.*"]
+extractor = "source-imports-and-strings"
+emit = "tool-invocation"
+
+[[implied_deps]]
+id = "postcss:plugins"
+when_dep = "postcss"
+implies = ["postcss-*", "autoprefixer"]
+satisfies_unused = true
+satisfies_undeclared = false

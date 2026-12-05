@@ -1,0 +1,68 @@
+[pack]
+id = "jazzy"
+name = "Jazzy"
+description = "Swift Jazzy generated HTML/JS documentation and docsets"
+ecosystem = "swift"
+
+[pack.detect]
+any_files = ["**/*.docset/**", "jazzy.js", "jazzy.css", ".jazzy.yaml", ".jazzy.yml"]
+
+[[files]]
+id = "jazzy:docset"
+pattern = "**/*.docset/**"
+role = "generated"
+
+[[files]]
+id = "jazzy:js"
+pattern = "**/jazzy.js"
+role = "generated"
+
+[[files]]
+id = "jazzy:css"
+pattern = "**/jazzy.css"
+role = "generated"
+
+[[files]]
+id = "jazzy:search-js"
+pattern = "**/jazzy.search.js"
+role = "generated"
+
+[[files]]
+id = "jazzy:docs-docsets"
+pattern = "**/docs/docsets/**"
+role = "generated"
+
+[[files]]
+id = "jazzy:docs-classes"
+pattern = "**/docs/Classes/**"
+role = "generated"
+
+[[files]]
+id = "jazzy:docs-structs"
+pattern = "**/docs/Structs/**"
+role = "generated"
+
+[[files]]
+id = "jazzy:docs-protocols"
+pattern = "**/docs/Protocols/**"
+role = "generated"
+
+[[files]]
+id = "jazzy:docs-enums"
+pattern = "**/docs/Enums/**"
+role = "generated"
+
+[[files]]
+id = "jazzy:docs-extensions"
+pattern = "**/docs/Extensions/**"
+role = "generated"
+
+[[files]]
+id = "jazzy:docs-html"
+pattern = "**/docs/*.html"
+role = "generated"
+
+[[files]]
+id = "jazzy:docs-nested-html"
+pattern = "**/docs/**/*.html"
+role = "generated"

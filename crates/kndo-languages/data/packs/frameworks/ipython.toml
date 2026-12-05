@@ -1,0 +1,15 @@
+[pack]
+id = "ipython"
+name = "IPython / Jupyter Display Protocol"
+description = "IPython / Jupyter rich display protocol witness methods"
+ecosystem = "python"
+
+[pack.detect]
+any_ecosystems = ["python"]
+
+[[liveness]]
+id = "ipython:repr-mimebundle"
+effect = "witness"
+
+[liveness.trigger.name]
+pattern = "_repr_mimebundle_"

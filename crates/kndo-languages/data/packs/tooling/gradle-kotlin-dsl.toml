@@ -1,0 +1,52 @@
+[pack]
+id = "gradle-kotlin-dsl"
+name = "Gradle Kotlin DSL"
+description = "Gradle Kotlin DSL globals for *.gradle.kts, buildSrc, and build-logic scripts"
+ecosystem = "jvm"
+
+[pack.detect]
+any_files = ["*.gradle.kts", "**/build.gradle.kts", "settings.gradle.kts", "buildSrc/**", "build-logic/**"]
+
+[runtime]
+builtin_types = [
+  "JavaVersion",
+  "JvmTarget",
+  "KotlinVersion",
+  "Test",
+]
+builtin_values = [
+  "alias",
+  "allprojects",
+  "api",
+  "application",
+  "compileOnly",
+  "compileOnlyApi",
+  "configure",
+  "configurations",
+  "dependencies",
+  "ext",
+  "extra",
+  "group",
+  "id",
+  "implementation",
+  "java",
+  "jvmTarget",
+  "kotlin",
+  "libs",
+  "maven",
+  "plugins",
+  "project",
+  "projects",
+  "providers",
+  "publishing",
+  "repositories",
+  "rootProject",
+  "runtimeOnly",
+  "signing",
+  "sourceSets",
+  "subprojects",
+  "tasks",
+  "testImplementation",
+  "testRuntimeOnly",
+  "version",
+]

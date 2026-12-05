@@ -8,9 +8,9 @@ Every `kndo` command runs over the exact same resolved `CodeGraph` and increment
 
 | Flag | Default | Description |
 |---|---|---|
-| `--full` | `false` | Expand output with source snippets (`-->`/`^^^`), fix rationale, complete diffs (`fix`), `(extends: ...)` inheritance (`packs`), and all ecosystem presets (`init`) |
+| `--full` | `false` | Expand output with source snippets (`-->`/`^^^`), fix rationale, complete diffs (`fix`), `(extends: ...)` inheritance (`packs`), and all undetected packs in active ecosystems (`init`) |
 | `--dig` | `false` | Include resolution telemetry, stable 16-char finding IDs, raw resolution counters (`health`), full `trace` node labels, and uncapped `impact` trees (overrides `--full` if both are passed) |
-| `--format <FMT>` | `text` | Output format: `text`, `json`, `markdown`, or `html` |
+| `--format <FMT>` | `text` | Output format: `text`, `json`, `markdown`, or `html` (`kndo check` also takes `sarif`) |
 | `--color <WHEN>` | `auto` | Color mode: `auto`, `always`, or `never` (honors `NO_COLOR`, `CLICOLOR`/`CLICOLOR_FORCE`, `TERM=dumb`, `SURCO_LOOK`, `SURCO_GLYPHS=ascii`, and `COLUMNS`) |
 | `--no-cache` | `false` | Bypass `.kndo/cache/ir-v1.bin` and re-extract from scratch (`--format json` is byte-identical; text output reflects timing and `warm` vs `no-cache` telemetry) |
 
@@ -20,29 +20,32 @@ Every `kndo` command runs over the exact same resolved `CodeGraph` and increment
 
 ### `kndo init [PATH]`
 
-Inspects manifests and external imports in `PATH`, detects matching presets from the 36-pack store, and writes `kndo.toml`.
+Inspects manifests, files, imports, and markers in `PATH`, notes auto-detected built-in packs, and writes a clean `kndo.toml` (`[pack]`, `[overrides]`, `# auto_packs = false`).
 
 ```sh
-kndo init .            # create kndo.toml and show detected RulePacks checklist (refuses to overwrite)
+kndo init .            # create kndo.toml and show detected rule packs checklist (refuses to overwrite)
 kndo init . --dry-run  # print raw kndo.toml in text mode (or checklist/JSON under markdown, html, json)
 kndo init . --force    # overwrite existing kndo.toml
-kndo init . --full     # include all undetected presets in active ecosystems
+kndo init . --full     # include all undetected packs in active ecosystems
 ```
 
-### `kndo packs [PATH]`
+### `kndo packs [PATH]` & `kndo packs inspect <ID>`
 
-Lists the built-in RulePack Store and marks packs auto-detected for `PATH`.
+Lists the built-in rule pack catalog alongside any local `.kndo/packs/*.toml` packs, marking detected and active packs, or inspects one pack's resolved DAG inheritance chain and effective rules.
 
 ```sh
-kndo packs .                 # show all 36 packs
-kndo packs . --detected      # show only packs detected in this project
-kndo packs . --full          # include `(extends: ...)` inheritance chains
-kndo packs . --format json   # machine-readable catalog
+kndo packs .                           # list built-in + local .kndo/packs/*.toml packs
+kndo packs . --detected                # show only auto-detected built-in packs
+kndo packs . --full                    # include `(extends: ...)` inheritance chains
+kndo packs . --format json             # machine-readable catalog
+kndo packs inspect nextjs              # inspect DAG extends chain & rules summary
+kndo packs inspect arch --path .       # inspect a local .kndo/packs/arch.toml pack
+kndo packs inspect nextjs --format json
 ```
 
 ### `kndo check [PATH]`
 
-Runs static analysis checks and renders findings (`text`, `json`, `markdown`, or `html`).
+Runs static analysis checks and renders findings (`text`, `json`, `markdown`, `html`, or SARIF v2.1.0 with `sarif`).
 
 - **Default (`Glance`)**: resolution bar, errors/warnings, and top 5 info findings.
 - **`--full`**: `Problem` blocks with source snippets (`-->`/`^^^`), fix hints, and the complete `info` list.
@@ -52,13 +55,13 @@ Runs static analysis checks and renders findings (`text`, `json`, `markdown`, or
 ```sh
 kndo check .
 kndo check . --full
-kndo check . --only unused,cyclic,unused-dependency
+kndo check . --only unused,cyclic,unused-dependency,boundary,metric,pattern
 kndo check . --min-confidence probable --fail-on warning
 kndo check . --since origin/main
-kndo check . --diff origin/main
+kndo check . --diff origin/main --format sarif
 kndo check . --staged
-kndo check . --baseline
-kndo check . --preset nextjs --preset prisma --pack ./packs/team.toml
+kndo check . --baseline --format sarif
+kndo check . --pack nextjs --pack ./packs/team.toml
 kndo check . --coverage coverage/lcov.info --crap-threshold 25
 ```
 
@@ -70,13 +73,14 @@ kndo check . --coverage coverage/lcov.info --crap-threshold 25
 | `--diff <GIT_REF>` | — | Full two-snapshot semantic diff comparing `HEAD` against `<GIT_REF>` |
 | `--staged` | `false` | Analyze the git staged index instead of the working tree |
 | `--baseline` | `false` | Report only new findings compared to `.kndo/baseline.json` |
-| `--only <LIST>` | all | Comma-separated subset of checks (`unused`, `internal-only`, `test-only`, `cyclic`, `unused-dependency`, `undeclared-dependency`, `unresolved-import`, `version-skew`, `private-type-leak`, `duplicate`, `untested`, `crap`) |
+| `--only <LIST>` | all (15) | Comma-separated subset of checks (`unused`, `internal-only`, `test-only`, `cyclic`, `unused-dependency`, `undeclared-dependency`, `unresolved-import`, `version-skew`, `private-type-leak`, `duplicate`, `untested`, `crap`, `boundary`, `metric`, `pattern`) |
 | `--min-confidence <LVL>` | `possible` | Minimum confidence to report: `certain`, `probable`, or `possible` |
 | `--fail-on <SEV>` | `info` | Minimum severity that causes exit code `1`: `error`, `warning`, `info`, or `none` |
 | `--coverage <FILE>` | — | Ingest coverage report(s) to enable `untested` and `crap` (auto-detects LCOV, GoCover, Cobertura XML, JaCoCo XML; repeatable) |
 | `--crap-threshold <N>` | `30.0` | CRAP complexity-risk threshold |
-| `--preset <NAME>` | — | Enable a built-in RulePack preset (repeatable) |
-| `--pack <FILE>` | — | Load an external `.toml` or `.json` RulePack file (repeatable) |
+| `--pack <ID_OR_FILE>` | — | Enable a built-in pack ID (e.g. `react`, `nextjs`) or `.toml`/`.json` file (repeatable) |
+
+`kndo check` also accepts the global `--format sarif` (SARIF v2.1.0, including `--diff` and `--baseline`); every other command rejects it.
 
 ### `kndo fix [PATH]`
 
@@ -88,7 +92,7 @@ kndo fix .                      # apply Safe fixes
 kndo fix . -i                   # interactive DiffReviewer review per fix
 kndo fix . --no-delete-files    # edit existing files without deleting unreachable files
 kndo fix . --cascade --since origin/main
-kndo fix . --unsafe --cascade
+kndo fix . --unsafe --cascade --pack ./packs/team.toml
 ```
 
 ### `kndo health [PATH]`
@@ -176,11 +180,15 @@ jobs:
         run: ~/.local/bin/kndo check . --since origin/${{ github.base_ref }} --min-confidence probable --fail-on warning
 ```
 
-### GitHub Actions — Whole-Repo Gate with Baseline
+### GitHub Actions — SARIF Code Scanning Upload (`--format sarif`)
 
 ```yaml
-- name: Check against baseline
-  run: ~/.local/bin/kndo check . --baseline --fail-on warning
+- name: Generate SARIF report
+  run: ~/.local/bin/kndo check . --baseline --format sarif --fail-on none > kndo.sarif
+- name: Upload SARIF to GitHub Code Scanning
+  uses: github/codeql-action/upload-sarif@v3
+  with:
+    sarif_file: kndo.sarif
 ```
 
 ### Pre-commit Hook (Staged Index Only)

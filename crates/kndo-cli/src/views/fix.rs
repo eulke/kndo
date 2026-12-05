@@ -569,6 +569,7 @@ export function helperUsed(): number {
         let bad_fix = Fix {
             finding_id: kndo::FindingId::derive(
                 Check::Unused,
+                None,
                 &Subject::File {
                     path: ProjectPath::new("src/calc.ts"),
                 },
@@ -616,6 +617,7 @@ export function helperUsed(): number {
             applied: vec![Fix {
                 finding_id: kndo::FindingId::derive(
                     Check::UnusedDependency,
+                    None,
                     &Subject::Dependency {
                         unit: "demo".into(),
                         package: "left-pad".into(),
@@ -633,6 +635,7 @@ export function helperUsed(): number {
             skipped: vec![SkippedFix {
                 finding_id: kndo::FindingId::derive(
                     Check::Unused,
+                    None,
                     &Subject::File {
                         path: ProjectPath::new("src/a.ts"),
                     },
@@ -649,6 +652,7 @@ export function helperUsed(): number {
             gated_unsafe: vec![Fix {
                 finding_id: kndo::FindingId::derive(
                     Check::UnusedDependency,
+                    None,
                     &Subject::Dependency {
                         unit: "demo".into(),
                         package: "chalk".into(),
@@ -686,6 +690,7 @@ export function helperUsed(): number {
         let f1 = Fix {
             finding_id: kndo::FindingId::derive(
                 Check::InternalOnly,
+                None,
                 &Subject::File {
                     path: ProjectPath::new("src/orders/calc.ts"),
                 },
@@ -716,6 +721,7 @@ export function helperUsed(): number {
         let f2 = Fix {
             finding_id: kndo::FindingId::derive(
                 Check::Unused,
+                None,
                 &Subject::File {
                     path: ProjectPath::new("src/auth/legacy.ts"),
                 },
@@ -742,6 +748,7 @@ export function helperUsed(): number {
         let f3 = Fix {
             finding_id: kndo::FindingId::derive(
                 Check::UnusedDependency,
+                None,
                 &Subject::Dependency {
                     unit: "demo".into(),
                     package: "moment".into(),
@@ -926,6 +933,7 @@ export function helperUsed(): number {
         let mk_fix = |path: &str, pkg: &str| Fix {
             finding_id: kndo::FindingId::derive(
                 Check::UnusedDependency,
+                None,
                 &Subject::Dependency {
                     unit: "demo".into(),
                     package: pkg.into(),

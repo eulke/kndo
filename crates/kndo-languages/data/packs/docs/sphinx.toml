@@ -1,0 +1,30 @@
+[pack]
+id = "sphinx"
+name = "Sphinx"
+description = "Sphinx conf.py configuration and _build HTML output"
+ecosystem = "python"
+
+[pack.detect]
+any_files = ["**/docs/conf.py", "**/doc/conf.py"]
+
+[[files]]
+id = "sphinx:docs-conf"
+pattern = "**/docs/conf.py"
+role = "docs"
+effect = "tooling-root"
+
+[[files]]
+id = "sphinx:doc-conf"
+pattern = "**/doc/conf.py"
+role = "docs"
+effect = "tooling-root"
+
+[[files]]
+id = "sphinx:docs-build"
+pattern = "**/docs/_build/**"
+role = "generated"
+
+[[files]]
+id = "sphinx:doc-build"
+pattern = "**/doc/_build/**"
+role = "generated"

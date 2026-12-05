@@ -1,0 +1,31 @@
+[pack]
+id = "deno"
+name = "Deno"
+description = "Deno runtime globals, jsr:/npm:/https: imports, and deno.json import maps"
+ecosystem = "js"
+
+[pack.detect]
+any_files = ["deno.json", "deno.jsonc"]
+
+[runtime]
+stdlib_prefixes = ["jsr:", "npm:", "https://deno.land/", "node:"]
+builtin_values = ["Deno"]
+
+[[files]]
+id = "deno:config"
+pattern = "*deno.json*"
+role = "tooling"
+
+[[configs]]
+id = "deno:imports"
+files = ["deno.json", "**/deno.json", "deno.jsonc", "**/deno.jsonc"]
+extractor = "json"
+paths = ["imports.*"]
+emit = "path-alias"
+
+[[configs]]
+id = "deno:tasks"
+files = ["deno.json", "**/deno.json", "deno.jsonc", "**/deno.jsonc"]
+extractor = "source-imports-and-strings"
+paths = ["*.ts", "*.tsx", "*.js", "*.mjs"]
+emit = "launched-file"

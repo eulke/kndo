@@ -50,13 +50,13 @@ kndo = { version = "0.1", default-features = false, features = ["analyze", "lang
 
 ## Quickstart (60 seconds)
 
-**1. Initialize `kndo.toml` with auto-detected framework presets**
+**1. Initialize `kndo.toml`**
 
 ```sh
 kndo init .
 ```
 
-`kndo` inspects your manifests and imports, matches them against its **36 built-in framework RulePacks** (`nextjs`, `react`, `vite`, `vitest`, `fastapi`, `django`, `spring`, `ktor`, `axum`, `swiftui`, ...), and writes a clean `kndo.toml`. Run `kndo packs .` anytime to browse the full catalog.
+`kndo` automatically detects frameworks, runtimes, package managers, tooling, and doc generators from your manifests, files, imports, and markers, and ships composable **rule packs** (`runtimes`, `package_managers`, `tooling`, `docs`, `frameworks`). Run `kndo packs .` anytime to browse the catalog and local `.kndo/packs/*.toml` packs, or `kndo packs inspect <id>` to inspect a pack's DAG inheritance chain.
 
 **2. Analyze your repository**
 
@@ -89,10 +89,11 @@ kndo impact src/client.ts#Client
 
 | Command | What it does |
 |---|---|
-| `kndo init [PATH]` | Auto-detect frameworks and generate `kndo.toml` (`--dry-run`, `--force`) |
-| `kndo packs [PATH]` | Browse the 36 built-in RulePacks and highlight `[detected]` ones |
-| `kndo check [PATH]` | Run dead-code, cycle, dependency, duplicate, and coverage checks (default when running `kndo`) |
-| `kndo fix [PATH]` | Deterministically fix findings (`--dry-run`, `-i`, `--cascade`, `--unsafe`, `--since`, `--no-delete-files`) |
+| `kndo init [PATH]` | Auto-detect rule packs and generate `kndo.toml` (`--dry-run`, `--force`) |
+| `kndo packs [PATH]` | Browse built-in rule packs and local `.kndo/packs/*.toml` packs, marking detected and active ones (`--detected`) |
+| `kndo packs inspect <ID>` | Inspect a built-in or local pack's DAG `extends` chain and rules summary |
+| `kndo check [PATH]` | Run all 15 checks (dead code, cycles, dependencies, duplicates, coverage, and declarative graph assertions); default when running `kndo`; `--format sarif` for code scanning |
+| `kndo fix [PATH]` | Deterministically fix findings (`--dry-run`, `-i`, `--cascade`, `--unsafe`, `--since`, `--pack`, `--no-delete-files`) |
 | `kndo health [PATH]` | Summary of files, symbols, dead code, cycles, and per-language resolution accuracy |
 | `kndo baseline [PATH]` | Snapshot current findings to `.kndo/baseline.json` for gradual adoption |
 | `kndo explore [PATH]` | Interactive full-screen code-graph and findings TUI browser |
@@ -103,7 +104,7 @@ kndo impact src/client.ts#Client
 | `kndo trace <A> <B>` | Shortest dependency path between two files or symbols |
 | `kndo impact <SEL>` | Transitive blast radius of changing or deleting a file or symbol |
 
-All commands accept global `--full`, `--dig`, `--format text|json|markdown|html`, `--color auto|always|never`, and `--no-cache`. Full flag reference and recipes: **[docs/CLI.md](docs/CLI.md)**.
+All commands accept global `--full`, `--dig`, `--format text|json|markdown|html` (plus `sarif` on `check`), `--color auto|always|never`, and `--no-cache`. Full flag reference and recipes: **[docs/CLI.md](docs/CLI.md)**.
 
 ---
 
@@ -114,7 +115,7 @@ All commands accept global `--full`, `--dig`, `--format text|json|markdown|html`
 | `unused` | Unreachable files, declarations, and CSS rules/tokens | **Safe** (files, undecorated symbols, CSS) · **Unsafe** (fields, enum variants, decorated) |
 | `internal-only` | Exported symbols only used inside their own file | **Safe** (TS/JS, Rust, Java, Kotlin, Swift) · **Unsafe** (Go package-wide unexport rename) |
 | `cyclic` | Load-time import cycles (excludes `import type` and lazy imports) | **Safe** when a cycle edge is used only in type positions (`import` → `import type`) |
-| `unused-dependency` | Declared dependencies never imported or invoked in scripts/tools/features | **Unsafe** (surgical removal in `package.json`, `Cargo.toml`, `pyproject.toml`, `requirements*.txt`) |
+| `unused-dependency` | Declared dependencies never imported or invoked in scripts/tools/features | **Unsafe** (surgical removal in `package.json`, `Cargo.toml`, `pyproject.toml`) |
 | `private-type-leak` | Exported callables exposing private types in their signature | **Unsafe** (promotes leaked private type to public) |
 | `test-only` | Production code only reachable from test roots | Diagnostic |
 | `undeclared-dependency` | External packages imported in code but missing from manifest | Diagnostic |
@@ -123,6 +124,9 @@ All commands accept global `--full`, `--dig`, `--format text|json|markdown|html`
 | `duplicate` | Structurally identical callable bodies (alpha-normalized Type-1/Type-2 clones) | Diagnostic |
 | `untested` | Live production callables with 0% coverage (requires `--coverage`) | Diagnostic |
 | `crap` | Live callables with CRAP score $\ge$ threshold (requires `--coverage`) | Diagnostic |
+| `boundary` | Declarative `[[boundaries]]` import/package/public-entry violations | Diagnostic |
+| `metric` | Declarative `[[metrics]]` thresholds (`fan-out`, `fan-in`, `blast-radius`, `cyclomatic`, `param-count`, `unit-deps`, `file-count`, `count`) | Diagnostic |
+| `pattern` | Declarative `[[patterns]]` rules (`forbid_calls`, `match_symbol` + `require`, `forbid_extensions`, `max_name_len`) | Diagnostic |
 
 Details on safety levels, syntax guard, and cascade behavior: **[docs/AUTOFIX.md](docs/AUTOFIX.md)**.
 
@@ -130,20 +134,20 @@ Details on safety levels, syntax guard, and cascade behavior: **[docs/AUTOFIX.md
 
 ## CI & Pull Request Gate
 
-Gate PRs in milliseconds without flagging legacy debt:
+Gate PRs in milliseconds without flagging legacy debt (and export SARIF v2.1.0 with `--format sarif`):
 
 ```yaml
 - name: Run kndo on changed files
   run: kndo check . --since origin/main --min-confidence probable --fail-on warning
 ```
 
-Or use a full two-snapshot semantic diff (`kndo check . --diff origin/main`) or a saved baseline (`kndo baseline .` + `kndo check . --baseline`). Exit codes are standard: `0` clean, `1` threshold breached, `2` CLI/IO/config error.
+Or use a full two-snapshot semantic diff (`kndo check . --diff origin/main --format sarif`) or a saved baseline (`kndo baseline .` + `kndo check . --baseline --format sarif`). Exit codes are standard: `0` clean, `1` threshold breached, `2` CLI/IO/config error.
 
 ---
 
 ## AI Coding Agents (MCP Server)
 
-`kndo-mcp` exposes the exact same `Workspace` over stdio JSON-RPC (`check`, `plan_fixes`, `apply_fixes`, `packs`, `health`, `find`, `describe`, `uses`, `used_by`, `trace`, `impact`) and **automatically reloads when files change on disk** using `DiskIrCache`.
+`kndo-mcp` exposes the exact same `Workspace` over stdio JSON-RPC (12 tools: `check`, `plan_fixes`, `apply_fixes`, `packs`, `packs_inspect`, `health`, `find`, `describe`, `uses`, `used_by`, `trace`, `impact`) and **automatically reloads when source files, `kndo.toml`, or `.kndo/packs/*.toml` change on disk** using `DiskIrCache`.
 
 Add to Claude Code, Cursor, Codex, or any MCP client:
 
@@ -181,35 +185,36 @@ All 9 languages are feature-gated (`default` enables all):
 
 ## Configuration & Ignores
 
-### `kndo.toml`
+### `kndo.toml` & `.kndo/packs/*.toml`
 
-Loaded through `FileSource`, so CLI, `--staged`, `--diff`, MCP, and embedded Rust consumers always honor the exact same config:
+Loaded through `FileSource`, so CLI, `--staged`, `--diff`, MCP, and embedded Rust consumers always honor the exact same configuration. Built-in packs auto-detect by default (`auto_packs = true`), and any `.toml` dropped into `.kndo/packs/` is auto-discovered:
 
 ```toml
-# Built-in RulePack Store (run `kndo packs` to list all 36 presets)
-presets = ["nextjs", "vitest", "prisma"]
-
-# Auto-detected store presets are enabled by default; set to false to use only explicit `presets`:
-# auto_presets = false
-
-# External composable RulePacks (.toml or .json) from local paths or npm/submodules
-pack_files = [
-  "./packs/internal-jobs.toml",
-  "node_modules/@acme/kndo-pack/kndo-pack.toml",
-]
-
-[checks]
-disabled = ["version-skew"]
+# Optional: disable auto-detection or opt out of specific pack IDs
+# auto_packs = false
+# disable_packs = ["..."]
 crap_threshold = 30.0
+
+[pack]
+extends = ["nextjs", "./packs/internal-jobs.toml"]
+
+[[boundaries]]
+id = "no-ui-to-db"
+severity = "error"
+from = ["src/ui/**"]
+forbid_imports_to = ["src/db/**"]
+
+[overrides]
+disable_checks = ["version-skew"]
 ```
 
 ### `.kndoignore` & inline suppressions
 
 - Exclude paths with `.gitignore` or a dedicated `.kndoignore` (standard gitignore syntax, including `!negation`). Binary files, symlink loops, and oversized bundles (> 2 MiB) are skipped automatically.
-- Suppress an individual declaration in any language comment:
+- Suppress an individual declaration or rule ID in any language comment (supports comma-separated checks and `rule_id`s):
 
 ```ts
-// kndo-ignore: unused
+// kndo-ignore: unused, no-legacy-calls -- kept for reflection
 export function keptForReflection() {}
 
 // kndo-ignore: *
@@ -221,10 +226,10 @@ function suppressAllChecksOnNextLine() {}
 ## Documentation
 
 - **[Documentation Index](docs/README.md)** — Overview of all guides
-- **[CLI Reference & CI Recipes](docs/CLI.md)** — Every command, flag, coverage format, and CI workflow
+- **[CLI Reference & CI Recipes](docs/CLI.md)** — Every command, flag, SARIF output, coverage format, and CI workflow
 - **[Deterministic Autofix Guide](docs/AUTOFIX.md)** — `Safe` vs `Unsafe`, syntax guard, cascade, and interactive mode
-- **[MCP Server Guide](docs/MCP.md)** — Connecting AI agents (`kndo-mcp`) and live-reload workflows
-- **[RulePacks & Store Guide](docs/RULE_PACKS.md)** — All 36 built-in presets, `extends` composition, and authoring/publishing external packs
+- **[MCP Server Guide](docs/MCP.md)** — Connecting AI agents (`kndo-mcp`, 12 tools) and live-reload workflows
+- **[Rule Packs Guide](docs/RULE_PACKS.md)** — `.kndo/packs/*.toml`, `kndo.toml`, DAG `extends`, project knowledge, graph assertions, and overrides
 - **[Contributing](CONTRIBUTING.md)** — Architecture, local verification, and release process
 
 ## License

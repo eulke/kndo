@@ -10,6 +10,18 @@ pub trait FileSource: Send + Sync {
     /// Deterministically sorted list of all project-relative file paths.
     fn list_files(&self) -> Result<Vec<ProjectPath>, GraphError>;
 
+    /// Deterministically sorted list of local zero-ceremony packs under `.kndo/packs/*.toml`.
+    fn list_local_packs(&self) -> Result<Vec<ProjectPath>, GraphError> {
+        let mut packs: Vec<ProjectPath> = self
+            .list_files()?
+            .into_iter()
+            .filter(|p| is_direct_local_pack(p.as_str()))
+            .collect();
+        packs.sort();
+        packs.dedup();
+        Ok(packs)
+    }
+
     /// Raw bytes of a single project-relative file.
     fn read_file(&self, path: &ProjectPath) -> Result<Vec<u8>, GraphError>;
 
@@ -17,6 +29,13 @@ pub trait FileSource: Send + Sync {
     fn root_dir(&self) -> Option<&Path> {
         None
     }
+}
+
+fn is_direct_local_pack(p: &str) -> bool {
+    let Some(rest) = p.strip_prefix(".kndo/packs/") else {
+        return false;
+    };
+    !rest.is_empty() && !rest.contains('/') && rest.ends_with(".toml")
 }
 
 /// Universal VCS and tool metadata directories always skipped regardless of active languages.
@@ -160,6 +179,30 @@ impl FileSource for DiskSource {
         })
     }
 
+    fn list_local_packs(&self) -> Result<Vec<ProjectPath>, GraphError> {
+        let dir = self.root.join(".kndo").join("packs");
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let entries = std::fs::read_dir(&dir).map_err(|source| GraphError::Io {
+            path: ".kndo/packs".to_string(),
+            source,
+        })?;
+        let mut packs = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && let Some(name) = entry.file_name().to_str()
+                && name.ends_with(".toml")
+            {
+                packs.push(ProjectPath::new(format!(".kndo/packs/{name}")));
+            }
+        }
+        packs.sort();
+        packs.dedup();
+        Ok(packs)
+    }
+
     fn root_dir(&self) -> Option<&Path> {
         Some(&self.root)
     }
@@ -276,6 +319,49 @@ impl FileSource for GitSource {
         files.sort();
         files.dedup();
         Ok(files)
+    }
+
+    fn list_local_packs(&self) -> Result<Vec<ProjectPath>, GraphError> {
+        let output = if self.staged {
+            Command::new("git")
+                .current_dir(&self.repo_root)
+                .args(["ls-files", "-z", "--", ".kndo/packs"])
+                .output()
+        } else {
+            Command::new("git")
+                .current_dir(&self.repo_root)
+                .args([
+                    "ls-tree",
+                    "-r",
+                    "--name-only",
+                    "-z",
+                    &self.tree_ref,
+                    "--",
+                    ".kndo/packs/",
+                ])
+                .output()
+        }
+        .map_err(|source| GraphError::Git {
+            message: format!("failed to run git: {source}"),
+        })?;
+
+        if !output.status.success() {
+            return Err(GraphError::Git {
+                message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+
+        let mut packs: Vec<ProjectPath> = output
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| std::str::from_utf8(s).ok())
+            .filter(|p| is_direct_local_pack(p))
+            .map(ProjectPath::new)
+            .collect();
+        packs.sort();
+        packs.dedup();
+        Ok(packs)
     }
 
     fn read_file(&self, path: &ProjectPath) -> Result<Vec<u8>, GraphError> {

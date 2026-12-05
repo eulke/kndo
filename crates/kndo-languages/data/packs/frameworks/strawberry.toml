@@ -1,0 +1,69 @@
+[pack]
+id = "strawberry"
+name = "Strawberry GraphQL"
+description = "Strawberry GraphQL schema decorators, directives, and import alias"
+ecosystem = "python"
+
+[pack.detect]
+any_dependencies = ["strawberry-graphql"]
+
+[[liveness]]
+id = "strawberry:type"
+effect = "production-root"
+[liveness.trigger]
+marker = "*strawberry.type"
+
+[[liveness]]
+id = "strawberry:input"
+effect = "production-root"
+[liveness.trigger]
+marker = "*strawberry.input"
+
+[[liveness]]
+id = "strawberry:interface"
+effect = "production-root"
+[liveness.trigger]
+marker = "*strawberry.interface"
+
+[[liveness]]
+id = "strawberry:enum"
+effect = "production-root"
+[liveness.trigger]
+marker = "*strawberry.enum"
+
+[[liveness]]
+id = "strawberry:field"
+effect = "witness"
+[liveness.trigger]
+marker = "*strawberry.field"
+
+[[liveness]]
+id = "strawberry:mutation"
+effect = "witness"
+[liveness.trigger]
+marker = "*strawberry.mutation"
+
+[[liveness]]
+id = "strawberry:subscription"
+effect = "witness"
+[liveness.trigger]
+marker = "*strawberry.subscription"
+
+[[liveness]]
+id = "strawberry:schema-directive"
+effect = "witness"
+[liveness.trigger]
+marker = "*schema_directive"
+
+[[liveness]]
+id = "strawberry:schema-directive-root"
+effect = "production-root"
+[liveness.trigger]
+marker = "*schema_directive"
+
+[[implied_deps]]
+id = "strawberry:graphql-alias"
+when_dep = "strawberry-graphql"
+implies = ["strawberry"]
+satisfies_unused = false
+satisfies_undeclared = true

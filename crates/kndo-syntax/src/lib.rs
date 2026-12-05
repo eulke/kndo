@@ -9,10 +9,12 @@ pub mod unread;
 
 pub use extract::extract_file;
 pub use query::{CompiledQueries, QuerySetSource};
+pub use tree_sitter;
 
 use kndo_model::{
-    FileIR, FileId, Finding, Fix, Import, ImportResolution, LanguageSemantics, ManifestData,
-    PathAlias, ProjectPath, Rule, Span, Symbol, TextEdit, TypeExpr, UnitSpec, Visibility,
+    CallbackParamHint, FileIR, FileId, FileRole, Finding, Fix, Import, ImportResolution,
+    LanguageSemantics, LivenessRule, ManifestData, PathAlias, ProjectPath, Span, Symbol, TextEdit,
+    TypeExpr, UnitSpec, Visibility,
 };
 use smol_str::SmolStr;
 use thiserror::Error;
@@ -32,6 +34,8 @@ pub enum SyntaxError {
     ParseFailed { path: ProjectPath },
 }
 
+type ExtTreeFilesFn<'a> = &'a (dyn Fn(&str, &str) -> Vec<FileId> + Sync);
+
 /// Read-only view of discovered project files and manifest metadata passed to
 /// `Language::resolve_import`.
 pub struct ResolveContext<'a> {
@@ -39,6 +43,7 @@ pub struct ResolveContext<'a> {
     file_exists_fn: &'a (dyn Fn(&ProjectPath) -> bool + Sync),
     dir_files: &'a (dyn Fn(&str) -> Vec<FileId> + Sync),
     tree_files: &'a (dyn Fn(&str) -> Vec<FileId> + Sync),
+    ext_tree_files: Option<ExtTreeFilesFn<'a>>,
     dir_exists_fn: &'a (dyn Fn(&str) -> bool + Sync),
     pub units: &'a [UnitSpec],
     pub path_aliases: &'a [PathAlias],
@@ -59,10 +64,16 @@ impl<'a> ResolveContext<'a> {
             file_exists_fn,
             dir_files,
             tree_files,
+            ext_tree_files: None,
             dir_exists_fn,
             units,
             path_aliases,
         }
+    }
+
+    pub fn with_files_with_ext(mut self, ext_tree_files: ExtTreeFilesFn<'a>) -> Self {
+        self.ext_tree_files = Some(ext_tree_files);
+        self
     }
 
     pub fn file_id(&self, path: &ProjectPath) -> Option<FileId> {
@@ -81,6 +92,15 @@ impl<'a> ResolveContext<'a> {
     /// All discovered source files located directly or recursively under `dir`.
     pub fn files_under_dir(&self, dir: &str) -> Vec<FileId> {
         (self.tree_files)(dir)
+    }
+
+    /// All discovered source files with extension `ext` located directly or recursively under `dir`.
+    pub fn files_under_dir_with_ext(&self, dir: &str, ext: &str) -> Vec<FileId> {
+        if let Some(f) = self.ext_tree_files {
+            f(dir, ext)
+        } else {
+            Vec::new()
+        }
     }
 
     /// True if any discovered source file resides inside `dir` (recursively).
@@ -116,6 +136,12 @@ pub struct SyntaxProfile {
     pub branch_kinds: &'static [&'static str],
     /// Leaf operator tokens that short-circuit control flow (e.g. `&&`, `||`, `??`, `and`, `or`).
     pub branch_operators: &'static [&'static str],
+    /// AST node kinds representing namespace/type path member accesses whose qualifier lives in
+    /// the module/type namespace rather than the local-variable value namespace.
+    pub path_member_kinds: &'static [&'static str],
+    /// AST node kinds representing container-unwrapping postfix/prefix expressions
+    /// (e.g. error/option propagation operators that unwrap a container type to its inner type).
+    pub unwrap_container_expr_kinds: &'static [&'static str],
 }
 
 impl SyntaxProfile {
@@ -132,6 +158,8 @@ impl SyntaxProfile {
             self.blank_idents,
             self.branch_kinds,
             self.branch_operators,
+            self.path_member_kinds,
+            self.unwrap_container_expr_kinds,
         ] {
             h.update(&(list.len() as u64).to_le_bytes());
             for item in list {
@@ -163,6 +191,8 @@ impl Default for SyntaxProfile {
             non_ref_fields: &[],
             branch_kinds: &[],
             branch_operators: &[],
+            path_member_kinds: &[],
+            unwrap_container_expr_kinds: &[],
         }
     }
 }
@@ -205,6 +235,15 @@ pub struct ImportFixRequest<'a> {
     pub import: &'a Import,
 }
 
+/// Summary of a local variable/parameter binding passed to `Language::collect_callback_hints`.
+#[derive(Debug, Clone)]
+pub struct LocalBindingSummary {
+    pub local_id: u32,
+    pub name: SmolStr,
+    pub name_span: Span,
+    pub has_declared_type: bool,
+}
+
 /// Language definition: declarative `.scm` queries + minimal semantic hooks.
 pub trait Language: Send + Sync {
     /// Stable lowercase identifier.
@@ -225,6 +264,26 @@ pub trait Language: Send + Sync {
         unimplemented!(
             "Language::queries_for must be implemented unless extract_custom is provided"
         )
+    }
+
+    /// Optional fallback Tree-sitter grammar when the primary grammar produced parse errors.
+    fn fallback_grammar_for(
+        &self,
+        _path: &ProjectPath,
+        _source: &[u8],
+        _root: Node<'_>,
+    ) -> Option<tree_sitter::Language> {
+        None
+    }
+
+    /// Compiled & grammar-validated `.scm` queries matching the grammar returned by
+    /// `grammar_for` or `fallback_grammar_for`.
+    fn queries_for_grammar(
+        &self,
+        path: &ProjectPath,
+        _grammar: &tree_sitter::Language,
+    ) -> &CompiledQueries {
+        self.queries_for(path)
     }
 
     /// Optional custom extractor for markup/non-Tree-sitter formats.
@@ -252,19 +311,6 @@ pub trait Language: Send + Sync {
     /// Member/method names that transparently return either their receiver type or its first
     /// generic element type (`args[0]`), e.g. wrapper unwrapping or iterator adapters.
     fn transparent_member_wrappers(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    /// AST node kinds representing namespace/type path member accesses whose qualifier lives in
-    /// the module/type namespace rather than the local-variable value namespace (so a local
-    /// variable with the same name never shadows a module/type path qualifier).
-    fn path_member_kinds(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    /// AST node kinds representing container-unwrapping postfix/prefix expressions
-    /// (e.g. error/option propagation operators like `?` that unwrap `Option<T>` / `Result<T, E>` to `T`).
-    fn unwrap_container_expr_kinds(&self) -> &'static [&'static str] {
         &[]
     }
 
@@ -304,6 +350,24 @@ pub trait Language: Send + Sync {
         Vec::new()
     }
 
+    /// Whether a local binding can be captured from an inner scope inside its own
+    /// initializer/RHS expression (true for JS/TS self-referencing object methods/closures;
+    /// false for Rust `let f = if c { f(x) }` shadowing).
+    fn allows_self_rhs_capture(&self) -> bool {
+        true
+    }
+
+    /// Optional hook to emit contextual parameter type hints for untyped callback/closure
+    /// parameters (e.g. annotated object literals or trailing/argument closures).
+    fn collect_callback_hints(
+        &self,
+        _root: Node<'_>,
+        _source: &[u8],
+        _bindings: &[LocalBindingSummary],
+    ) -> Vec<CallbackParamHint> {
+        Vec::new()
+    }
+
     /// Optional syntax-level unwrapping of wrapper expression nodes (e.g. unary `!expr` or
     /// postfix unwrap expressions) when extracting receiver chains.
     fn unwrap_expr<'t>(&self, _node: Node<'t>) -> Option<Node<'t>> {
@@ -316,8 +380,8 @@ pub trait Language: Send + Sync {
         Vec::new()
     }
 
-    /// Whether a file path is a test file by language convention (e.g. `*_test.go`, `*.test.ts`).
-    fn is_test_file(&self, path: &ProjectPath) -> bool;
+    /// Semantic role of `path` (e.g. production, test, fixture, example, docs, tooling, bench, generated).
+    fn file_role(&self, path: &ProjectPath, source: &[u8]) -> FileRole;
 
     /// Whether a bare/type name is a language builtin / primitive (e.g. `string`, `int`, `Promise`).
     fn is_builtin_type(&self, name: &str) -> bool;
@@ -353,7 +417,7 @@ pub trait Language: Send + Sync {
     /// (e.g. variadic/keyword-arg splats or test-framework injected fixtures).
     fn binding_type_hint(
         &self,
-        _is_test_file: bool,
+        _role: FileRole,
         _bind_node: Node<'_>,
         _name: &str,
         _source: &[u8],
@@ -378,8 +442,8 @@ pub trait Language: Send + Sync {
         ctx: &ResolveContext<'_>,
     ) -> ImportResolution;
 
-    /// Built-in language rules (e.g. `main()`, `init()`, `Test*`).
-    fn built_in_rules(&self) -> Vec<Rule> {
+    /// Built-in language liveness rules (e.g. `main()`, `init()`, `Test*`).
+    fn built_in_rules(&self) -> Vec<LivenessRule> {
         Vec::new()
     }
 
@@ -437,7 +501,18 @@ pub trait Language: Send + Sync {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&self.grammar_for(path)).ok()?;
         let tree = parser.parse(source, None)?;
-        Some(count_tree_errors(tree.root_node()))
+        let mut errors = count_tree_errors(tree.root_node());
+        if tree.root_node().has_error()
+            && let Some(fb_grammar) = self.fallback_grammar_for(path, source, tree.root_node())
+        {
+            let mut fb_parser = tree_sitter::Parser::new();
+            if fb_parser.set_language(&fb_grammar).is_ok()
+                && let Some(fb_tree) = fb_parser.parse(source, None)
+            {
+                errors = errors.min(count_tree_errors(fb_tree.root_node()));
+            }
+        }
+        Some(errors)
     }
 
     /// Deterministic digest identifying this language's extraction behavior for `path`.
@@ -452,15 +527,10 @@ pub trait Language: Send + Sync {
         h.update(&self.query_source_hash(path));
         h.update(&self.syntax_profile().fingerprint());
         self.semantics().hash_into(&mut h);
-        h.update(&[u8::from(self.is_test_file(path))]);
-        for k in self.path_member_kinds() {
-            h.update(&(k.len() as u64).to_le_bytes());
-            h.update(k.as_bytes());
-        }
-        for k in self.unwrap_container_expr_kinds() {
-            h.update(&(k.len() as u64).to_le_bytes());
-            h.update(k.as_bytes());
-        }
+        h.update(&[
+            self.file_role(path, &[]).as_u8(),
+            u8::from(self.allows_self_rhs_capture()),
+        ]);
         *h.finalize().as_bytes()
     }
 }
@@ -488,6 +558,33 @@ pub trait ManifestReader: Send + Sync {
 
     /// Parse a single manifest file into uniform `ManifestData`.
     fn parse(&self, path: &ProjectPath, content: &[u8]) -> ManifestData;
+
+    /// Parse all claimed (and optionally related) manifest files across the workspace.
+    ///
+    /// Defaults to calling `claims` + `parse` on each file in `all_paths` and merging
+    /// the resulting `ManifestData`. Ecosystem readers can override this to perform
+    /// cross-file correlation (e.g. version catalogs, parent POMs, workspace members).
+    fn parse_workspace(
+        &self,
+        all_paths: &[ProjectPath],
+        read_file: &dyn Fn(&ProjectPath) -> Option<Vec<u8>>,
+    ) -> ManifestData {
+        let mut merged = ManifestData::default();
+        for path in all_paths {
+            if self.claims(path)
+                && let Some(bytes) = read_file(path)
+            {
+                let md = self.parse(path, &bytes);
+                merged.units.extend(md.units);
+                merged.path_aliases.extend(md.path_aliases);
+                merged.launched_files.extend(md.launched_files);
+                merged.tool_invocations.extend(md.tool_invocations);
+                merged.workspace_members.extend(md.workspace_members);
+                merged.incomplete.extend(md.incomplete);
+            }
+        }
+        merged
+    }
 
     /// Optional deterministic text edit removing `dep_name` from a claimed manifest file
     /// while preserving formatting and comments.

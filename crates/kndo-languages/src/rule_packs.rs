@@ -1,1159 +1,1140 @@
-//! Built-in declarative framework `RulePack` Store, composition engine, and stack auto-detection.
+//! Built-in declarative `RulePack` registry, atomic `[detect]` evaluation,
+//! and DAG `extends` composition engine.
 //!
-//! All packs are pure declarative data (`RulePack`), live strictly in `kndo-languages`
-//! (never in the language-agnostic core crates), and compose cleanly via `extends = [...]`.
+//! All built-in packs live under `crates/kndo-languages/data/packs/**/*.toml`,
+//! are embedded at compile time via `build.rs` + `include_str!`, and follow strict
+//! zero-language-coupling rules in the shared core crates.
 
-use kndo_model::{Rule, RuleEffect, RulePack, RuleTrigger, UnitSpec};
+use globset::{Glob, GlobMatcher};
+use kndo_model::{
+    DetectKeyword, DetectPredicates, DetectSpec, PackExtend, ProjectPath, RulePack, UnitSpec,
+};
 use smol_str::SmolStr;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::OnceLock;
 
-/// Metadata summary of a built-in pack in the store (used by `kndo packs` and `kndo_packs` MCP).
+include!(concat!(env!("OUT_DIR"), "/builtin_packs.rs"));
+
+/// One embedded built-in `RulePack` entry loaded from `data/packs/<category>/<id>.toml`.
+#[derive(Debug, Clone)]
+pub struct BuiltinPackEntry {
+    pub category: SmolStr,
+    pub id: SmolStr,
+    pub rel_path: SmolStr,
+    pub toml_source: &'static str,
+    pub pack: RulePack,
+}
+
+/// Summary metadata for a built-in or local pack (used by `kndo packs` and `kndo-mcp`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PackSummary {
-    pub name: SmolStr,
-    pub ecosystem: SmolStr,
-    pub description: SmolStr,
+    pub id: SmolStr,
+    pub category: SmolStr,
+    pub rel_path: SmolStr,
+    pub name: Option<SmolStr>,
+    pub ecosystem: Option<SmolStr>,
+    pub description: Option<SmolStr>,
     pub extends: Vec<SmolStr>,
     pub rule_count: usize,
 }
 
-/// All built-in preset names accepted by `by_name` and `kndo.toml`'s `presets = [...]`.
-pub const AVAILABLE: &[&str] = &[
-    // JS / TS
-    "react",
-    "nextjs",
-    "vite",
-    "vitest",
-    "jest",
-    "playwright",
-    "storybook",
-    "vue",
-    "nuxt",
-    "svelte",
-    "angular",
-    "nestjs",
-    "express",
-    "prisma",
-    "astro",
-    // Python
-    "fastapi",
-    "flask",
-    "django",
-    "pytest",
-    "celery",
-    "pydantic",
-    // JVM (Java & Kotlin)
-    "spring",
-    "ktor",
-    "quarkus",
-    "junit",
-    "android",
-    // Rust
-    "axum",
-    "actix",
-    "tokio",
-    "clap",
-    "serde",
-    // Go
-    "gin",
-    "cobra",
-    "grpc",
-    // Swift
-    "swiftui",
-    "uikit",
-];
+/// Pure workspace snapshot used to evaluate `[pack.detect]` predicates.
+#[derive(Debug, Default)]
+pub struct DetectContext<'a> {
+    pub paths: &'a [ProjectPath],
+    pub units: &'a [UnitSpec],
+    pub imports: &'a [SmolStr],
+    pub markers: &'a [SmolStr],
+}
 
-/// Return the full built-in RulePack Store catalog in deterministic order.
+/// A local or user-supplied `RulePack` (e.g. `.kndo/packs/*.toml`, `kndo.toml`, or `--pack`).
+#[derive(Debug, Clone)]
+pub struct LoadedLocalPack {
+    pub path: Option<ProjectPath>,
+    pub pack: RulePack,
+    /// Whether `detect = None` activates this pack by default (`true` for local/kndo.toml packs).
+    pub default_active: bool,
+}
+
+/// Output of workspace pack resolution (`resolve_workspace_packs`).
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedPacks {
+    pub active_packs: Vec<RulePack>,
+    pub detected_ids: Vec<SmolStr>,
+    pub local_ids: Vec<SmolStr>,
+}
+
+/// Detailed inspection payload for `kndo packs inspect <id>`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PackInspect {
+    pub id: SmolStr,
+    pub category: Option<SmolStr>,
+    pub rel_path: Option<SmolStr>,
+    pub source_kind: &'static str,
+    pub pack: RulePack,
+    pub extends_chain: Vec<SmolStr>,
+    pub resolved_packs: Vec<RulePack>,
+}
+
+static REGISTRY: OnceLock<Vec<BuiltinPackEntry>> = OnceLock::new();
+
+/// All embedded built-in `RulePack` entries in deterministic sorted order.
+pub fn all_builtin_packs() -> &'static [BuiltinPackEntry] {
+    REGISTRY.get_or_init(|| {
+        let mut entries = Vec::with_capacity(BUILTIN_PACK_SOURCES.len());
+        for &(rel_path, toml_source) in BUILTIN_PACK_SOURCES {
+            let mut pack: RulePack = toml::from_str(toml_source)
+                .unwrap_or_else(|e| panic!("invalid built-in pack `{rel_path}.toml`: {e}"));
+            let (category, stem) = match rel_path.split_once('/') {
+                Some((cat, rest)) => {
+                    let s = rest.rsplit('/').next().unwrap_or(rest);
+                    (cat, s)
+                }
+                None => ("general", rel_path),
+            };
+            if pack.pack.id.is_empty() {
+                pack.pack.id = SmolStr::new(stem);
+            }
+            let id = pack.pack.id.clone();
+            entries.push(BuiltinPackEntry {
+                category: SmolStr::new(category),
+                id,
+                rel_path: SmolStr::new(rel_path),
+                toml_source,
+                pack,
+            });
+        }
+        entries
+    })
+}
+
+/// Count declarative rules declared in a `RulePack`.
+pub fn count_pack_rules(pack: &RulePack) -> usize {
+    pack.files.len()
+        + pack.configs.len()
+        + pack.implied_deps.len()
+        + pack.liveness.len()
+        + pack.boundaries.len()
+        + pack.metrics.len()
+        + pack.patterns.len()
+}
+
+/// Return the full built-in `RulePack` catalog in deterministic order.
 pub fn catalog() -> Vec<PackSummary> {
-    AVAILABLE
+    all_builtin_packs()
         .iter()
-        .filter_map(|name| by_name(name))
-        .map(|p| PackSummary {
-            name: p.name,
-            ecosystem: p
-                .ecosystem
-                .unwrap_or_else(|| SmolStr::new_static("generic")),
-            description: p.description.unwrap_or_default(),
-            extends: p.extends,
-            rule_count: p.rules.len(),
+        .map(|entry| PackSummary {
+            id: entry.id.clone(),
+            category: entry.category.clone(),
+            rel_path: entry.rel_path.clone(),
+            name: entry.pack.pack.name.clone(),
+            ecosystem: entry.pack.pack.ecosystem.clone(),
+            description: entry.pack.pack.description.clone(),
+            extends: entry
+                .pack
+                .pack
+                .extends
+                .iter()
+                .map(|e| SmolStr::new(e.target()))
+                .collect(),
+            rule_count: count_pack_rules(&entry.pack),
         })
         .collect()
 }
 
-/// Look up a built-in framework `RulePack` by case-insensitive preset name or common alias.
-pub fn by_name(name: &str) -> Option<RulePack> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "react" => Some(react()),
-        "nextjs" | "next" => Some(nextjs()),
-        "vite" => Some(vite()),
-        "vitest" => Some(vitest()),
-        "jest" => Some(jest()),
-        "playwright" => Some(playwright()),
-        "storybook" => Some(storybook()),
-        "vue" | "vuejs" => Some(vue()),
-        "nuxt" | "nuxtjs" => Some(nuxt()),
-        "svelte" | "sveltekit" => Some(svelte()),
-        "angular" => Some(angular()),
-        "nestjs" | "nest" => Some(nestjs()),
-        "express" | "expressjs" => Some(express()),
-        "prisma" => Some(prisma()),
-        "astro" => Some(astro()),
-        "fastapi" => Some(fastapi()),
-        "flask" => Some(flask()),
-        "django" => Some(django()),
-        "pytest" => Some(pytest()),
-        "celery" => Some(celery()),
-        "pydantic" => Some(pydantic()),
-        "spring" | "spring-boot" => Some(spring()),
-        "ktor" => Some(ktor()),
-        "quarkus" => Some(quarkus()),
-        "junit" | "junit5" => Some(junit()),
-        "android" | "jetpack-compose" => Some(android()),
-        "axum" => Some(axum()),
-        "actix" | "actix-web" => Some(actix()),
-        "tokio" => Some(tokio()),
-        "clap" => Some(clap()),
-        "serde" => Some(serde()),
-        "gin" => Some(gin()),
-        "cobra" => Some(cobra()),
-        "grpc" | "protobuf" => Some(grpc()),
-        "swiftui" => Some(swiftui()),
-        "uikit" => Some(uikit()),
-        _ => None,
+/// Look up a built-in pack entry by ID or `category/id` relative path (case-insensitive).
+pub fn entry_by_id(id: &str) -> Option<&'static BuiltinPackEntry> {
+    let needle = id.trim().trim_end_matches(".toml").to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    all_builtin_packs().iter().find(|e| {
+        e.id.as_str().eq_ignore_ascii_case(&needle)
+            || e.rel_path.as_str().eq_ignore_ascii_case(&needle)
+    })
+}
+
+/// Look up a built-in `RulePack` by ID or `category/id` relative path (case-insensitive).
+pub fn by_id(id: &str) -> Option<RulePack> {
+    entry_by_id(id).map(|e| e.pack.clone())
+}
+
+trait PackExtendExt {
+    fn target(&self) -> &str;
+    fn only_list(&self) -> &[SmolStr];
+    fn disable_list(&self) -> &[SmolStr];
+}
+
+impl PackExtendExt for PackExtend {
+    fn target(&self) -> &str {
+        match self {
+            PackExtend::Id(s) => s.as_str(),
+            PackExtend::Filtered { target, .. } => target.as_str(),
+        }
+    }
+
+    fn only_list(&self) -> &[SmolStr] {
+        match self {
+            PackExtend::Id(_) => &[],
+            PackExtend::Filtered { only, .. } => only.as_slice(),
+        }
+    }
+
+    fn disable_list(&self) -> &[SmolStr] {
+        match self {
+            PackExtend::Id(_) => &[],
+            PackExtend::Filtered { disable, .. } => disable.as_slice(),
+        }
     }
 }
 
-/// Recursively resolve `RulePack::extends` across both user-provided packs and the built-in store.
+// ============================================================================
+// Atomic `[detect]` Evaluation
+// ============================================================================
+
+/// Evaluate a pack's `[pack.detect]` specification against `DetectContext`.
 ///
-/// Guarantees:
-/// - Parents are emitted before children (deterministic topological DFS order).
-/// - Diamond dependencies (`A -> B, C`, `B -> D`, `C -> D`) emit `D` only once.
-/// - Cycles (`A -> B -> A`) terminate cleanly without infinite recursion.
-pub fn expand_packs(packs: Vec<RulePack>) -> Vec<RulePack> {
-    let mut user_by_name: HashMap<String, RulePack> = HashMap::new();
-    for p in &packs {
-        user_by_name.insert(p.name.to_ascii_lowercase(), p.clone());
+/// - `detect = None` returns `default_when_none` (`false` for built-in packs,
+///   `true` for local `.kndo/packs/*.toml` and `kndo.toml`).
+/// - `detect = "always"` returns `true`.
+/// - `detect = "from-extends"` returns `true` iff `extends` is non-empty and at
+///   least one parent evaluates to `true` (cycle-protected).
+/// - `detect = { ... }` evaluates logical AND across all non-empty predicate lists
+///   (and `false` if all lists are empty).
+pub fn eval_detect(
+    pack: &RulePack,
+    default_when_none: bool,
+    ctx: &DetectContext<'_>,
+    resolve_target: &dyn Fn(&str) -> Option<(RulePack, bool)>,
+) -> bool {
+    let mut active = HashSet::new();
+    eval_detect_inner(pack, default_when_none, ctx, resolve_target, &mut active)
+}
+
+struct DetectTarget {
+    pack: RulePack,
+    default_when_none: bool,
+    dir: String,
+    canon_key: String,
+}
+
+fn eval_detect_with_dir(
+    pack: &RulePack,
+    default_when_none: bool,
+    pack_dir: &str,
+    canon_key: &str,
+    ctx: &DetectContext<'_>,
+    resolve_target: &dyn Fn(&str, &str) -> Option<DetectTarget>,
+    active: &mut HashSet<String>,
+) -> bool {
+    match &pack.pack.detect {
+        None => default_when_none,
+        Some(DetectSpec::Keyword(DetectKeyword::Always)) => true,
+        Some(DetectSpec::Keyword(DetectKeyword::FromExtends)) => {
+            if pack.pack.extends.is_empty() {
+                return false;
+            }
+            let key = if !canon_key.is_empty() {
+                canon_key.to_string()
+            } else {
+                pack.pack.id.to_ascii_lowercase()
+            };
+            if !key.is_empty() && !active.insert(key.clone()) {
+                return false;
+            }
+            let matched = pack.pack.extends.iter().any(|ext| {
+                let Some(dt) = resolve_target(ext.target(), pack_dir) else {
+                    return false;
+                };
+                if !dt.canon_key.is_empty() && active.contains(&dt.canon_key) {
+                    return false;
+                }
+                eval_detect_with_dir(
+                    &dt.pack,
+                    dt.default_when_none,
+                    &dt.dir,
+                    &dt.canon_key,
+                    ctx,
+                    resolve_target,
+                    active,
+                )
+            });
+            if !key.is_empty() {
+                active.remove(&key);
+            }
+            matched
+        }
+        Some(DetectSpec::Predicates(p)) => eval_predicates(p, ctx),
+    }
+}
+
+fn eval_detect_inner(
+    pack: &RulePack,
+    default_when_none: bool,
+    ctx: &DetectContext<'_>,
+    resolve_target: &dyn Fn(&str) -> Option<(RulePack, bool)>,
+    active: &mut HashSet<String>,
+) -> bool {
+    match &pack.pack.detect {
+        None => default_when_none,
+        Some(DetectSpec::Keyword(DetectKeyword::Always)) => true,
+        Some(DetectSpec::Keyword(DetectKeyword::FromExtends)) => {
+            if pack.pack.extends.is_empty() {
+                return false;
+            }
+            let key = pack.pack.id.to_ascii_lowercase();
+            if !key.is_empty() && !active.insert(key.clone()) {
+                return false;
+            }
+            let matched = pack.pack.extends.iter().any(|ext| {
+                let target = ext.target();
+                let tkey = target.to_ascii_lowercase();
+                if active.contains(&tkey) {
+                    return false;
+                }
+                resolve_target(target).is_some_and(|(parent, parent_default)| {
+                    eval_detect_inner(&parent, parent_default, ctx, resolve_target, active)
+                })
+            });
+            if !key.is_empty() {
+                active.remove(&key);
+            }
+            matched
+        }
+        Some(DetectSpec::Predicates(p)) => eval_predicates(p, ctx),
+    }
+}
+
+fn eval_predicates(p: &DetectPredicates, ctx: &DetectContext<'_>) -> bool {
+    if p.any_dependencies.is_empty()
+        && p.all_dependencies.is_empty()
+        && p.any_files.is_empty()
+        && p.any_imports.is_empty()
+        && p.any_markers.is_empty()
+        && p.any_ecosystems.is_empty()
+    {
+        return false;
     }
 
-    let mut out = Vec::new();
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut active: HashSet<String> = HashSet::new();
-
-    fn visit(
-        pack: RulePack,
-        user_by_name: &HashMap<String, RulePack>,
-        visited: &mut HashSet<String>,
-        active: &mut HashSet<String>,
-        out: &mut Vec<RulePack>,
-    ) {
-        let key = pack.name.to_ascii_lowercase();
-        if visited.contains(&key) || active.contains(&key) {
-            return;
+    if !p.any_ecosystems.is_empty() {
+        let ok = p.any_ecosystems.iter().any(|pat| {
+            ctx.units
+                .iter()
+                .any(|u| wildcard_match_ci(pat.as_str(), u.ecosystem.as_str()))
+        });
+        if !ok {
+            return false;
         }
-        active.insert(key.clone());
-        for parent_name in &pack.extends {
-            let pkey = parent_name.to_ascii_lowercase();
-            if visited.contains(&pkey) || active.contains(&pkey) {
+    }
+
+    if !p.any_dependencies.is_empty() {
+        let ok = p
+            .any_dependencies
+            .iter()
+            .any(|pat| unit_has_dep(ctx.units, pat.as_str()));
+        if !ok {
+            return false;
+        }
+    }
+
+    if !p.all_dependencies.is_empty() {
+        let ok = p
+            .all_dependencies
+            .iter()
+            .all(|pat| unit_has_dep(ctx.units, pat.as_str()));
+        if !ok {
+            return false;
+        }
+    }
+
+    if !p.any_files.is_empty() {
+        let ok = p.any_files.iter().any(|pat| {
+            compile_file_glob(pat.as_str()).is_some_and(|(matcher, match_filename)| {
+                ctx.paths.iter().any(|path| {
+                    matcher.is_match(path.as_str())
+                        || (match_filename && matcher.is_match(path.file_name()))
+                })
+            })
+        });
+        if !ok {
+            return false;
+        }
+    }
+
+    if !p.any_imports.is_empty() {
+        let ok = p.any_imports.iter().any(|pat| {
+            ctx.imports
+                .iter()
+                .any(|imp| wildcard_match(pat.as_str(), imp.as_str()))
+        });
+        if !ok {
+            return false;
+        }
+    }
+
+    if !p.any_markers.is_empty() {
+        let ok = p.any_markers.iter().any(|pat| {
+            ctx.markers
+                .iter()
+                .any(|m| wildcard_match(pat.as_str(), m.as_str()))
+        });
+        if !ok {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn unit_has_dep(units: &[UnitSpec], pat: &str) -> bool {
+    units.iter().any(|u| {
+        u.dependencies.iter().any(|d| {
+            wildcard_match_ci(pat, d.name.as_str())
+                || d.import_names
+                    .iter()
+                    .any(|alias| wildcard_match_ci(pat, alias.as_str()))
+        })
+    })
+}
+
+fn compile_file_glob(pattern: &str) -> Option<(GlobMatcher, bool)> {
+    let matcher = Glob::new(pattern).ok()?.compile_matcher();
+    let match_filename = !pattern.contains('/');
+    Some((matcher, match_filename))
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let mut rest = text;
+    if !parts[0].is_empty() {
+        let Some(after) = rest.strip_prefix(parts[0]) else {
+            return false;
+        };
+        rest = after;
+    }
+    for part in &parts[1..parts.len() - 1] {
+        if part.is_empty() {
+            continue;
+        }
+        let Some(pos) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[pos + part.len()..];
+    }
+    let last = parts[parts.len() - 1];
+    if !last.is_empty() {
+        rest.ends_with(last)
+    } else {
+        true
+    }
+}
+
+fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
+    wildcard_match(&pattern.to_ascii_lowercase(), &text.to_ascii_lowercase())
+}
+
+// ============================================================================
+// Arbitrary DAG `extends` Composition & Resolution
+// ============================================================================
+
+/// Expand a list of `RulePack` packs (resolving `extends` against each other and
+/// the built-in store) without external file-path references.
+pub fn expand_packs(packs: Vec<RulePack>) -> Result<Vec<RulePack>, String> {
+    let locals: Vec<LoadedLocalPack> = packs
+        .into_iter()
+        .map(|pack| LoadedLocalPack {
+            path: None,
+            pack,
+            default_active: true,
+        })
+        .collect();
+    let empty_read = |_: &ProjectPath| None;
+    let resolved = resolve_roots(&locals, &locals, &HashSet::new(), &empty_read)?;
+    Ok(resolved)
+}
+
+/// Resolve all active `RulePack` packs for a workspace:
+/// - Evaluates `[detect]` on `local_packs` (`default_active` for `.kndo/packs/*.toml` / `kndo.toml`)
+/// - When `auto_packs` is true, evaluates `[detect]` on all built-in packs
+/// - Excludes any pack IDs listed in `disable_packs`
+/// - Expands arbitrary DAG `extends` (cycle protection, diamond dedup, `only`/`disable`, local path refs)
+/// - Enforces child-overrides-parent precedence for named rule IDs and `workspace.subpackage_kinds`.
+pub fn resolve_workspace_packs(
+    local_packs: &[LoadedLocalPack],
+    auto_packs: bool,
+    disable_packs: &[String],
+    ctx: &DetectContext<'_>,
+    read_rel_file: &dyn Fn(&ProjectPath) -> Option<Vec<u8>>,
+) -> Result<ResolvedPacks, String> {
+    let disabled_set: HashSet<String> = disable_packs
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let local_by_id: HashMap<String, (String, &LoadedLocalPack)> = local_packs
+        .iter()
+        .enumerate()
+        .filter(|(_, lp)| !lp.pack.pack.id.is_empty())
+        .map(|(idx, lp)| {
+            (
+                lp.pack.pack.id.to_ascii_lowercase(),
+                (canonical_local_key(lp, idx), lp),
+            )
+        })
+        .collect();
+
+    let local_by_path: HashMap<String, (String, &LoadedLocalPack)> = local_packs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, lp)| {
+            lp.path.as_ref().map(|p| {
+                (
+                    p.as_str().to_ascii_lowercase(),
+                    (canonical_local_key(lp, idx), lp),
+                )
+            })
+        })
+        .collect();
+
+    let resolve_for_detect = |target: &str, referrer_dir: &str| -> Option<DetectTarget> {
+        let t_trimmed = target.trim();
+        let key = t_trimmed.to_ascii_lowercase();
+        if let Some((canon_key, lp)) = local_by_id.get(&key) {
+            let dir = lp
+                .path
+                .as_ref()
+                .map(|p| p.dir().to_string())
+                .unwrap_or_default();
+            return Some(DetectTarget {
+                pack: lp.pack.clone(),
+                default_when_none: lp.default_active,
+                dir,
+                canon_key: canon_key.clone(),
+            });
+        }
+        if looks_like_path_ref(t_trimmed) {
+            let norm = ProjectPath::new(referrer_dir)
+                .join(t_trimmed)
+                .as_str()
+                .to_string();
+            let norm_low = norm.to_ascii_lowercase();
+            if let Some((canon_key, lp)) = local_by_path.get(&norm_low) {
+                let dir = lp
+                    .path
+                    .as_ref()
+                    .map(|p| p.dir().to_string())
+                    .unwrap_or_default();
+                return Some(DetectTarget {
+                    pack: lp.pack.clone(),
+                    default_when_none: lp.default_active,
+                    dir,
+                    canon_key: canon_key.clone(),
+                });
+            }
+            let proj_path = ProjectPath::new(&norm);
+            if let Some(bytes) = read_rel_file(&proj_path)
+                && let Ok(text) = std::str::from_utf8(&bytes)
+                && let Ok(pack) = parse_pack_bytes(text, &norm)
+            {
+                return Some(DetectTarget {
+                    pack,
+                    default_when_none: true,
+                    dir: proj_path.dir().to_string(),
+                    canon_key: format!("file:{norm_low}"),
+                });
+            }
+            if !t_trimmed.starts_with("./")
+                && !t_trimmed.starts_with("../")
+                && !t_trimmed.ends_with(".toml")
+                && !t_trimmed.ends_with(".json")
+                && let Some(entry) = entry_by_id(t_trimmed)
+            {
+                return Some(DetectTarget {
+                    pack: entry.pack.clone(),
+                    default_when_none: false,
+                    dir: String::new(),
+                    canon_key: format!("builtin:{}", entry.rel_path.to_ascii_lowercase()),
+                });
+            }
+            return None;
+        }
+        entry_by_id(t_trimmed).map(|e| DetectTarget {
+            pack: e.pack.clone(),
+            default_when_none: false,
+            dir: String::new(),
+            canon_key: format!("builtin:{}", e.rel_path.to_ascii_lowercase()),
+        })
+    };
+
+    let mut roots: Vec<LoadedLocalPack> = Vec::new();
+    let mut local_ids: Vec<SmolStr> = Vec::new();
+    let mut detected_ids: Vec<SmolStr> = Vec::new();
+    let mut local_shadowed_ids: HashSet<String> = HashSet::new();
+
+    for (idx, lp) in local_packs.iter().enumerate() {
+        let id_low = lp.pack.pack.id.to_ascii_lowercase();
+        if !id_low.is_empty() && disabled_set.contains(&id_low) {
+            continue;
+        }
+        let lp_dir = lp
+            .path
+            .as_ref()
+            .map(|p| p.dir().to_string())
+            .unwrap_or_default();
+        let lp_key = canonical_local_key(lp, idx);
+        let mut active = HashSet::new();
+        if eval_detect_with_dir(
+            &lp.pack,
+            lp.default_active,
+            &lp_dir,
+            &lp_key,
+            ctx,
+            &resolve_for_detect,
+            &mut active,
+        ) {
+            if !id_low.is_empty() {
+                local_shadowed_ids.insert(id_low);
+                local_ids.push(lp.pack.pack.id.clone());
+            }
+            roots.push(lp.clone());
+        }
+    }
+
+    if auto_packs {
+        for entry in all_builtin_packs() {
+            let id_low = entry.id.to_ascii_lowercase();
+            let rel_low = entry.rel_path.to_ascii_lowercase();
+            if disabled_set.contains(&id_low)
+                || disabled_set.contains(&rel_low)
+                || local_shadowed_ids.contains(&id_low)
+            {
                 continue;
             }
-            if let Some(parent) = user_by_name
-                .get(&pkey)
-                .cloned()
-                .or_else(|| by_name(parent_name.as_str()))
-            {
-                visit(parent, user_by_name, visited, active, out);
+            let b_key = format!("builtin:{rel_low}");
+            let mut active = HashSet::new();
+            if eval_detect_with_dir(
+                &entry.pack,
+                false,
+                "",
+                &b_key,
+                ctx,
+                &resolve_for_detect,
+                &mut active,
+            ) {
+                detected_ids.push(entry.id.clone());
+                roots.push(LoadedLocalPack {
+                    path: None,
+                    pack: entry.pack.clone(),
+                    default_active: false,
+                });
             }
         }
-        active.remove(&key);
-        visited.insert(key);
-        out.push(pack);
     }
 
-    for pack in packs {
-        visit(pack, &user_by_name, &mut visited, &mut active, &mut out);
-    }
-    out
+    let active_packs = resolve_roots(&roots, local_packs, &disabled_set, read_rel_file)?;
+    Ok(ResolvedPacks {
+        active_packs,
+        detected_ids,
+        local_ids,
+    })
 }
 
-/// Detection signal and human-readable rationale for one built-in framework preset.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PresetSignal {
-    pub name: &'static str,
-    pub ecosystem: &'static str,
-    pub detected: bool,
-    pub reason: String,
+/// Inspect a built-in or local pack by ID or relative path, expanding its `extends` DAG.
+pub fn inspect_pack(
+    id_or_path: &str,
+    local_packs: &[LoadedLocalPack],
+    read_rel_file: &dyn Fn(&ProjectPath) -> Option<Vec<u8>>,
+) -> Result<PackInspect, String> {
+    let needle = id_or_path.trim();
+    let needle_low = needle.to_ascii_lowercase();
+
+    let (root_lp, category, rel_path, source_kind) = if let Some(lp) = local_packs
+        .iter()
+        .find(|lp| lp.pack.pack.id.as_str().eq_ignore_ascii_case(needle))
+    {
+        (
+            lp.clone(),
+            Some(SmolStr::new_static("local")),
+            lp.path.as_ref().map(|p| SmolStr::new(p.as_str())),
+            "local",
+        )
+    } else if let Some(entry) = entry_by_id(needle) {
+        (
+            LoadedLocalPack {
+                path: None,
+                pack: entry.pack.clone(),
+                default_active: false,
+            },
+            Some(entry.category.clone()),
+            Some(entry.rel_path.clone()),
+            "builtin",
+        )
+    } else if looks_like_path_ref(needle) {
+        let norm = kndo_model::normalize_rel_path(needle).as_str().to_string();
+        let proj_path = ProjectPath::new(&norm);
+        let bytes =
+            read_rel_file(&proj_path).ok_or_else(|| format!("pack `{id_or_path}` not found"))?;
+        let text =
+            std::str::from_utf8(&bytes).map_err(|e| format!("invalid UTF-8 in `{norm}`: {e}"))?;
+        let pack = parse_pack_bytes(text, &norm)?;
+        (
+            LoadedLocalPack {
+                path: Some(proj_path),
+                pack,
+                default_active: true,
+            },
+            Some(SmolStr::new_static("file")),
+            Some(SmolStr::new(&norm)),
+            "file",
+        )
+    } else if let Some(lp) = local_packs.iter().find(|lp| {
+        lp.path
+            .as_ref()
+            .is_some_and(|p| p.as_str().to_ascii_lowercase() == needle_low)
+    }) {
+        (
+            lp.clone(),
+            Some(SmolStr::new_static("local")),
+            lp.path.as_ref().map(|p| SmolStr::new(p.as_str())),
+            "local",
+        )
+    } else {
+        return Err(format!("unknown rule pack `{id_or_path}`"));
+    };
+
+    let resolved_packs = resolve_roots(
+        std::slice::from_ref(&root_lp),
+        local_packs,
+        &HashSet::new(),
+        read_rel_file,
+    )?;
+    let extends_chain: Vec<SmolStr> = resolved_packs
+        .iter()
+        .filter(|p| !p.pack.id.is_empty())
+        .map(|p| p.pack.id.clone())
+        .collect();
+
+    Ok(PackInspect {
+        id: root_lp.pack.pack.id.clone(),
+        category,
+        rel_path,
+        source_kind,
+        pack: root_lp.pack,
+        extends_chain,
+        resolved_packs,
+    })
 }
 
-/// Evaluate all built-in framework presets against workspace manifests, tool invocations,
-/// and external imports, returning both matched and unmatched presets with rationales.
-pub fn detect_preset_signals(
-    units: &[UnitSpec],
-    external_imports: &HashSet<SmolStr>,
-) -> Vec<PresetSignal> {
-    let mut dep_tokens: HashSet<String> = HashSet::new();
-    let mut tool_tokens: HashSet<String> = HashSet::new();
-    let mut import_tokens: HashSet<String> = HashSet::new();
+struct DagEnv<'a> {
+    local_by_id: HashMap<String, (String, &'a LoadedLocalPack)>,
+    disabled_set: &'a HashSet<String>,
+    read_rel_file: &'a dyn Fn(&ProjectPath) -> Option<Vec<u8>>,
+    visited_unfiltered: HashSet<String>,
+    visited_filtered: HashSet<(String, Vec<String>, Vec<String>)>,
+    active: HashSet<String>,
+}
 
-    for u in units {
-        for dep in &u.dependencies {
-            dep_tokens.insert(dep.name.to_ascii_lowercase());
-            for alias in &dep.import_names {
-                dep_tokens.insert(alias.to_ascii_lowercase());
-            }
-        }
-        for tool in &u.tool_invocations {
-            tool_tokens.insert(tool.to_ascii_lowercase());
+fn resolve_roots(
+    roots: &[LoadedLocalPack],
+    all_locals: &[LoadedLocalPack],
+    disabled_set: &HashSet<String>,
+    read_rel_file: &dyn Fn(&ProjectPath) -> Option<Vec<u8>>,
+) -> Result<Vec<RulePack>, String> {
+    let mut local_by_id: HashMap<String, (String, &LoadedLocalPack)> = HashMap::new();
+    for (idx, lp) in all_locals.iter().enumerate() {
+        if !lp.pack.pack.id.is_empty() {
+            let key = canonical_local_key(lp, idx);
+            local_by_id.insert(lp.pack.pack.id.to_ascii_lowercase(), (key, lp));
         }
     }
-    for imp in external_imports {
-        import_tokens.insert(imp.to_ascii_lowercase());
+
+    let mut env = DagEnv {
+        local_by_id,
+        disabled_set,
+        read_rel_file,
+        visited_unfiltered: HashSet::new(),
+        visited_filtered: HashSet::new(),
+        active: HashSet::new(),
+    };
+
+    let mut expanded = Vec::new();
+    for (idx, root) in roots.iter().enumerate() {
+        let key = canonical_local_key(root, idx);
+        let dir = root
+            .path
+            .as_ref()
+            .map(|p| p.dir().to_string())
+            .unwrap_or_default();
+        visit_node(root.pack.clone(), key, dir, &mut env, &mut expanded)?;
     }
 
-    let mut tokens: HashSet<String> = HashSet::new();
-    tokens.extend(dep_tokens.iter().cloned());
-    tokens.extend(tool_tokens.iter().cloned());
-    tokens.extend(import_tokens.iter().cloned());
+    dedup_named_rules(&mut expanded);
+    Ok(expanded)
+}
 
-    let has_exact = |name: &str| tokens.contains(name);
-    let has_prefix = |prefix: &str| tokens.iter().any(|t| t.starts_with(prefix));
+fn canonical_local_key(lp: &LoadedLocalPack, idx: usize) -> String {
+    if let Some(ref p) = lp.path {
+        format!("file:{}", p.as_str().to_ascii_lowercase())
+    } else if !lp.pack.pack.id.is_empty() {
+        format!("local:{}", lp.pack.pack.id.to_ascii_lowercase())
+    } else {
+        format!("anon:{idx}")
+    }
+}
 
-    let explain_exact = |candidates: &[&str]| -> String {
-        for &c in candidates {
-            if dep_tokens.contains(c) {
-                return format!("manifest dependency `{c}` present");
+fn visit_node(
+    mut pack: RulePack,
+    key: String,
+    pack_dir: String,
+    env: &mut DagEnv<'_>,
+    out: &mut Vec<RulePack>,
+) -> Result<(), String> {
+    if env.visited_unfiltered.contains(&key) || env.active.contains(&key) {
+        return Ok(());
+    }
+    env.active.insert(key.clone());
+
+    // Expand ancestors in an isolated DagEnv when this pack declares `[pack].only` or
+    // `[pack].disable` so filtering `inherited` never taints `env.visited_unfiltered` for
+    // unfiltered diamond siblings.
+    let has_pack_filter = !pack.pack.only.is_empty() || !pack.pack.disable.is_empty();
+    let mut sub_env_storage = has_pack_filter.then(|| DagEnv {
+        local_by_id: env.local_by_id.clone(),
+        disabled_set: env.disabled_set,
+        read_rel_file: env.read_rel_file,
+        visited_unfiltered: env.visited_unfiltered.clone(),
+        visited_filtered: env.visited_filtered.clone(),
+        active: env.active.clone(),
+    });
+    let ext_env: &mut DagEnv<'_> = sub_env_storage.as_mut().unwrap_or(env);
+
+    let mut inherited: Vec<RulePack> = Vec::new();
+    let extends = pack.pack.extends.clone();
+    for ext in &extends {
+        let target = ext.target();
+        let target_low = target.trim().to_ascii_lowercase();
+        if ext_env.disabled_set.contains(&target_low) {
+            continue;
+        }
+        let Some((parent_pack, parent_key, parent_dir)) =
+            resolve_target(target, &pack_dir, &pack.pack.id, ext_env)?
+        else {
+            continue;
+        };
+        if ext_env.active.contains(&parent_key) {
+            continue;
+        }
+
+        let only = ext.only_list();
+        let disable = ext.disable_list();
+        if only.is_empty() && disable.is_empty() {
+            if !ext_env.visited_unfiltered.contains(&parent_key) {
+                visit_node(parent_pack, parent_key, parent_dir, ext_env, &mut inherited)?;
             }
-            if tool_tokens.contains(c) {
-                return format!("tool invocation `{c}` present");
-            }
-            if import_tokens.contains(c) {
-                return format!("external import `{c}` present");
+        } else if !ext_env.visited_unfiltered.contains(&parent_key) {
+            let mut norm_only: Vec<String> = only.iter().map(|s| s.to_string()).collect();
+            norm_only.sort();
+            let mut norm_disable: Vec<String> = disable.iter().map(|s| s.to_string()).collect();
+            norm_disable.sort();
+            let fkey = (parent_key.clone(), norm_only, norm_disable);
+            if ext_env.visited_filtered.insert(fkey) {
+                // Expand parent subtree in an isolated visited set so unfiltered visits later
+                // can still emit unselected sections from the parent if another edge needs them.
+                let mut sub_env = DagEnv {
+                    local_by_id: ext_env.local_by_id.clone(),
+                    disabled_set: ext_env.disabled_set,
+                    read_rel_file: ext_env.read_rel_file,
+                    visited_unfiltered: ext_env.visited_unfiltered.clone(),
+                    visited_filtered: ext_env.visited_filtered.clone(),
+                    active: ext_env.active.clone(),
+                };
+                let mut sub = Vec::new();
+                visit_node(parent_pack, parent_key, parent_dir, &mut sub_env, &mut sub)?;
+                for p in &mut sub {
+                    apply_only_and_disable(p, only, disable);
+                }
+                inherited.extend(sub);
             }
         }
-        "detected from project signals".to_string()
-    };
+    }
 
-    let explain_prefix = |prefixes: &[&str]| -> String {
-        for &p in prefixes {
-            if let Some(tok) = dep_tokens.iter().find(|t| t.starts_with(p)) {
-                return format!("manifest dependency `{tok}` present");
-            }
-            if let Some(tok) = tool_tokens.iter().find(|t| t.starts_with(p)) {
-                return format!("tool invocation `{tok}` present");
-            }
-            if let Some(tok) = import_tokens.iter().find(|t| t.starts_with(p)) {
-                return format!("external import `{tok}` present");
+    if !pack.pack.only.is_empty() {
+        let only_list = pack.pack.only.clone();
+        apply_only_and_disable(&mut pack, &only_list, &[]);
+        for anc in &mut inherited {
+            apply_only_and_disable(anc, &only_list, &[]);
+        }
+    }
+
+    if !pack.pack.disable.is_empty() {
+        let disable_list = pack.pack.disable.clone();
+        for anc in &mut inherited {
+            apply_only_and_disable(anc, &[], &disable_list);
+        }
+        for d in &disable_list {
+            if !is_section_name(d.as_str()) && !pack.overrides.disable_rules.contains(d) {
+                pack.overrides.disable_rules.push(d.clone());
             }
         }
-        "detected from project signals".to_string()
+    }
+
+    out.extend(inherited);
+    env.active.remove(&key);
+    env.visited_unfiltered.insert(key);
+    out.push(pack);
+    Ok(())
+}
+
+fn resolve_target(
+    target: &str,
+    referrer_dir: &str,
+    child_id: &str,
+    env: &DagEnv<'_>,
+) -> Result<Option<(RulePack, String, String)>, String> {
+    let t_trimmed = target.trim();
+    let t_low = t_trimmed.to_ascii_lowercase();
+
+    if let Some((lkey, lp)) = env.local_by_id.get(&t_low) {
+        let dir = lp
+            .path
+            .as_ref()
+            .map(|p| p.dir().to_string())
+            .unwrap_or_default();
+        return Ok(Some((lp.pack.clone(), lkey.clone(), dir)));
+    }
+
+    if looks_like_path_ref(t_trimmed) {
+        let norm = ProjectPath::new(referrer_dir)
+            .join(t_trimmed)
+            .as_str()
+            .to_string();
+        let proj_path = ProjectPath::new(&norm);
+        if let Some(bytes) = (env.read_rel_file)(&proj_path) {
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|e| format!("invalid UTF-8 in extended pack `{norm}`: {e}"))?;
+            let pack = parse_pack_bytes(text, &norm)?;
+            let key = format!("file:{}", norm.to_ascii_lowercase());
+            let dir = proj_path.dir().to_string();
+            return Ok(Some((pack, key, dir)));
+        }
+        // Also check built-in `category/id` if no explicit `./`, `../`, `.toml`, `.json` suffix
+        if !t_trimmed.starts_with("./")
+            && !t_trimmed.starts_with("../")
+            && !t_trimmed.ends_with(".toml")
+            && !t_trimmed.ends_with(".json")
+            && let Some(entry) = entry_by_id(t_trimmed)
+        {
+            let key = format!("builtin:{}", entry.rel_path.to_ascii_lowercase());
+            return Ok(Some((entry.pack.clone(), key, String::new())));
+        }
+        return Err(format!(
+            "extended pack file `{t_trimmed}` (resolved to `{norm}`) referenced by `{child_id}` not found"
+        ));
+    }
+
+    if let Some(entry) = entry_by_id(t_trimmed) {
+        let key = format!("builtin:{}", entry.rel_path.to_ascii_lowercase());
+        return Ok(Some((entry.pack.clone(), key, String::new())));
+    }
+
+    Err(format!(
+        "unknown pack `{t_trimmed}` referenced in `extends` of `{child_id}`"
+    ))
+}
+
+fn looks_like_path_ref(s: &str) -> bool {
+    s.starts_with("./")
+        || s.starts_with("../")
+        || s.contains('/')
+        || s.ends_with(".toml")
+        || s.ends_with(".json")
+}
+
+fn parse_pack_bytes(text: &str, path_hint: &str) -> Result<RulePack, String> {
+    let trimmed = text.trim_start();
+    let mut pack: RulePack = if path_hint.ends_with(".json") || trimmed.starts_with('{') {
+        serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid JSON RulePack `{path_hint}`: {e}"))?
+    } else {
+        toml::from_str(trimmed).map_err(|e| format!("invalid TOML RulePack `{path_hint}`: {e}"))?
     };
+    if pack.pack.id.is_empty()
+        && let Some(stem) = Path::new(path_hint).file_stem().and_then(|s| s.to_str())
+    {
+        pack.pack.id = SmolStr::new(stem);
+    }
+    Ok(pack)
+}
 
-    let mk_exact =
-        |name: &'static str, ecosystem: &'static str, matched: bool, candidates: &[&str]| {
-            let reason = if matched {
-                explain_exact(candidates)
-            } else {
-                "not detected (enable later in kndo.toml)".to_string()
-            };
-            PresetSignal {
-                name,
-                ecosystem,
-                detected: matched,
-                reason,
-            }
-        };
-    let mk_prefix =
-        |name: &'static str, ecosystem: &'static str, matched: bool, prefixes: &[&str]| {
-            let reason = if matched {
-                explain_prefix(prefixes)
-            } else {
-                "not detected (enable later in kndo.toml)".to_string()
-            };
-            PresetSignal {
-                name,
-                ecosystem,
-                detected: matched,
-                reason,
-            }
-        };
+// ============================================================================
+// Partial Reuse (`only` & `disable`) and Child-Overrides-Parent Dedup
+// ============================================================================
 
-    let sb_matched = has_exact("storybook") || has_prefix("@storybook/");
-    let sb_signal = PresetSignal {
-        name: "storybook",
-        ecosystem: "npm",
-        detected: sb_matched,
-        reason: if !sb_matched {
-            "not detected (enable later in kndo.toml)".to_string()
-        } else if has_exact("storybook") {
-            explain_exact(&["storybook"])
+fn normalize_section_token(s: &str) -> String {
+    s.trim().to_ascii_lowercase().replace('-', "_")
+}
+
+fn is_section_name(s: &str) -> bool {
+    matches!(
+        normalize_section_token(s).as_str(),
+        "workspace"
+            | "runtime"
+            | "files"
+            | "configs"
+            | "implied_deps"
+            | "liveness"
+            | "boundaries"
+            | "metrics"
+            | "patterns"
+            | "overrides"
+    )
+}
+
+fn apply_only_and_disable(pack: &mut RulePack, only: &[SmolStr], disable: &[SmolStr]) {
+    if !only.is_empty() {
+        let tokens: HashSet<String> = only.iter().map(|s| normalize_section_token(s)).collect();
+        let raw_ids: HashSet<&str> = only.iter().map(|s| s.as_str()).collect();
+
+        if !tokens.contains("workspace") {
+            pack.workspace = Default::default();
+        }
+        if !tokens.contains("runtime") {
+            pack.runtime = Default::default();
+        }
+        if !tokens.contains("overrides") {
+            pack.overrides = Default::default();
+        }
+        if !tokens.contains("files") {
+            pack.files
+                .retain(|r| r.id.as_deref().is_some_and(|id| raw_ids.contains(id)));
+        }
+        if !tokens.contains("configs") {
+            pack.configs
+                .retain(|r| r.id.as_deref().is_some_and(|id| raw_ids.contains(id)));
+        }
+        if !tokens.contains("implied_deps") {
+            pack.implied_deps
+                .retain(|r| r.id.as_deref().is_some_and(|id| raw_ids.contains(id)));
+        }
+        if !tokens.contains("liveness") {
+            pack.liveness.retain(|r| raw_ids.contains(r.id.as_str()));
+        }
+        if !tokens.contains("boundaries") {
+            pack.boundaries.retain(|r| raw_ids.contains(r.id.as_str()));
+        }
+        if !tokens.contains("metrics") {
+            pack.metrics.retain(|r| raw_ids.contains(r.id.as_str()));
+        }
+        if !tokens.contains("patterns") {
+            pack.patterns.retain(|r| raw_ids.contains(r.id.as_str()));
+        }
+    }
+
+    if !disable.is_empty() {
+        let tokens: HashSet<String> = disable.iter().map(|s| normalize_section_token(s)).collect();
+        let raw_ids: HashSet<&str> = disable.iter().map(|s| s.as_str()).collect();
+
+        if tokens.contains("workspace") {
+            pack.workspace = Default::default();
+        }
+        if tokens.contains("runtime") {
+            pack.runtime = Default::default();
+        }
+        if tokens.contains("overrides") {
+            pack.overrides = Default::default();
+        }
+        if tokens.contains("files") {
+            pack.files.clear();
         } else {
-            explain_prefix(&["@storybook/"])
-        },
-    };
-
-    vec![
-        // JS / TS
-        mk_exact("nextjs", "npm", has_exact("next"), &["next"]),
-        mk_exact(
-            "react",
-            "npm",
-            !has_exact("next") && (has_exact("react") || has_exact("react-dom")),
-            &["react", "react-dom"],
-        ),
-        mk_exact("vite", "npm", has_exact("vite"), &["vite"]),
-        mk_exact("vitest", "npm", has_exact("vitest"), &["vitest"]),
-        mk_exact(
-            "jest",
-            "npm",
-            has_exact("jest") || has_exact("ts-jest"),
-            &["jest", "ts-jest"],
-        ),
-        mk_exact(
-            "playwright",
-            "npm",
-            has_exact("@playwright/test") || has_exact("playwright"),
-            &["@playwright/test", "playwright"],
-        ),
-        sb_signal,
-        mk_exact("nuxt", "npm", has_exact("nuxt"), &["nuxt"]),
-        mk_exact(
-            "vue",
-            "npm",
-            !has_exact("nuxt") && has_exact("vue"),
-            &["vue"],
-        ),
-        mk_exact(
-            "svelte",
-            "npm",
-            has_exact("svelte") || has_exact("@sveltejs/kit"),
-            &["svelte", "@sveltejs/kit"],
-        ),
-        mk_exact(
-            "angular",
-            "npm",
-            has_exact("@angular/core"),
-            &["@angular/core"],
-        ),
-        mk_exact(
-            "nestjs",
-            "npm",
-            has_exact("@nestjs/core") || has_exact("@nestjs/common"),
-            &["@nestjs/core", "@nestjs/common"],
-        ),
-        mk_exact("express", "npm", has_exact("express"), &["express"]),
-        mk_exact(
-            "prisma",
-            "npm",
-            has_exact("prisma") || has_exact("@prisma/client"),
-            &["prisma", "@prisma/client"],
-        ),
-        mk_exact("astro", "npm", has_exact("astro"), &["astro"]),
-        // Python
-        mk_exact("fastapi", "python", has_exact("fastapi"), &["fastapi"]),
-        mk_exact("flask", "python", has_exact("flask"), &["flask"]),
-        mk_exact(
-            "django",
-            "python",
-            has_exact("django") || has_exact("djangorestframework"),
-            &["django", "djangorestframework"],
-        ),
-        mk_exact("pytest", "python", has_exact("pytest"), &["pytest"]),
-        mk_exact("celery", "python", has_exact("celery"), &["celery"]),
-        mk_exact("pydantic", "python", has_exact("pydantic"), &["pydantic"]),
-        // JVM
-        mk_prefix(
-            "spring",
-            "jvm",
-            has_prefix("org.springframework"),
-            &["org.springframework"],
-        ),
-        mk_prefix("ktor", "jvm", has_prefix("io.ktor"), &["io.ktor"]),
-        mk_prefix("quarkus", "jvm", has_prefix("io.quarkus"), &["io.quarkus"]),
-        mk_prefix(
-            "junit",
-            "jvm",
-            has_prefix("org.junit") || has_prefix("junit:"),
-            &["org.junit", "junit:"],
-        ),
-        mk_prefix(
-            "android",
-            "jvm",
-            has_prefix("androidx.") || has_prefix("com.android."),
-            &["androidx.", "com.android."],
-        ),
-        // Rust
-        mk_exact("axum", "cargo", has_exact("axum"), &["axum"]),
-        mk_exact(
-            "actix",
-            "cargo",
-            has_exact("actix-web") || has_exact("actix_web"),
-            &["actix-web", "actix_web"],
-        ),
-        mk_exact(
-            "tokio",
-            "cargo",
-            !has_exact("axum") && has_exact("tokio"),
-            &["tokio"],
-        ),
-        mk_exact("clap", "cargo", has_exact("clap"), &["clap"]),
-        mk_exact("serde", "cargo", has_exact("serde"), &["serde"]),
-        // Go
-        mk_exact(
-            "gin",
-            "go",
-            has_exact("github.com/gin-gonic/gin"),
-            &["github.com/gin-gonic/gin"],
-        ),
-        mk_exact(
-            "cobra",
-            "go",
-            has_exact("github.com/spf13/cobra"),
-            &["github.com/spf13/cobra"],
-        ),
-        mk_exact(
-            "grpc",
-            "go",
-            has_exact("google.golang.org/grpc"),
-            &["google.golang.org/grpc"],
-        ),
-        // Swift
-        mk_exact("swiftui", "swift", has_exact("swiftui"), &["swiftui"]),
-        mk_exact("uikit", "swift", has_exact("uikit"), &["uikit"]),
-    ]
-}
-
-/// Auto-detect recommended built-in presets from manifest dependencies, tool invocations,
-/// and external imports present in a workspace.
-pub fn detect_recommended_presets(
-    units: &[UnitSpec],
-    external_imports: &HashSet<SmolStr>,
-) -> Vec<&'static str> {
-    detect_preset_signals(units, external_imports)
-        .into_iter()
-        .filter(|s| s.detected)
-        .map(|s| s.name)
-        .collect()
-}
-
-// --- Rule builder helpers ---
-
-fn pack(
-    name: &'static str,
-    ecosystem: &'static str,
-    description: &'static str,
-    extends: &[&'static str],
-    rules: Vec<Rule>,
-) -> RulePack {
-    RulePack {
-        name: SmolStr::new_static(name),
-        description: Some(SmolStr::new_static(description)),
-        ecosystem: Some(SmolStr::new_static(ecosystem)),
-        extends: extends.iter().map(|&s| SmolStr::new_static(s)).collect(),
-        rules,
+            pack.files
+                .retain(|r| !r.id.as_deref().is_some_and(|id| raw_ids.contains(id)));
+        }
+        if tokens.contains("configs") {
+            pack.configs.clear();
+        } else {
+            pack.configs
+                .retain(|r| !r.id.as_deref().is_some_and(|id| raw_ids.contains(id)));
+        }
+        if tokens.contains("implied_deps") {
+            pack.implied_deps.clear();
+        } else {
+            pack.implied_deps
+                .retain(|r| !r.id.as_deref().is_some_and(|id| raw_ids.contains(id)));
+        }
+        if tokens.contains("liveness") {
+            pack.liveness.clear();
+        } else {
+            pack.liveness.retain(|r| !raw_ids.contains(r.id.as_str()));
+        }
+        if tokens.contains("boundaries") {
+            pack.boundaries.clear();
+        } else {
+            pack.boundaries.retain(|r| !raw_ids.contains(r.id.as_str()));
+        }
+        if tokens.contains("metrics") {
+            pack.metrics.clear();
+        } else {
+            pack.metrics.retain(|r| !raw_ids.contains(r.id.as_str()));
+        }
+        if tokens.contains("patterns") {
+            pack.patterns.clear();
+        } else {
+            pack.patterns.retain(|r| !raw_ids.contains(r.id.as_str()));
+        }
     }
 }
 
-fn marker_root(id: &'static str, pattern: &'static str) -> Rule {
-    Rule {
-        id: SmolStr::new_static(id),
-        trigger: RuleTrigger::Marker(SmolStr::new_static(pattern)),
-        effect: RuleEffect::ProductionRoot,
+/// Across an expanded post-order pack sequence (`parents` before `children`),
+/// keep only the **last (child-most)** rule for any duplicate non-empty rule ID.
+pub fn dedup_named_rules(packs: &mut [RulePack]) {
+    dedup_list(packs, |p| &mut p.files, |r| r.id.as_deref());
+    dedup_list(packs, |p| &mut p.configs, |r| r.id.as_deref());
+    dedup_list(packs, |p| &mut p.implied_deps, |r| r.id.as_deref());
+    dedup_list(packs, |p| &mut p.liveness, |r| Some(r.id.as_str()));
+    dedup_list(packs, |p| &mut p.boundaries, |r| Some(r.id.as_str()));
+    dedup_list(packs, |p| &mut p.metrics, |r| Some(r.id.as_str()));
+    dedup_list(packs, |p| &mut p.patterns, |r| Some(r.id.as_str()));
+    dedup_list(
+        packs,
+        |p| &mut p.workspace.subpackage_kinds,
+        |r| Some(r.pattern.as_str()),
+    );
+}
+
+fn dedup_list<T>(
+    packs: &mut [RulePack],
+    get_vec: fn(&mut RulePack) -> &mut Vec<T>,
+    get_id: fn(&T) -> Option<&str>,
+) {
+    let mut last_pos: HashMap<String, (usize, usize)> = HashMap::new();
+    for (p_idx, p) in packs.iter_mut().enumerate() {
+        let vec = get_vec(p);
+        for (r_idx, item) in vec.iter().enumerate() {
+            if let Some(id) = get_id(item)
+                && !id.is_empty()
+            {
+                last_pos.insert(id.to_string(), (p_idx, r_idx));
+            }
+        }
     }
-}
-
-fn marker_test(id: &'static str, pattern: &'static str) -> Rule {
-    Rule {
-        id: SmolStr::new_static(id),
-        trigger: RuleTrigger::Marker(SmolStr::new_static(pattern)),
-        effect: RuleEffect::TestRoot,
+    for (p_idx, p) in packs.iter_mut().enumerate() {
+        let vec = get_vec(p);
+        let mut r_idx = 0usize;
+        vec.retain(|item| {
+            let keep = match get_id(item) {
+                Some(id) if !id.is_empty() => last_pos.get(id) == Some(&(p_idx, r_idx)),
+                _ => true,
+            };
+            r_idx += 1;
+            keep
+        });
     }
-}
-
-fn marker_witness(id: &'static str, pattern: &'static str) -> Rule {
-    Rule {
-        id: SmolStr::new_static(id),
-        trigger: RuleTrigger::Marker(SmolStr::new_static(pattern)),
-        effect: RuleEffect::Witness,
-    }
-}
-
-fn name_root(id: &'static str, pattern: &'static str) -> Rule {
-    Rule {
-        id: SmolStr::new_static(id),
-        trigger: RuleTrigger::Name {
-            pattern: SmolStr::new_static(pattern),
-            test_files_only: false,
-        },
-        effect: RuleEffect::ProductionRoot,
-    }
-}
-
-fn file_root(id: &'static str, pattern: &'static str) -> Rule {
-    Rule {
-        id: SmolStr::new_static(id),
-        trigger: RuleTrigger::FilePath(SmolStr::new_static(pattern)),
-        effect: RuleEffect::ProductionRoot,
-    }
-}
-
-fn file_tooling(id: &'static str, pattern: &'static str) -> Rule {
-    Rule {
-        id: SmolStr::new_static(id),
-        trigger: RuleTrigger::FilePath(SmolStr::new_static(pattern)),
-        effect: RuleEffect::ToolingRoot,
-    }
-}
-
-fn file_test(id: &'static str, pattern: &'static str) -> Rule {
-    Rule {
-        id: SmolStr::new_static(id),
-        trigger: RuleTrigger::FilePath(SmolStr::new_static(pattern)),
-        effect: RuleEffect::TestRoot,
-    }
-}
-
-fn inherits_witness(id: &'static str, base: &'static str, member: Option<&'static str>) -> Rule {
-    Rule {
-        id: SmolStr::new_static(id),
-        trigger: RuleTrigger::InheritsFrom {
-            base: SmolStr::new_static(base),
-            member: member.map(SmolStr::new_static),
-        },
-        effect: RuleEffect::Witness,
-    }
-}
-
-fn inherits_root(id: &'static str, base: &'static str) -> Rule {
-    Rule {
-        id: SmolStr::new_static(id),
-        trigger: RuleTrigger::InheritsFrom {
-            base: SmolStr::new_static(base),
-            member: None,
-        },
-        effect: RuleEffect::ProductionRoot,
-    }
-}
-
-// --- JS / TS Packs ---
-
-pub fn react() -> RulePack {
-    pack(
-        "react",
-        "npm",
-        "React class lifecycle methods and error boundaries",
-        &[],
-        vec![
-            inherits_witness("react:render", "Component", Some("render")),
-            inherits_witness("react:mount", "Component", Some("componentDidMount")),
-            inherits_witness("react:update", "Component", Some("componentDidUpdate")),
-            inherits_witness("react:unmount", "Component", Some("componentWillUnmount")),
-            inherits_witness("react:catch", "Component", Some("componentDidCatch")),
-            inherits_witness(
-                "react:error-state",
-                "Component",
-                Some("getDerivedStateFromError"),
-            ),
-            inherits_witness("react:pure-render", "PureComponent", Some("render")),
-        ],
-    )
-}
-
-pub fn nextjs() -> RulePack {
-    pack(
-        "nextjs",
-        "npm",
-        "Next.js App Router, Pages Router, middleware, route handlers, and loaders",
-        &["react"],
-        vec![
-            file_root("nextjs:app-page", "*app/*page.*"),
-            file_root("nextjs:app-layout", "*app/*layout.*"),
-            file_root("nextjs:app-route", "*app/*route.*"),
-            file_root("nextjs:app-loading", "*app/*loading.*"),
-            file_root("nextjs:app-error", "*app/*error.*"),
-            file_root("nextjs:app-not-found", "*app/*not-found.*"),
-            file_root("nextjs:pages-dir", "*pages/*"),
-            file_root("nextjs:middleware-file", "*middleware.*"),
-            file_tooling("nextjs:config", "*next.config.*"),
-            name_root("nextjs:get", "GET"),
-            name_root("nextjs:post", "POST"),
-            name_root("nextjs:put", "PUT"),
-            name_root("nextjs:patch", "PATCH"),
-            name_root("nextjs:delete", "DELETE"),
-            name_root("nextjs:head", "HEAD"),
-            name_root("nextjs:options", "OPTIONS"),
-            name_root("nextjs:middleware", "middleware"),
-            name_root("nextjs:generate-metadata", "generateMetadata"),
-            name_root("nextjs:generate-static-params", "generateStaticParams"),
-            name_root("nextjs:get-server-side-props", "getServerSideProps"),
-            name_root("nextjs:get-static-props", "getStaticProps"),
-            name_root("nextjs:get-static-paths", "getStaticPaths"),
-        ],
-    )
-}
-
-pub fn vite() -> RulePack {
-    pack(
-        "vite",
-        "npm",
-        "Vite config files and ambient environment declarations",
-        &[],
-        vec![
-            file_tooling("vite:config", "*vite.config.*"),
-            file_tooling("vite:env-dts", "*vite-env.d.ts"),
-        ],
-    )
-}
-
-pub fn vitest() -> RulePack {
-    pack(
-        "vitest",
-        "npm",
-        "Vitest configuration, workspace, and benchmark files",
-        &[],
-        vec![
-            file_tooling("vitest:config", "*vitest.config.*"),
-            file_tooling("vitest:workspace", "*vitest.workspace.*"),
-            file_test("vitest:bench", "*.bench.*"),
-        ],
-    )
-}
-
-pub fn jest() -> RulePack {
-    pack(
-        "jest",
-        "npm",
-        "Jest configuration and test setup files",
-        &[],
-        vec![
-            file_tooling("jest:config", "*jest.config.*"),
-            file_test("jest:setup", "*jest.setup.*"),
-        ],
-    )
-}
-
-pub fn playwright() -> RulePack {
-    pack(
-        "playwright",
-        "npm",
-        "Playwright configuration and end-to-end test specs",
-        &[],
-        vec![
-            file_tooling("playwright:config", "*playwright.config.*"),
-            file_test("playwright:e2e", "*.e2e.*"),
-        ],
-    )
-}
-
-pub fn storybook() -> RulePack {
-    pack(
-        "storybook",
-        "npm",
-        "Storybook story files and .storybook configuration",
-        &[],
-        vec![
-            file_tooling("storybook:stories", "*.stories.*"),
-            file_tooling("storybook:config", "*.storybook/*"),
-        ],
-    )
-}
-
-pub fn vue() -> RulePack {
-    pack(
-        "vue",
-        "npm",
-        "Vue component lifecycle and plugin conventions",
-        &[],
-        vec![file_tooling("vue:config", "*vue.config.*")],
-    )
-}
-
-pub fn nuxt() -> RulePack {
-    pack(
-        "nuxt",
-        "npm",
-        "Nuxt file-based pages, layouts, composables, and server API routes",
-        &["vue"],
-        vec![
-            file_tooling("nuxt:config", "*nuxt.config.*"),
-            file_root("nuxt:pages", "*pages/*"),
-            file_root("nuxt:layouts", "*layouts/*"),
-            file_root("nuxt:composables", "*composables/*"),
-            file_root("nuxt:server-api", "*server/api/*"),
-            file_root("nuxt:middleware", "*middleware/*"),
-            file_root("nuxt:plugins", "*plugins/*"),
-        ],
-    )
-}
-
-pub fn svelte() -> RulePack {
-    pack(
-        "svelte",
-        "npm",
-        "SvelteKit route modules (+page, +layout, +server, hooks) and config",
-        &[],
-        vec![
-            file_tooling("svelte:config", "*svelte.config.*"),
-            file_root("svelte:page", "*+page.*"),
-            file_root("svelte:layout", "*+layout.*"),
-            file_root("svelte:server", "*+server.*"),
-            file_root("svelte:error", "*+error.*"),
-            file_root("svelte:hooks", "*hooks.*"),
-            name_root("svelte:load", "load"),
-            name_root("svelte:actions", "actions"),
-        ],
-    )
-}
-
-pub fn angular() -> RulePack {
-    pack(
-        "angular",
-        "npm",
-        "Angular decorators (@Component, @Injectable, @NgModule) and lifecycle hooks",
-        &[],
-        vec![
-            marker_root("angular:component", "*Component*"),
-            marker_root("angular:injectable", "*Injectable*"),
-            marker_root("angular:ng-module", "*NgModule*"),
-            marker_root("angular:directive", "*Directive*"),
-            marker_root("angular:pipe", "*Pipe*"),
-            inherits_witness("angular:on-init", "OnInit", Some("ngOnInit")),
-            inherits_witness("angular:on-destroy", "OnDestroy", Some("ngOnDestroy")),
-            inherits_witness("angular:on-changes", "OnChanges", Some("ngOnChanges")),
-            inherits_witness(
-                "angular:after-view-init",
-                "AfterViewInit",
-                Some("ngAfterViewInit"),
-            ),
-        ],
-    )
-}
-
-pub fn nestjs() -> RulePack {
-    pack(
-        "nestjs",
-        "npm",
-        "NestJS modules, controllers, providers, route decorators, and lifecycle hooks",
-        &[],
-        vec![
-            marker_root("nestjs:module", "*Module*"),
-            marker_root("nestjs:controller", "*Controller*"),
-            marker_root("nestjs:injectable", "*Injectable*"),
-            marker_root("nestjs:get", "*Get*"),
-            marker_root("nestjs:post", "*Post*"),
-            marker_root("nestjs:put", "*Put*"),
-            marker_root("nestjs:patch", "*Patch*"),
-            marker_root("nestjs:delete", "*Delete*"),
-            marker_root("nestjs:resolver", "*Resolver*"),
-            marker_root("nestjs:query", "*Query*"),
-            marker_root("nestjs:mutation", "*Mutation*"),
-            inherits_witness("nestjs:module-init", "OnModuleInit", Some("onModuleInit")),
-            inherits_witness(
-                "nestjs:module-destroy",
-                "OnModuleDestroy",
-                Some("onModuleDestroy"),
-            ),
-        ],
-    )
-}
-
-pub fn express() -> RulePack {
-    pack(
-        "express",
-        "npm",
-        "Express server entrypoint conventions",
-        &[],
-        vec![
-            file_root("express:server", "*server.*"),
-            file_root("express:app", "*app.*"),
-        ],
-    )
-}
-
-pub fn prisma() -> RulePack {
-    pack(
-        "prisma",
-        "npm",
-        "Prisma seed scripts and configuration files",
-        &[],
-        vec![
-            file_tooling("prisma:seed", "*prisma/seed.*"),
-            file_tooling("prisma:config", "*prisma.config.*"),
-        ],
-    )
-}
-
-pub fn astro() -> RulePack {
-    pack(
-        "astro",
-        "npm",
-        "Astro configuration, pages, and content collections",
-        &[],
-        vec![
-            file_tooling("astro:config", "*astro.config.*"),
-            file_root("astro:pages", "*src/pages/*"),
-            file_root("astro:content-config", "*src/content/config.*"),
-        ],
-    )
-}
-
-// --- Python Packs ---
-
-pub fn fastapi() -> RulePack {
-    pack(
-        "fastapi",
-        "python",
-        "FastAPI route decorators, lifespan hooks, and Pydantic validators",
-        &["pydantic"],
-        vec![
-            marker_root("fastapi:app-route", "app.*"),
-            marker_root("fastapi:router-route", "router.*"),
-            marker_root("fastapi:lifespan", "*asynccontextmanager"),
-        ],
-    )
-}
-
-pub fn flask() -> RulePack {
-    pack(
-        "flask",
-        "python",
-        "Flask app/blueprint route, errorhandler, and CLI decorators",
-        &[],
-        vec![
-            marker_root("flask:app-route", "app.*"),
-            marker_root("flask:bp-route", "bp.*"),
-            marker_root("flask:blueprint-route", "blueprint.*"),
-            marker_root("flask:cli", "*cli.command"),
-        ],
-    )
-}
-
-pub fn django() -> RulePack {
-    pack(
-        "django",
-        "python",
-        "Django views, models, serializers, admin, signals, migrations, and URL tables",
-        &[],
-        vec![
-            inherits_root("django:view", "*View"),
-            inherits_root("django:model", "*Model"),
-            inherits_root("django:serializer", "*Serializer"),
-            inherits_root("django:admin", "*Admin"),
-            inherits_root("django:app-config", "AppConfig"),
-            name_root("django:urlpatterns", "urlpatterns"),
-            marker_root("django:receiver", "*receiver"),
-            marker_root("django:register", "*register"),
-            file_root("django:urls", "*urls.py"),
-            file_root("django:admin-file", "*admin.py"),
-            file_root("django:wsgi", "*wsgi.py"),
-            file_root("django:asgi", "*asgi.py"),
-            file_root("django:manage", "*manage.py"),
-            file_tooling("django:migrations", "*migrations/*"),
-        ],
-    )
-}
-
-pub fn pytest() -> RulePack {
-    pack(
-        "pytest",
-        "python",
-        "Pytest conftest modules, fixtures, and mark decorators",
-        &[],
-        vec![
-            file_test("pytest:conftest", "*conftest.py"),
-            marker_test("pytest:fixture", "*fixture*"),
-            marker_test("pytest:mark", "*pytest.mark*"),
-        ],
-    )
-}
-
-pub fn celery() -> RulePack {
-    pack(
-        "celery",
-        "python",
-        "Celery task and signal decorators",
-        &[],
-        vec![
-            marker_root("celery:shared-task", "*shared_task*"),
-            marker_root("celery:task", "*task*"),
-        ],
-    )
-}
-
-pub fn pydantic() -> RulePack {
-    pack(
-        "pydantic",
-        "python",
-        "Pydantic model/field validators, computed fields, and model_config",
-        &[],
-        vec![
-            marker_witness("pydantic:validator", "*validator*"),
-            marker_witness("pydantic:computed-field", "*computed_field*"),
-            inherits_witness("pydantic:model-config", "BaseModel", Some("model_config")),
-        ],
-    )
-}
-
-// --- JVM (Java & Kotlin) Packs ---
-
-pub fn spring() -> RulePack {
-    pack(
-        "spring",
-        "jvm",
-        "Spring / Spring Boot DI beans, web controllers, scheduling, and JPA entities",
-        &[],
-        vec![
-            marker_root("spring:application", "*SpringBootApplication"),
-            marker_root("spring:controller", "*Controller"),
-            marker_root("spring:rest-controller", "*RestController"),
-            marker_root("spring:service", "*Service"),
-            marker_root("spring:repository", "*Repository"),
-            marker_root("spring:component", "*Component"),
-            marker_root("spring:configuration", "*Configuration"),
-            marker_root("spring:bean", "*Bean"),
-            marker_root("spring:request-mapping", "*Mapping"),
-            marker_root("spring:scheduled", "*Scheduled"),
-            marker_root("spring:event-listener", "*EventListener"),
-            marker_root("spring:exception-handler", "*ExceptionHandler"),
-            marker_root("spring:entity", "*Entity"),
-        ],
-    )
-}
-
-pub fn ktor() -> RulePack {
-    pack(
-        "ktor",
-        "jvm",
-        "Ktor application modules and Kotlinx Serialization entry types",
-        &[],
-        vec![
-            name_root("ktor:module", "module"),
-            marker_root("ktor:serializable", "*Serializable"),
-        ],
-    )
-}
-
-pub fn quarkus() -> RulePack {
-    pack(
-        "quarkus",
-        "jvm",
-        "Quarkus CDI scopes, JAX-RS endpoints, and lifecycle hooks",
-        &[],
-        vec![
-            marker_root("quarkus:app-scoped", "*ApplicationScoped"),
-            marker_root("quarkus:req-scoped", "*RequestScoped"),
-            marker_root("quarkus:singleton", "*Singleton"),
-            marker_root("quarkus:path", "*Path"),
-            marker_root("quarkus:get", "*GET"),
-            marker_root("quarkus:post", "*POST"),
-            marker_root("quarkus:put", "*PUT"),
-            marker_root("quarkus:delete", "*DELETE"),
-            marker_root("quarkus:scheduled", "*Scheduled"),
-            marker_root("quarkus:startup", "*Startup"),
-        ],
-    )
-}
-
-pub fn junit() -> RulePack {
-    pack(
-        "junit",
-        "jvm",
-        "JUnit 4/5 test methods, parameterized tests, and lifecycle hooks",
-        &[],
-        vec![
-            marker_test("junit:test", "*Test"),
-            marker_test("junit:parameterized", "*ParameterizedTest"),
-            marker_test("junit:repeated", "*RepeatedTest"),
-            marker_test("junit:before-each", "*BeforeEach"),
-            marker_test("junit:after-each", "*AfterEach"),
-            marker_test("junit:before-all", "*BeforeAll"),
-            marker_test("junit:after-all", "*AfterAll"),
-            marker_test("junit:before", "*Before"),
-            marker_test("junit:after", "*After"),
-        ],
-    )
-}
-
-pub fn android() -> RulePack {
-    pack(
-        "android",
-        "jvm",
-        "Android Activity/Fragment/ViewModel lifecycle, Hilt DI, and Jetpack Compose",
-        &[],
-        vec![
-            inherits_witness("android:activity-create", "*Activity", Some("onCreate")),
-            inherits_witness("android:activity-start", "*Activity", Some("onStart")),
-            inherits_witness("android:activity-resume", "*Activity", Some("onResume")),
-            inherits_witness("android:activity-pause", "*Activity", Some("onPause")),
-            inherits_witness("android:activity-stop", "*Activity", Some("onStop")),
-            inherits_witness("android:activity-destroy", "*Activity", Some("onDestroy")),
-            inherits_witness("android:fragment-create", "*Fragment", Some("onCreate*")),
-            inherits_witness("android:fragment-view", "*Fragment", Some("onViewCreated")),
-            inherits_witness("android:viewmodel-cleared", "*ViewModel", Some("onCleared")),
-            inherits_witness("android:receiver", "BroadcastReceiver", Some("onReceive")),
-            inherits_witness("android:service-bind", "*Service", Some("onBind")),
-            marker_root("android:hilt-app", "*HiltAndroidApp"),
-            marker_root("android:hilt-entry", "*AndroidEntryPoint"),
-            marker_root("android:hilt-vm", "*HiltViewModel"),
-            marker_root("android:compose-preview", "*Preview"),
-        ],
-    )
-}
-
-// --- Rust Packs ---
-
-pub fn axum() -> RulePack {
-    pack(
-        "axum",
-        "cargo",
-        "Axum debug_handler macro and Tokio async entrypoint",
-        &["tokio"],
-        vec![marker_root("axum:debug-handler", "*debug_handler*")],
-    )
-}
-
-pub fn actix() -> RulePack {
-    pack(
-        "actix",
-        "cargo",
-        "Actix-Web route attribute macros and async entrypoint",
-        &[],
-        vec![
-            marker_root("actix:main", "*actix_web::main*"),
-            marker_root("actix:get", "*get(*"),
-            marker_root("actix:post", "*post(*"),
-            marker_root("actix:put", "*put(*"),
-            marker_root("actix:delete", "*delete(*"),
-            marker_root("actix:patch", "*patch(*"),
-            marker_root("actix:route", "*route(*"),
-        ],
-    )
-}
-
-pub fn tokio() -> RulePack {
-    pack(
-        "tokio",
-        "cargo",
-        "Tokio async main and test attribute macros",
-        &[],
-        vec![
-            marker_root("tokio:main", "*tokio::main*"),
-            marker_test("tokio:test", "*tokio::test*"),
-        ],
-    )
-}
-
-pub fn clap() -> RulePack {
-    pack(
-        "clap",
-        "cargo",
-        "Clap derive CLI structs, subcommands, and value enums",
-        &[],
-        vec![
-            marker_witness("clap:parser", "*Parser*"),
-            marker_witness("clap:subcommand", "*Subcommand*"),
-            marker_witness("clap:args", "*Args*"),
-            marker_witness("clap:value-enum", "*ValueEnum*"),
-        ],
-    )
-}
-
-pub fn serde() -> RulePack {
-    pack(
-        "serde",
-        "cargo",
-        "Serde Serialize/Deserialize derive macros",
-        &[],
-        vec![
-            marker_witness("serde:serialize", "*Serialize*"),
-            marker_witness("serde:deserialize", "*Deserialize*"),
-        ],
-    )
-}
-
-// --- Go Packs ---
-
-pub fn gin() -> RulePack {
-    pack("gin", "go", "Gin web framework conventions", &[], vec![])
-}
-
-pub fn cobra() -> RulePack {
-    pack(
-        "cobra",
-        "go",
-        "Cobra CLI command entrypoints",
-        &[],
-        vec![name_root("cobra:execute", "Execute")],
-    )
-}
-
-pub fn grpc() -> RulePack {
-    pack(
-        "grpc",
-        "go",
-        "gRPC generated protobuf stubs and server implementations",
-        &[],
-        vec![
-            file_tooling("grpc:pb-go", "*.pb.go"),
-            inherits_witness("grpc:unimplemented", "Unimplemented*Server", None),
-        ],
-    )
-}
-
-// --- Swift Packs ---
-
-pub fn swiftui() -> RulePack {
-    pack(
-        "swiftui",
-        "swift",
-        "SwiftUI View/App/ViewModifier bodies and #Preview providers",
-        &[],
-        vec![
-            inherits_witness("swiftui:view-body", "View", Some("body")),
-            inherits_witness("swiftui:app-body", "App", Some("body")),
-            inherits_witness("swiftui:modifier-body", "ViewModifier", Some("body")),
-            inherits_root("swiftui:preview-provider", "PreviewProvider"),
-            marker_root("swiftui:preview", "Preview"),
-        ],
-    )
-}
-
-pub fn uikit() -> RulePack {
-    pack(
-        "uikit",
-        "swift",
-        "UIKit view controller and app/scene delegate lifecycle hooks",
-        &[],
-        vec![
-            inherits_witness("uikit:vc-load", "UIViewController", Some("viewDidLoad")),
-            inherits_witness(
-                "uikit:vc-will-appear",
-                "UIViewController",
-                Some("viewWillAppear"),
-            ),
-            inherits_witness(
-                "uikit:vc-did-appear",
-                "UIViewController",
-                Some("viewDidAppear"),
-            ),
-            inherits_witness(
-                "uikit:vc-will-disappear",
-                "UIViewController",
-                Some("viewWillDisappear"),
-            ),
-            inherits_witness(
-                "uikit:vc-did-disappear",
-                "UIViewController",
-                Some("viewDidDisappear"),
-            ),
-            inherits_witness(
-                "uikit:app-delegate",
-                "UIApplicationDelegate",
-                Some("application"),
-            ),
-            inherits_witness(
-                "uikit:scene-delegate",
-                "UIWindowSceneDelegate",
-                Some("scene*"),
-            ),
-        ],
-    )
 }

@@ -29,6 +29,11 @@ pub fn is_generated_header(source: &[u8]) -> bool {
 }
 
 /// Collect `kndo-ignore` suppression directives from comments.
+///
+/// Supports wildcard (`// kndo-ignore`, `// kndo-ignore: *`), single or comma-separated
+/// categories/rule IDs (`// kndo-ignore: unused, internal-only, no-eval`), parenthesized lists
+/// (`// kndo-ignore(unused, max-fan-out)`), block comments (`/* kndo-ignore: a, b */`), HTML
+/// comments (`<!-- kndo-ignore: a, b -->`), and trailing `-- reason` explanations.
 pub fn collect_suppressions(source: &[u8]) -> Vec<Suppression> {
     let Ok(text) = std::str::from_utf8(source) else {
         return Vec::new();
@@ -39,24 +44,68 @@ pub fn collect_suppressions(source: &[u8]) -> Vec<Suppression> {
         let line_no = (idx + 1) as u32;
         if let Some(pos) = line.find("kndo-ignore") {
             let rest = &line[pos + "kndo-ignore".len()..];
-            let category = rest
-                .trim_start_matches(|c: char| c == ':' || c == '(' || c.is_whitespace())
-                .split(|c: char| c.is_whitespace() || c == ')' || c == ',' || c == '*')
-                .next()
-                .unwrap_or("")
-                .trim();
-            let cat = if category.is_empty() {
-                SmolStr::new_static("*")
-            } else {
-                SmolStr::new(category)
-            };
-            let start = (offset + pos) as u32;
-            let end = (offset + line.len()) as u32;
-            out.push(Suppression {
-                category: cat,
-                line: line_no,
-                span: Span::new(start, end),
-            });
+            let valid_delim = rest.is_empty()
+                || rest.starts_with(|c: char| c == ':' || c == '(' || c.is_whitespace())
+                || rest.starts_with("*/")
+                || rest.starts_with("-->")
+                || rest.starts_with("--");
+            if valid_delim {
+                let start = (offset + pos) as u32;
+                let end = (offset + line.len()) as u32;
+                let span = Span::new(start, end);
+                let mut body = rest.trim_start();
+                if let Some(i) = body.find("*/") {
+                    body = &body[..i];
+                }
+                if let Some(i) = body.find("-->") {
+                    body = &body[..i];
+                }
+                if body.starts_with("--") {
+                    body = "";
+                } else if let Some(i) = body.find(" --").or_else(|| body.find("\t--")) {
+                    body = &body[..i];
+                }
+                body = body.trim();
+                if let Some(after_colon) = body.strip_prefix(':') {
+                    body = after_colon.trim_start();
+                }
+                if let Some(after_paren) = body.strip_prefix('(') {
+                    body = match after_paren.find(')') {
+                        Some(close) => &after_paren[..close],
+                        None => after_paren,
+                    };
+                }
+
+                let mut categories: Vec<SmolStr> = Vec::new();
+                for chunk in body.split(',') {
+                    let c = chunk.trim();
+                    if c.is_empty() {
+                        continue;
+                    }
+                    let tok = c
+                        .split(|ch: char| ch.is_whitespace() || ch == '(' || ch == ')')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if !tok.is_empty() {
+                        categories.push(SmolStr::new(tok));
+                    }
+                    // Stop parsing after a non-comma separator (e.g. prose after the first token).
+                    if tok.len() < c.len() {
+                        break;
+                    }
+                }
+                if categories.is_empty() {
+                    categories.push(SmolStr::new_static("*"));
+                }
+                for cat in categories {
+                    out.push(Suppression {
+                        category: cat,
+                        line: line_no,
+                        span,
+                    });
+                }
+            }
         }
         offset += line.len() + 1;
     }
@@ -129,4 +178,37 @@ fn is_ident_start(b: u8) -> bool {
 #[inline]
 fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect_suppressions;
+
+    #[test]
+    fn collect_suppressions_parses_single_comma_paren_block_and_reason() {
+        let src = concat!(
+            "// kndo-ignore\n",
+            "// kndo-ignore: unused, internal-only, no-deprecated-calls -- legacy\n",
+            "// kndo-ignore(unused, max-fan-out)\n",
+            "/* kndo-ignore: unused, boundary*/\n",
+            "// kndo-ignore: unused (not actually used, really)\n",
+            "// kndo-ignored: not a directive\n",
+        );
+        let sups = collect_suppressions(src.as_bytes());
+        let pairs: Vec<(u32, &str)> = sups.iter().map(|s| (s.line, s.category.as_str())).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (1, "*"),
+                (2, "unused"),
+                (2, "internal-only"),
+                (2, "no-deprecated-calls"),
+                (3, "unused"),
+                (3, "max-fan-out"),
+                (4, "unused"),
+                (4, "boundary"),
+                (5, "unused"),
+            ]
+        );
+    }
 }

@@ -29,7 +29,8 @@ impl VisibilityModel {
 /// and `kndo-analyze` with zero hardcoded language names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LanguageSemantics {
-    /// Packaging ecosystem governing units for this language (`None` for ecosystem-agnostic formats).
+    /// Packaging ecosystem family governing units for this language
+    /// (`"js"`, `"python"`, `"jvm"`, `"rust"`, `"go"`, `"swift"`, or `None` for ecosystem-agnostic formats).
     pub ecosystem: Option<&'static str>,
     /// How declarations become visible outside their defining file.
     pub visibility_model: VisibilityModel,
@@ -59,6 +60,10 @@ pub struct LanguageSemantics {
     /// Directory initializer filenames (e.g. package marker files) that are implicitly
     /// executed whenever a file in that directory (or a nested package) is reached.
     pub package_init_files: &'static [&'static str],
+    /// Whether exported callables require nominal parameter/return types to also
+    /// be exported (enforced by static signature-visibility checks; false for
+    /// opaque-return or dynamically/structurally typed languages).
+    pub strict_signature_visibility: bool,
 }
 
 impl Default for LanguageSemantics {
@@ -76,6 +81,7 @@ impl Default for LanguageSemantics {
             namespace_is_value: false,
             cross_import_extensions: false,
             package_init_files: &[],
+            strict_signature_visibility: false,
         }
     }
 }
@@ -109,6 +115,7 @@ impl LanguageSemantics {
             u8::from(self.contract_type_members_are_surface),
             u8::from(self.namespace_is_value),
             u8::from(self.cross_import_extensions),
+            u8::from(self.strict_signature_visibility),
         ]);
         h.update(&(self.package_init_files.len() as u64).to_le_bytes());
         for init_file in self.package_init_files {

@@ -602,6 +602,7 @@ name = "kndo-analyze"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "globset",
  "kndo-graph",
  "kndo-languages",
  "kndo-model",
@@ -643,10 +644,12 @@ dependencies = [
  "postcard",
  "rayon",
  "serde",
+ "serde_json",
  "smallvec",
  "smol_str",
  "tempfile",
  "thiserror",
+ "toml",
 ]
 
 [[package]]
@@ -654,6 +657,7 @@ name = "kndo-languages"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "globset",
  "kndo-model",
  "kndo-syntax",
  "serde",

@@ -1,0 +1,18 @@
+[pack]
+id = "javadoc"
+name = "Javadoc"
+description = "Generated Javadoc HTML output directories"
+ecosystem = "jvm"
+
+[pack.detect]
+any_files = ["**/apidocs/**", "**/javadoc/**"]
+
+[[files]]
+id = "javadoc:apidocs"
+pattern = "**/apidocs/**"
+role = "generated"
+
+[[files]]
+id = "javadoc:javadoc"
+pattern = "**/javadoc/**"
+role = "generated"

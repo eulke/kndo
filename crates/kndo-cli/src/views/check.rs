@@ -1,7 +1,7 @@
 //! `kndo check` Surco `Doc` views: `Glance`, `--full`, `--dig`, `--diff`/`--baseline`, and `--only cycle`.
 
 use crate::views::{
-    cache_label, counted, format_cycle_chain, format_subject_short, workspace_name,
+    cache_label, counted, finding_label, format_cycle_chain, format_subject_short, workspace_name,
 };
 use kndo::analyze::CheckOptions;
 use kndo::{
@@ -40,7 +40,7 @@ pub fn check_doc(ctx: CheckViewCtx<'_>) -> Doc {
     let fix_opts = FixOptions {
         check_options: CheckOptions {
             checks: ctx.check_options.checks.clone(),
-            rule_packs: ctx.check_options.rule_packs.clone(),
+            packs: ctx.check_options.packs.clone(),
             custom_checks: Vec::new(),
             coverage: ctx.check_options.coverage.clone(),
             crap_threshold: ctx.check_options.crap_threshold,
@@ -252,7 +252,7 @@ pub fn diff_doc(
                 };
                 FindingRow::new(
                     mark,
-                    f.check.as_str(),
+                    finding_label(f),
                     format_subject_short(&f.subject, f.lines),
                 )
                 .noted(f.confidence.as_str())
@@ -278,7 +278,7 @@ pub fn diff_doc(
                     mark,
                     vec![
                         Cell::toned(Tone::Muted, f.id.as_str()),
-                        Cell::toned(Tone::Strong, f.check.as_str()),
+                        Cell::toned(Tone::Strong, finding_label(f)),
                         Cell::plain(format_subject_short(&f.subject, f.lines)),
                     ],
                 ));
@@ -704,7 +704,7 @@ fn build_finding_row(
     fix_safety_by_id: &HashMap<FindingId, FixSafety>,
 ) -> FindingRow {
     let title = format_subject_short(&f.subject, f.lines);
-    let mut row = FindingRow::new(mark, f.check.as_str(), title);
+    let mut row = FindingRow::new(mark, finding_label(f), title);
     match fix_safety_by_id.get(&f.id).copied() {
         Some(FixSafety::Safe) => {
             row = row.badged(Mark::Done, "safe fix");
@@ -779,13 +779,16 @@ fn append_dig_sections(mut doc: Doc, ws: &Workspace, report: &Report, no_cache: 
         )
     };
 
-    let presets = ws.effective_preset_names();
-    let presets_val = if presets.is_empty() {
+    let packs: Vec<&str> = ws
+        .active_packs()
+        .iter()
+        .filter(|p| !p.pack.id.is_empty())
+        .map(|p| p.pack.id.as_str())
+        .collect();
+    let packs_val = if packs.is_empty() {
         "none".to_string()
-    } else if ws.config().auto_presets && !ws.detect_presets().is_empty() {
-        format!("{} (auto-detected)", presets.join(" · "))
     } else {
-        presets.join(" · ")
+        packs.join(" · ")
     };
 
     let refs_val = format!(
@@ -796,7 +799,7 @@ fn append_dig_sections(mut doc: Doc, ws: &Workspace, report: &Report, no_cache: 
 
     let meta = Labelled::new()
         .row(Line::new().push(Tone::Muted, "files"), Some(files_val))
-        .row(Line::new().push(Tone::Muted, "presets"), Some(presets_val))
+        .row(Line::new().push(Tone::Muted, "packs"), Some(packs_val))
         .row(Line::new().push(Tone::Muted, "references"), Some(refs_val))
         .row(Line::new().push(Tone::Muted, "decided"), Some(decided_val));
 
@@ -825,7 +828,7 @@ fn append_dig_sections(mut doc: Doc, ws: &Workspace, report: &Report, no_cache: 
             mark,
             vec![
                 Cell::toned(Tone::Muted, f.id.as_str()),
-                Cell::toned(Tone::Strong, f.check.as_str()),
+                Cell::toned(Tone::Strong, finding_label(f)),
                 Cell::plain(f.confidence.as_str()),
                 Cell::plain(format_subject_short(&f.subject, f.lines)),
             ],
@@ -846,7 +849,7 @@ pub(crate) fn build_problem(
     source_cache: &mut HashMap<ProjectPath, String>,
 ) -> Problem {
     let summary = format!("{} ({})", f.message, f.confidence.as_str());
-    let mut prob = Problem::tagged(sev, f.check.as_str(), summary);
+    let mut prob = Problem::tagged(sev, finding_label(f), summary);
 
     if let Some(place) = resolve_place(ws, f, source_cache) {
         prob = prob.at(place).washed();
@@ -944,7 +947,9 @@ pub(crate) fn resolve_place(
                 .map(|p| p.with_note(format_cycle_chain(&ordered)))
         }
         Subject::File { path } => place_at_line(ws, path, 1, source_cache),
-        Subject::Dependency { .. } => None,
+        Subject::Dependency { .. } | Subject::Unit { .. } | Subject::Dir { .. } | Subject::Repo => {
+            None
+        }
     }
 }
 

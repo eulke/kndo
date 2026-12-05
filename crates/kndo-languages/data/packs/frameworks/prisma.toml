@@ -1,0 +1,34 @@
+[pack]
+id = "prisma"
+name = "Prisma"
+description = "Prisma schema, migrations, and @prisma/client implied dependency"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["prisma", "@prisma/client"]
+
+[[files]]
+id = "prisma:schema"
+pattern = "**/prisma/schema.prisma"
+role = "tooling"
+effect = "tooling-root"
+
+[[files]]
+id = "prisma:migrations"
+pattern = "**/prisma/migrations/**"
+role = "generated"
+
+[[implied_deps]]
+id = "prisma:client"
+when_dep = "prisma"
+implies = ["@prisma/client"]
+satisfies_unused = true
+satisfies_undeclared = false
+
+[[configs]]
+id = "prisma:cli-script"
+files = ["package.json", "**/package.json"]
+extractor = "source-imports-and-strings"
+paths = ["prisma", "prisma *", "* prisma *"]
+emit = "tool-invocation"
+emit_value = "prisma"

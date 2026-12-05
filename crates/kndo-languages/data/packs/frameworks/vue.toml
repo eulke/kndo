@@ -1,0 +1,56 @@
+[pack]
+id = "vue"
+name = "Vue"
+description = "Vue single-file components and Composition API compiler macros"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["vue"]
+
+[[files]]
+id = "vue:config"
+pattern = "*vue.config.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[liveness]]
+id = "vue:sfc"
+effect = "production-root"
+[liveness.trigger]
+file-path = "*.vue"
+
+[[liveness]]
+id = "vue:define-props"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "defineProps"
+
+[[liveness]]
+id = "vue:define-emits"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "defineEmits"
+
+[[liveness]]
+id = "vue:define-expose"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "defineExpose"
+
+[[liveness]]
+id = "vue:define-options"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "defineOptions"
+
+[[liveness]]
+id = "vue:define-slots"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "defineSlots"
+
+[[liveness]]
+id = "vue:define-model"
+effect = "witness"
+[liveness.trigger.name]
+pattern = "defineModel"

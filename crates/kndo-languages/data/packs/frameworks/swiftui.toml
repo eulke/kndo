@@ -1,0 +1,41 @@
+[pack]
+id = "swiftui"
+name = "SwiftUI"
+description = "SwiftUI View/App/ViewModifier bodies and #Preview providers"
+ecosystem = "swift"
+
+[pack.detect]
+any_imports = ["SwiftUI"]
+
+[[liveness]]
+id = "swiftui:view-body"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "View"
+member = "body"
+
+[[liveness]]
+id = "swiftui:app-body"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "App"
+member = "body"
+
+[[liveness]]
+id = "swiftui:modifier-body"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "ViewModifier"
+member = "body"
+
+[[liveness]]
+id = "swiftui:preview-provider"
+effect = "production-root"
+[liveness.trigger.inherits-from]
+base = "PreviewProvider"
+
+[[liveness]]
+id = "swiftui:preview"
+effect = "production-root"
+[liveness.trigger]
+marker = "Preview"

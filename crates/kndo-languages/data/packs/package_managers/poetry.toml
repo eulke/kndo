@@ -1,0 +1,26 @@
+[pack]
+id = "poetry"
+name = "Poetry"
+description = "Poetry pyproject.toml dependency extraction"
+ecosystem = "python"
+
+[pack.detect]
+any_files = ["poetry.lock"]
+
+[workspace]
+ignore_dirs = [".venv"]
+
+[[configs]]
+id = "poetry:dependencies"
+files = ["pyproject.toml", "**/pyproject.toml"]
+extractor = "toml"
+paths = ["tool.poetry.dependencies.@keys", "tool.poetry.group.*.dependencies.@keys"]
+emit = "dependency"
+
+[[implied_deps]]
+id = "poetry:core"
+when_dep = "poetry-core"
+when_file = "poetry.lock"
+implies = ["poetry-core"]
+satisfies_unused = true
+satisfies_undeclared = false

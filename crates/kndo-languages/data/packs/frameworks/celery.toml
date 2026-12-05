@@ -1,0 +1,26 @@
+[pack]
+id = "celery"
+name = "Celery"
+description = "Celery @task and @shared_task worker entrypoints"
+ecosystem = "python"
+
+[pack.detect]
+any_dependencies = ["celery"]
+
+[[liveness]]
+id = "celery:task"
+effect = "production-root"
+[liveness.trigger]
+marker = "*task"
+
+[[liveness]]
+id = "celery:shared-task"
+effect = "production-root"
+[liveness.trigger]
+marker = "*shared_task"
+
+[[liveness]]
+id = "celery:app-task"
+effect = "production-root"
+[liveness.trigger]
+marker = "*app.task"

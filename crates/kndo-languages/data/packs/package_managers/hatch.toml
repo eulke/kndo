@@ -1,0 +1,25 @@
+[pack]
+id = "hatch"
+name = "Hatch"
+description = "Hatch build targets and wheel package entrypoints"
+ecosystem = "python"
+
+[pack.detect]
+any_dependencies = ["hatchling", "hatch"]
+
+[workspace]
+ignore_dirs = [".hatch"]
+
+[[configs]]
+id = "hatch:wheel-packages"
+files = ["pyproject.toml", "**/pyproject.toml"]
+extractor = "toml"
+paths = ["tool.hatch.build.targets.wheel.packages.*"]
+emit = "entry"
+
+[[implied_deps]]
+id = "hatch:build-backend"
+when_dep = "hatch*"
+implies = ["hatchling", "hatch"]
+satisfies_unused = true
+satisfies_undeclared = false

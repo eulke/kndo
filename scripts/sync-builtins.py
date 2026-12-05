@@ -183,28 +183,33 @@ print(json.dumps({
     return True, f"python {info['version']}"
 
 
-def sync_ts(cat: dict[str, Any]) -> tuple[bool, str]:
-    node = shutil.which("node")
-    if not node:
-        return False, "node not found"
-    out = run_cmd(
-        [
-            node,
-            "-e",
-            "const m = require('module'); console.log(JSON.stringify({ver: process.version, mods: m.builtinModules}));",
-        ]
-    )
-    if not out:
-        return False, "node introspection failed"
-    info = json.loads(out)
-    mods = [
-        m.split("/")[0]
-        for m in info["mods"]
-        if not m.startswith("_") and not m.startswith("node:")
-    ]
-    if not mods:
-        return False, "node module.builtinModules returned empty"
+NON_ECMA_RUNTIME_GLOBALS = frozenset(
+    {
+        "Buffer",
+        "__dirname",
+        "__filename",
+        "exports",
+        "global",
+        "module",
+        "process",
+        "require",
+        "after",
+        "afterAll",
+        "afterEach",
+        "before",
+        "beforeAll",
+        "beforeEach",
+        "describe",
+        "expect",
+        "it",
+        "jest",
+        "test",
+        "vi",
+    }
+)
 
+
+def sync_ts(cat: dict[str, Any]) -> tuple[bool, str]:
     tsc = shutil.which("tsc")
     if not tsc:
         return False, "tsc (typescript) not found"
@@ -243,12 +248,17 @@ def sync_ts(cat: dict[str, Any]) -> tuple[bool, str]:
     if len(discovered_types) < 20 or len(discovered_values) < 20:
         return False, f"TypeScript lib.*.d.ts extraction too small ({len(discovered_types)} types)"
 
-    cat["stdlib"] = merge_list(cat["stdlib"], mods)
-    cat["types"] = merge_list(cat["types"], discovered_types)
-    cat["values"] = merge_list(cat["values"], discovered_values)
-    ver_label = f"node {info['ver']} + {ts_ver}"
-    cat["meta"]["toolchain_version"] = ver_label
-    return True, ver_label
+    cat["stdlib"] = []
+    cat["stdlib_prefixes"] = []
+    cat["types"] = [
+        t for t in merge_list(cat["types"], discovered_types) if t not in NON_ECMA_RUNTIME_GLOBALS
+    ]
+    cat["values"] = [
+        v for v in merge_list(cat["values"], discovered_values) if v not in NON_ECMA_RUNTIME_GLOBALS
+    ]
+    cat["meta"]["source"] = "TypeScript (lib.es*.d.ts + lib.dom.d.ts)"
+    cat["meta"]["toolchain_version"] = ts_ver
+    return True, ts_ver
 
 
 def sync_go(cat: dict[str, Any]) -> tuple[bool, str]:
@@ -414,6 +424,7 @@ def sync_java(cat: dict[str, Any]) -> tuple[bool, str]:
 def sync_kotlin(cat: dict[str, Any]) -> tuple[bool, str]:
     kotlinc = shutil.which("kotlinc")
     jar_bin = shutil.which("jar")
+    javap = shutil.which("javap")
     if not kotlinc:
         return False, "kotlinc not found"
     if not jar_bin:
@@ -440,7 +451,7 @@ def sync_kotlin(cat: dict[str, Any]) -> tuple[bool, str]:
     for line in listing.splitlines():
         s = line.strip()
         m = re.match(
-            r"^kotlin/(?:(?:collections|text|ranges|sequences|io|comparisons)/)?([A-Z][A-Za-z0-9_]*)\.class$",
+            r"^kotlin/(?:(?:collections|text|ranges|sequences|io|comparisons|contracts)/)?([A-Z][A-Za-z0-9_]*)\.class$",
             s,
         )
         if m and not m.group(1).endswith("Kt"):
@@ -451,9 +462,28 @@ def sync_kotlin(cat: dict[str, Any]) -> tuple[bool, str]:
             if ".internal" not in pkg:
                 kt_pkgs.add(pkg)
 
+    kt_values: list[str] = []
+    if javap:
+        cb_out = run_cmd([
+            javap,
+            "-p",
+            "-cp",
+            str(stdlib_jar),
+            "kotlin.contracts.ContractBuilder",
+            "kotlin.contracts.ContractBuilderKt",
+        ])
+        if cb_out:
+            for line in cb_out.splitlines():
+                if "$" in line:
+                    continue
+                mm = re.search(r"\b([a-z][A-Za-z0-9_]*)\s*\(", line)
+                if mm:
+                    kt_values.append(mm.group(1))
+
     if len(kt_types) < 30:
         return False, f"kotlin-stdlib.jar extraction too small ({len(kt_types)} types)"
     cat["types"] = merge_list(cat["types"], kt_types)
+    cat["values"] = merge_list(cat["values"], kt_values)
     cat["stdlib"] = merge_list(cat["stdlib"], sorted(kt_pkgs))
     cat["meta"]["toolchain_version"] = ver_label
     return True, ver_label

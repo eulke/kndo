@@ -10,10 +10,40 @@
 
 ; Struct composite literal field keys: `Param{Key: k, Value: v}` -> `Key` is a field of `Param`
 (composite_literal
-  type: (_) @ref.member.object
+  type: [(type_identifier) (qualified_type) (generic_type) (pointer_type) (parenthesized_type)] @ref.member.object
   body: (literal_value
     (keyed_element
-      key: (literal_element (identifier) @ref.member.name)))) @ref.member.node
+      key: (literal_element (identifier) @ref.member.name)) @ref.member.node))
+
+; Elided struct-literal keys inside slices, arrays, and maps:
+; `[]Param{{Key: k}}`, `[2]Param{{Key: k}}`, `map[K]Param{k: {Key: v}}`
+(composite_literal
+  type: (slice_type
+    element: [(type_identifier) (qualified_type) (generic_type) (pointer_type) (parenthesized_type)] @ref.member.object)
+  body: (literal_value
+    (literal_element
+      (literal_value
+        (keyed_element
+          key: (literal_element (identifier) @ref.member.name)) @ref.member.node))))
+
+(composite_literal
+  type: (array_type
+    element: [(type_identifier) (qualified_type) (generic_type) (pointer_type) (parenthesized_type)] @ref.member.object)
+  body: (literal_value
+    (literal_element
+      (literal_value
+        (keyed_element
+          key: (literal_element (identifier) @ref.member.name)) @ref.member.node))))
+
+(composite_literal
+  type: (map_type
+    value: [(type_identifier) (qualified_type) (generic_type) (pointer_type) (parenthesized_type)] @ref.member.object)
+  body: (literal_value
+    (keyed_element
+      value: (literal_element
+        (literal_value
+          (keyed_element
+            key: (literal_element (identifier) @ref.member.name)) @ref.member.node)))))
 
 ; Calls
 (call_expression

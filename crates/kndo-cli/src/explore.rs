@@ -241,7 +241,7 @@ impl ExploreApp {
                         Severity::Info => {}
                     }
                 }
-                let check_str = f.check.as_str().to_string();
+                let check_str = views::finding_label(f);
                 let short_target = views::format_subject_short(&f.subject, f.lines);
                 let selector = selector_for_subject(&f.subject);
                 let target_line = f.lines.map_or(1, |l| l.start as usize);
@@ -501,8 +501,11 @@ impl ExploreApp {
                             let item = &self.findings[raw_idx];
                             let f = &self.report.findings[item.finding_idx];
                             let mark = mark_for_severity(f.severity);
-                            let mut row =
-                                FindingRow::new(mark, f.check.as_str(), item.short_target.clone());
+                            let mut row = FindingRow::new(
+                                mark,
+                                item.check_str.as_str(),
+                                item.short_target.clone(),
+                            );
                             match self.fix_safety_by_id.get(&f.id).copied() {
                                 Some(FixSafety::Safe) => row = row.badged(Mark::Done, "safe"),
                                 Some(FixSafety::Unsafe) => row = row.noted("unsafe"),
@@ -690,7 +693,7 @@ impl ExploreApp {
                 ));
             }
             Severity::Info => {
-                let headline = Headline::new(Mark::Absent, f.check.as_str(), "info")
+                let headline = Headline::new(Mark::Absent, item.check_str.as_str(), "info")
                     .fact(f.confidence.as_str())
                     .edge(item.short_target.as_str());
                 let mut info = Labelled::new()
@@ -825,7 +828,7 @@ impl ExploreApp {
             .map(|f| {
                 FindingRow::new(
                     mark_for_severity(f.severity),
-                    f.check.as_str(),
+                    views::finding_label(f),
                     f.message.clone(),
                 )
             })
@@ -1322,7 +1325,9 @@ fn selector_for_subject(subject: &Subject) -> Option<String> {
             None => format!("{path}#{name}"),
         }),
         Subject::Cycle { files } => files.first().map(ProjectPath::to_string),
-        Subject::Dependency { .. } => None,
+        Subject::Dependency { .. } | Subject::Unit { .. } | Subject::Dir { .. } | Subject::Repo => {
+            None
+        }
     }
 }
 

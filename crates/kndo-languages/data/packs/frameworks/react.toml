@@ -1,0 +1,88 @@
+[pack]
+id = "react"
+name = "React"
+description = "React JSX/React namespace types, class lifecycle methods, and error boundaries"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["react", "react-dom"]
+
+[runtime]
+builtin_types = ["React", "JSX"]
+
+[[liveness]]
+id = "react:render"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "*Component"
+member = "render"
+
+[[liveness]]
+id = "react:mount"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "*Component"
+member = "componentDidMount"
+
+[[liveness]]
+id = "react:update"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "*Component"
+member = "componentDidUpdate"
+
+[[liveness]]
+id = "react:unmount"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "*Component"
+member = "componentWillUnmount"
+
+[[liveness]]
+id = "react:catch"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "*Component"
+member = "componentDidCatch"
+
+[[liveness]]
+id = "react:error-state"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "*Component"
+member = "getDerivedStateFromError"
+
+[[liveness]]
+id = "react:derived-state"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "*Component"
+member = "getDerivedStateFromProps"
+
+[[liveness]]
+id = "react:should-update"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "*Component"
+member = "shouldComponentUpdate"
+
+[[liveness]]
+id = "react:snapshot"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "*Component"
+member = "getSnapshotBeforeUpdate"
+
+[[liveness]]
+id = "react:display-name"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "*Component"
+member = "displayName"
+
+[[liveness]]
+id = "react:pure-render"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "*PureComponent"
+member = "render"

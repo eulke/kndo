@@ -1,0 +1,29 @@
+[pack]
+id = "typescript"
+name = "TypeScript"
+description = "TypeScript tsc/tsserver script invocations and tsconfig.json presence"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["typescript"]
+
+[[files]]
+id = "typescript:tsconfig"
+pattern = "*tsconfig*.json"
+role = "tooling"
+
+[[configs]]
+id = "typescript:tsc-script"
+files = ["package.json", "**/package.json"]
+extractor = "source-imports-and-strings"
+paths = ["tsc", "tsc *", "* tsc", "* tsc *", "tsserver", "tsserver *"]
+emit = "tool-invocation"
+emit_value = "typescript"
+
+[[implied_deps]]
+id = "typescript:tsconfig-dep"
+when_dep = "typescript"
+when_file = "*tsconfig*.json"
+implies = ["typescript"]
+satisfies_unused = true
+satisfies_undeclared = false

@@ -2,14 +2,15 @@
 //!
 //! Every analysis is exposed both as a standalone pure function (`unused`, `cyclic`,
 //! `internal_only`, `test_only`, `unused_dependencies`, `undeclared_dependencies`,
-//! `unresolved_imports`, `version_skew`, `private_type_leak`) AND through the
-//! composable `run_checks` runner with `RulePack`, suppressions, `Health`, and
-//! `Baseline`/`DiffReport`.
+//! `unresolved_imports`, `version_skew`, `private_type_leak`, `duplicate`) AND
+//! through the composable `run_checks` runner with `RulePack`, suppressions,
+//! `Health`, and `Baseline`/`DiffReport`.
 
 pub mod baseline;
 pub mod checks;
 pub mod coverage;
 pub mod liveness;
+pub mod packs;
 pub mod runner;
 
 pub use baseline::{Baseline, diff_baseline, diff_reports};

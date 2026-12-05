@@ -1,250 +1,344 @@
-# Authoring, Publishing, and Installing RulePacks
+# Rule Packs Guide: Project Knowledge, Graph Assertions & Composition
 
-A `RulePack` is a purely declarative set of rules telling `kndo`'s liveness engine how a framework, runtime, or internal convention invokes symbols indirectly (decorators, annotations, base classes, naming conventions, lifecycle hooks) so `kndo` never reports false positives and traces reachability through framework entrypoints.
+`kndo`'s **RulePack** system is a purely declarative TOML/JSON configuration model (`kndo_model::RulePack`) that teaches `kndo` about runtimes, package managers, tooling, frameworks, architectural boundaries, metrics, and code patterns — with **zero scripting runtime** and **zero coupling to `kndo` internals**.
 
-`RulePack`s have **zero coupling to `kndo`'s internals**: they are plain data (`kndo_model::RulePack`) serializable to TOML or JSON. Anyone can author and distribute a pack from an independent repository in two ways:
+Every rule pack can contain three declarative sections:
 
-1. **Declarative file pack (`.toml` or `.json`)** — works with the `kndo` CLI, `kndo-mcp`, `kndo.toml`, and Rust embedders with **zero Rust compilation**.
-2. **Rust crate pack (`kndo-pack-*`)** — depends only on the tiny `kndo-model` crate (no Tree-sitter grammars) and installs via `cargo add`.
-
----
-
-## 1. RulePack Schema
-
-Every rule has three fields:
-
-- `id`: stable unique identifier (e.g. `"nestjs:controller"`).
-- `trigger`: matches a declaration or file in the `CodeGraph`:
-  - **`marker`** (`string`, `*` wildcards): matches any decorator, attribute, or annotation attached to the symbol (e.g. `"*Controller"`, `"app.*"`, `"*tokio::main*"`).
-  - **`name`** (`{ pattern, test_files_only }`): matches the symbol's name (`*` wildcards), optionally restricted to test files.
-  - **`inherits-from`** (`{ base, member? }`): matches types extending/implementing `base` (`*` wildcards), or a specific `member` method/field on any subtype of `base` (e.g. `base = "View"`, `member = "body"`).
-  - **`file-path`** (`string`, `*` wildcards): matches a project-relative file path (e.g. `"*vite.config.*"`, `"*app/*page.*"`, `"*.stories.*"`), rooting the file itself and its top-level exported symbols.
-- `extends` (optional `string[]` on `RulePack`): recursively composes parent packs (built-in store names or other loaded custom packs) before this pack's own rules. Diamond dependencies are deduplicated and cycles terminate safely.
-- `description` & `ecosystem` (optional `string` metadata): displayed by `kndo packs`.
-- `effect`: how matching symbols participate in single-pass liveness:
-  - `"production-root"`: roots the symbol (and everything it calls) with `PRODUCTION` reachability.
-  - `"test-root"`: roots the symbol with `TEST` reachability.
-  - `"tooling-root"`: roots the symbol with `TOOLING` reachability.
-  - `"witness"`: keeps a member alive **only if its enclosing owner type is alive** (ideal for lifecycle hooks like React `render` or SwiftUI `View.body` — dead components are still caught!).
-  - `"exempt"`: exempts the symbol from `unused` / `untested` / `crap` without propagating production reachability.
+1. **Project Knowledge**: `[workspace]`, `[runtime]`, `[[files]]`, `[[configs]]`, `[[implied_deps]]`, `[[liveness]]`.
+2. **Graph Assertions**: `[[boundaries]]`, `[[metrics]]`, `[[patterns]]` (emitting first-class `boundary`, `metric`, and `pattern` findings with `rule_id`).
+3. **Overrides**: `[overrides]` (`disable_checks`, `disable_rules`, `severity`, `exempt_paths`, `exempt_symbols`).
 
 ---
 
-## 2. Option A — Standalone TOML / JSON Pack (Installable Without Rust)
+## 1. Zero-Ceremony Local Packs (`.kndo/packs/*.toml`)
 
-### Create a pack repository (e.g. `github.com/acme/kndo-pack-nestjs`)
-
-Create `kndo-pack.toml` at the repository root:
+Drop any `.toml` file into `.kndo/packs/` and `kndo` discovers and activates it automatically across CLI, `--diff`, `--staged`, `kndo-mcp`, and Rust library consumers:
 
 ```toml
-name = "nestjs"
+# .kndo/packs/architecture.toml
+# [pack] is optional; id defaults to "architecture" (filename stem) and is active by default.
 
-[[rules]]
-id = "nestjs:module"
-effect = "production-root"
-[rules.trigger]
-marker = "*Module"
+[[boundaries]]
+id = "no-ui-to-db"
+description = "UI modules must not import database internals directly"
+severity = "error"
+from = ["src/ui/**"]
+forbid_imports_to = ["src/db/**"]
 
-[[rules]]
-id = "nestjs:controller"
-effect = "production-root"
-[rules.trigger]
-marker = "*Controller"
-
-[[rules]]
-id = "nestjs:injectable"
-effect = "production-root"
-[rules.trigger]
-marker = "*Injectable"
-
-[[rules]]
-id = "nestjs:route"
-effect = "production-root"
-[rules.trigger]
-marker = "*Get"
-
-[[rules]]
-id = "nestjs:lifecycle-init"
-effect = "witness"
-[rules.trigger.inherits-from]
-base = "OnModuleInit"
-member = "onModuleInit"
+[[patterns]]
+id = "no-eval"
+severity = "warning"
+forbid_calls = ["eval"]
 ```
 
-Equivalent JSON (`kndo-pack.json`):
+- All sections are optional — declare only what you need.
+- Edits to `.kndo/packs/*.toml` trigger automatic live reload in `kndo-mcp`.
+- Opt out of any auto-discovered or built-in pack via `disable_packs = ["architecture"]` in `kndo.toml`.
 
-```json
-{
-  "name": "nestjs",
-  "rules": [
-    {
-      "id": "nestjs:controller",
-      "trigger": { "marker": "*Controller" },
-      "effect": "production-root"
-    },
-    {
-      "id": "nestjs:lifecycle-init",
-      "trigger": {
-        "inherits-from": { "base": "OnModuleInit", "member": "onModuleInit" }
-      },
-      "effect": "witness"
-    }
-  ]
-}
-```
+---
 
-### Distribute it from another repository
+## 2. Project Configuration (`kndo.toml`)
 
-Because it is just a data file, you can publish it through whatever ecosystem your consumers already use:
-
-- **npm package** (`@acme/kndo-pack-nestjs` containing `kndo-pack.toml`):
-  ```sh
-  npm install --save-dev @acme/kndo-pack-nestjs
-  ```
-- **Git submodule / vendored file**:
-  ```sh
-  git submodule add https://github.com/acme/kndo-pack-nestjs .kndo-packs/nestjs
-  ```
-- **Direct file in repo** (for internal team conventions): `./packs/acme.toml`.
-
-### Install & enable it in any project
-
-In `kndo.toml`:
+`kndo.toml` uses the exact same `RulePack` schema at the root, plus three project-level settings:
 
 ```toml
-presets = ["react"]
-pack_files = [
-  "node_modules/@acme/kndo-pack-nestjs/kndo-pack.toml",
-  "./packs/internal-jobs.toml",
+# Automatically activate built-in packs whose [pack.detect] matches this repo (default: true)
+auto_packs = true
+
+# Opt out of specific auto-detected or .kndo/packs/*.toml packs by ID
+disable_packs = ["version-skew-pack"]
+
+# CRAP complexity-risk threshold when running with --coverage (default: 30.0)
+crap_threshold = 30.0
+
+[pack]
+extends = ["nextjs", "./packs/team-rules.toml"]
+
+[overrides]
+disable_checks = ["version-skew"]
+disable_rules = ["max-fan-out"]
+exempt_paths = ["src/generated/**"]
+exempt_symbols = ["*LegacyAdapter*"]
+
+[overrides.severity]
+no-ui-to-db = "error"
+```
+
+Run `kndo init .` to generate a clean starter `kndo.toml`. Unknown top-level keys are rejected with an actionable error.
+
+---
+
+## 3. Atomic `[pack.detect]` & DAG `extends` Composition
+
+### Pack Metadata & `[pack.detect]`
+
+```toml
+[pack]
+id = "acme-nextjs"
+name = "Acme Next.js"
+description = "Acme internal Next.js conventions and boundaries"
+ecosystem = "js"   # Family: "js", "python", "jvm", "rust", "go", "swift"
+extends = [
+  "nextjs",
+  { pack = "./shared-rules.toml", only = ["boundaries", "no-eval"], disable = ["noisy-rule"] },
 ]
+only = []          # Optional allowlist of section names or rule IDs
+disable = []       # Optional list of inherited section names or rule IDs to suppress
+
+[pack.detect]
+any_dependencies = ["next"]
+all_dependencies = ["react", "react-dom"]
+any_files = ["next.config.*"]
+any_imports = ["next/*"]
+any_markers = ["use client"]
+any_ecosystems = ["js"]
 ```
 
-Or pass it directly via CLI:
+- **Logical AND across predicates**: all non-empty `[pack.detect]` fields must match for the pack to auto-detect.
+- **Keyword shortcuts**:
+  - `detect = "always"` — always active when `auto_packs = true`.
+  - `detect = "from-extends"` — active when `extends` is non-empty and at least one parent pack detects as active.
+- **Defaults when `detect` is omitted**: `false` for built-in store packs (opt-in/abstract unless extended or passed via `--pack`), `true` for `.kndo/packs/*.toml` and `kndo.toml`.
+
+### DAG Inheritance, Partial Reuse & Precedence
+
+- **Arbitrary DAG `extends`**: parents expand before children in topological post-order with cycle protection and diamond deduplication.
+- **Relative path references**: `"./base.toml"` or `"../shared/pack.toml"` resolve relative to the referencing pack file.
+- **Partial reuse (`only` & `disable`)**: filter by section names (`workspace`, `runtime`, `files`, `configs`, `implied_deps`, `liveness`, `boundaries`, `metrics`, `patterns`, `overrides`) or specific rule `id`s, either per-edge (`{ pack = "...", only = [...], disable = [...] }`) or on `[pack]`.
+- **Child-overrides-parent precedence**: when a child pack defines a rule with the same non-empty `id` as a parent, the child's definition wins.
+
+Inspect any pack's resolved DAG chain and effective rules:
 
 ```sh
-kndo check . --pack node_modules/@acme/kndo-pack-nestjs/kndo-pack.toml
-```
-
-Or load it from Rust:
-
-```rust
-let pack = kndo::load_rule_pack("packs/nestjs.toml")?;
-let report = ws.check(kndo::analyze::CheckOptions::default().with_rule_pack(pack));
+kndo packs .
+kndo packs . --detected
+kndo packs inspect nextjs
+kndo packs inspect architecture --path . --format json
 ```
 
 ---
 
-## 3. Option B — Distributable Rust Crate Pack (`cargo add`)
+## 4. Ecosystem, Framework & Project Knowledge
 
-For Rust consumers embedding `kndo`, publish a lightweight crate depending **only** on `kndo-model`:
+### `[workspace]`
+
+Controls monorepo/workspace discovery and exclusions during graph assembly:
 
 ```toml
-# Cargo.toml of `kndo-pack-nestjs`
-[package]
-name = "kndo-pack-nestjs"
-version = "0.1.0"
-edition = "2024"
+[workspace]
+config_files = ["pnpm-workspace.yaml"]
+member_paths = ["packages.*"]
+dep_policy = "inherit-root-dev-deps"   # or "strict-per-unit"
+ignore_dirs = [".next", "out"]
+entry_globs = ["app/**/page.tsx"]
 
-[dependencies]
-kndo-model = "0.1"
-smol_str = "0.3"
+[[workspace.subpackage_kinds]]
+pattern = "examples/*"
+kind = "example"                       # "library" | "application" | "test" | "example" | "tooling"
 ```
 
-```rust
-// src/lib.rs of `kndo-pack-nestjs`
-use kndo_model::{Rule, RuleEffect, RulePack, RuleTrigger};
-use smol_str::SmolStr;
+### `[runtime]`
 
-pub fn pack() -> RulePack {
-    RulePack {
-        name: SmolStr::new_static("nestjs"),
-        description: Some(SmolStr::new_static("NestJS decorators and lifecycle hooks")),
-        ecosystem: Some(SmolStr::new_static("npm")),
-        extends: vec![],
-        rules: vec![
-            Rule {
-                id: SmolStr::new_static("nestjs:controller"),
-                trigger: RuleTrigger::Marker(SmolStr::new_static("*Controller")),
-                effect: RuleEffect::ProductionRoot,
-            },
-            Rule {
-                id: SmolStr::new_static("nestjs:on-module-init"),
-                trigger: RuleTrigger::InheritsFrom {
-                    base: SmolStr::new_static("OnModuleInit"),
-                    member: Some(SmolStr::new_static("onModuleInit")),
-                },
-                effect: RuleEffect::Witness,
-            },
-        ],
-    }
-}
+Extends the language's runtime/stdlib knowledge cleanly without touching `kndo-languages` Rust code:
+
+```toml
+[runtime]
+builtin_types = ["JSX"]
+builtin_values = ["fetch"]
+stdlib_modules = ["node:fs"]
+stdlib_prefixes = ["node:"]
+universal_members = ["toString"]
+ignore_dirs = [".turbo"]
 ```
 
-Consumers install and wire it in two lines:
+### `[[files]]`
+
+Assigns `FileRole` (`production`, `test`, `fixture`, `example`, `docs`, `tooling`, `bench`, `generated`) and/or liveness `effect` by path glob:
+
+```toml
+[[files]]
+id = "app-fixtures"
+pattern = "**/fixtures/**"
+role = "fixture"
+effect = "tooling-root"
+```
+
+### `[[configs]]`
+
+Language-agnostic structured config extractors run during graph assembly:
+
+- `extractor`: `"json"` (`"jsonc"`, `"json-path"`), `"yaml"` (`"yaml-path"`), `"toml"` (`"toml-path"`), `"css_at_rule"`, `"source-imports-and-strings"`, `"line-list"`.
+- `emit`: `"tool-invocation"`, `"launched-file"`, `"path-alias"`, `"dependency"`, `"entry"`, `"file-role"`.
+- Optional: `emit_value`, `role`, `strip_prefix`, `add_prefix`.
+
+```toml
+[[configs]]
+id = "next-config-entries"
+files = ["next.config.*"]
+extractor = "source-imports-and-strings"
+paths = ["./*"]
+emit = "launched-file"
+strip_prefix = "./"
+add_prefix = "src/"
+```
+
+### `[[implied_deps]]`
+
+Models peer/generated dependencies so `unused-dependency` and `undeclared-dependency` stay accurate:
+
+```toml
+[[implied_deps]]
+id = "prisma-client"
+when_dep = "prisma"
+when_file = "prisma/schema.prisma"
+implies = ["@prisma/client"]
+satisfies_unused = true
+satisfies_undeclared = true
+```
+
+### `[[liveness]]`
+
+Seeds reachability roots, witnesses, and exemptions from symbols or files:
+
+- `effect`: `"production-root"`, `"test-root"`, `"tooling-root"`, `"witness"`, `"exempt"`.
+- `roles`: optional `FileRole` filter (`["production"]`, `["test"]`, etc.).
+- `trigger`:
+  - `marker = "*Controller"` (decorators, attributes, annotations)
+  - `name = { pattern = "GET", roles = ["production"] }`
+  - `inherits-from = { base = "Component", member = "render" }`
+  - `file-path = "*app/*page.*"`
+
+---
+
+## 5. Declarative Graph Assertions
+
+Graph assertion rules evaluate directly over the resolved `CodeGraph` and emit first-class `Finding`s for `boundary`, `metric`, and `pattern`:
+
+### `[[boundaries]]` (`Check::Boundary`)
+
+```toml
+[[boundaries]]
+id = "no-ui-to-db"
+description = "UI layer must not import DB layer or pg directly"
+severity = "error"                     # "error" | "warning" | "info"
+from = ["src/ui/**"]
+forbid_imports_to = ["src/db/**"]
+allow_only_imports_to = ["src/shared/**"]
+forbid_packages = ["pg"]
+public_entries_only = true
+roles = ["production"]
+```
+
+### `[[metrics]]` (`Check::Metric`)
+
+```toml
+[[metrics]]
+id = "max-fan-out"
+description = "Keep file import fan-out bounded"
+severity = "warning"
+target = "file"                        # "file" | "dir" | "symbol" | "unit" | "repo"
+measure = "fan-out"                    # "fan-out" | "fan-in" | "blast-radius" | "cyclomatic" | "param-count" | "unit-deps" | "file-count" | "count"
+max = 15
+scope = ["src/**"]
+roles = ["production"]
+```
+
+### `[[patterns]]` (`Check::Pattern`)
+
+```toml
+[[patterns]]
+id = "no-deprecated-calls"
+description = "Disallow eval, deprecated cross-file calls, long names, and unannotated controllers"
+severity = "warning"
+scope = ["src/**"]
+roles = ["production"]
+forbid_calls = ["eval", { marker = "deprecated" }]
+forbid_extensions = [".tmp.ts"]
+max_name_len = 64
+
+[patterns.match_symbol]
+kind = "function"                      # "function" | "method" | "type" | "field" | "enum-variant" | "variable" | "module" | "css-class" | "css-var" | "css-keyframes"
+name = "handle*"
+visibility = "exported"
+
+[patterns.require]
+visibility = "exported"
+max_params = 5
+marker = "*Handler*"
+return_type = "Response*"
+```
+
+---
+
+## 6. `[overrides]` & Inline `kndo-ignore`
+
+Use `[overrides]` in `kndo.toml` or any pack to tune severity or exempt specific checks, rules, paths, or symbols:
+
+```toml
+[overrides]
+disable_checks = ["version-skew"]
+disable_rules = ["max-fan-out"]
+exempt_paths = ["src/legacy/**"]
+exempt_symbols = ["*Compat*"]
+
+[overrides.severity]
+no-ui-to-db = "error"
+```
+
+Suppress individual declarations or lines in any language comment using check names, `rule_id`s, comma-separated tokens, or `*`:
+
+```ts
+// kndo-ignore: unused, no-legacy-calls -- temporary compatibility bridge
+export function legacyBridge() {}
+
+// kndo-ignore: no-ui-to-db
+import { queryDb } from '../db/repo';
+```
+
+---
+
+## 7. Built-in Rule Pack Catalog
+
+Built-in packs live under `crates/kndo-languages/data/packs/` and are organized into five categories:
+
+| Category | Examples | Purpose |
+|---|---|---|
+| `runtimes` | `node`, `bun`, `deno` | JS/TS runtime globals, built-in module prefixes, and config hooks |
+| `package_managers` | `pnpm`, `yarn`, `uv`, `poetry`, `gradle` | Workspace globs, dependency policies, and lockfile/config conventions |
+| `tooling` | `pytest`, `vitest`, `jest`, `eslint`, `ruff` | Test runners, linters, bundlers, and tool-config entrypoints |
+| `docs` | `storybook`, `typedoc`, `mkdocs`, `docc` | Documentation generators, story files, and example roots |
+| `frameworks` | `react`, `nextjs`, `vite`, `fastapi`, `pydantic`, `spring`, `swiftui`, `serde` | Framework entrypoints, decorators, lifecycle witnesses, and build directories |
+
+Browse all built-in and local packs on your project:
 
 ```sh
-cargo add kndo kndo-pack-nestjs
+kndo packs .
+kndo packs . --detected
+kndo packs inspect nextjs
+kndo check . --pack react --pack ./packs/team.toml
 ```
 
+---
+
+## 8. Embedding & Unit-Testing Packs in Rust
+
 ```rust
+let pack = kndo::load_rule_pack("packs/team.toml")?;
 let ws = kndo::Kndo::builder()
     .source(kndo::DiskSource::new(".")?)
-    .with_rule_pack(kndo_pack_nestjs::pack())
+    .with_pack(pack)
     .build()?;
+let report = ws.check(kndo::analyze::CheckOptions::default());
 ```
 
----
-
-## 4. Built-in RulePack Store (36 Presets) & Auto-Detection
-
-`kndo` ships with **36 curated, composable presets** in `kndo::rule_packs` across all 6 ecosystems:
-
-| Ecosystem | Built-in Presets |
-|---|---|
-| **JS / TS (`npm`)** | `react`, `nextjs` *(extends `react`)*, `vite`, `vitest`, `jest`, `playwright`, `storybook`, `vue`, `nuxt` *(extends `vue`)*, `svelte`, `angular`, `nestjs`, `express`, `prisma`, `astro` |
-| **Python** | `fastapi` *(extends `pydantic`)*, `flask`, `django`, `pytest`, `celery`, `pydantic` |
-| **JVM (Java & Kotlin)** | `spring`, `ktor`, `quarkus`, `junit`, `android` |
-| **Rust (`cargo`)** | `axum` *(extends `tokio`)*, `actix`, `tokio`, `clap`, `serde` |
-| **Go** | `gin`, `cobra`, `grpc` |
-| **Swift** | `swiftui`, `uikit` |
-
-Discover and inspect presets for any repo:
-
-```sh
-kndo packs .            # list all 36 store packs and mark [detected] ones
-kndo packs . --detected # show only packs auto-detected from manifests/imports
-kndo init .             # generate kndo.toml pre-populated with detected presets
-```
-
-Compose your own company pack on top of store packs:
-
-```toml
-name = "acme-web"
-description = "Acme internal Next.js + Prisma + Storybook stack"
-ecosystem = "npm"
-extends = ["nextjs", "prisma", "storybook"]
-
-[[rules]]
-id = "acme:cron"
-effect = "production-root"
-[rules.trigger]
-marker = "*AcmeCron*"
-```
-
-Detected presets are enabled automatically by default (`auto_presets = true`); customize via `kndo.toml` (`presets = [...]` or `auto_presets = false`), CLI (`--preset ...`), or Rust (`kndo::rule_packs::nextjs()`).
-
----
-
-## 5. Testing a Custom Pack
-
-Because `Kndo::from_memory` runs the full pipeline without touching disk, you can unit-test any pack in milliseconds:
+Or test any pack purely in memory with `Kndo::from_memory`:
 
 ```rust
 let ws = kndo::Kndo::from_memory([
-    ("kndo.toml", b"pack_files = [\"./kndo-pack.toml\"]\n".as_slice()),
-    ("kndo-pack.toml", include_bytes!("../kndo-pack.toml").as_slice()),
-    ("src/users.controller.ts", b"@Controller()\nexport class UsersController {}\n".as_slice()),
+    (".kndo/packs/arch.toml", include_bytes!("../.kndo/packs/arch.toml").as_slice()),
+    ("package.json", br#"{"name":"demo","private":true,"main":"src/index.ts"}"#.as_slice()),
+    ("src/index.ts", b"export function main() {}\n".as_slice()),
 ])?;
-let report = ws.check(kndo::analyze::CheckOptions::only([kndo::Check::Unused]));
+let report = ws.check(kndo::analyze::CheckOptions::only([kndo::Check::Boundary]));
 assert!(report.findings.is_empty());
 ```

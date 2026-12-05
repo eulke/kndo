@@ -1,0 +1,43 @@
+[pack]
+id = "hummingbird"
+name = "Hummingbird"
+description = "Hummingbird ApplicationProtocol and RouterController route registration"
+ecosystem = "swift"
+
+[pack.detect]
+any_imports = ["Hummingbird"]
+
+[[liveness]]
+id = "hummingbird:app-protocol"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "ApplicationProtocol"
+
+[[liveness]]
+id = "hummingbird:build-application"
+effect = "production-root"
+roles = ["production"]
+[liveness.trigger.name]
+pattern = "buildApplication"
+roles = ["production"]
+
+[[liveness]]
+id = "hummingbird:router-controller"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "RouterController"
+member = "addRoutes"
+
+[[liveness]]
+id = "hummingbird:router-middleware"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "RouterMiddleware"
+member = "handle"
+
+[[liveness]]
+id = "hummingbird:middleware-protocol"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "MiddlewareProtocol"
+member = "handle"

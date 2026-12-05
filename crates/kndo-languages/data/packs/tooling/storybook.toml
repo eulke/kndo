@@ -1,0 +1,35 @@
+[pack]
+id = "storybook"
+name = "Storybook"
+description = "Storybook stories, .storybook configs, and addon implied deps"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["storybook", "@storybook/*"]
+
+[[files]]
+id = "storybook:stories"
+pattern = "*.stories.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[files]]
+id = "storybook:config-dir"
+pattern = "**/.storybook/**"
+role = "tooling"
+effect = "tooling-root"
+
+[[configs]]
+id = "storybook:pkg-script"
+files = ["package.json", "**/package.json"]
+extractor = "source-imports-and-strings"
+paths = ["storybook *", "* storybook *", "sb *"]
+emit = "tool-invocation"
+emit_value = "storybook"
+
+[[implied_deps]]
+id = "storybook:addons"
+when_dep = "@storybook/*"
+implies = ["@storybook/*", "storybook"]
+satisfies_unused = true
+satisfies_undeclared = false

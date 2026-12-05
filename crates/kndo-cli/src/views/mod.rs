@@ -7,7 +7,7 @@ pub mod health;
 pub mod help;
 pub mod misc;
 
-use kndo::{LineSpan, Subject, Workspace};
+use kndo::{Finding, LineSpan, Subject, Workspace};
 use surco_cli::{ColorWhen, Terminal, TerminalEnv};
 use surco_core::{Doc, Glyphs, InAscii, Surface};
 use surco_markdown::Markdown;
@@ -93,6 +93,14 @@ pub fn counted(n: usize, singular: &str) -> String {
     format!("{n} {singular}s")
 }
 
+/// Label a finding by its check, plus the pack rule ID (`metric/max-params`) when a rule raised it.
+pub fn finding_label(f: &Finding) -> String {
+    match &f.rule_id {
+        Some(rid) => format!("{}/{rid}", f.check.as_str()),
+        None => f.check.as_str().to_string(),
+    }
+}
+
 /// Format a `Subject` concisely for `FindingRow` / `Table` rows.
 pub fn format_subject_short(subject: &Subject, lines: Option<LineSpan>) -> String {
     match subject {
@@ -123,6 +131,7 @@ pub fn format_subject_short(subject: &Subject, lines: Option<LineSpan>) -> Strin
             None => format!("{path} › {specifier}"),
         },
         Subject::Cycle { files } => format_cycle_chain(files),
+        Subject::Unit { .. } | Subject::Dir { .. } | Subject::Repo => subject.render(),
     }
 }
 

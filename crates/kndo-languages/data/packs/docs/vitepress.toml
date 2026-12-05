@@ -1,0 +1,24 @@
+[pack]
+id = "vitepress"
+name = "VitePress"
+description = "VitePress documentation directories and generated cache/dist assets"
+ecosystem = "js"
+
+[pack.detect]
+any_files = ["**/.vitepress/**"]
+
+[[files]]
+id = "vitepress:config"
+pattern = "**/.vitepress/**"
+role = "docs"
+effect = "tooling-root"
+
+[[files]]
+id = "vitepress:cache"
+pattern = "**/.vitepress/cache/**"
+role = "generated"
+
+[[files]]
+id = "vitepress:dist"
+pattern = "**/.vitepress/dist/**"
+role = "generated"

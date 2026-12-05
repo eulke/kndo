@@ -1,0 +1,30 @@
+[pack]
+id = "xctest"
+name = "XCTest"
+description = "XCTest test* methods and XCTestCase setUp/tearDown witnesses"
+ecosystem = "swift"
+
+[pack.detect]
+any_imports = ["XCTest"]
+
+[[liveness]]
+id = "xctest:test-method"
+effect = "test-root"
+roles = ["test"]
+[liveness.trigger.name]
+pattern = "test*"
+roles = ["test"]
+
+[[liveness]]
+id = "xctest:setup"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "XCTestCase"
+member = "setUp*"
+
+[[liveness]]
+id = "xctest:teardown"
+effect = "witness"
+[liveness.trigger.inherits-from]
+base = "XCTestCase"
+member = "tearDown*"

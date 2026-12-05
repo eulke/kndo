@@ -1,12 +1,12 @@
 //! Swift Package Manager manifest reader (`Package.swift`).
 
 use kndo_model::{
-    DepScope, DependencySpec, ManifestData, ManifestRole, ProjectPath, PublishedSurface, UnitKind,
+    ApiSurface, DepScope, DependencySpec, ManifestData, ManifestRole, ProjectPath, UnitKind,
     UnitSpec, WorkspaceDepPolicy,
 };
 use kndo_syntax::ManifestReader;
 use smol_str::SmolStr;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub struct SwiftManifestReader;
 
@@ -16,7 +16,7 @@ impl ManifestReader for SwiftManifestReader {
     }
 
     fn ignored_dirs(&self) -> &'static [&'static str] {
-        &[".build", ".swiftpm", "DerivedData", "Pods", "Carthage"]
+        &[".build", ".swiftpm", "DerivedData"]
     }
 
     fn manifest_filenames(&self) -> &'static [&'static str] {
@@ -40,6 +40,238 @@ impl ManifestReader for SwiftManifestReader {
             return ManifestData::default();
         };
         parse_package_swift(path, text)
+    }
+
+    fn parse_workspace(
+        &self,
+        all_paths: &[ProjectPath],
+        read_file: &dyn Fn(&ProjectPath) -> Option<Vec<u8>>,
+    ) -> ManifestData {
+        let mut data = ManifestData::default();
+        let mut explicit_path_units: Vec<bool> = Vec::new();
+        let mut pkg_roots: Vec<ProjectPath> = Vec::new();
+
+        for path in all_paths {
+            if !self.claims(path) {
+                continue;
+            }
+            let Some(bytes) = read_file(path) else {
+                continue;
+            };
+            if path.file_name().starts_with("Package@swift-") {
+                data.launched_files.push(path.clone());
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            let clean = strip_swift_comments(text);
+            let md = parse_package_swift(path, text);
+            let pkg_root = ProjectPath::new(path.dir());
+            for u in &md.units {
+                let has_explicit = clean.contains(&format!("name: \"{}\"", u.name))
+                    && has_explicit_target_path(&clean, u.name.as_str());
+                explicit_path_units.push(has_explicit);
+                pkg_roots.push(pkg_root.clone());
+            }
+            data.units.extend(md.units);
+            data.path_aliases.extend(md.path_aliases);
+            data.launched_files.extend(md.launched_files);
+            data.tool_invocations.extend(md.tool_invocations);
+            data.workspace_members.extend(md.workspace_members);
+            data.incomplete.extend(md.incomplete);
+        }
+
+        // Legacy `Source/<Target>` (or `Source/` for single library target) fallback when `Sources/<Target>` has no files.
+        let lib_count = data
+            .units
+            .iter()
+            .filter(|u| u.kind == UnitKind::Library)
+            .count();
+        for (idx, unit) in data.units.iter_mut().enumerate() {
+            if explicit_path_units.get(idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let has_swift_in = |dir: &ProjectPath| -> bool {
+                let prefix = dir.as_str();
+                all_paths.iter().any(|p| {
+                    p.extension() == Some("swift")
+                        && (prefix.is_empty()
+                            || (p.as_str().starts_with(prefix)
+                                && p.as_str().as_bytes().get(prefix.len()) == Some(&b'/')))
+                })
+            };
+            if has_swift_in(&unit.root_dir) {
+                continue;
+            }
+            let pkg_root = &pkg_roots[idx];
+            if unit
+                .root_dir
+                .as_str()
+                .ends_with(&format!("Sources/{}", unit.name))
+            {
+                let legacy_target = if pkg_root.as_str().is_empty() {
+                    ProjectPath::new(format!("Source/{}", unit.name))
+                } else {
+                    pkg_root.join(&format!("Source/{}", unit.name))
+                };
+                let legacy_flat = if pkg_root.as_str().is_empty() {
+                    ProjectPath::new("Source")
+                } else {
+                    pkg_root.join("Source")
+                };
+                let chosen = if has_swift_in(&legacy_target) {
+                    Some(legacy_target)
+                } else if lib_count == 1
+                    && unit.kind == UnitKind::Library
+                    && has_swift_in(&legacy_flat)
+                {
+                    Some(legacy_flat)
+                } else {
+                    None
+                };
+                if let Some(new_root) = chosen {
+                    let old_root = unit.root_dir.clone();
+                    unit.root_dir = new_root.clone();
+                    for entry in &mut unit.entries {
+                        if let Some(rest) = entry
+                            .as_str()
+                            .strip_prefix(old_root.as_str())
+                            .and_then(|r| r.strip_prefix('/'))
+                        {
+                            *entry = new_root.join(rest);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Scan unit `.swift` files for `@_exported import` / `public import` and forward transitively through `friends`.
+        let mut exported_by_unit: HashMap<SmolStr, Vec<SmolStr>> = HashMap::new();
+        for unit in &data.units {
+            let prefix = unit.root_dir.as_str();
+            let mut mods = Vec::new();
+            for p in all_paths {
+                if p.extension() != Some("swift") {
+                    continue;
+                }
+                let inside = prefix.is_empty()
+                    || (p.as_str().starts_with(prefix)
+                        && p.as_str().as_bytes().get(prefix.len()) == Some(&b'/'));
+                if !inside {
+                    continue;
+                }
+                if let Some(bytes) = read_file(p)
+                    && let Ok(src) = std::str::from_utf8(&bytes)
+                {
+                    collect_exported_swift_imports(src, &mut mods);
+                }
+            }
+            if !mods.is_empty() {
+                exported_by_unit.insert(unit.name.clone(), mods);
+            }
+        }
+
+        if !exported_by_unit.is_empty() {
+            // Compute transitive closure over `friends` up to depth 4.
+            let friends_map: HashMap<SmolStr, Vec<SmolStr>> = data
+                .units
+                .iter()
+                .map(|u| (u.name.clone(), u.friends.clone()))
+                .collect();
+            for unit in &mut data.units {
+                let mut visited: Vec<SmolStr> = Vec::new();
+                let mut queue: Vec<(SmolStr, usize)> =
+                    unit.friends.iter().map(|f| (f.clone(), 0usize)).collect();
+                while let Some((friend_name, depth)) = queue.pop() {
+                    if depth >= 4 || visited.contains(&friend_name) {
+                        continue;
+                    }
+                    visited.push(friend_name.clone());
+                    if let Some(mods) = exported_by_unit.get(&friend_name) {
+                        for m in mods {
+                            if !unit
+                                .dependencies
+                                .iter()
+                                .any(|d| d.matches_import(m.as_str(), Some('.')))
+                            {
+                                push_dep_unique(
+                                    &mut unit.dependencies,
+                                    DependencySpec {
+                                        name: m.clone(),
+                                        import_names: vec![m.clone()],
+                                        version: None,
+                                        scope: DepScope::Optional,
+                                        is_workspace_local: false,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    if let Some(next_friends) = friends_map.get(&friend_name) {
+                        for nf in next_friends {
+                            if !visited.contains(nf) {
+                                queue.push((nf.clone(), depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        data
+    }
+}
+
+fn has_explicit_target_path(clean_src: &str, target_name: &str) -> bool {
+    for ctor in [
+        ".target",
+        ".executableTarget",
+        ".testTarget",
+        ".macro",
+        ".plugin",
+        ".binaryTarget",
+        ".systemLibrary",
+    ] {
+        for body in extract_dot_calls(clean_src, ctor) {
+            if extract_labeled_string(body, "name") == Some(target_name)
+                && extract_labeled_string(body, "path").is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_exported_swift_imports(src: &str, out: &mut Vec<SmolStr>) {
+    let clean = strip_swift_comments(src);
+    for raw_line in clean.lines() {
+        let line = raw_line.trim();
+        let rest = line
+            .strip_prefix("@_exported ")
+            .or_else(|| line.strip_prefix("public "))
+            .map(str::trim_start);
+        let Some(after_attr) = rest else {
+            continue;
+        };
+        if let Some(after_imp) = after_attr.strip_prefix("import ") {
+            let trimmed = after_imp.trim_start();
+            // Skip `import struct Foo.Bar` -> take the root module name.
+            let mut toks = trimmed.split(|c: char| c.is_whitespace() || c == '.');
+            let first = toks.next().unwrap_or("");
+            let mod_name = if matches!(
+                first,
+                "typealias" | "struct" | "class" | "enum" | "protocol" | "let" | "var" | "func"
+            ) {
+                toks.next().unwrap_or("")
+            } else {
+                first
+            };
+            if !mod_name.is_empty() {
+                push_unique(out, SmolStr::new(mod_name));
+            }
+        }
     }
 }
 
@@ -79,7 +311,9 @@ fn parse_package_swift(path: &ProjectPath, text: &str) -> ManifestData {
     let mut data = ManifestData::default();
     data.launched_files.push(path.clone());
     let pkg_root = ProjectPath::new(path.dir());
-    let clean = strip_swift_comments(text);
+    let raw_clean = strip_swift_comments(text);
+    let clean = strip_context_env_blocks(&raw_clean);
+    let let_vars = collect_swift_let_bindings(&clean);
 
     // 1. Parse `.package(url: "...", ...)` / `.package(path: "...", ...)` declarations.
     let mut pkg_decls: Vec<SwiftPackageDecl> = Vec::new();
@@ -221,6 +455,8 @@ fn parse_package_swift(path: &ProjectPath, text: &str) -> ManifestData {
             for item in split_top_level_items(dep_arr) {
                 parse_target_dep_item(
                     item,
+                    &let_vars,
+                    0,
                     &pkg_decls,
                     dep_scope,
                     &mut pkg_used,
@@ -229,6 +465,18 @@ fn parse_package_swift(path: &ProjectPath, text: &str) -> ManifestData {
                     &mut friends,
                 );
             }
+        } else if let Some(dep_ident) = extract_labeled_ident(call_body, "dependencies") {
+            parse_target_dep_item(
+                dep_ident,
+                &let_vars,
+                0,
+                &pkg_decls,
+                dep_scope,
+                &mut pkg_used,
+                &mut pkg_products,
+                &mut target_deps,
+                &mut friends,
+            );
         }
 
         // Materialize per-package DependencySpecs (deduped) with product names in `import_names`.
@@ -287,11 +535,10 @@ fn parse_package_swift(path: &ProjectPath, text: &str) -> ManifestData {
                 SmolStr::new_static(".swiftpm"),
             ],
             entries,
-            published: is_published,
-            published_surface: if is_published {
-                PublishedSurface::AllExports
+            surface: if is_published {
+                ApiSurface::AllExports
             } else {
-                PublishedSurface::EntriesOnly
+                ApiSurface::Private
             },
             subpackage_separator: Some('.'),
             module_path: None,
@@ -352,8 +599,7 @@ fn parse_package_swift(path: &ProjectPath, text: &str) -> ManifestData {
                 SmolStr::new_static(".swiftpm"),
             ],
             entries: Vec::new(),
-            published: true,
-            published_surface: PublishedSurface::AllExports,
+            surface: ApiSurface::AllExports,
             subpackage_separator: Some('.'),
             module_path: None,
             dependencies: deps,
@@ -415,8 +661,11 @@ fn classify_target_kind(role: TargetRole, tname: &str, rel_dir: &str, pkg_root: 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_target_dep_item(
     item: &str,
+    let_vars: &HashMap<String, String>,
+    depth: usize,
     pkg_decls: &[SwiftPackageDecl],
     dep_scope: DepScope,
     pkg_used: &mut [bool],
@@ -425,6 +674,42 @@ fn parse_target_dep_item(
     friends: &mut Vec<SmolStr>,
 ) {
     let trimmed = item.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if depth < 4
+        && let Some(rhs) = let_vars.get(trimmed)
+    {
+        let rhs_trim = rhs.trim();
+        if rhs_trim.starts_with('[') && rhs_trim.ends_with(']') {
+            for sub in split_top_level_items(&rhs_trim[1..rhs_trim.len() - 1]) {
+                parse_target_dep_item(
+                    sub,
+                    let_vars,
+                    depth + 1,
+                    pkg_decls,
+                    dep_scope,
+                    pkg_used,
+                    pkg_products,
+                    target_deps,
+                    friends,
+                );
+            }
+        } else {
+            parse_target_dep_item(
+                rhs_trim,
+                let_vars,
+                depth + 1,
+                pkg_decls,
+                dep_scope,
+                pkg_used,
+                pkg_products,
+                target_deps,
+                friends,
+            );
+        }
+        return;
+    }
     if let Some((ctor, body)) = parse_leading_dot_call(trimmed) {
         match ctor {
             ".product" => {
@@ -513,7 +798,12 @@ fn push_dep_unique(deps: &mut Vec<DependencySpec>, spec: DependencySpec) {
 }
 
 fn parse_leading_dot_call(item: &str) -> Option<(&str, &str)> {
-    let trimmed = item.trim();
+    let mut trimmed = item.trim();
+    if let Some(rest) = trimmed.strip_prefix("Target.Dependency") {
+        trimmed = rest.trim_start();
+    } else if let Some(rest) = trimmed.strip_prefix("Target") {
+        trimmed = rest.trim_start();
+    }
     if !trimmed.starts_with('.') {
         return None;
     }
@@ -754,6 +1044,211 @@ fn extract_all_labeled_bracket_lists<'a>(body: &'a str, label: &str) -> Vec<&'a 
         pos = abs + pat.len();
     }
     out
+}
+
+fn strip_context_env_blocks(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let bytes = src.as_bytes();
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"if")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+            && bytes.get(i + 2).is_some_and(|b| b.is_ascii_whitespace())
+        {
+            // Look ahead to the `{` of this `if` condition.
+            let mut j = i + 2;
+            let mut in_str = false;
+            let mut brace_pos = None;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_str {
+                    if b == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_str = false;
+                    }
+                } else if b == b'"' {
+                    in_str = true;
+                } else if b == b'{' {
+                    brace_pos = Some(j);
+                    break;
+                } else if b == b'\n' && bytes[i..j].contains(&b';') {
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(bp) = brace_pos
+                && src[i..bp].contains("Context.environment")
+                && let Some(close) = find_matching_delim(src, bp, b'{', b'}')
+            {
+                i = close + 1;
+                continue;
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn collect_swift_let_bindings(src: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut in_str = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_str = true;
+                i += 1;
+            }
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'l' if brace_depth == 0
+                && paren_depth == 0
+                && bracket_depth == 0
+                && bytes[i..].starts_with(b"let")
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+                && bytes.get(i + 3).is_some_and(|c| c.is_ascii_whitespace()) =>
+            {
+                let mut cur = i + 3;
+                while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                    cur += 1;
+                }
+                let name_start = cur;
+                while cur < bytes.len()
+                    && (bytes[cur].is_ascii_alphanumeric() || bytes[cur] == b'_')
+                {
+                    cur += 1;
+                }
+                let var_name = &src[name_start..cur];
+                if !var_name.is_empty() && var_name != "package" {
+                    // Find `=` before newline/brace.
+                    let mut eq_pos = None;
+                    let mut scan = cur;
+                    while scan < bytes.len() && bytes[scan] != b'\n' && bytes[scan] != b';' {
+                        if bytes[scan] == b'=' {
+                            eq_pos = Some(scan);
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    if let Some(ep) = eq_pos {
+                        let mut rhs_start = ep + 1;
+                        while rhs_start < bytes.len() && bytes[rhs_start].is_ascii_whitespace() {
+                            rhs_start += 1;
+                        }
+                        let mut end = rhs_start;
+                        let mut d_p = 0usize;
+                        let mut d_b = 0usize;
+                        let mut d_c = 0usize;
+                        let mut r_str = false;
+                        while end < bytes.len() {
+                            let rb = bytes[end];
+                            if r_str {
+                                if rb == b'\\' {
+                                    end += 2;
+                                    continue;
+                                }
+                                if rb == b'"' {
+                                    r_str = false;
+                                }
+                            } else {
+                                match rb {
+                                    b'"' => r_str = true,
+                                    b'(' => d_p += 1,
+                                    b')' => d_p = d_p.saturating_sub(1),
+                                    b'[' => d_b += 1,
+                                    b']' => d_b = d_b.saturating_sub(1),
+                                    b'{' => d_c += 1,
+                                    b'}' => d_c = d_c.saturating_sub(1),
+                                    b'\n' | b';' if d_p == 0 && d_b == 0 && d_c == 0 => break,
+                                    _ => {}
+                                }
+                            }
+                            end += 1;
+                        }
+                        let rhs = src[rhs_start..end].trim();
+                        if !rhs.is_empty() {
+                            map.insert(var_name.to_string(), rhs.to_string());
+                        }
+                        i = end;
+                        continue;
+                    }
+                }
+                i += 3;
+            }
+            _ => i += 1,
+        }
+    }
+    map
+}
+
+fn extract_labeled_ident<'a>(body: &'a str, label: &str) -> Option<&'a str> {
+    let pat = format!("{label}:");
+    let mut pos = 0;
+    let bytes = body.as_bytes();
+    while let Some(idx) = body[pos..].find(&pat) {
+        let abs = pos + idx;
+        if abs > 0 {
+            let prev = bytes[abs - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                pos = abs + pat.len();
+                continue;
+            }
+        }
+        let rest = body[abs + pat.len()..].trim_start();
+        let ident_len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        if ident_len > 0 {
+            return Some(&rest[..ident_len]);
+        }
+        pos = abs + pat.len();
+    }
+    None
 }
 
 fn extract_all_quoted_strings(s: &str) -> Vec<&str> {

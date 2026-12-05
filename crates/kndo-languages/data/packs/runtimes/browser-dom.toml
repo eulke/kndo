@@ -1,0 +1,78 @@
+[pack]
+id = "browser-dom"
+name = "Browser DOM"
+description = "Browser DOM globals and universal Element/Document/Event members"
+ecosystem = "js"
+
+[pack.detect]
+any_files = ["*.html", "**/*.html", "*.htm", "**/*.htm", "package.json"]
+
+[runtime]
+builtin_types = [
+  "CustomEvent",
+  "DOMParser",
+  "DocumentFragment",
+  "EventTarget",
+  "IntersectionObserver",
+  "MutationObserver",
+  "NodeList",
+  "ResizeObserver",
+  "ShadowRoot",
+]
+universal_members = [
+  "addEventListener",
+  "appendChild",
+  "blur",
+  "childNodes",
+  "children",
+  "classList",
+  "click",
+  "clientHeight",
+  "clientWidth",
+  "cloneNode",
+  "closest",
+  "contains",
+  "dataset",
+  "dispatchEvent",
+  "firstChild",
+  "focus",
+  "getAttribute",
+  "getBoundingClientRect",
+  "getElementById",
+  "getElementsByClassName",
+  "getElementsByTagName",
+  "hasAttribute",
+  "innerHTML",
+  "innerText",
+  "insertBefore",
+  "lastChild",
+  "matches",
+  "nextSibling",
+  "nodeName",
+  "nodeType",
+  "nodeValue",
+  "offsetHeight",
+  "offsetWidth",
+  "ownerDocument",
+  "parentElement",
+  "parentNode",
+  "preventDefault",
+  "previousSibling",
+  "querySelector",
+  "querySelectorAll",
+  "removeAttribute",
+  "removeChild",
+  "removeEventListener",
+  "replaceChild",
+  "scrollHeight",
+  "scrollLeft",
+  "scrollTop",
+  "scrollWidth",
+  "setAttribute",
+  "stopImmediatePropagation",
+  "stopPropagation",
+  "style",
+  "submit",
+  "tagName",
+  "textContent",
+]

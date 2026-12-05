@@ -38,8 +38,8 @@ pub fn help_doc() -> Doc {
         .key(
             "kndo packs",
             format!(
-                "list {} built-in framework rule packs",
-                rule_packs::AVAILABLE.len()
+                "list {} built-in rule packs and local .kndo/packs",
+                rule_packs::all_builtin_packs().len()
             ),
         );
 

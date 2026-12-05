@@ -1,0 +1,50 @@
+[pack]
+id = "jest"
+name = "Jest"
+description = "Jest globals, config/setup files, and package.json#jest"
+ecosystem = "js"
+
+[pack.detect]
+any_dependencies = ["jest", "ts-jest", "@types/jest"]
+
+[runtime]
+builtin_values = [
+  "after",
+  "afterAll",
+  "afterEach",
+  "before",
+  "beforeAll",
+  "beforeEach",
+  "describe",
+  "expect",
+  "it",
+  "jest",
+  "test",
+]
+
+[[files]]
+id = "jest:config"
+pattern = "*jest.config.*"
+role = "tooling"
+effect = "tooling-root"
+
+[[files]]
+id = "jest:setup"
+pattern = "*jest.setup.*"
+role = "test"
+effect = "test-root"
+
+[[configs]]
+id = "jest:pkg-json"
+files = ["package.json", "**/package.json"]
+extractor = "json"
+paths = ["jest"]
+emit = "tool-invocation"
+emit_value = "jest"
+
+[[implied_deps]]
+id = "jest:plugins"
+when_dep = "jest"
+implies = ["ts-jest", "babel-jest", "jest-*"]
+satisfies_unused = true
+satisfies_undeclared = false

@@ -240,13 +240,10 @@ fn check_depths_cycle_diagram_and_formats() {
         dig_out.contains("graph & resolution"),
         "missing graph & resolution: {dig_out}"
     );
-    assert!(
-        dig_out.contains("presets"),
-        "missing presets row: {dig_out}"
-    );
+    assert!(dig_out.contains("packs"), "missing packs row: {dig_out}");
     assert!(
         dig_out.contains("nextjs"),
-        "missing nextjs preset: {dig_out}"
+        "missing active nextjs pack: {dig_out}"
     );
     assert!(
         dig_out.contains("kndo baseline"),
@@ -421,7 +418,7 @@ fn health_init_packs_baseline_and_navigation_commands() {
     let init_dry = run_kndo(root, &["init", ".", "--dry-run"], &[]);
     assert!(init_dry.status.success());
     let dry_out = String::from_utf8_lossy(&init_dry.stdout);
-    assert!(dry_out.contains("presets = ["), "{dry_out}");
+    assert!(dry_out.contains("[pack]"), "{dry_out}");
 
     let init_write = run_kndo(root, &["init", "."], &[("LC_ALL", "en_US.UTF-8")]);
     assert!(init_write.status.success());
@@ -509,7 +506,7 @@ fn health_init_packs_baseline_and_navigation_commands() {
     assert!(init_json.status.success());
     let init_val: serde_json::Value =
         serde_json::from_slice(&init_json.stdout).expect("valid init JSON");
-    assert!(init_val.get("detected_presets").is_some());
+    assert!(init_val.get("detected_packs").is_some());
     assert!(init_val.get("toml").is_some());
 
     let base_json = run_kndo(root, &["baseline", ".", "--format", "json"], &[]);
@@ -1325,7 +1322,7 @@ fn json_backwards_compatibility_across_remaining_subcommands() {
     assert!(!packs_arr.is_empty());
     let nextjs = packs_arr
         .iter()
-        .find(|p| p.get("name").and_then(|v| v.as_str()) == Some("nextjs"))
+        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some("nextjs"))
         .expect("nextjs in packs JSON");
     assert_eq!(nextjs.get("detected").and_then(|v| v.as_bool()), Some(true));
     assert!(nextjs.get("ecosystem").is_some());

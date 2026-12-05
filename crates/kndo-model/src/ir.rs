@@ -107,8 +107,11 @@ pub enum TypeExprKind {
     Pointer,
     Array,
     Map,
+    /// Function type; `args` holds parameter types `[P0, P1, ...]` (optionally followed by return type).
     Function,
     Tuple,
+    /// Intersection of multiple constituent types stored in `args` (e.g. `A & B`).
+    Intersection,
     Unknown,
 }
 
@@ -175,6 +178,7 @@ impl TypeExpr {
     pub fn is_unknown(&self) -> bool {
         self.kind == TypeExprKind::Unknown
             || (self.kind == TypeExprKind::Named && self.name.is_empty())
+            || (self.kind == TypeExprKind::Intersection && self.args.is_empty())
     }
 }
 
@@ -278,6 +282,9 @@ pub enum ImportTiming {
     Lazy,
     /// Erased at runtime (`import type` in TypeScript).
     TypeOnly,
+    /// Guarded optional import (e.g. `try/except ImportError`); excluded from
+    /// unresolved/undeclared/incomplete checks while still crediting declared deps.
+    Optional,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,6 +407,90 @@ pub struct Suppression {
     pub span: Span,
 }
 
+/// Semantic role of a file in the project (production source, tests, fixtures, examples, etc.).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum FileRole {
+    #[default]
+    Production,
+    Test,
+    Fixture,
+    Example,
+    Docs,
+    Tooling,
+    Bench,
+    Generated,
+}
+
+impl FileRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Production => "production",
+            Self::Test => "test",
+            Self::Fixture => "fixture",
+            Self::Example => "example",
+            Self::Docs => "docs",
+            Self::Tooling => "tooling",
+            Self::Bench => "bench",
+            Self::Generated => "generated",
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Production => 0,
+            Self::Test => 1,
+            Self::Fixture => 2,
+            Self::Example => 3,
+            Self::Docs => 4,
+            Self::Tooling => 5,
+            Self::Bench => 6,
+            Self::Generated => 7,
+        }
+    }
+
+    pub const fn is_test(self) -> bool {
+        matches!(self, Self::Test)
+    }
+
+    pub const fn is_generated(self) -> bool {
+        matches!(self, Self::Generated)
+    }
+
+    pub const fn is_production(self) -> bool {
+        matches!(self, Self::Production)
+    }
+}
+
+/// Source of an expected callback signature for an untyped callback/closure parameter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum CallbackHintSource {
+    /// Callback sits at `member_path` inside an annotated container type
+    /// (e.g. `const cfg: Config = { onEvent: (ev) => ... }`).
+    TypeMember {
+        container_type: TypeExpr,
+        member_path: Vec<SmolStr>,
+    },
+    /// Callback is passed as argument `arg_index` (or trailing closure) to a call
+    /// whose extracted `Reference` lives at `ref_span` in the same file.
+    CallArg { ref_span: Span, arg_index: u16 },
+}
+
+/// Contextual parameter type hint binding an untyped closure/callback local parameter
+/// to parameter `param_index` of the function type at `source`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CallbackParamHint {
+    pub local_id: u32,
+    pub source: CallbackHintSource,
+    pub param_index: u16,
+}
+
 /// Complete, self-contained, cacheable extraction output for a single source file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -409,9 +500,7 @@ pub struct FileIR {
     #[serde(default)]
     pub namespace: Vec<SmolStr>,
     #[serde(default)]
-    pub is_test_file: bool,
-    #[serde(default)]
-    pub is_generated: bool,
+    pub role: FileRole,
     /// Build constraints such as Go `//go:build` tags.
     #[serde(default)]
     pub build_tags: Vec<SmolStr>,
@@ -422,6 +511,12 @@ pub struct FileIR {
     pub unread: Vec<UnreadSpan>,
     #[serde(default)]
     pub suppressions: Vec<Suppression>,
+    /// Contextual callback/closure parameter hints resolved cross-file by `kndo-graph`.
+    #[serde(default)]
+    pub callback_hints: Vec<CallbackParamHint>,
+    /// Dynamic member-dispatch prefixes (e.g. `getattr(x, f"visit_{...}")`) extracted from code.
+    #[serde(default)]
+    pub dynamic_member_prefixes: Vec<SmolStr>,
     /// Count of identifier references retired locally as local variables / parameters.
     pub locals_discarded: u32,
     pub line_count: u32,
@@ -432,8 +527,7 @@ impl FileIR {
         Self {
             language: language.into(),
             namespace: Vec::new(),
-            is_test_file: false,
-            is_generated: false,
+            role: FileRole::Production,
             build_tags: Vec::new(),
             symbols: Vec::new(),
             relations: Vec::new(),
@@ -441,6 +535,8 @@ impl FileIR {
             references: Vec::new(),
             unread: Vec::new(),
             suppressions: Vec::new(),
+            callback_hints: Vec::new(),
+            dynamic_member_prefixes: Vec::new(),
             locals_discarded: 0,
             line_count: 0,
         }

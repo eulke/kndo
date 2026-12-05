@@ -1,0 +1,10 @@
+[pack]
+id = "webjars"
+name = "WebJars"
+description = "WebJars packaged static assets (/webjars/...)"
+
+[pack.detect]
+any_imports = ["/webjars/*", "webjars/*"]
+
+[runtime]
+stdlib_prefixes = ["/webjars/", "webjars/"]

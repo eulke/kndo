@@ -2,8 +2,8 @@
 
 use kndo::analyze::CheckOptions;
 use kndo::{
-    CacheConfig, Check, Confidence, DiskSource, Kndo, ProjectPath, Rule, RuleEffect, RulePack,
-    RuleTrigger, Severity, rule_packs,
+    CacheConfig, Check, Confidence, DiskSource, FileRule, Kndo, LivenessRule, PackExtend, PackMeta,
+    ProjectPath, RuleEffect, RulePack, RuleTrigger, Severity, rule_packs,
 };
 use smol_str::SmolStr;
 use std::collections::HashSet;
@@ -198,48 +198,58 @@ fn concurrent_disk_cache_writes_are_safe_and_deterministic() {
 fn rule_pack_extends_handles_diamonds_cycles_and_file_paths() {
     // Diamond + cycle: A extends [B, C, nextjs], B extends [D], C extends [D, A]
     let pack_a = RulePack {
-        name: SmolStr::new_static("a"),
-        description: None,
-        ecosystem: None,
-        extends: vec![
-            SmolStr::new_static("b"),
-            SmolStr::new_static("c"),
-            SmolStr::new_static("nextjs"),
-        ],
-        rules: vec![Rule {
+        pack: PackMeta {
+            id: SmolStr::new_static("a"),
+            extends: vec![
+                PackExtend::Id(SmolStr::new_static("b")),
+                PackExtend::Id(SmolStr::new_static("c")),
+                PackExtend::Id(SmolStr::new_static("nextjs")),
+            ],
+            ..PackMeta::default()
+        },
+        liveness: vec![LivenessRule {
             id: SmolStr::new_static("a:custom"),
             trigger: RuleTrigger::Marker(SmolStr::new_static("*CustomA")),
             effect: RuleEffect::ProductionRoot,
+            roles: Vec::new(),
         }],
+        ..RulePack::default()
     };
     let pack_b = RulePack {
-        name: SmolStr::new_static("b"),
-        description: None,
-        ecosystem: None,
-        extends: vec![SmolStr::new_static("d")],
-        rules: vec![],
+        pack: PackMeta {
+            id: SmolStr::new_static("b"),
+            extends: vec![PackExtend::Id(SmolStr::new_static("d"))],
+            ..PackMeta::default()
+        },
+        ..RulePack::default()
     };
     let pack_c = RulePack {
-        name: SmolStr::new_static("c"),
-        description: None,
-        ecosystem: None,
-        extends: vec![SmolStr::new_static("d"), SmolStr::new_static("a")],
-        rules: vec![],
+        pack: PackMeta {
+            id: SmolStr::new_static("c"),
+            extends: vec![
+                PackExtend::Id(SmolStr::new_static("d")),
+                PackExtend::Id(SmolStr::new_static("a")),
+            ],
+            ..PackMeta::default()
+        },
+        ..RulePack::default()
     };
     let pack_d = RulePack {
-        name: SmolStr::new_static("d"),
-        description: None,
-        ecosystem: None,
-        extends: vec![],
-        rules: vec![Rule {
-            id: SmolStr::new_static("d:file"),
-            trigger: RuleTrigger::FilePath(SmolStr::new_static("*custom.config.*")),
-            effect: RuleEffect::ToolingRoot,
+        pack: PackMeta {
+            id: SmolStr::new_static("d"),
+            ..PackMeta::default()
+        },
+        files: vec![FileRule {
+            id: Some(SmolStr::new_static("d:file")),
+            pattern: SmolStr::new_static("*custom.config.*"),
+            role: None,
+            effect: Some(RuleEffect::ToolingRoot),
         }],
+        ..RulePack::default()
     };
 
-    let expanded = rule_packs::expand_packs(vec![pack_a, pack_b, pack_c, pack_d]);
-    let names: Vec<&str> = expanded.iter().map(|p| p.name.as_str()).collect();
+    let expanded = rule_packs::expand_packs(vec![pack_a, pack_b, pack_c, pack_d]).unwrap();
+    let names: Vec<&str> = expanded.iter().map(|p| p.pack.id.as_str()).collect();
     // `d` and `react` (pulled transitively via `nextjs`) each appear exactly once, and cycle terminates.
     assert_eq!(
         names.iter().filter(|&&n| n == "d").count(),
@@ -262,7 +272,7 @@ fn rule_pack_extends_handles_diamonds_cycles_and_file_paths() {
         "names: {names:?}"
     );
 
-    // Verify `FilePath` trigger keeps config files alive via `vite` preset.
+    // Verify `FilePath` / `[[files]]` keeps config files alive via auto-detected `vite` pack.
     let ws = Kndo::from_memory([
         (
             "package.json",
@@ -272,11 +282,11 @@ fn rule_pack_extends_handles_diamonds_cycles_and_file_paths() {
         ("src/index.ts", "export function main() {}\n"),
     ])
     .unwrap();
-    assert!(ws.detect_presets().contains(&"vite"));
-    let report = ws.check(CheckOptions::only([Check::Unused]).with_rule_pack(rule_packs::vite()));
+    assert!(ws.detected_pack_ids().iter().any(|id| id == "vite"));
+    let report = ws.check(CheckOptions::only([Check::Unused]));
     assert!(
         report.findings.is_empty(),
-        "vite.config.ts should be ToolingRoot under vite preset: {:?}",
+        "vite.config.ts should be ToolingRoot under auto-detected vite pack: {:?}",
         report.findings
     );
 }
@@ -284,7 +294,8 @@ fn rule_pack_extends_handles_diamonds_cycles_and_file_paths() {
 #[test]
 fn manifest_tool_invocations_prevent_false_unused_deps_across_ecosystems() {
     // 1. npm: `typescript` invoked via `tsc` in scripts, `@tsconfig/node20` via `tsconfig#extends`,
-    //    `eslint` via `eslintConfig`; `left-pad` is truly unused Runtime dep.
+    //    `eslint` via `eslintConfig` & `prettier` via `prettier` block (`ConfigRule::emit_value`);
+    //    `left-pad` is truly unused Runtime dep.
     let ws = Kndo::from_memory([
         (
             "package.json",
@@ -292,11 +303,14 @@ fn manifest_tool_invocations_prevent_false_unused_deps_across_ecosystems() {
               "name": "web",
               "private": true,
               "main": "src/index.ts",
-              "scripts": { "typecheck": "tsc --noEmit", "lint": "eslint ." },
+              "scripts": { "typecheck": "tsc --noEmit" },
+              "eslintConfig": { "root": true },
+              "prettier": { "semi": true },
               "dependencies": { "left-pad": "^1.0.0" },
               "devDependencies": {
                 "typescript": "^5.0.0",
                 "eslint": "^9.0.0",
+                "prettier": "^3.0.0",
                 "@tsconfig/node20": "^20.0.0",
                 "unused-dev-tool": "^1.0.0"
               }
@@ -325,7 +339,11 @@ fn manifest_tool_invocations_prevent_false_unused_deps_across_ecosystems() {
     );
     assert!(
         !unused_pkgs.contains("eslint"),
-        "eslint script should satisfy eslint"
+        "eslintConfig should satisfy eslint via eslint pack emit_value"
+    );
+    assert!(
+        !unused_pkgs.contains("prettier"),
+        "prettier config block should satisfy prettier via prettier pack emit_value"
     );
     assert!(
         !unused_pkgs.contains("@tsconfig/node20"),
@@ -397,7 +415,7 @@ strict = true
         !py_unused.contains("requests"),
         "imported runtime dep must be used"
     );
-    assert!(py_ws.detect_presets().contains(&"pytest"));
+    assert!(py_ws.detected_pack_ids().iter().any(|id| id == "pytest"));
 }
 
 #[test]
@@ -504,7 +522,7 @@ fn apply_selected_fixes_rejects_parent_traversal_and_symlink_escape() {
 
     // 2. Deserialized `Fix` bypassing `ProjectPath::new` with `../secret.txt` (Edit + DeleteFile).
     let raw_edit_fix: Fix = serde_json::from_value(serde_json::json!({
-        "finding_id": FindingId::derive(Check::Unused, &Subject::File { path: ProjectPath::new("src/index.ts") }),
+        "finding_id": FindingId::derive(Check::Unused, None, &Subject::File { path: ProjectPath::new("src/index.ts") }),
         "check": "unused",
         "title": "traversal edit",
         "safety": "safe",
@@ -517,7 +535,7 @@ fn apply_selected_fixes_rejects_parent_traversal_and_symlink_escape() {
     }))
     .unwrap();
     let raw_del_fix: Fix = serde_json::from_value(serde_json::json!({
-        "finding_id": FindingId::derive(Check::Unused, &Subject::File { path: ProjectPath::new("src/index.ts") }),
+        "finding_id": FindingId::derive(Check::Unused, None, &Subject::File { path: ProjectPath::new("src/index.ts") }),
         "check": "unused",
         "title": "traversal delete",
         "safety": "safe",
@@ -562,6 +580,7 @@ fn apply_selected_fixes_rejects_parent_traversal_and_symlink_escape() {
         let mk_edit = |rel: &str| Fix {
             finding_id: FindingId::derive(
                 Check::Unused,
+                None,
                 &Subject::File {
                     path: ProjectPath::new(rel),
                 },
@@ -578,6 +597,7 @@ fn apply_selected_fixes_rejects_parent_traversal_and_symlink_escape() {
         let mk_del = |rel: &str| Fix {
             finding_id: FindingId::derive(
                 Check::Unused,
+                None,
                 &Subject::File {
                     path: ProjectPath::new(rel),
                 },

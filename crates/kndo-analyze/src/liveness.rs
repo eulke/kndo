@@ -1,11 +1,54 @@
+use crate::packs::{
+    OverrideSet, RuntimeOverlay, ecosystem_matches_liveness, path_matches_pattern,
+    symbol_inherits_from, wildcard_match,
+};
 use kndo_graph::CodeGraph;
 use kndo_model::{
-    DeclIdx, DepScope, FileId, ImportResolution, ImportShape, ProjectPath, PublishedSurface,
-    ReachColors, Receiver, RefKind, Resolution, Rule, RuleEffect, RulePack, RuleTrigger, SymbolId,
-    SymbolKind, TypeExpr, TypeExprKind, UnitKind, Visibility, VisibilityModel,
+    ApiSurface, DeclIdx, DepScope, FileId, FileRole, ImportResolution, ImportShape, ProjectPath,
+    ReachColors, Receiver, RefKind, RelationKind, Resolution, RuleEffect, RulePack, RuleTrigger,
+    SymbolId, SymbolKind, TypeExpr, TypeExprKind, UnitId, UnitKind, Visibility, VisibilityModel,
 };
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::collections::{HashMap, HashSet, VecDeque};
+
+/// Scoped provenance of an ambiguous reference or `ERROR` unread span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AmbigSite {
+    Unread {
+        file: FileId,
+        unit: Option<UnitId>,
+        eco: Option<&'static str>,
+    },
+    Bare {
+        file: FileId,
+        unit: Option<UnitId>,
+        eco: Option<&'static str>,
+        via_import_files: Option<SmallVec<[FileId; 2]>>,
+    },
+    Member {
+        file: FileId,
+        unit: Option<UnitId>,
+        eco: Option<&'static str>,
+        target_types: Option<SmallVec<[SymbolId; 2]>>,
+        target_files: Option<SmallVec<[FileId; 2]>>,
+        is_namespace_or_unbound: bool,
+    },
+}
+
+impl AmbigSite {
+    fn meta(&self) -> (FileId, Option<UnitId>, Option<&'static str>) {
+        match *self {
+            Self::Unread { file, unit, eco }
+            | Self::Bare {
+                file, unit, eco, ..
+            }
+            | Self::Member {
+                file, unit, eco, ..
+            } => (file, unit, eco),
+        }
+    }
+}
 
 /// Reachability colors (`PRODUCTION | TEST | TOOLING`) and exemptions for every
 /// file and symbol in a `CodeGraph`, computed in a single deterministic flood.
@@ -20,10 +63,17 @@ pub struct Liveness {
     test_mounted_files: HashSet<FileId>,
     /// Unpublished root library units in library-only repositories (no executables/published units).
     root_library_units: HashSet<usize>,
-    /// Names appearing in unresolved/ambiguous references or `ERROR` unread spans.
+    /// Scoped sites of unresolved/ambiguous references or `ERROR` unread spans.
     /// Kept separate so dead-code analysis degrades cleanly to silence ONLY where
-    /// syntax was genuinely ambiguous — never for `External` or discarded locals.
-    ambiguous_names: HashSet<SmolStr>,
+    /// syntax was genuinely ambiguous and could plausibly target the symbol.
+    ambiguous_sites: HashMap<SmolStr, Vec<AmbigSite>>,
+    /// Transitive unit dependency reachability: `unit_reaches[u]` contains every unit
+    /// index reachable from `u` (including `u` itself).
+    unit_reaches: Vec<HashSet<usize>>,
+    /// Unitless files (`unit == None`) reachable via imports from each unit.
+    unit_reaches_none_files: Vec<HashSet<FileId>>,
+    /// Units reachable via imports from each unitless file.
+    none_file_reaches_units: HashMap<FileId, HashSet<usize>>,
 }
 
 impl Liveness {
@@ -64,11 +114,164 @@ impl Liveness {
     }
 
     pub fn is_ambiguous_name(&self, name: &str) -> bool {
-        self.ambiguous_names.contains(name)
+        self.ambiguous_sites.contains_key(name)
+    }
+
+    /// Scoped ambiguity check: returns `true` only if at least one ambiguous reference or
+    /// `ERROR` unread span with `sym`'s name can plausibly target `sid` given ecosystem,
+    /// unit reachability, visibility, receiver/import scoping, and check mode.
+    pub fn is_ambiguous_symbol(
+        &self,
+        graph: &CodeGraph,
+        sid: SymbolId,
+        cross_file_only: bool,
+        prod_only: bool,
+    ) -> bool {
+        let sym = graph.symbol(sid);
+        let Some(sites) = self.ambiguous_sites.get(sym.name.as_str()) else {
+            return false;
+        };
+        let g = graph.file(sid.file);
+        let g_owner = graph.symbol_owner(sid);
+        let is_member = g_owner.is_some() || sym.owner_type.is_some();
+
+        for site in sites {
+            let (site_file, site_unit, site_eco) = site.meta();
+            if cross_file_only && site_file == sid.file {
+                continue;
+            }
+            if prod_only
+                && !self
+                    .file_colors(site_file)
+                    .contains(ReachColors::PRODUCTION)
+            {
+                continue;
+            }
+            if let (Some(se), Some(ge)) = (site_eco, g.semantics.ecosystem)
+                && se != ge
+            {
+                continue;
+            }
+            if !self.is_unit_reachable(graph, site_file, site_unit, sid.file, g.unit) {
+                continue;
+            }
+            let sf = graph.file(site_file);
+            match site {
+                AmbigSite::Unread { .. } => {
+                    if site_file == sid.file
+                        || cross_file_visibility_allows(graph, g, sym, sf, site_unit)
+                    {
+                        return true;
+                    }
+                }
+                AmbigSite::Bare {
+                    via_import_files, ..
+                } => {
+                    if let Some(tf) = via_import_files
+                        && !tf.contains(&sid.file)
+                    {
+                        continue;
+                    }
+                    if site_file == sid.file {
+                        return true;
+                    }
+                    if !cross_file_visibility_allows(graph, g, sym, sf, site_unit) {
+                        continue;
+                    }
+                    if is_member
+                        && sym.kind != SymbolKind::EnumVariant
+                        && via_import_files.is_none()
+                    {
+                        continue;
+                    }
+                    return true;
+                }
+                AmbigSite::Member {
+                    target_types,
+                    target_files,
+                    is_namespace_or_unbound,
+                    ..
+                } => {
+                    if let Some(tt) = target_types {
+                        let Some(owner) = g_owner else {
+                            continue;
+                        };
+                        if !tt.contains(&owner) && !shares_type_hierarchy(graph, owner, tt) {
+                            continue;
+                        }
+                        if site_file != sid.file
+                            && !cross_file_visibility_allows(graph, g, sym, sf, site_unit)
+                        {
+                            continue;
+                        }
+                        return true;
+                    }
+                    if let Some(tf) = target_files {
+                        if !tf.contains(&sid.file) {
+                            continue;
+                        }
+                        if site_file != sid.file
+                            && !cross_file_visibility_allows(graph, g, sym, sf, site_unit)
+                        {
+                            continue;
+                        }
+                        return true;
+                    }
+                    if site_file != sid.file
+                        && !cross_file_visibility_allows(graph, g, sym, sf, site_unit)
+                    {
+                        continue;
+                    }
+                    if !is_member
+                        && !*is_namespace_or_unbound
+                        && !(g.semantics.namespace_is_value
+                            && sym.visibility == Visibility::Exported)
+                    {
+                        continue;
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn is_unit_reachable(
+        &self,
+        graph: &CodeGraph,
+        site_file: FileId,
+        site_unit: Option<kndo_model::UnitId>,
+        target_file: FileId,
+        target_unit: Option<kndo_model::UnitId>,
+    ) -> bool {
+        if site_file == target_file || graph.units.is_empty() {
+            return true;
+        }
+        match (site_unit, target_unit) {
+            (Some(su), Some(gu)) => self.unit_reaches[su.index()].contains(&gu.index()),
+            (Some(su), None) => {
+                self.unit_reaches_none_files[su.index()].contains(&target_file)
+                    || same_co_compiles_namespace(graph, site_file, target_file)
+            }
+            (None, Some(gu)) => {
+                self.none_file_reaches_units
+                    .get(&site_file)
+                    .is_some_and(|us| us.contains(&gu.index()))
+                    || same_co_compiles_namespace(graph, site_file, target_file)
+            }
+            (None, None) => true,
+        }
     }
 }
 
-pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness {
+struct ActiveLivenessRule<'a> {
+    ecosystem: Option<&'a str>,
+    trigger: RuleTrigger,
+    effect: RuleEffect,
+    roles: &'a [FileRole],
+}
+
+pub fn compute_liveness(graph: &CodeGraph, packs: &[RulePack]) -> Liveness {
     let n_files = graph.files.len();
     let mut file_colors = vec![ReachColors::empty(); n_files];
     let mut symbol_colors: Vec<Vec<ReachColors>> = graph
@@ -79,13 +282,50 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
     let mut exempt: HashSet<SymbolId> = HashSet::new();
     let mut witnesses: HashSet<SymbolId> = HashSet::new();
     let mut test_roots: HashSet<SymbolId> = HashSet::new();
-    let mut ambiguous_names: HashSet<SmolStr> = HashSet::new();
+    let mut ambiguous_sites: HashMap<SmolStr, Vec<AmbigSite>> = HashMap::new();
 
-    let all_rules: Vec<&Rule> = graph
-        .language_rules
-        .iter()
-        .chain(rule_packs.iter().flat_map(|p| p.rules.iter()))
-        .collect();
+    let overrides = OverrideSet::from_packs(packs);
+    let runtime_overlay = RuntimeOverlay::from_packs(packs);
+
+    let mut rules: Vec<ActiveLivenessRule<'_>> = Vec::new();
+    for lr in &graph.language_rules {
+        if overrides.is_rule_disabled(Some(lr.id.as_str())) {
+            continue;
+        }
+        rules.push(ActiveLivenessRule {
+            ecosystem: None,
+            trigger: lr.trigger.clone(),
+            effect: lr.effect,
+            roles: &lr.roles,
+        });
+    }
+    for p in packs {
+        let eco = p.pack.ecosystem.as_deref();
+        for lr in &p.liveness {
+            if overrides.is_rule_disabled(Some(lr.id.as_str())) {
+                continue;
+            }
+            rules.push(ActiveLivenessRule {
+                ecosystem: eco,
+                trigger: lr.trigger.clone(),
+                effect: lr.effect,
+                roles: &lr.roles,
+            });
+        }
+        for fr in &p.files {
+            if overrides.is_rule_disabled(fr.id.as_deref()) {
+                continue;
+            }
+            if let Some(eff) = fr.effect {
+                rules.push(ActiveLivenessRule {
+                    ecosystem: eco,
+                    trigger: RuleTrigger::FilePath(fr.pattern.clone()),
+                    effect: eff,
+                    roles: &[],
+                });
+            }
+        }
+    }
 
     let mut file_queue: VecDeque<(FileId, ReachColors)> = VecDeque::new();
     let mut sym_queue: VecDeque<(SymbolId, ReachColors)> = VecDeque::new();
@@ -130,24 +370,37 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
 
     // Identify root unpublished library units in pure library repositories (no executables,
     // no published units, and no explicit production-root entry symbols like `main` in that unit).
-    let root_library_units = compute_root_library_units(graph, &all_rules);
+    let root_library_units = compute_root_library_units(graph, &rules);
 
     for f in &graph.files {
-        if f.ir.is_test_file || test_mounted_files.contains(&f.id) {
+        match f.ir.role {
+            FileRole::Test | FileRole::Bench | FileRole::Fixture => {
+                seed_file(f.id, ReachColors::TEST);
+            }
+            FileRole::Example | FileRole::Docs | FileRole::Tooling => {
+                seed_file(f.id, ReachColors::TOOLING);
+            }
+            FileRole::Production | FileRole::Generated => {}
+        }
+        if test_mounted_files.contains(&f.id) {
             seed_file(f.id, ReachColors::TEST);
         }
-        // Unit kind roots (e.g. every file in a Test or Tooling unit).
-        if let Some(uid) = f.unit {
+        // Unit kind roots (e.g. every non-generated file in a Test, Bench, Tooling, or Example unit).
+        if !f.ir.role.is_generated()
+            && let Some(uid) = f.unit
+        {
             match graph.units[uid.index()].kind {
                 UnitKind::Test | UnitKind::Bench => seed_file(f.id, ReachColors::TEST),
-                UnitKind::Tooling => seed_file(f.id, ReachColors::TOOLING),
-                _ => {}
+                UnitKind::Tooling | UnitKind::Example => seed_file(f.id, ReachColors::TOOLING),
+                UnitKind::Library | UnitKind::Executable => {}
             }
         }
         // File-path declarative rules seed the matching file directly even if it has no symbols.
-        for rule in &all_rules {
+        for rule in &rules {
             if let RuleTrigger::FilePath(pat) = &rule.trigger
-                && wildcard_match(pat.as_str(), f.path.as_str())
+                && ecosystem_matches_liveness(rule.ecosystem, f.semantics.ecosystem)
+                && (rule.roles.is_empty() || rule.roles.contains(&f.ir.role))
+                && path_matches_pattern(pat.as_str(), f.path.as_str())
             {
                 match rule.effect {
                     RuleEffect::ProductionRoot => seed_file(f.id, ReachColors::PRODUCTION),
@@ -159,10 +412,60 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
         }
     }
 
+    // Precompute `VisibilityModel::FlatGlobal` files imported exclusively via `ImportShape::Include`
+    // from non-`FlatGlobal` host code in units with zero `FlatGlobal` `Glob` importers (e.g.
+    // stylesheets embedded via `include_str!` / asset inclusion when no HTML/DOM links exist).
+    let mut unit_has_flat_global_glob: HashSet<Option<usize>> = HashSet::new();
+    let mut include_only_flat_global_candidates: HashSet<FileId> = HashSet::new();
+    let mut glob_targeted_files: HashSet<FileId> = HashSet::new();
+    for f in &graph.files {
+        for (i, imp) in f.ir.imports.iter().enumerate() {
+            if matches!(imp.shape, ImportShape::Glob) {
+                if f.semantics.visibility_model == VisibilityModel::FlatGlobal {
+                    unit_has_flat_global_glob.insert(f.unit.map(|u| u.index()));
+                }
+                if let ImportResolution::Files(targets) = &f.import_resolutions[i] {
+                    glob_targeted_files.extend(targets.iter().copied());
+                }
+            } else if matches!(imp.shape, ImportShape::Include)
+                && f.semantics.visibility_model != VisibilityModel::FlatGlobal
+                && let ImportResolution::Files(targets) = &f.import_resolutions[i]
+            {
+                for &t in targets {
+                    if graph.file(t).semantics.visibility_model == VisibilityModel::FlatGlobal {
+                        include_only_flat_global_candidates.insert(t);
+                    }
+                }
+            }
+        }
+    }
+    let include_only_flat_global_files: HashSet<FileId> = include_only_flat_global_candidates
+        .into_iter()
+        .filter(|fid| {
+            let f = graph.file(*fid);
+            !glob_targeted_files.contains(fid)
+                && !unit_has_flat_global_glob.contains(&f.unit.map(|u| u.index()))
+        })
+        .collect();
+
+    // Index dynamic member-dispatch prefixes (e.g. `getattr(x, f"prefix_{...}")`) per unit
+    // so live files declaring dynamic dispatch mark matching `Method`s in the same unit as witnesses.
+    let mut unit_methods_by_unit: HashMap<Option<usize>, Vec<SymbolId>> = HashMap::new();
+    for f in &graph.files {
+        let uid = f.unit.map(|u| u.index());
+        let entry = unit_methods_by_unit.entry(uid).or_default();
+        for (i, sym) in f.ir.symbols.iter().enumerate() {
+            if sym.kind == SymbolKind::Method {
+                entry.push(SymbolId::new(f.id, DeclIdx(i as u32)));
+            }
+        }
+    }
+    let mut applied_dynamic_files: HashSet<FileId> = HashSet::new();
+
     // --- 2. Seed symbol-level roots (entries, published API, markers, rules) ---
     for f in &graph.files {
         let is_entry_file = entry_files.contains(&f.id);
-        let is_test_f = f.ir.is_test_file || test_mounted_files.contains(&f.id);
+        let is_prod_file = f.ir.role.is_production() && !test_mounted_files.contains(&f.id);
         let unit_is_non_prod = f.unit.is_some_and(|uid| {
             matches!(
                 graph.units[uid.index()].kind,
@@ -174,15 +477,16 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
             let sid = SymbolId::new(f.id, DeclIdx(i as u32));
 
             // Exported symbols of an entry file or published/root-library unit surface are part of its public API.
-            if sym.visibility == Visibility::Exported && !is_test_f && !unit_is_non_prod {
+            if sym.visibility == Visibility::Exported && is_prod_file && !unit_is_non_prod {
                 let effective_exported = match graph.symbol_owner(sid) {
                     Some(owner) => graph.symbol(owner).visibility == Visibility::Exported,
                     None => true,
                 };
                 let surface_all = f.unit.is_some_and(|uid| {
                     let u = &graph.units[uid.index()];
-                    (u.published || root_library_units.contains(&uid.index()))
-                        && u.published_surface == PublishedSurface::AllExports
+                    let is_root = root_library_units.contains(&uid.index());
+                    u.surface == ApiSurface::AllExports
+                        || (is_root && u.surface == ApiSurface::Private)
                 });
                 if effective_exported && (is_entry_file || surface_all) {
                     seed_sym(sid, ReachColors::PRODUCTION);
@@ -190,8 +494,8 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                 }
             }
 
-            // Evaluate declarative rules (`language_rules` + user `rule_packs`).
-            for rule in &all_rules {
+            // Evaluate declarative liveness rules (built-in language rules + active rule packs).
+            for rule in &rules {
                 if rule_matches(graph, sid, rule) {
                     match rule.effect {
                         RuleEffect::ProductionRoot => {
@@ -220,7 +524,7 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
 
         // Re-exports from a production entry file (`export { X } from`, `pub use foo::X`)
         // expose their targets as part of the entry file's public surface.
-        if is_entry_file && !is_test_f && !unit_is_non_prod {
+        if is_entry_file && is_prod_file && !unit_is_non_prod {
             let mut reexp_syms = Vec::new();
             collect_reexported_symbols(
                 graph,
@@ -229,14 +533,47 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                 &mut HashSet::new(),
                 &mut reexp_syms,
             );
+            let is_pub_surface_unit = f.unit.is_some_and(|uid| {
+                let u = &graph.units[uid.index()];
+                u.surface.is_published() || root_library_units.contains(&uid.index())
+            });
+            let mut visited_members = HashSet::new();
             for sid in reexp_syms {
                 seed_sym(sid, ReachColors::PRODUCTION);
                 seed_file(sid.file, ReachColors::PRODUCTION);
+                if is_pub_surface_unit {
+                    propagate_exported_members(graph, sid, &mut visited_members, &mut seed_sym);
+                }
             }
         }
     }
 
-    // Precompute published-surface symbols for `PublishedSurface::EntriesOnly` units so
+    // Precompute co-compiled external-type extension files (e.g. Swift/Kotlin `extension ExternalType`)
+    // and trait-impl-only inline modules (e.g. `mod foreign_impls { impl Trait for Ext { ... } }`).
+    let ext_only_files: Vec<FileId> = graph
+        .files
+        .iter()
+        .filter(|f| {
+            !f.ir.role.is_generated()
+                && f.semantics.cross_import_extensions
+                && f.semantics.co_compiles_namespace
+                && (!f.ir.symbols.is_empty() || !f.ir.relations.is_empty())
+                && !f
+                    .ir
+                    .symbols
+                    .iter()
+                    .any(|s| s.owner.is_none() && s.owner_type.is_none())
+        })
+        .map(|f| f.id)
+        .collect();
+
+    let trait_impl_modules: Vec<Vec<SymbolId>> = graph
+        .files
+        .iter()
+        .map(|f| compute_trait_impl_only_modules(graph, f))
+        .collect();
+
+    // Precompute published-surface symbols for `ApiSurface::EntriesOnly` units so
     // non-exported contract types referenced only by private helpers are never promoted to surface.
     let published_surface_syms = compute_published_surface_syms(
         graph,
@@ -369,23 +706,124 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                     }
                 }
             }
-            // Test files (including test-mounted helper files and test-only workspace units)
-            // root all symbols declared inside them.
-            let in_test_unit = f.unit.is_some_and(|u| {
-                matches!(
-                    graph.units[u.index()].kind,
-                    UnitKind::Test | UnitKind::Bench
-                )
-            });
-            if color.contains(ReachColors::TEST)
-                && (f.ir.is_test_file || test_mounted_files.contains(&f.id) || in_test_unit)
-            {
+            // Seed embedded `FlatGlobal` files reached via `ImportShape::Include` when their unit
+            // has no `FlatGlobal` `Glob` importers (e.g. embedded CSS without HTML templates).
+            if include_only_flat_global_files.contains(&fid) {
                 for (i, slot) in symbol_colors[fid.index()].iter_mut().enumerate() {
                     let sid = SymbolId::new(fid, DeclIdx(i as u32));
-                    let added = ReachColors::TEST - *slot;
+                    witnesses.insert(sid);
+                    let added = color - *slot;
                     if !added.is_empty() {
                         *slot |= added;
                         sym_queue.push_back((sid, added));
+                    }
+                }
+            }
+            // Seed methods in the same unit matched by dynamic member-dispatch prefixes on live files.
+            if !f.ir.dynamic_member_prefixes.is_empty()
+                && applied_dynamic_files.insert(fid)
+                && let Some(unit_methods) = unit_methods_by_unit.get(&f.unit.map(|u| u.index()))
+            {
+                for &msid in unit_methods {
+                    let m_name = graph.symbol(msid).name.as_str();
+                    if f.ir
+                        .dynamic_member_prefixes
+                        .iter()
+                        .any(|pre| m_name.starts_with(pre.as_str()))
+                    {
+                        witnesses.insert(msid);
+                        let added = color - symbol_colors[msid.file.index()][msid.index.index()];
+                        if !added.is_empty() {
+                            symbol_colors[msid.file.index()][msid.index.index()] |= added;
+                            sym_queue.push_back((msid, added));
+                        }
+                    }
+                }
+            }
+            // Seed trait-impl-only inline modules when their enclosing file becomes live.
+            for &msid in &trait_impl_modules[fid.index()] {
+                if !test_roots.contains(&msid) {
+                    let m_added = color - symbol_colors[fid.index()][msid.index.index()];
+                    if !m_added.is_empty() {
+                        symbol_colors[fid.index()][msid.index.index()] |= m_added;
+                        sym_queue.push_back((msid, m_added));
+                    }
+                }
+            }
+            // Seed co-compiled external-type extension files sharing namespace or unit with `f`.
+            if !f.ir.role.is_generated() && !ext_only_files.is_empty() {
+                for &ext_fid in &ext_only_files {
+                    if ext_fid == fid {
+                        continue;
+                    }
+                    let ef = graph.file(ext_fid);
+                    if ef.ir.language != f.ir.language {
+                        continue;
+                    }
+                    let same_scope = if !ef.ir.namespace.is_empty() && !f.ir.namespace.is_empty() {
+                        ef.ir.namespace == f.ir.namespace
+                            && (ef.unit == f.unit || ef.unit.is_none() || f.unit.is_none())
+                    } else {
+                        ef.unit.is_some() && ef.unit == f.unit
+                    };
+                    if same_scope {
+                        let e_color = if ef.ir.role.is_production() {
+                            color & (ReachColors::PRODUCTION | ReachColors::TOOLING)
+                        } else {
+                            color
+                        };
+                        let e_added = e_color - file_colors[ext_fid.index()];
+                        if !e_added.is_empty() {
+                            file_colors[ext_fid.index()] |= e_added;
+                            file_queue.push_back((ext_fid, e_added));
+                        }
+                    }
+                }
+            }
+            // Non-production files & units (`Test`, `Bench`, `Fixture`, `Example`, `Docs`, `Tooling`)
+            // root all symbols declared inside them under their corresponding color.
+            if !f.ir.role.is_generated() {
+                let is_test_role = matches!(
+                    f.ir.role,
+                    FileRole::Test | FileRole::Bench | FileRole::Fixture
+                );
+                let in_test_unit = f.unit.is_some_and(|u| {
+                    matches!(
+                        graph.units[u.index()].kind,
+                        UnitKind::Test | UnitKind::Bench
+                    )
+                });
+                if color.contains(ReachColors::TEST)
+                    && (is_test_role || test_mounted_files.contains(&f.id) || in_test_unit)
+                {
+                    for (i, slot) in symbol_colors[fid.index()].iter_mut().enumerate() {
+                        let sid = SymbolId::new(fid, DeclIdx(i as u32));
+                        let added = ReachColors::TEST - *slot;
+                        if !added.is_empty() {
+                            *slot |= added;
+                            sym_queue.push_back((sid, added));
+                        }
+                    }
+                }
+
+                let is_tooling_role = matches!(
+                    f.ir.role,
+                    FileRole::Example | FileRole::Docs | FileRole::Tooling
+                );
+                let in_tooling_unit = f.unit.is_some_and(|u| {
+                    matches!(
+                        graph.units[u.index()].kind,
+                        UnitKind::Tooling | UnitKind::Example
+                    )
+                });
+                if color.contains(ReachColors::TOOLING) && (is_tooling_role || in_tooling_unit) {
+                    for (i, slot) in symbol_colors[fid.index()].iter_mut().enumerate() {
+                        let sid = SymbolId::new(fid, DeclIdx(i as u32));
+                        let added = ReachColors::TOOLING - *slot;
+                        if !added.is_empty() {
+                            *slot |= added;
+                            sym_queue.push_back((sid, added));
+                        }
                     }
                 }
             }
@@ -431,28 +869,56 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                     file_queue.push_back((t.file, tf_added));
                 }
             }
-            // Method-level interface/trait dispatch propagation:
-            // - A live concrete method overriding a supertype interface method keeps that
-            //   interface method alive with the same color.
-            // - A live interface method propagates its color to direct method-level implementors
-            //   (e.g. `impl Trait for BuiltinType` where no project owner type exists).
+            // Method/property-level interface/trait dispatch propagation:
+            // - A live concrete method/property overriding a supertype interface member keeps that
+            //   interface member alive with the same color.
+            // - A live interface member propagates its color to implementors (both direct
+            //   method-level implementors like `impl Trait for BuiltinType` and subtype
+            //   `type_members` across sub-interfaces and concrete implementors).
             let cur_sym = graph.symbol(sid);
-            if cur_sym.kind == SymbolKind::Method
+            if matches!(cur_sym.kind, SymbolKind::Method | SymbolKind::Field)
                 && let Some(owner) = graph.symbol_owner(sid)
             {
                 let cur_name = cur_sym.name.as_str();
                 if graph.symbol(owner).kind == SymbolKind::Interface {
-                    if let Some(subs) = graph.subtypes.get(&owner) {
-                        for &sub in subs {
-                            let sub_sym = graph.symbol(sub);
-                            if sub_sym.kind == SymbolKind::Method && sub_sym.name == cur_name {
-                                witnesses.insert(sub);
-                                let s_added =
-                                    color - symbol_colors[sub.file.index()][sub.index.index()];
-                                if !s_added.is_empty() {
-                                    symbol_colors[sub.file.index()][sub.index.index()] |= s_added;
-                                    sym_queue.push_back((sub, s_added));
+                    let mut sub_stack: Vec<SymbolId> =
+                        graph.subtypes.get(&owner).cloned().unwrap_or_default();
+                    let mut seen_subs = HashSet::new();
+                    while let Some(sub) = sub_stack.pop() {
+                        if !seen_subs.insert(sub) {
+                            continue;
+                        }
+                        let sub_sym = graph.symbol(sub);
+                        if matches!(sub_sym.kind, SymbolKind::Method | SymbolKind::Field)
+                            && sub_sym.name == cur_name
+                        {
+                            witnesses.insert(sub);
+                            let s_added =
+                                color - symbol_colors[sub.file.index()][sub.index.index()];
+                            if !s_added.is_empty() {
+                                symbol_colors[sub.file.index()][sub.index.index()] |= s_added;
+                                sym_queue.push_back((sub, s_added));
+                            }
+                        } else if sub_sym.kind.is_type_like() {
+                            if let Some(members) = graph.type_members.get(&sub) {
+                                for &mid in members {
+                                    let m_sym = graph.symbol(mid);
+                                    if matches!(m_sym.kind, SymbolKind::Method | SymbolKind::Field)
+                                        && m_sym.name == cur_name
+                                    {
+                                        witnesses.insert(mid);
+                                        let m_added = color
+                                            - symbol_colors[mid.file.index()][mid.index.index()];
+                                        if !m_added.is_empty() {
+                                            symbol_colors[mid.file.index()][mid.index.index()] |=
+                                                m_added;
+                                            sym_queue.push_back((mid, m_added));
+                                        }
+                                    }
                                 }
+                            }
+                            if let Some(next_subs) = graph.subtypes.get(&sub) {
+                                sub_stack.extend(next_subs.iter().copied());
                             }
                         }
                     }
@@ -468,7 +934,9 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                         {
                             for &sm in sup_members {
                                 let sm_sym = graph.symbol(sm);
-                                if sm_sym.kind == SymbolKind::Method && sm_sym.name == cur_name {
+                                if matches!(sm_sym.kind, SymbolKind::Method | SymbolKind::Field)
+                                    && sm_sym.name == cur_name
+                                {
                                     let sm_added =
                                         color - symbol_colors[sm.file.index()][sm.index.index()];
                                     if !sm_added.is_empty() {
@@ -500,7 +968,8 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                 && is_contract_type(cur_sym)
                 && f_of(graph, sid.file).unit.is_some_and(|uid| {
                     let u = &graph.units[uid.index()];
-                    (u.published || root_library_units.contains(&uid.index()))
+                    let is_root = root_library_units.contains(&uid.index());
+                    (u.surface.is_published() || is_root)
                         && !matches!(
                             u.kind,
                             UnitKind::Test
@@ -508,7 +977,8 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
                                 | UnitKind::Tooling
                                 | UnitKind::Example
                         )
-                        && (u.published_surface == PublishedSurface::AllExports
+                        && (u.surface == ApiSurface::AllExports
+                            || (is_root && u.surface == ApiSurface::Private)
                             || published_surface_syms.contains(&sid))
                 });
             if let Some(members) = graph.type_members.get(&sid) {
@@ -554,19 +1024,100 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
         }
     }
 
-    // --- 4. Collect ambiguous names & unread names ONLY from reachable files ---
+    // --- 4. Precompute unit dependency reachability & collect scoped ambiguous sites ---
+    let UnitReachability {
+        unit_reaches,
+        unit_reaches_none_files,
+        none_file_reaches_units,
+    } = compute_unit_reachability(graph);
+
     for f in &graph.files {
         if file_colors[f.id.index()].is_empty() {
             continue;
         }
         for u in &f.ir.unread {
             for name in &u.names {
-                ambiguous_names.insert(name.clone());
+                let site = AmbigSite::Unread {
+                    file: f.id,
+                    unit: f.unit,
+                    eco: f.semantics.ecosystem,
+                };
+                let list = ambiguous_sites.entry(name.clone()).or_default();
+                if !list.contains(&site) {
+                    list.push(site);
+                }
             }
         }
         for (i, res) in f.ref_resolutions.iter().enumerate() {
             if res.is_ambiguous() {
-                ambiguous_names.insert(f.ir.references[i].name.clone());
+                let r = &f.ir.references[i];
+                let name = &r.name;
+                if runtime_overlay.is_builtin_type_or_value(f.semantics.ecosystem, name.as_str())
+                    || runtime_overlay.is_universal_member(f.semantics.ecosystem, name.as_str())
+                {
+                    continue;
+                }
+                let site = match &r.receiver {
+                    Receiver::None => {
+                        let via_import_files = r.via_import.and_then(|imp_idx| {
+                            match f.import_resolutions.get(imp_idx.index()) {
+                                Some(ImportResolution::Files(targets)) => {
+                                    Some(expand_reexport_targets(graph, targets))
+                                }
+                                _ => None,
+                            }
+                        });
+                        AmbigSite::Bare {
+                            file: f.id,
+                            unit: f.unit,
+                            eco: f.semantics.ecosystem,
+                            via_import_files,
+                        }
+                    }
+                    recv => {
+                        let target_types = match recv {
+                            Receiver::SelfType(Some(d)) | Receiver::SuperType(Some(d)) => {
+                                let raw_owner = SymbolId::new(f.id, *d);
+                                let resolved = graph
+                                    .resolved_owner
+                                    .get(&raw_owner)
+                                    .copied()
+                                    .unwrap_or(raw_owner);
+                                Some(smallvec::smallvec![resolved])
+                            }
+                            _ => None,
+                        };
+                        let target_files = if let Receiver::Namespace(imp_idx) = recv {
+                            match f.import_resolutions.get(imp_idx.index()) {
+                                Some(ImportResolution::Files(targets)) => {
+                                    Some(expand_reexport_targets(graph, targets))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            let ns_targets = namespace_import_targets_for_ref(graph, f, r);
+                            if !ns_targets.is_empty() {
+                                Some(expand_reexport_targets(graph, &ns_targets))
+                            } else {
+                                None
+                            }
+                        };
+                        let is_namespace_or_unbound =
+                            matches!(recv, Receiver::Namespace(_) | Receiver::Unbound(_));
+                        AmbigSite::Member {
+                            file: f.id,
+                            unit: f.unit,
+                            eco: f.semantics.ecosystem,
+                            target_types,
+                            target_files,
+                            is_namespace_or_unbound,
+                        }
+                    }
+                };
+                let list = ambiguous_sites.entry(name.clone()).or_default();
+                if !list.contains(&site) {
+                    list.push(site);
+                }
             }
         }
     }
@@ -579,8 +1130,281 @@ pub fn compute_liveness(graph: &CodeGraph, rule_packs: &[RulePack]) -> Liveness 
         test_roots,
         test_mounted_files,
         root_library_units,
-        ambiguous_names,
+        ambiguous_sites,
+        unit_reaches,
+        unit_reaches_none_files,
+        none_file_reaches_units,
     }
+}
+
+struct UnitReachability {
+    unit_reaches: Vec<HashSet<usize>>,
+    unit_reaches_none_files: Vec<HashSet<FileId>>,
+    none_file_reaches_units: HashMap<FileId, HashSet<usize>>,
+}
+
+fn compute_unit_reachability(graph: &CodeGraph) -> UnitReachability {
+    let n_units = graph.units.len();
+    let mut unit_reaches: Vec<HashSet<usize>> = vec![HashSet::new(); n_units];
+    for (i, set) in unit_reaches.iter_mut().enumerate() {
+        set.insert(i);
+    }
+
+    for (u_idx, unit) in graph.units.iter().enumerate() {
+        for (t_idx, target) in graph.units.iter().enumerate() {
+            if u_idx == t_idx {
+                continue;
+            }
+            let dep_match = unit.ecosystem == target.ecosystem
+                && unit.dependencies.iter().any(|dep| {
+                    dep.name == target.name
+                        || dep.matches_import(target.name.as_str(), target.subpackage_separator)
+                        || target
+                            .module_path
+                            .as_deref()
+                            .is_some_and(|m| dep.matches_import(m, target.subpackage_separator))
+                });
+            let friend_match = target.friends.iter().any(|fr| fr == &unit.name);
+            if dep_match || friend_match {
+                unit_reaches[u_idx].insert(t_idx);
+            }
+        }
+    }
+
+    for f in &graph.files {
+        if let Some(su) = f.unit {
+            for &(t, _) in &graph.file_imports[f.id.index()] {
+                if let Some(tu) = graph.file(t).unit {
+                    unit_reaches[su.index()].insert(tu.index());
+                }
+            }
+        }
+    }
+
+    // Also propagate through unitless (`unit == None`) intermediate files.
+    let mut none_direct_units: HashMap<FileId, HashSet<usize>> = HashMap::new();
+    let mut none_direct_nones: HashMap<FileId, Vec<FileId>> = HashMap::new();
+    for f in &graph.files {
+        if f.unit.is_some() {
+            continue;
+        }
+        let mut units_hit = HashSet::new();
+        let mut nones_hit = Vec::new();
+        for &(t, _) in &graph.file_imports[f.id.index()] {
+            if let Some(tu) = graph.file(t).unit {
+                units_hit.insert(tu.index());
+            } else if t != f.id {
+                nones_hit.push(t);
+            }
+        }
+        none_direct_units.insert(f.id, units_hit);
+        none_direct_nones.insert(f.id, nones_hit);
+    }
+
+    // BFS over unitless files to find all units directly reachable from each unitless file.
+    let mut none_file_reaches_units: HashMap<FileId, HashSet<usize>> = HashMap::new();
+    let mut none_file_reaches_nones: HashMap<FileId, HashSet<FileId>> = HashMap::new();
+    for f in &graph.files {
+        if f.unit.is_some() {
+            continue;
+        }
+        let mut seen_nones: HashSet<FileId> = HashSet::new();
+        let mut hit_units: HashSet<usize> = HashSet::new();
+        let mut q: VecDeque<FileId> = VecDeque::new();
+        seen_nones.insert(f.id);
+        q.push_back(f.id);
+        while let Some(cur) = q.pop_front() {
+            if let Some(us) = none_direct_units.get(&cur) {
+                hit_units.extend(us.iter().copied());
+            }
+            if let Some(ns) = none_direct_nones.get(&cur) {
+                for &nf in ns {
+                    if seen_nones.insert(nf) {
+                        q.push_back(nf);
+                    }
+                }
+            }
+        }
+        none_file_reaches_units.insert(f.id, hit_units);
+        none_file_reaches_nones.insert(f.id, seen_nones);
+    }
+
+    for f in &graph.files {
+        if let Some(su) = f.unit {
+            for &(t, _) in &graph.file_imports[f.id.index()] {
+                if graph.file(t).unit.is_none()
+                    && let Some(us) = none_file_reaches_units.get(&t)
+                {
+                    unit_reaches[su.index()].extend(us.iter().copied());
+                }
+            }
+        }
+    }
+
+    // Transitive closure of `unit_reaches`.
+    loop {
+        let mut changed = false;
+        for u in 0..n_units {
+            let cur: Vec<usize> = unit_reaches[u].iter().copied().collect();
+            for dep_u in cur {
+                let next: Vec<usize> = unit_reaches[dep_u].iter().copied().collect();
+                for n in next {
+                    if unit_reaches[u].insert(n) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Expand `none_file_reaches_units` with the full `unit_reaches` closure.
+    for us in none_file_reaches_units.values_mut() {
+        let base: Vec<usize> = us.iter().copied().collect();
+        for u in base {
+            us.extend(unit_reaches[u].iter().copied());
+        }
+    }
+
+    // Compute `unit_reaches_none_files`: unitless files reachable from any unit in `unit_reaches[u]`.
+    let mut direct_unit_none_files: Vec<HashSet<FileId>> = vec![HashSet::new(); n_units];
+    for f in &graph.files {
+        if let Some(su) = f.unit {
+            for &(t, _) in &graph.file_imports[f.id.index()] {
+                if graph.file(t).unit.is_none() {
+                    if let Some(nones) = none_file_reaches_nones.get(&t) {
+                        direct_unit_none_files[su.index()].extend(nones.iter().copied());
+                    } else {
+                        direct_unit_none_files[su.index()].insert(t);
+                    }
+                }
+            }
+        }
+    }
+    let mut unit_reaches_none_files: Vec<HashSet<FileId>> = vec![HashSet::new(); n_units];
+    for u in 0..n_units {
+        for &ru in &unit_reaches[u] {
+            unit_reaches_none_files[u].extend(direct_unit_none_files[ru].iter().copied());
+        }
+    }
+
+    UnitReachability {
+        unit_reaches,
+        unit_reaches_none_files,
+        none_file_reaches_units,
+    }
+}
+
+fn expand_reexport_targets(graph: &CodeGraph, initial: &[FileId]) -> SmallVec<[FileId; 2]> {
+    let mut out: SmallVec<[FileId; 2]> = SmallVec::new();
+    let mut seen: HashSet<FileId> = HashSet::new();
+    let mut q: VecDeque<FileId> = VecDeque::new();
+    for &fid in initial {
+        if seen.insert(fid) {
+            out.push(fid);
+            q.push_back(fid);
+        }
+    }
+    while let Some(fid) = q.pop_front() {
+        let tf = graph.file(fid);
+        for (imp, res) in tf.ir.imports.iter().zip(&tf.import_resolutions) {
+            if matches!(
+                imp.shape,
+                ImportShape::Reexport(_) | ImportShape::ReexportAll
+            ) && let ImportResolution::Files(targets) = res
+            {
+                for &t in targets {
+                    if seen.insert(t) {
+                        out.push(t);
+                        q.push_back(t);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn same_co_compiles_namespace(graph: &CodeGraph, a: FileId, b: FileId) -> bool {
+    let fa = graph.file(a);
+    let fb = graph.file(b);
+    fa.semantics.co_compiles_namespace
+        && fb.semantics.co_compiles_namespace
+        && !fa.ir.namespace.is_empty()
+        && fa.ir.namespace == fb.ir.namespace
+}
+
+fn same_unit_or_friend(
+    graph: &CodeGraph,
+    site_unit: Option<UnitId>,
+    target_unit: Option<UnitId>,
+) -> bool {
+    match (site_unit, target_unit) {
+        (Some(su), Some(gu)) => {
+            su == gu
+                || graph.units[gu.index()]
+                    .friends
+                    .iter()
+                    .any(|fr| fr == &graph.units[su.index()].name)
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn cross_file_visibility_allows(
+    graph: &CodeGraph,
+    g: &kndo_graph::GraphFile,
+    sym: &kndo_model::Symbol,
+    sf: &kndo_graph::GraphFile,
+    site_unit: Option<UnitId>,
+) -> bool {
+    match sym.visibility {
+        Visibility::Owner | Visibility::File => false,
+        Visibility::Namespace => {
+            if g.semantics.co_compiles_namespace {
+                sf.semantics.co_compiles_namespace
+                    && !g.ir.namespace.is_empty()
+                    && sf.ir.namespace == g.ir.namespace
+            } else {
+                same_unit_or_friend(graph, site_unit, g.unit)
+            }
+        }
+        Visibility::Unit => same_unit_or_friend(graph, site_unit, g.unit),
+        Visibility::Exported => true,
+    }
+}
+
+fn shares_type_hierarchy(graph: &CodeGraph, owner: SymbolId, targets: &[SymbolId]) -> bool {
+    let mut stack: Vec<SymbolId> = vec![owner];
+    let mut seen: HashSet<SymbolId> = HashSet::new();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        if targets.contains(&cur) {
+            return true;
+        }
+        if let Some(sups) = graph.supertypes.get(&cur) {
+            stack.extend(sups.iter().copied());
+        }
+    }
+    let mut stack: Vec<SymbolId> = targets.to_vec();
+    let mut seen: HashSet<SymbolId> = HashSet::new();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        if cur == owner {
+            return true;
+        }
+        if let Some(sups) = graph.supertypes.get(&cur) {
+            stack.extend(sups.iter().copied());
+        }
+    }
+    false
 }
 
 #[inline]
@@ -729,7 +1553,7 @@ fn is_effective_exported(graph: &CodeGraph, sid: SymbolId) -> bool {
 
 fn is_prod_surface_eligible(graph: &CodeGraph, sid: SymbolId) -> bool {
     let f = graph.file(sid.file);
-    if f.ir.is_test_file || !is_effective_exported(graph, sid) {
+    if !f.ir.role.is_production() || !is_effective_exported(graph, sid) {
         return false;
     }
     f.unit.is_some_and(|uid| {
@@ -756,13 +1580,16 @@ fn compute_published_surface_syms(
     };
 
     for f in &graph.files {
-        if !entry_files.contains(&f.id) || f.ir.is_test_file || test_mounted_files.contains(&f.id) {
+        if !entry_files.contains(&f.id)
+            || !f.ir.role.is_production()
+            || test_mounted_files.contains(&f.id)
+        {
             continue;
         }
         let is_entries_only_pub = f.unit.is_some_and(|uid| {
             let u = &graph.units[uid.index()];
-            (u.published || root_library_units.contains(&uid.index()))
-                && u.published_surface == PublishedSurface::EntriesOnly
+            (u.surface.is_published() || root_library_units.contains(&uid.index()))
+                && u.surface == ApiSurface::EntriesOnly
                 && !matches!(
                     u.kind,
                     UnitKind::Test | UnitKind::Bench | UnitKind::Tooling | UnitKind::Example
@@ -868,7 +1695,7 @@ fn compute_test_mounted_files(graph: &CodeGraph, entry_files: &HashSet<FileId>) 
     loop {
         let mut changed = false;
         for f in &graph.files {
-            if f.ir.is_test_file || entry_files.contains(&f.id) || test_mounted.contains(&f.id) {
+            if f.ir.role.is_test() || entry_files.contains(&f.id) || test_mounted.contains(&f.id) {
                 continue;
             }
             let mounts = &incoming_mounts[f.id.index()];
@@ -876,7 +1703,7 @@ fn compute_test_mounted_files(graph: &CodeGraph, entry_files: &HashSet<FileId>) 
                 continue;
             }
             let all_test = mounts.iter().all(|&(src, is_test_mount)| {
-                is_test_mount || graph.file(src).ir.is_test_file || test_mounted.contains(&src)
+                is_test_mount || graph.file(src).ir.role.is_test() || test_mounted.contains(&src)
             });
             if all_test {
                 test_mounted.insert(f.id);
@@ -890,7 +1717,10 @@ fn compute_test_mounted_files(graph: &CodeGraph, entry_files: &HashSet<FileId>) 
     test_mounted
 }
 
-fn compute_root_library_units(graph: &CodeGraph, all_rules: &[&Rule]) -> HashSet<usize> {
+fn compute_root_library_units(
+    graph: &CodeGraph,
+    rules: &[ActiveLivenessRule<'_>],
+) -> HashSet<usize> {
     let mut out = HashSet::new();
     if graph.units.is_empty() {
         return out;
@@ -898,7 +1728,7 @@ fn compute_root_library_units(graph: &CodeGraph, all_rules: &[&Rule]) -> HashSet
     let has_exec_or_published = graph
         .units
         .iter()
-        .any(|u| u.kind == UnitKind::Executable || u.published);
+        .any(|u| u.kind == UnitKind::Executable || u.surface.is_published());
     if has_exec_or_published {
         return out;
     }
@@ -908,12 +1738,12 @@ fn compute_root_library_units(graph: &CodeGraph, all_rules: &[&Rule]) -> HashSet
         let Some(uid) = f.unit else {
             continue;
         };
-        if f.ir.is_test_file {
+        if !f.ir.role.is_production() {
             continue;
         }
         for i in 0..f.ir.symbols.len() {
             let sid = SymbolId::new(f.id, DeclIdx(i as u32));
-            if all_rules
+            if rules
                 .iter()
                 .any(|r| r.effect == RuleEffect::ProductionRoot && rule_matches(graph, sid, r))
             {
@@ -927,9 +1757,13 @@ fn compute_root_library_units(graph: &CodeGraph, all_rules: &[&Rule]) -> HashSet
     }
 
     // Pure unpublished library repository: top-level library units (not depended on by another
-    // non-test unit in the same ecosystem) form the repository's public library API.
+    // non-test unit in the same ecosystem, and without explicit entries narrowing their surface)
+    // form the repository's public library API.
     for (i, u) in graph.units.iter().enumerate() {
-        if u.kind != UnitKind::Library || u.published_surface != PublishedSurface::AllExports {
+        if u.kind != UnitKind::Library
+            || u.surface == ApiSurface::EntriesOnly
+            || !u.entries.is_empty()
+        {
             continue;
         }
         let depended_on_by_prod = graph.units.iter().enumerate().any(|(j, other)| {
@@ -1105,7 +1939,7 @@ fn collect_reexported_named(
     }
 }
 
-fn supertype_has_member(graph: &CodeGraph, type_id: SymbolId, name: &str) -> bool {
+pub(crate) fn supertype_has_member(graph: &CodeGraph, type_id: SymbolId, name: &str) -> bool {
     let mut stack: Vec<SymbolId> = graph.supertypes.get(&type_id).cloned().unwrap_or_default();
     let mut seen = HashSet::new();
     while let Some(sup) = stack.pop() {
@@ -1124,19 +1958,91 @@ fn supertype_has_member(graph: &CodeGraph, type_id: SymbolId, name: &str) -> boo
     false
 }
 
-fn rule_matches(graph: &CodeGraph, sid: SymbolId, rule: &Rule) -> bool {
+fn propagate_exported_members(
+    graph: &CodeGraph,
+    sid: SymbolId,
+    visited: &mut HashSet<SymbolId>,
+    seed_sym: &mut impl FnMut(SymbolId, ReachColors),
+) {
+    if !visited.insert(sid) {
+        return;
+    }
+    if let Some(members) = graph.type_members.get(&sid) {
+        for &mid in members {
+            let m_sym = graph.symbol(mid);
+            if m_sym.visibility == Visibility::Exported {
+                seed_sym(mid, ReachColors::PRODUCTION);
+                propagate_exported_members(graph, mid, visited, seed_sym);
+            }
+        }
+    }
+}
+
+fn compute_trait_impl_only_modules(graph: &CodeGraph, f: &kndo_graph::GraphFile) -> Vec<SymbolId> {
+    let mut out = Vec::new();
+    for (i, sym) in f.ir.symbols.iter().enumerate() {
+        if sym.kind != SymbolKind::Module || sym.owner.is_some() {
+            continue;
+        }
+        let sid = SymbolId::new(f.id, DeclIdx(i as u32));
+        let mut inner_count = 0usize;
+        let mut all_trait_impls = true;
+        for (j, other) in f.ir.symbols.iter().enumerate() {
+            if j == i || !sym.span.encloses(other.span) {
+                continue;
+            }
+            inner_count += 1;
+            let osid = SymbolId::new(f.id, DeclIdx(j as u32));
+            let has_rel =
+                f.ir.relations.iter().any(|rel| {
+                    rel.kind == RelationKind::Implements && rel.from == DeclIdx(j as u32)
+                });
+            let has_super = graph.supertypes.get(&osid).is_some_and(|v| !v.is_empty())
+                || graph
+                    .external_supertypes
+                    .get(&osid)
+                    .is_some_and(|v| !v.is_empty());
+            let owner_has_super = graph.symbol_owner(osid).is_some_and(|o| {
+                o != sid
+                    && (graph.supertypes.get(&o).is_some_and(|v| !v.is_empty())
+                        || graph
+                            .external_supertypes
+                            .get(&o)
+                            .is_some_and(|v| !v.is_empty()))
+            });
+            if !(has_rel || has_super || owner_has_super) {
+                all_trait_impls = false;
+                break;
+            }
+        }
+        let has_inner_impl_rel = inner_count > 0
+            || f.ir
+                .relations
+                .iter()
+                .any(|rel| rel.kind == RelationKind::Implements && sym.span.encloses(rel.span));
+        if all_trait_impls && has_inner_impl_rel {
+            out.push(sid);
+        }
+    }
+    out
+}
+
+fn rule_matches(graph: &CodeGraph, sid: SymbolId, rule: &ActiveLivenessRule<'_>) -> bool {
     let f = graph.file(sid.file);
+    if !ecosystem_matches_liveness(rule.ecosystem, f.semantics.ecosystem) {
+        return false;
+    }
+    if !rule.roles.is_empty() && !rule.roles.contains(&f.ir.role) {
+        return false;
+    }
     let sym = graph.symbol(sid);
     match &rule.trigger {
         RuleTrigger::Marker(pat) => sym
             .markers
             .iter()
             .any(|m| wildcard_match(pat.as_str(), m.name.as_str())),
-        RuleTrigger::Name {
-            pattern,
-            test_files_only,
-        } => {
-            if *test_files_only && !f.ir.is_test_file {
+        RuleTrigger::Name { pattern, roles } => {
+            if !roles.is_empty() && !roles.contains(&f.ir.role) {
                 return false;
             }
             let top_level_only = matches!(
@@ -1154,25 +2060,10 @@ fn rule_matches(graph: &CodeGraph, sid: SymbolId, rule: &Rule) -> bool {
             {
                 return false;
             }
-            let type_id = graph.symbol_owner(sid).unwrap_or(sid);
-            if let Some(exts) = graph.external_supertypes.get(&type_id)
-                && exts
-                    .iter()
-                    .any(|e| wildcard_match(base.as_str(), e.as_str()))
-            {
-                return true;
-            }
-            if let Some(sups) = graph.supertypes.get(&type_id)
-                && sups
-                    .iter()
-                    .any(|&s| wildcard_match(base.as_str(), graph.symbol(s).name.as_str()))
-            {
-                return true;
-            }
-            false
+            symbol_inherits_from(graph, sid, base.as_str())
         }
         RuleTrigger::FilePath(pat) => {
-            if !wildcard_match(pat.as_str(), f.path.as_str()) {
+            if !path_matches_pattern(pat.as_str(), f.path.as_str()) {
                 return false;
             }
             // FilePath rules seed top-level exported symbols (or exempt/witness any symbol).
@@ -1188,38 +2079,5 @@ fn rule_matches(graph: &CodeGraph, sid: SymbolId, rule: &Rule) -> bool {
                 true
             }
         }
-    }
-}
-
-/// Simple `*` wildcard matcher.
-pub fn wildcard_match(pattern: &str, text: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == text;
-    }
-    let mut rest = text;
-    if !parts[0].is_empty() {
-        let Some(after) = rest.strip_prefix(parts[0]) else {
-            return false;
-        };
-        rest = after;
-    }
-    for part in &parts[1..parts.len() - 1] {
-        if part.is_empty() {
-            continue;
-        }
-        let Some(pos) = rest.find(part) else {
-            return false;
-        };
-        rest = &rest[pos + part.len()..];
-    }
-    let last = parts[parts.len() - 1];
-    if !last.is_empty() {
-        rest.ends_with(last)
-    } else {
-        true
     }
 }

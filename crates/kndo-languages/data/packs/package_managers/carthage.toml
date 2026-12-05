@@ -1,0 +1,11 @@
+[pack]
+id = "carthage"
+name = "Carthage"
+description = "Carthage Cartfile and Carthage/Checkouts directory exclusion"
+ecosystem = "swift"
+
+[pack.detect]
+any_files = ["Cartfile", "Cartfile.resolved"]
+
+[workspace]
+ignore_dirs = ["Carthage"]

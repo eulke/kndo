@@ -1,0 +1,26 @@
+[pack]
+id = "pip-requirements"
+name = "pip requirements"
+description = "pip requirements*.txt dependency lines and setup.cfg tooling"
+ecosystem = "python"
+
+[pack.detect]
+any_files = ["*requirements*.txt", "setup.cfg"]
+
+[[files]]
+id = "pip:requirements-file"
+pattern = "*requirements*.txt"
+role = "tooling"
+
+[[files]]
+id = "pip:setup-cfg"
+pattern = "*setup.cfg"
+role = "tooling"
+
+[[configs]]
+id = "pip:requirements-deps"
+files = ["*requirements*.txt"]
+extractor = "line-list"
+emit = "dependency"
+scope = "optional"
+normalize_import_separators = true
