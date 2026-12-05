@@ -1307,3 +1307,46 @@ fn a_write_that_fails_partway_puts_back_what_it_wrote() {
         .collect();
     assert_eq!(left.len(), 3, "no temporary file is left: {left:?}");
 }
+
+/// One fix promotes every type a leak finding names, so the leak is gone
+/// after one run, and two findings that leak the same type both go.
+#[test]
+fn a_leak_fix_promotes_every_type_its_finding_names() {
+    let (dir, ws) = project(&[
+        (
+            "package.json",
+            r#"{"name":"fixture","version":"1.0.0","main":"src/index.ts"}"#,
+        ),
+        (
+            "src/index.ts",
+            "interface A {\n  a: number;\n}\n\ninterface B {\n}\n\n\
+             export function convert(value: A): B {\n  return { b: value.a };\n}\n\n\
+             export function wrap(items: Array<A>): void {}\n",
+        ),
+    ]);
+    let opts = FixOptions {
+        check_options: CheckOptions::only([Check::PrivateTypeLeak]),
+        include_unsafe: true,
+        ..FixOptions::default()
+    };
+    let before = ws.check(CheckOptions::only([Check::PrivateTypeLeak]));
+    assert_eq!(before.findings.len(), 2, "{:?}", before.findings);
+    let outcome = ws.apply_fixes(&opts, false).unwrap();
+    let titles: Vec<&str> = outcome.applied.iter().map(|f| f.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "promote leaked private types `A`, `B` to public",
+            "promote leaked private type `A` to public"
+        ],
+        "{outcome:?}"
+    );
+    assert_eq!(
+        read(&dir, "src/index.ts"),
+        "export interface A {\n  a: number;\n}\n\nexport interface B {\n}\n\n\
+         export function convert(value: A): B {\n  return { b: value.a };\n}\n\n\
+         export function wrap(items: Array<A>): void {}\n"
+    );
+    let after = open(dir.path()).check(CheckOptions::only([Check::PrivateTypeLeak]));
+    assert!(after.findings.is_empty(), "{:?}", after.findings);
+}

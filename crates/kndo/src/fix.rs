@@ -10,6 +10,7 @@
 //! never remove what code that stays uses.
 
 use crate::analyze::CheckOptions;
+use crate::analyze::checks;
 use crate::analyze::unused_code::dependency_names;
 use crate::{
     CacheConfig, DiskSource, Kndo, KndoError, Workspace, filter_report_by_confidence,
@@ -93,7 +94,6 @@ pub fn plan_fixes_for_report(
     let mut source_cache: HashMap<ProjectPath, Vec<u8>> = HashMap::new();
     let all_files = ws.source.list_files().unwrap_or_default();
     let mut fixes = Vec::new();
-    let mut promoted_types: HashSet<(ProjectPath, SmolStr)> = HashSet::new();
 
     for finding in &report.findings {
         let proposed = match (finding.check, &finding.subject) {
@@ -176,7 +176,6 @@ pub fn plan_fixes_for_report(
                 owner.as_deref(),
                 name.as_str(),
                 *nth,
-                &mut promoted_types,
                 &mut source_cache,
             ),
             (Check::Cyclic, Subject::Cycle { files }) => {
@@ -1855,6 +1854,9 @@ fn infer_internal_target_visibility(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// One fix promoting every type `finding` names as leaked, the types the
+/// analysis names ([`checks::leaked_types`]), or none when any of them has
+/// no edit: promoting some leaves the finding standing.
 fn plan_private_type_leak_fix(
     ws: &Workspace,
     finding: &Finding,
@@ -1862,53 +1864,42 @@ fn plan_private_type_leak_fix(
     owner: Option<&str>,
     name: &str,
     nth: u32,
-    promoted_types: &mut HashSet<(ProjectPath, SmolStr)>,
     source_cache: &mut HashMap<ProjectPath, Vec<u8>>,
 ) -> Option<Fix> {
     let (file, _, callable) = find_symbol(ws, path, owner, name, nth)?;
-
-    // Collect private type names leaked in the callable's return type or parameters.
-    let mut leaked_names: Vec<&str> = Vec::new();
-    if let Some(rt) = &callable.return_type
-        && rt.qualifier.is_none()
-    {
-        leaked_names.push(rt.name.as_str());
-    }
-    for p in &callable.params {
-        if let Some(pt) = &p.ty
-            && pt.qualifier.is_none()
-        {
-            leaked_names.push(pt.name.as_str());
-        }
-    }
-
+    let private_types = checks::private_types(&file.ir.symbols);
+    let leaked = checks::leaked_types(callable, &private_types);
     let lang = language_for_path(ws, path)?;
     let source = read_cached(ws, path, source_cache)?;
     let file_symbol_names: Vec<SmolStr> = file.ir.symbols.iter().map(|s| s.name.clone()).collect();
 
-    for tname in leaked_names {
-        let Some(t_sym) = file.ir.symbols.iter().find(|s| {
-            s.kind.is_type_like() && s.visibility < Visibility::Exported && s.name == tname
-        }) else {
-            continue;
-        };
-        if !promoted_types.insert((path.clone(), t_sym.name.clone())) {
-            continue;
-        }
+    let mut promotions = Vec::with_capacity(leaked.len());
+    for type_name in &leaked {
         let req = SymbolFixRequest {
             finding,
             path,
             source,
-            symbol: t_sym,
+            symbol: private_types.get(type_name)?,
             target_visibility: Some(Visibility::Exported),
             incoming_ref_spans: &[],
             file_symbol_names: &file_symbol_names,
         };
-        if let Some(fix) = lang.propose_symbol_fix(&req) {
-            return Some(fix);
-        }
+        promotions.push(lang.propose_symbol_fix(&req)?);
     }
-    None
+    let mut promotions = promotions.into_iter();
+    let mut fix = promotions.next()?;
+    for next in promotions {
+        fix.safety = fix.safety.max(next.safety);
+        fix.ops.extend(next.ops);
+    }
+    if leaked.len() > 1 {
+        let names: Vec<String> = leaked.iter().map(|name| format!("`{name}`")).collect();
+        fix.title = format!(
+            "promote leaked private types {} to public",
+            names.join(", ")
+        );
+    }
+    Some(fix)
 }
 
 fn plan_cycle_type_import_fix(

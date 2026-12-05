@@ -94,7 +94,7 @@ what is left · 273 findings: 86 warnings, 187 info
 | `unused-dependency` | `package.json`, `Cargo.toml`, `pyproject.toml` | Surgically removes the unused dependency entry while preserving formatting and comments |
 | `unused` (fields, enum variants, decorated symbols) | All languages | Removes the member (adjusting trailing commas) or decorated declaration |
 | `internal-only` (Go) | Go | Renames `Foo` → `foo` at the declaration and every resolved package reference site (only when no collision or keyword conflict exists) |
-| `private-type-leak` | TS/JS, Rust, Java, Kotlin, Swift | Promotes the leaked private type to public (`export`, `pub`, `public`) |
+| `private-type-leak` | TS/JS, Rust, Java, Kotlin, Swift | Promotes every private type the finding names to public (`export`, `pub`, `public`) in one fix, or writes none when one of them has no edit |
 
 A finding that lists `depends_on` gets its fix written only together with a fix that removes the code of each finding it depends on, its own or one that removes the code it sits in, and that fix is as unsafe as the safest such fix: kndo never removes what code that stays still uses. The rule holds when the fixes are written, whoever writes them (`kndo fix`, `kndo fix -i`, `kndo explore`, MCP `apply_fixes`): a fix the syntax guard or an overlap turns back, or one you skip, turns back the fixes that need it, before anything is written. Each is listed under `skipped` with what it needed (``needs the fix for `src/stale.ts`, which is not written``).
 

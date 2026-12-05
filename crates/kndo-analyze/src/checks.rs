@@ -1359,26 +1359,7 @@ pub fn private_type_leak(
             continue;
         }
 
-        let exported_top_types: HashSet<&str> =
-            f.ir.symbols
-                .iter()
-                .filter(|s| {
-                    s.kind.is_type_like()
-                        && s.owner.is_none()
-                        && s.owner_type.is_none()
-                        && s.visibility == Visibility::Exported
-                })
-                .map(|s| s.name.as_str())
-                .collect();
-        let mut private_types: HashMap<&str, &Symbol> = HashMap::new();
-        for s in &f.ir.symbols {
-            if s.kind.is_type_like()
-                && s.visibility < Visibility::Exported
-                && !exported_top_types.contains(s.name.as_str())
-            {
-                private_types.entry(s.name.as_str()).or_insert(s);
-            }
-        }
+        let private_types = private_types(&f.ir.symbols);
         if private_types.is_empty() {
             continue;
         }
@@ -1402,19 +1383,8 @@ pub fn private_type_leak(
             {
                 continue;
             }
-            let mut leaked: Vec<&str> = Vec::new();
-            let mut alias_stack: HashSet<&str> = HashSet::new();
-            if let Some(rt) = &sym.return_type {
-                collect_leaked_types(rt, &private_types, &mut alias_stack, &mut leaked);
-            }
-            for p in &sym.params {
-                if let Some(pt) = &p.ty {
-                    collect_leaked_types(pt, &private_types, &mut alias_stack, &mut leaked);
-                }
-            }
+            let leaked = leaked_types(sym, &private_types);
             if !leaked.is_empty() {
-                leaked.sort();
-                leaked.dedup();
                 // The top-level symbol holding `sid`, the only one internal-only narrows.
                 let mut top = sid;
                 let mut seen = HashSet::new();
@@ -1465,6 +1435,55 @@ fn all_owners_exported(graph: &CodeGraph, liveness: &Liveness, sid: SymbolId) ->
         cur = owner;
     }
     true
+}
+
+/// The types of a file that a signature in it can leak, by name: its
+/// non-exported type-like symbols that no exported top-level type shares a
+/// name with.
+pub fn private_types(symbols: &[Symbol]) -> HashMap<&str, &Symbol> {
+    let exported_top_types: HashSet<&str> = symbols
+        .iter()
+        .filter(|s| {
+            s.kind.is_type_like()
+                && s.owner.is_none()
+                && s.owner_type.is_none()
+                && s.visibility == Visibility::Exported
+        })
+        .map(|s| s.name.as_str())
+        .collect();
+    let mut private_types: HashMap<&str, &Symbol> = HashMap::new();
+    for s in symbols {
+        if s.kind.is_type_like()
+            && s.visibility < Visibility::Exported
+            && !exported_top_types.contains(s.name.as_str())
+        {
+            private_types.entry(s.name.as_str()).or_insert(s);
+        }
+    }
+    private_types
+}
+
+/// The names of the `private_types` that the return and parameter types
+/// of `sym` expose, through type arguments and private aliases, sorted and
+/// without repeats: what a `private-type-leak` finding on `sym` names, and
+/// what its fix promotes.
+pub fn leaked_types<'a>(
+    sym: &Symbol,
+    private_types: &HashMap<&'a str, &'a Symbol>,
+) -> Vec<&'a str> {
+    let mut leaked: Vec<&str> = Vec::new();
+    let mut alias_stack: HashSet<&str> = HashSet::new();
+    if let Some(rt) = &sym.return_type {
+        collect_leaked_types(rt, private_types, &mut alias_stack, &mut leaked);
+    }
+    for p in &sym.params {
+        if let Some(pt) = &p.ty {
+            collect_leaked_types(pt, private_types, &mut alias_stack, &mut leaked);
+        }
+    }
+    leaked.sort();
+    leaked.dedup();
+    leaked
 }
 
 fn collect_leaked_types<'a>(
