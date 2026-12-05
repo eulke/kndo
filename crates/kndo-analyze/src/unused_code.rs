@@ -224,7 +224,9 @@ pub fn compute_unused_code(
         let mut found = UsedBy::default();
         let mut has_live_use = false;
         for e in graph.incoming_for(sid) {
-            if has_any_live_file && !liveness.is_file_alive(e.from_file) {
+            // A file the flood never reached refers to it from unused code,
+            // unless the user keeps that file.
+            if file_candidate_of.contains_key(&e.from_file) {
                 found.dead_files.push(e.from_file);
                 continue;
             }
@@ -917,6 +919,31 @@ mod tests {
         fx.refer(lib, Some(a), b);
 
         assert_eq!(reported(&fx.unused()), ["src/lib.x#a"]);
+    }
+
+    #[test]
+    fn a_file_the_user_keeps_uses_what_it_refers_to() {
+        let mut fx = Fixture::new();
+        let main = fx.file("src/main.x", true);
+        fx.root(main, "main");
+        let needed = fx.function(main, "needed");
+        let plugin = fx.file("src/plugin.x", false);
+        let caller = fx.function(plugin, "caller");
+        fx.refer(plugin, Some(caller), needed);
+        fx.graph.files[plugin.index()]
+            .ir
+            .suppressions
+            .push(Suppression {
+                category: SmolStr::new("unused"),
+                line: 1,
+                span: Span::new(0, 0),
+            });
+
+        let unused = fx.unused();
+
+        assert_eq!(reported(&unused), ["src/plugin.x"]);
+        assert!(unused.finding_for(plugin, None).is_none());
+        assert!(unused.finding_for(main, Some(needed)).is_none());
     }
 
     #[test]

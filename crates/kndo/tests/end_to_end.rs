@@ -4941,3 +4941,40 @@ fn a_kept_function_keeps_the_function_it_is_nested_in_and_what_it_calls() {
         assert!(unused.is_empty(), "{:?}: {unused:?}", files.last());
     }
 }
+
+#[test]
+fn a_file_the_user_keeps_uses_what_it_imports() {
+    let ws = Kndo::from_memory([
+        (
+            "package.json",
+            r#"{"name":"fixture","private":true,"main":"src/index.ts"}"#,
+        ),
+        (
+            "src/index.ts",
+            "import { run } from './run';\nexport function main(): number {\n  return run();\n}\n",
+        ),
+        (
+            "src/run.ts",
+            "export function run(): number {\n  return 0;\n}\n\
+             export function neededByPlugin(): number {\n  return 7;\n}\n",
+        ),
+        (
+            "src/plugin.ts",
+            "// kndo-ignore: unused -- loaded by a plugin host\n\
+             import { neededByPlugin } from './run';\n\
+             export function plugin(): number {\n  return neededByPlugin();\n}\n",
+        ),
+    ])
+    .unwrap();
+
+    let report = ws.check(CheckOptions::default());
+
+    let unused: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::Unused)
+        .map(|f| f.message.clone())
+        .collect();
+    assert!(unused.is_empty(), "{unused:?}");
+    assert_eq!(report.suppressed, 1);
+}
