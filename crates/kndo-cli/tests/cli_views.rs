@@ -1144,6 +1144,8 @@ fn remaining_commands_support_markdown_and_html_formats() {
     }
 }
 
+// Windows forbids `<` and `>` in file names, so the hostile file cannot exist there.
+#[cfg(unix)]
 #[test]
 fn adversarial_xss_filenames_and_identifiers_escaped_in_html_and_markdown() {
     let dir = TempDir::new().expect("tempdir");
