@@ -18,7 +18,7 @@ pub fn help_doc() -> Doc {
         )
         .key(
             "kndo health [path]",
-            "resolution accuracy & waste overview by language",
+            "how far references resolved, and what to clean",
         )
         .key(
             "kndo baseline [path]",
@@ -47,7 +47,7 @@ pub fn help_doc() -> Doc {
         .said("explore")
         .key(
             "kndo explore [path]",
-            "interactive full-screen code graph and findings browser",
+            "full-screen browser of the graph and findings",
         )
         .key(
             "kndo find <query>",
