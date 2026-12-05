@@ -45,7 +45,7 @@ impl Group {
     /// Where the group's findings live: how many sit under each directory
     /// (or file) one step below the directory they all share, most first.
     /// `findings` are the findings of the report the triage was made from.
-    pub fn spread(&self, findings: &[Finding]) -> Vec<(String, usize)> {
+    pub fn directory_counts(&self, findings: &[Finding]) -> Vec<(String, usize)> {
         let paths: Vec<Vec<&str>> = self
             .findings
             .iter()
@@ -66,12 +66,12 @@ impl Group {
         for &place in paths.iter().filter_map(|path| path.get(shared)) {
             *counts.entry(place).or_default() += 1;
         }
-        let mut spread: Vec<(String, usize)> = counts
+        let mut by_place: Vec<(String, usize)> = counts
             .into_iter()
             .map(|(place, count)| (place.to_string(), count))
             .collect();
-        spread.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        spread
+        by_place.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        by_place
     }
 }
 
@@ -470,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn spread_counts_findings_one_step_below_the_directory_they_share() {
+    fn directory_counts_count_findings_one_step_below_the_directory_they_share() {
         let report = report(vec![
             import("crates/engine/tests/a.rs", "crate"),
             import("crates/engine/tests/b.rs", "crate"),
@@ -482,7 +482,7 @@ mod tests {
         let cause = triage.pile(Pile::OneCause).next().expect("one cause group");
 
         assert_eq!(
-            cause.spread(&report.findings),
+            cause.directory_counts(&report.findings),
             vec![
                 ("engine".to_string(), 2),
                 ("tui".to_string(), 1),

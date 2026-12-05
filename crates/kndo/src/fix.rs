@@ -201,7 +201,7 @@ pub fn apply_fixes(
             break;
         }
         let round = apply_selected_fixes(&next_ws, &next_fixes, false)?;
-        if !outcome.absorb(round, iter) {
+        if !outcome.merge_round(round, iter) {
             break;
         }
     }
@@ -584,6 +584,14 @@ pub struct FixPreview {
     pub edits_count: usize,
     pub verification: FixVerification,
     pub unified_diff: String,
+}
+
+/// The syntax errors one grammar finds in a file as it stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyntaxErrors {
+    /// The id of the language whose grammar read the file.
+    pub language_id: &'static str,
+    pub count: usize,
 }
 
 /// Lines a change adds and removes, counted the way a unified diff counts them:

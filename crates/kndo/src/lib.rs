@@ -15,7 +15,9 @@ pub mod triage;
 
 pub use config::{ProjectConfig, parse_project_config, parse_rule_pack};
 #[cfg(feature = "analyze")]
-pub use fix::{FixOptions, FixPreview, FixVerification, LineDelta, certain_enough_to_edit};
+pub use fix::{
+    FixOptions, FixPreview, FixVerification, LineDelta, SyntaxErrors, certain_enough_to_edit,
+};
 #[cfg(feature = "analyze")]
 pub use keep::{KeepPlan, KeepRefused};
 #[cfg(feature = "analyze")]
@@ -711,13 +713,16 @@ impl Workspace {
     }
 
     /// The syntax errors the grammar that reads `path` finds in the file as
-    /// it stands now, with that grammar's language id. `None` when no
-    /// grammar reads the file or it cannot be read.
+    /// it stands now. `None` when no grammar reads the file or it cannot be
+    /// read.
     #[cfg(feature = "analyze")]
-    pub fn syntax_errors(&self, path: &ProjectPath) -> Option<(&'static str, usize)> {
+    pub fn syntax_errors(&self, path: &ProjectPath) -> Option<SyntaxErrors> {
         let language = fix::language_for_path(self, path)?;
         let source = self.source.read_file(path).ok()?;
-        Some((language.id(), language.count_syntax_errors(path, &source)?))
+        Some(SyntaxErrors {
+            language_id: language.id(),
+            count: language.count_syntax_errors(path, &source)?,
+        })
     }
 
     /// Validate raw bytes for a claimed manifest path using registered `ManifestReader`s.

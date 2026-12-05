@@ -779,7 +779,7 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                         outcome = written;
                         !outcome.applied.is_empty()
                     }
-                    _ => outcome.absorb(written, round),
+                    _ => outcome.merge_round(written, round),
                 };
                 if dry_run || !cascade || quit_early || !wrote {
                     break;

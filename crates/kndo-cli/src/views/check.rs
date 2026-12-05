@@ -597,7 +597,7 @@ impl Opening<'_> {
     /// Where a group's findings sit, most first: every place when four or
     /// fewer, else the first three and how many more.
     pub(crate) fn spread(&self, group: &Group) -> String {
-        let spread = group.spread(self.findings);
+        let spread = group.directory_counts(self.findings);
         let shown = match spread.len() {
             0..=4 => spread.len(),
             _ => 3,

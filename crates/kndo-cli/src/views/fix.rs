@@ -153,8 +153,8 @@ impl Parsed {
                 parsed.deletes += usize::from(deletes(fix));
                 continue;
             };
-            if let Some((grammar, errors)) = ws.syntax_errors(path) {
-                parsed.read(grammar, path.clone(), errors);
+            if let Some(errors) = ws.syntax_errors(path) {
+                parsed.read(errors.language_id, path.clone(), errors.count);
             } else if let Some(root) = ws.root_dir()
                 && let Ok(bytes) = std::fs::read(root.join(path.as_str()))
                 && let Some(Ok(label)) = ws.validate_manifest_bytes(path, &bytes)

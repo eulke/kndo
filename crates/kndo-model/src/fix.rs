@@ -88,12 +88,12 @@ pub struct FixOutcome {
 }
 
 impl FixOutcome {
-    /// Folds in `round`, cascade iteration `iteration`, written after this
-    /// outcome: its fixes, its skips, the files it touched (a file it deleted
-    /// is no longer counted as modified) and its diff. A round that wrote
-    /// nothing adds only its skips and leaves `iterations` alone. Returns
-    /// whether the round wrote anything, so a cascade knows to stop.
-    pub fn absorb(&mut self, round: FixOutcome, iteration: u32) -> bool {
+    /// Merges `round`, the outcome of cascade iteration `iteration` written
+    /// after this one: its fixes, its skips, the files it touched (a file it
+    /// deleted is no longer counted as modified) and its diff. A round that
+    /// wrote nothing adds only its skips and leaves `iterations` alone.
+    /// Returns whether the round wrote anything, so a cascade knows to stop.
+    pub fn merge_round(&mut self, round: FixOutcome, iteration: u32) -> bool {
         if round.applied.is_empty() {
             self.skipped.extend(round.skipped);
             return false;
