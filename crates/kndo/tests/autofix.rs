@@ -2,8 +2,8 @@
 
 use kndo::analyze::CheckOptions;
 use kndo::{
-    Check, DiskSource, FileOp, FindingId, Fix, FixOptions, FixSafety, Kndo, ProjectPath, Span,
-    Subject, TextEdit,
+    Check, DiskSource, FileOp, FindingId, Fix, FixOptions, FixSafety, Kndo, LineDelta, Pile,
+    ProjectPath, Span, Subject, TextEdit,
 };
 
 #[test]
@@ -576,4 +576,84 @@ fn syntax_guard_rejects_broken_edit_and_preserves_file_intact() {
         on_disk, original,
         "disk file must remain untouched on syntax guard rejection"
     );
+}
+
+#[test]
+fn triage_puts_safe_fixes_in_fix_now_with_the_lines_each_check_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"ts-triage","private":true,"main":"src/index.ts"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/index.ts"),
+        "import { runA } from './a';\nexport function main() { return runA(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/a.ts"),
+        r#"export function localHelper(): number {
+  return 7;
+}
+
+/** Dead doc comment that goes with deadFn. */
+export function deadFn(): number {
+  return 999;
+}
+
+export function runA(): number {
+  return localHelper();
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/orphan.ts"),
+        "export function neverImported() { return 0; }\n",
+    )
+    .unwrap();
+
+    let ws = Kndo::builder()
+        .source(DiskSource::new(dir.path()).unwrap())
+        .no_cache()
+        .build()
+        .unwrap();
+    let report = ws.check(CheckOptions::default());
+    let fixes = ws
+        .plan_fixes_for_report(&report, &FixOptions::default())
+        .unwrap();
+
+    let triage = ws.triage(&report, fixes);
+
+    let fix_now: Vec<(Check, usize, LineDelta)> = triage
+        .pile(Pile::FixNow)
+        .map(|group| (group.check, group.findings.len(), triage.lines(group)))
+        .collect();
+    // `deadFn` goes with its doc comment and one of the two blank lines around
+    // it (5 lines), `orphan.ts` with its 1 line; `export` comes off `localHelper`.
+    assert_eq!(
+        fix_now,
+        vec![
+            (
+                Check::Unused,
+                2,
+                LineDelta {
+                    added: 0,
+                    removed: 6
+                }
+            ),
+            (
+                Check::InternalOnly,
+                1,
+                LineDelta {
+                    added: 1,
+                    removed: 1
+                }
+            ),
+        ]
+    );
+    let total: usize = Pile::ALL.iter().map(|&pile| triage.count(pile)).sum();
+    assert_eq!(total, report.findings.len());
 }

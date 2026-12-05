@@ -571,6 +571,75 @@ pub struct FixPreview {
     pub unified_diff: String,
 }
 
+/// Lines a change adds and removes, counted the way a unified diff counts them:
+/// a line edited in place is one removed and one added.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LineDelta {
+    pub added: usize,
+    pub removed: usize,
+}
+
+impl std::ops::Add for LineDelta {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            added: self.added + other.added,
+            removed: self.removed + other.removed,
+        }
+    }
+}
+
+impl std::iter::Sum for LineDelta {
+    fn sum<I: Iterator<Item = Self>>(deltas: I) -> Self {
+        deltas.fold(Self::default(), std::ops::Add::add)
+    }
+}
+
+/// Lines `fix` would add and remove if written, without touching disk.
+/// Reads each touched file once through `source_cache`.
+pub(crate) fn line_delta(
+    ws: &Workspace,
+    fix: &Fix,
+    source_cache: &mut HashMap<ProjectPath, Vec<u8>>,
+) -> LineDelta {
+    let mut edits_by_file: BTreeMap<&ProjectPath, Vec<TextEdit>> = BTreeMap::new();
+    let mut delta = LineDelta::default();
+    for op in &fix.ops {
+        match op {
+            FileOp::Edit(edit) => edits_by_file
+                .entry(&edit.path)
+                .or_default()
+                .push(edit.clone()),
+            FileOp::DeleteFile { path } => {
+                if let Some(before) = read_cached(ws, path, source_cache) {
+                    delta.removed += String::from_utf8_lossy(before).lines().count();
+                }
+            }
+        }
+    }
+    for (path, edits) in edits_by_file {
+        let Some(before) = read_cached(ws, path, source_cache) else {
+            continue;
+        };
+        let Some(after) = apply_edits_to_bytes(before, &edits) else {
+            continue;
+        };
+        let old_text = String::from_utf8_lossy(before);
+        let new_text = String::from_utf8_lossy(&after);
+        let old_lines: Vec<&str> = old_text.lines().collect();
+        let new_lines: Vec<&str> = new_text.lines().collect();
+        for op in lcs_diff(&old_lines, &new_lines) {
+            match op {
+                DiffOp::Equal(_) => {}
+                DiffOp::Delete(_) => delta.removed += 1,
+                DiffOp::Insert(_) => delta.added += 1,
+            }
+        }
+    }
+    delta
+}
+
 const MAX_DELETE_PREVIEW_LINES: usize = 12;
 const MAX_EDIT_PREVIEW_LINES: usize = 14;
 

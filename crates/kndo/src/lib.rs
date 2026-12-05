@@ -8,10 +8,12 @@ pub mod config;
 #[cfg(feature = "analyze")]
 pub mod fix;
 pub mod format;
+#[cfg(feature = "analyze")]
+pub mod triage;
 
 pub use config::{ProjectConfig, parse_project_config, parse_rule_pack};
 #[cfg(feature = "analyze")]
-pub use fix::{FixOptions, FixPreview, FixVerification};
+pub use fix::{FixOptions, FixPreview, FixVerification, LineDelta};
 #[cfg(feature = "analyze")]
 pub use kndo_analyze as analyze;
 pub use kndo_graph::{
@@ -22,6 +24,8 @@ pub use kndo_graph::{
 pub use kndo_languages::rule_packs;
 pub use kndo_model::*;
 pub use kndo_syntax::{Language, ManifestReader};
+#[cfg(feature = "analyze")]
+pub use triage::{Group, Pile, PlannedFix, Triage};
 
 use smol_str::SmolStr;
 use std::collections::HashSet;
@@ -593,6 +597,21 @@ impl Workspace {
         opts: &FixOptions,
     ) -> Result<Vec<Fix>, KndoError> {
         fix::plan_fixes_for_report(self, report, opts)
+    }
+
+    /// Sort the findings of `report` into piles by what they ask of a reader,
+    /// given the `fixes` planned for them (see [`triage`]).
+    #[cfg(feature = "analyze")]
+    pub fn triage(&self, report: &Report, fixes: Vec<Fix>) -> Triage {
+        let mut source_cache = std::collections::HashMap::new();
+        let planned = fixes
+            .into_iter()
+            .map(|fix| PlannedFix {
+                lines: fix::line_delta(self, &fix, &mut source_cache),
+                fix,
+            })
+            .collect();
+        Triage::new(report, planned)
     }
 
     /// Apply deterministic autofixes (`dry_run = true` previews unified diff without disk writes).
