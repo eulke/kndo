@@ -4994,3 +4994,64 @@ fn without_an_entry_a_type_whose_only_method_is_unused_is_unused() {
     unused.sort();
     assert_eq!(unused, ["legacy.ts#Obsolete", "legacy.ts#Obsolete.m"]);
 }
+
+#[test]
+fn a_file_only_unused_code_imports_is_unused_in_the_first_report() {
+    let package = r#"{"name":"fixture","private":true,"main":"src/index.ts"}"#;
+    let pyproject = "[project]\nname = \"edge\"\nversion = \"0.1.0\"\n\n\
+                     [project.scripts]\nedge = \"app.main:main\"\n";
+    // A required file, a dynamically imported one, and a package whose
+    // `__init__` re-exports, which the flood keeps alive whatever is bound.
+    let cases: [(Vec<(&str, &str)>, &str, &str); 3] = [
+        (
+            vec![
+                ("package.json", package),
+                (
+                    "src/index.ts",
+                    "export function run(): number {\n  return 0;\n}\n\n\
+                     function dead(): void {\n  require('./plugin');\n}\n",
+                ),
+                ("src/plugin.ts", "console.log('plugin');\n"),
+            ],
+            "src/plugin.ts",
+            "src/index.ts#dead",
+        ),
+        (
+            vec![
+                ("package.json", package),
+                (
+                    "src/index.ts",
+                    "export function main() { return 5; }\n\
+                     function dead() { return import('./a').then(a => a.feature()); }\n",
+                ),
+                ("src/a.ts", "export function feature() { return 23; }\n"),
+            ],
+            "src/a.ts",
+            "src/index.ts#dead",
+        ),
+        (
+            vec![
+                ("pyproject.toml", pyproject),
+                ("app/__init__.py", ""),
+                (
+                    "app/main.py",
+                    "def main():\n    return 42\n\ndef _dead():\n    \
+                     from app.plugins import hook\n    return hook()\n",
+                ),
+                ("app/plugins/__init__.py", "from .core import hook\n"),
+                ("app/plugins/core.py", "def hook():\n    return 1\n"),
+            ],
+            "app/plugins/__init__.py",
+            "app/main.py#_dead",
+        ),
+    ];
+    for (files, file, holder) in cases {
+        let ws = Kndo::from_memory(files).unwrap();
+
+        let report = ws.check(CheckOptions::default());
+
+        let holder = finding_on(&report, Check::Unused, holder);
+        let file = finding_on(&report, Check::Unused, file);
+        assert_eq!(file.depends_on, std::slice::from_ref(&holder.id));
+    }
+}
