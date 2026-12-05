@@ -289,6 +289,40 @@ fn rust_unused_code_is_reported_with_what_only_it_uses() {
     assert!(unsafe_too.wrote_fix_for("one-round -> serde_json"));
 }
 
+/// unused × unused: a type used through a re-export keeps the module it is
+/// nested in, so no fix removes the module from under the re-export.
+#[test]
+fn rust_a_used_type_keeps_the_module_it_is_nested_in() {
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"one-round\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/main.rs",
+            "mod app;\nmod screen;\n\nfn main() {\n    app::run();\n}\n",
+        ),
+        (
+            "src/app.rs",
+            "pub(crate) fn run() {\n    let _events = crate::screen::Events::new();\n}\n",
+        ),
+        (
+            "src/screen.rs",
+            "#[cfg(unix)]\npub(crate) use unix_events::UnixEvents as Events;\n\n\
+             #[cfg(not(unix))]\npub(crate) use fallback_events::FallbackEvents as Events;\n\n\
+             #[cfg(unix)]\nmod unix_events {\n    pub(crate) struct UnixEvents;\n\n    \
+               impl UnixEvents {\n        pub(crate) fn new() -> Self {\n            Self\n        \
+               }\n    }\n}\n\n\
+             #[cfg(not(unix))]\nmod fallback_events {\n    pub(crate) struct FallbackEvents;\n\n    \
+               impl FallbackEvents {\n        pub(crate) fn new() -> Self {\n            Self\n        \
+               }\n    }\n}\n",
+        ),
+    ];
+    let (safe, _) = assert_one_round_holds(&files);
+    assert!(safe.finding("src/screen.rs#unix_events").is_none());
+    assert!(safe.finding("src/screen.rs#fallback_events").is_none());
+}
+
 /// unused-dependency × unused (an import inside an unused function). The
 /// manifest fixer removes a dependency written on its own line of the array.
 #[test]
