@@ -1,11 +1,17 @@
-//! One analysis reports everything a round of fixes leaves behind: after
-//! applying every fix planned for the first report, a second analysis of the
-//! edited project raises no finding the first one did not. Each project pairs
-//! a check with the fix that removes the unused code its evidence came from.
+//! One analysis says everything a round of fixes leaves behind: after writing
+//! every fix planned for the first report, in one round, a second analysis of
+//! the edited project holds exactly the first report's findings, minus the
+//! ones whose fix was written, minus the ones whose subject sat inside code a
+//! written fix removed. Nothing new, nothing else missing, and no fix removes
+//! what code that stays still uses. Each project pairs a fix with the checks
+//! its edit could change, and runs as `kndo fix` and as `kndo fix --unsafe`.
 #![cfg(test)]
 
 use kndo::analyze::CheckOptions;
-use kndo::{DiskSource, FixOptions, Kndo, Workspace};
+use kndo::{
+    DiskSource, FileOp, Finding, FindingId, Fix, FixOptions, FixOutcome, Kndo, LineSpan, Report,
+    Subject, Workspace,
+};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -17,43 +23,169 @@ fn open(dir: &Path) -> Workspace {
         .unwrap()
 }
 
-/// Writes `files`, analyses once, applies every planned fix in one round and
-/// analyses again; fails naming each finding the second analysis adds.
-fn assert_one_round_raises_nothing_new(files: &[(&str, &str)]) {
+/// One round of `kndo fix` on a project: the report it read, what it
+/// wrote, and the report of the edited project.
+struct Round {
+    first: Report,
+    written: FixOutcome,
+    second: Report,
+}
+
+impl Round {
+    fn finding(&self, rendered: &str) -> Option<&Finding> {
+        self.first
+            .findings
+            .iter()
+            .find(|f| f.subject.render() == rendered)
+    }
+
+    fn wrote_fix_for(&self, rendered: &str) -> bool {
+        self.finding(rendered).is_some_and(|f| {
+            self.written
+                .applied
+                .iter()
+                .any(|fix| fix.finding_id == f.id)
+        })
+    }
+}
+
+/// Writes `files`, analyses once, writes every fix planned for that report
+/// (the unsafe ones too when `include_unsafe`) in one round, analyses again.
+fn one_round(files: &[(&str, &str)], include_unsafe: bool) -> Round {
     let dir = tempfile::tempdir().unwrap();
     for (path, text) in files {
         let path = dir.path().join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
-
     let ws = open(dir.path());
     let first = ws.check(CheckOptions::default());
     let opts = FixOptions {
-        include_unsafe: true,
+        include_unsafe,
         ..FixOptions::default()
     };
     let fixes = ws.plan_fixes_for_report(&first, &opts).unwrap();
-    let outcome = ws.apply_selected_fixes(&fixes, false).unwrap();
-    assert!(
-        !outcome.applied.is_empty() && outcome.skipped.is_empty(),
-        "expected every planned fix to apply: {:?}",
-        outcome.skipped
-    );
-
+    let written = ws.apply_selected_fixes(&fixes, false).unwrap();
     let second = open(dir.path()).check(CheckOptions::default());
-    let reported: BTreeSet<_> = first.findings.iter().map(|f| &f.id).collect();
-    let new: Vec<String> = second
+    Round {
+        first,
+        written,
+        second,
+    }
+}
+
+/// The bytes of `lines` in `text` from their first non-blank byte to the
+/// end of their last non-blank one.
+fn non_blank_bytes(text: &str, lines: LineSpan) -> (usize, usize) {
+    let mut start = 0;
+    let mut end = 0;
+    let mut at = 0;
+    for (number, line) in (1..).zip(text.split_inclusive('\n')) {
+        if number == lines.start {
+            start = at + (line.len() - line.trim_start().len());
+        }
+        if number == lines.end {
+            end = at + line.trim_end().len();
+        }
+        at += line.len();
+    }
+    (start, end)
+}
+
+/// Whether `finding`'s subject sat inside code a written fix removed: a file
+/// a fix deleted, or lines whose every non-blank byte one removal (an edit
+/// whose replacement is blank) covered, read from `files` as written before
+/// the round. A cycle goes with any of its files.
+fn inside_removed_code(finding: &Finding, written: &[Fix], files: &[(&str, &str)]) -> bool {
+    let ops = || written.iter().flat_map(|fix| &fix.ops);
+    let deleted = |path: &kndo::ProjectPath| {
+        ops().any(|op| matches!(op, FileOp::DeleteFile { path: p } if p == path))
+    };
+    match &finding.subject {
+        Subject::File { path } => deleted(path),
+        Subject::Cycle { files: cycle } => cycle.iter().any(deleted),
+        Subject::Symbol { path, .. } | Subject::Import { path, .. } => {
+            let text = files.iter().find(|(p, _)| *p == path.as_str());
+            let (Some(lines), Some((_, text))) = (finding.lines, text) else {
+                return deleted(path);
+            };
+            let (start, end) = non_blank_bytes(text, lines);
+            deleted(path)
+                || ops().any(|op| {
+                    matches!(op, FileOp::Edit(edit) if &edit.path == path
+                        && edit.replacement.trim().is_empty()
+                        && edit.span.start as usize <= start
+                        && end <= edit.span.end as usize)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn describe(f: &Finding) -> String {
+    format!("{} {}: {}", f.check.as_str(), f.subject.render(), f.message)
+}
+
+/// Asserts the invariant of this file on `round`, made from `files`.
+fn assert_holds(round: &Round, files: &[(&str, &str)], mode: &str) {
+    let written = &round.written.applied;
+    let fixed: BTreeSet<&FindingId> = written.iter().map(|fix| &fix.finding_id).collect();
+    let gone = |f: &Finding| fixed.contains(&f.id) || inside_removed_code(f, written, files);
+    let expected: BTreeSet<&FindingId> = round
+        .first
         .findings
         .iter()
-        .filter(|f| !reported.contains(&f.id))
-        .map(|f| format!("{} {}: {}", f.check.as_str(), f.subject.render(), f.message))
+        .filter(|f| !gone(f))
+        .map(|f| &f.id)
+        .collect();
+    let second: BTreeSet<&FindingId> = round.second.findings.iter().map(|f| &f.id).collect();
+    let new: Vec<String> = round
+        .second
+        .findings
+        .iter()
+        .filter(|f| !expected.contains(&f.id))
+        .map(describe)
+        .collect();
+    let missing: Vec<String> = round
+        .first
+        .findings
+        .iter()
+        .filter(|f| expected.contains(&f.id) && !second.contains(&f.id))
+        .map(describe)
+        .collect();
+    // A fix whose finding depends on code that stays removes what it uses.
+    let orphaned: Vec<String> = round
+        .first
+        .findings
+        .iter()
+        .filter(|f| fixed.contains(&f.id))
+        .flat_map(|f| {
+            f.depends_on.iter().filter_map(move |d| {
+                let dependency = round.first.findings.iter().find(|g| &g.id == d)?;
+                (!gone(dependency)).then(|| format!("{} <- {}", describe(f), describe(dependency)))
+            })
+        })
         .collect();
     assert!(
-        new.is_empty(),
-        "one round raised new findings:\n{}",
-        new.join("\n")
+        new.is_empty() && missing.is_empty() && orphaned.is_empty(),
+        "{mode}: one round broke the invariant\nnew:\n{}\nmissing:\n{}\nwritten while what it \
+         depends on stays:\n{}\nwritten: {:?}\nskipped: {:?}",
+        new.join("\n"),
+        missing.join("\n"),
+        orphaned.join("\n"),
+        written.iter().map(|fix| &fix.title).collect::<Vec<_>>(),
+        round.written.skipped
     );
+}
+
+/// Runs `files` through a round of `kndo fix` and one of `kndo fix --unsafe`,
+/// asserts the invariant on each, and returns both rounds.
+fn assert_one_round_holds(files: &[(&str, &str)]) -> (Round, Round) {
+    let safe = one_round(files, false);
+    assert_holds(&safe, files, "kndo fix");
+    let unsafe_too = one_round(files, true);
+    assert_holds(&unsafe_too, files, "kndo fix --unsafe");
+    (safe, unsafe_too)
 }
 
 /// unused × unused (a chain, a dead cycle, the constructor of an unused
@@ -63,11 +195,12 @@ fn assert_one_round_raises_nothing_new(files: &[(&str, &str)]) {
 /// unused file, a `require` inside an unused function).
 #[test]
 fn typescript_unused_code_is_reported_with_what_only_it_uses() {
-    assert_one_round_raises_nothing_new(&[
+    let files = [
         (
             "package.json",
-            r#"{"name":"one-round","private":true,"main":"src/index.ts",
-                "dependencies":{"left-pad":"1.0.0","chalk":"5.0.0"}}"#,
+            "{\n  \"name\": \"one-round\",\n  \"private\": true,\n  \"main\": \"src/index.ts\",\n  \
+             \"dependencies\": {\n    \"chalk\": \"5.0.0\"\n  },\n  \
+             \"devDependencies\": {\n    \"left-pad\": \"1.0.0\"\n  }\n}\n",
         ),
         (
             "src/index.ts",
@@ -110,14 +243,17 @@ fn typescript_unused_code_is_reported_with_what_only_it_uses() {
              export function oldCount(): number {\n  return count() + chalk.length;\n}\n",
         ),
         ("src/barrel.ts", "export { shared } from './rows';\n"),
-    ]);
+    ];
+    let (_, unsafe_too) = assert_one_round_holds(&files);
+    assert!(unsafe_too.wrote_fix_for("one-round -> chalk"));
+    assert!(unsafe_too.wrote_fix_for("one-round -> left-pad"));
 }
 
 /// test-only × unused (an ambiguous call inside an unused function),
 /// unused-dependency × unused (a qualified path inside an unused function).
 #[test]
 fn rust_unused_code_is_reported_with_what_only_it_uses() {
-    assert_one_round_raises_nothing_new(&[
+    let files = [
         (
             "Cargo.toml",
             "[package]\nname = \"one-round\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
@@ -148,17 +284,20 @@ fn rust_unused_code_is_reported_with_what_only_it_uses() {
             "pub struct Heading;\n\n\
              impl Heading {\n    pub fn is_item(&self) -> bool {\n        false\n    }\n}\n",
         ),
-    ]);
+    ];
+    let (_, unsafe_too) = assert_one_round_holds(&files);
+    assert!(unsafe_too.wrote_fix_for("one-round -> serde_json"));
 }
 
-/// unused-dependency × unused (an import inside an unused function).
+/// unused-dependency × unused (an import inside an unused function). The
+/// manifest fixer removes a dependency written on its own line of the array.
 #[test]
 fn python_unused_code_is_reported_with_what_only_it_uses() {
-    assert_one_round_raises_nothing_new(&[
+    let files = [
         (
             "pyproject.toml",
             "[project]\nname = \"one-round\"\nversion = \"0.1.0\"\n\
-             dependencies = [\"requests\"]\n\n\
+             dependencies = [\n    \"requests\",\n]\n\n\
              [project.scripts]\none-round = \"app.main:main\"\n",
         ),
         ("app/__init__.py", ""),
@@ -168,5 +307,9 @@ fn python_unused_code_is_reported_with_what_only_it_uses() {
              def _fetched():\n    import requests\n\n    \
                return requests.get(\"https://example.com\")\n",
         ),
-    ]);
+    ];
+    let (safe, unsafe_too) = assert_one_round_holds(&files);
+    assert!(safe.wrote_fix_for("app/main.py#_fetched"));
+    assert!(!safe.wrote_fix_for("one-round -> requests"));
+    assert!(unsafe_too.wrote_fix_for("one-round -> requests"));
 }
