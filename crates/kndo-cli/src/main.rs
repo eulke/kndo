@@ -1135,7 +1135,7 @@ impl FixPlanOptions {
         if let Some(paths) = &self.only_paths {
             kndo::filter_report_by_paths(&mut report, paths);
         }
-        let every_fix = FixOptions {
+        let all_fixes = FixOptions {
             check_options: clone_check_options(&self.check_options),
             min_confidence: self.min_confidence,
             include_unsafe: true,
@@ -1145,7 +1145,7 @@ impl FixPlanOptions {
             only_paths: self.only_paths.clone(),
         };
         let (eligible, gated_unsafe) = ws
-            .plan_fixes_for_report(&report, &every_fix)
+            .plan_fixes_for_report(&report, &all_fixes)
             .map_err(|e| e.to_string())?
             .into_iter()
             .partition(|fix| self.allows(fix));
