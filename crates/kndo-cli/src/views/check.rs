@@ -187,6 +187,15 @@ pub fn check_doc(ctx: CheckViewCtx<'_>) -> Doc {
     let mut doc = Doc::new()
         .with(verdict(&ctx))
         .with(resolution_summary(ctx.report));
+    // Without an entry point any reference counts as use: said before the
+    // findings it changes.
+    if ctx.report.health.found_no_entry() {
+        doc = doc.with(Gist {
+            said: "kndo found no entry point, so only code nothing refers to is reported unused"
+                .to_string(),
+            on_one_row: false,
+        });
+    }
     if ctx.depth == Depth::Dig {
         doc = append_graph_and_resolution(doc, ctx.ws, ctx.report, ctx.no_cache);
     }

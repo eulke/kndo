@@ -484,6 +484,37 @@ fn check_without_findings_is_two_lines() {
     );
 }
 
+/// With no entry point, the line under the resolution says what the
+/// findings then mean, in every page format. With one, the page has no
+/// such line.
+#[test]
+fn check_says_when_it_finds_no_entry_point() {
+    let said = "kndo found no entry point, so only code nothing refers to is reported unused";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::write(
+        root.join("main.py"),
+        "def helper():\n    return 2\n\nclass Thing:\n    def old(self):\n        return helper()\n\nif __name__ == \"__main__\":\n    print(Thing())\n",
+    )
+    .expect("write main.py");
+
+    let out = run_kndo(root, &["check", ".", "--color", "never"], &[]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[1].contains("% resolved · 1 file"), "{text}");
+    assert!(lines[2].contains(said), "{text}");
+    for format in ["markdown", "html"] {
+        let out = run_kndo(root, &["check", ".", "--format", format], &[]);
+        let page = String::from_utf8_lossy(&out.stdout);
+        assert!(page.contains(said), "{format}:\n{page}");
+    }
+
+    let rooted = create_sample_repo();
+    let out = run_kndo(rooted.path(), &["check", ".", "--color", "never"], &[]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("no entry point"), "{text}");
+}
+
 #[test]
 fn color_flags_and_no_color_env_are_honored() {
     let dir = create_sample_repo();

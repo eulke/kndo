@@ -47,7 +47,7 @@ kndo packs inspect nextjs --format json
 
 Runs static analysis checks and renders findings (`text`, `json`, `markdown`, `html`, or SARIF v2.1.0 with `sarif`).
 
-The first line is the verdict: `failed` when findings reach `--fail-on` (exit `1`), `finished` otherwise, with the count measured against that threshold, the run time, and the cache state. The line under it says how much of the graph resolved, over how many files and symbols. A run without findings prints those two lines and nothing else.
+The first line is the verdict: `failed` when findings reach `--fail-on` (exit `1`), `finished` otherwise, with the count measured against that threshold, the run time, and the cache state. The line under it says how much of the graph resolved, over how many files and symbols. When kndo finds no entry point, a line under those says so: any reference then counts as use, even one from unused code, so only code nothing refers to is reported unused (`--format json` gives `health.live_files`, the files reached from an entry point, as `0`). A run without findings prints those lines and nothing else.
 
 Findings follow in four piles, sorted by what they ask of you. A pile with nothing in it is left out.
 

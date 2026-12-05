@@ -327,7 +327,7 @@ pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
     }
     if let Some(remaining) = ctx.remaining {
         let touched = !outcome.files_modified.is_empty() || !outcome.files_deleted.is_empty();
-        doc = append_remaining(doc, remaining, touched);
+        doc = append_remaining(doc, ctx.report, remaining, touched);
     }
     if full && !outcome.unified_diff.trim().is_empty() {
         doc = doc
@@ -589,7 +589,9 @@ fn uncertain_groups(report: &Report, triage: &Triage) -> Vec<(String, String)> {
 /// What the written fixes leave: how many findings, and the warnings and
 /// errors among them, which were all there before. A metric is kept as it
 /// was measured, so once `touched` code it is said to be measured again.
-fn append_remaining(doc: Doc, findings: &[Finding], touched: bool) -> Doc {
+/// Without an entry point in `report`, the analysis counted references from
+/// code the fixes removed, so what only that code used shows next time.
+fn append_remaining(doc: Doc, report: &Report, findings: &[Finding], touched: bool) -> Doc {
     let heading = match findings.len() {
         0 => "what is left · no findings".to_string(),
         n => format!(
@@ -606,6 +608,12 @@ fn append_remaining(doc: Doc, findings: &[Finding], touched: bool) -> Doc {
         said.push(Line::new().plain(INDENT).push(
             Tone::Muted,
             "a metric is measured again by the next `kndo check`",
+        ));
+    }
+    if touched && report.health.found_no_entry() {
+        said.push(Line::new().plain(INDENT).push(
+            Tone::Muted,
+            "no entry point, so the next `kndo check` shows what only removed code used",
         ));
     }
     let doc = doc.with(Block::Heading(heading));
@@ -1418,21 +1426,24 @@ export function helperUsed(): number {
     /// The fix page, in Markdown, for `outcome` and what it leaves of the
     /// sample's report.
     fn page_for(outcome: &FixOutcome, remaining: impl Fn(&Report) -> Vec<Finding>) -> String {
-        let ws = sample_ts_workspace();
-        let report = ws.check(kndo::analyze::CheckOptions::default());
-        let triage = Triage::new(&report, Vec::new(), Default::default());
-        let remaining = remaining(&report);
+        let report = sample_ts_workspace().check(kndo::analyze::CheckOptions::default());
+        page_of(&report, outcome, &remaining(&report))
+    }
+
+    /// The page for `outcome` written from `report`, leaving `remaining`.
+    fn page_of(report: &Report, outcome: &FixOutcome, remaining: &[Finding]) -> String {
+        let triage = Triage::new(report, Vec::new(), Default::default());
         let rerun = Rerun::new(std::path::Path::new("."));
         let doc = fix_doc(&FixViewCtx {
             name: "demo".to_string(),
-            report: &report,
+            report,
             triage: &triage,
             fixes: &[],
             gated_unsafe: &[],
             outcome,
             syntax_guard: &SyntaxGuardSummary::default(),
             user_skipped: &[],
-            remaining: Some(&remaining),
+            remaining: Some(remaining),
             in_git: false,
             depth: Depth::Glance,
             elapsed: Duration::ZERO,
@@ -1493,6 +1504,27 @@ export function helperUsed(): number {
         assert!(touched.contains(said), "{touched}");
         let no_metric = page_for(&written, |report| report.findings.clone());
         assert!(!no_metric.contains(said), "{no_metric}");
+    }
+
+    /// With no entry point, what is left says that the next `kndo check`
+    /// shows what only removed code used, once the write changed code. With
+    /// an entry point it says nothing of it.
+    #[test]
+    fn fix_page_says_what_shows_next_without_an_entry_point() {
+        let said = "no entry point, so the next `kndo check` shows what only removed code used";
+        let mut report = sample_ts_workspace().check(kndo::analyze::CheckOptions::default());
+        let written = FixOutcome {
+            files_modified: vec![ProjectPath::new("src/calc.ts")],
+            ..FixOutcome::default()
+        };
+        assert!(report.health.live_files > 0);
+        let rooted = page_of(&report, &written, &[]);
+        assert!(!rooted.contains(said), "{rooted}");
+        report.health.live_files = 0;
+        let touched = page_of(&report, &written, &[]);
+        assert!(touched.contains(said), "{touched}");
+        let untouched = page_of(&report, &FixOutcome::default(), &[]);
+        assert!(!untouched.contains(said), "{untouched}");
     }
 
     #[test]
