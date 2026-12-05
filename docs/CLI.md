@@ -9,7 +9,7 @@ Every `kndo` command runs over the exact same resolved `CodeGraph` and increment
 | Flag | Default | Description |
 |---|---|---|
 | `--full` | `false` | Expand output with source snippets (`-->`/`^^^`), fix rationale, the whole unified diff (`fix`), `(extends: ...)` inheritance (`packs`), and all undetected packs in active ecosystems (`init`) |
-| `--dig` | `false` | Include resolution telemetry, stable 16-char finding IDs, raw resolution counters (`health`), full `trace` node labels, and uncapped `impact` trees (overrides `--full` if both are passed) |
+| `--dig` | `false` | Include resolution telemetry, stable 16-char finding IDs, unparsed spans (`health`), full `trace` node labels, and uncapped `impact` trees (overrides `--full` if both are passed) |
 | `--format <FMT>` | `text` | Output format: `text`, `json`, `markdown`, or `html` (`kndo check` also takes `sarif`) |
 | `--color <WHEN>` | `auto` | Color mode: `auto`, `always`, or `never` (honors `NO_COLOR`, `CLICOLOR`/`CLICOLOR_FORCE`, `TERM=dumb`, `SURCO_LOOK`, `SURCO_GLYPHS=ascii`, and `COLUMNS`) |
 | `--no-cache` | `false` | Bypass `.kndo/cache/ir-v1.bin` and re-extract from scratch (`--format json` is byte-identical; text output reflects timing and `warm` vs `no-cache` telemetry) |
@@ -111,7 +111,15 @@ kndo fix . --unsafe --cascade --pack ./packs/team.toml
 
 ### `kndo health [PATH]`
 
-Prints aggregate project telemetry: overall resolution percentage, per-language resolution bars, `waste & structure` counts, and concerns (`--dig` adds the full `resolution breakdown` counters).
+How far kndo resolved the project, and what there is to clean. The first line gives the share of references resolved, the files, and the symbols; its mark is a caution only when the page shows why (an ambiguous reference, or a language where nothing resolved).
+
+Three tables follow:
+
+- **references**: the bar under the first line split into references to the project, external ones, and ambiguous ones kndo could not pin to one target, each row led by the glyph that draws its part, with its count and share (the shares add up to 100%). Locals stand under them, not counted.
+- **language**: each language's files, the share of its references that resolved, and that share as a bar. A language where nothing resolved says so.
+- **to clean**: unused symbols out of all symbols, unused files out of all files, and import cycles, each with how many have a safe fix.
+
+`next` offers `kndo fix --dry-run --only <checks>` when a safe fix exists, and `kndo check` for every finding, with the path you typed. `--dig` adds the spans kndo could not parse. `--format json` prints the `Health` object.
 
 ```sh
 kndo health .

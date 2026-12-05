@@ -940,11 +940,18 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
         }
         Command::Health { path } => {
             let ws = open_workspace(&path, ctx.no_cache)?;
-            let health = ws.health();
-            match ctx.format {
-                OutputFormat::Json => write_json(serde_json::to_string_pretty(&health))?,
-                _ => {
-                    let doc = views::health::health_doc(&ws, &health, ctx.depth);
+            match (ctx.format, ctx.format.as_doc_surface()) {
+                (OutputFormat::Json, _) => write_json(serde_json::to_string_pretty(&ws.health()))?,
+                (_, None) => {}
+                (_, Some(surface)) => {
+                    let report = ws.check(CheckOptions::default());
+                    let doc = views::health::health_doc(views::health::HealthViewCtx {
+                        ws: &ws,
+                        report: &report,
+                        depth: ctx.depth,
+                        rerun: &views::check::Rerun::new(&path),
+                        glyphs: views::glyphs(surface, ctx.color),
+                    });
                     emit_doc(&doc, ctx.format, ctx.color, "kndo health")?;
                 }
             }

@@ -137,6 +137,20 @@ fn run_kndo(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> std::process::O
     cmd.output().expect("execute kndo")
 }
 
+/// The cells after `label` on the first row of `page` that starts with it,
+/// one space apart, however wide the columns are drawn.
+fn cells(page: &str, label: &str) -> String {
+    let row = page
+        .lines()
+        .map(str::trim_start)
+        .find(|row| row.starts_with(label))
+        .unwrap_or_else(|| panic!("no row starts with {label:?} in:\n{page}"));
+    row[label.len()..]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[test]
 fn help_and_version_render_expected_surfaces() {
     let dir = create_sample_repo();
@@ -543,6 +557,37 @@ fn color_flags_and_no_color_env_are_honored() {
 }
 
 #[test]
+fn health_cautions_only_where_it_shows_why() {
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(
+        dir.path().join("main.py"),
+        "def run(job):\n    return job.start()\n",
+    )
+    .expect("write main.py");
+
+    let unicode = run_kndo(dir.path(), &["health", "."], &[]);
+    let page = String::from_utf8_lossy(&unicode.stdout);
+    assert!(page.starts_with("▲ "), "{page}");
+    assert_eq!(
+        cells(&page, "┄ ambiguous"),
+        "1 100.0% kndo could not pin them to one target"
+    );
+    assert_eq!(
+        cells(&page, "Python"),
+        format!("1 0.0% {} ▲ nothing in it resolved", "░".repeat(20))
+    );
+
+    // Without a UTF-8 locale the bars and marks are drawn in ASCII, not cut.
+    let ascii = run_kndo(dir.path(), &["health", "."], &[("LC_ALL", "C")]);
+    let page = String::from_utf8_lossy(&ascii.stdout);
+    assert!(page.is_ascii(), "{page}");
+    assert_eq!(
+        cells(&page, "Python"),
+        format!("1 0.0% {} ^ nothing in it resolved", "_".repeat(20))
+    );
+}
+
+#[test]
 fn health_init_packs_baseline_and_navigation_commands() {
     let dir = create_sample_repo();
     let root = dir.path();
@@ -551,10 +596,45 @@ fn health_init_packs_baseline_and_navigation_commands() {
     let health_txt = run_kndo(root, &["health", "."], &[("LC_ALL", "en_US.UTF-8")]);
     assert!(health_txt.status.success());
     let h_out = String::from_utf8_lossy(&health_txt.stdout);
-    assert!(h_out.contains("resolution by language"), "{h_out}");
-    assert!(h_out.contains("TypeScript"), "{h_out}");
-    assert!(h_out.contains("Python"), "{h_out}");
-    assert!(h_out.contains("waste & structure"), "{h_out}");
+    assert!(
+        h_out.starts_with("✓ acme-web · 100.0% resolved · 7 files · 10 symbols\n"),
+        "{h_out}"
+    );
+    // The references table is the legend of the bar above it, each row led
+    // by the glyph that draws its part.
+    assert_eq!(cells(&h_out, "━ in the project"), "7 100.0% resolved");
+    assert_eq!(cells(&h_out, "━ external"), "0 0.0% resolved");
+    assert_eq!(
+        cells(&h_out, "┄ ambiguous"),
+        "0 0.0% kndo could not pin them to one target"
+    );
+    assert_eq!(cells(&h_out, "locals, not counted"), "3");
+    assert_eq!(
+        cells(&h_out, "TypeScript"),
+        format!("6 100.0% {}", "█".repeat(20))
+    );
+    assert_eq!(
+        cells(&h_out, "Python"),
+        format!("1 100.0% {}", "█".repeat(20))
+    );
+    assert_eq!(cells(&h_out, "unused symbols"), "1 10 1 has a safe fix");
+    assert_eq!(cells(&h_out, "unused files"), "1 7 1 has a safe fix");
+    assert_eq!(cells(&h_out, "import cycles"), "1");
+    assert_eq!(
+        cells(&h_out, "kndo fix --dry-run --only unused"),
+        "see the 2 removals as a diff"
+    );
+    assert_eq!(
+        cells(&h_out, "kndo check"),
+        "the 6 findings, by what they ask of you"
+    );
+    assert!(!h_out.contains("unparsed"), "{h_out}");
+    let dig = run_kndo(root, &["health", ".", "--dig"], &[]);
+    let dig_out = String::from_utf8_lossy(&dig.stdout);
+    assert_eq!(
+        cells(&dig_out, "unparsed, not counted"),
+        "0 spans kndo could not parse"
+    );
 
     let health_json = run_kndo(root, &["health", ".", "--format", "json"], &[]);
     assert!(health_json.status.success());

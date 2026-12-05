@@ -10,8 +10,9 @@ pub mod misc;
 
 use kndo::{Finding, LineSpan, Subject, Workspace};
 use surco_cli::{ColorWhen, Terminal, TerminalEnv};
-use surco_core::components::Gist;
-use surco_core::{Doc, Glyphs, InAscii, Surface};
+use surco_core::components::{Column, Gist, Holds};
+use surco_core::width::cell_width;
+use surco_core::{Doc, Glyphs, InAscii, Look, Surface};
 use surco_markdown::Markdown;
 use surco_web::Html;
 
@@ -28,8 +29,7 @@ pub enum DocSurface {
 pub fn render_doc(doc: &Doc, surface: DocSurface, color: ColorWhen, title: &str) -> String {
     match surface {
         DocSurface::Text => {
-            let env = TerminalEnv::detect();
-            let look = env.look(env.is_stdout_tty(), None, color);
+            let look = terminal_look(color);
             let term = Terminal::on(look);
             if look.glyphs == Glyphs::Ascii {
                 term.draw(&doc.in_ascii())
@@ -40,6 +40,28 @@ pub fn render_doc(doc: &Doc, surface: DocSurface, color: ColorWhen, title: &str)
         DocSurface::Markdown => Markdown::new().draw(doc),
         DocSurface::Html => Html::new().with_title(title).draw(doc),
     }
+}
+
+/// The glyphs a page is drawn in on `surface`: the terminal's, ASCII where
+/// its environment names no UTF-8 locale, and Unicode everywhere else. A
+/// view that draws a figure into a cell's text draws it in these, since
+/// folding to ASCII after the fact has no form for a bar's eighths.
+pub fn glyphs(surface: DocSurface, color: ColorWhen) -> Glyphs {
+    match surface {
+        DocSurface::Text => terminal_look(color).glyphs,
+        DocSurface::Markdown | DocSurface::Html => Glyphs::Unicode,
+    }
+}
+
+fn terminal_look(color: ColorWhen) -> Look {
+    let env = TerminalEnv::detect();
+    env.look(env.is_stdout_tty(), None, color)
+}
+
+/// A column headed `title` and never narrower than it: Surco sizes a
+/// `Words` column to its widest value alone, and cuts a longer title.
+pub fn titled(title: &str, holds: Holds) -> Column {
+    Column::new(title, holds).with_min_width(cell_width(title))
 }
 
 /// `said` on a row of its own, hanging under the block above, as written:

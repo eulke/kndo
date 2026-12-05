@@ -98,7 +98,7 @@ kndo impact src/client.ts#Client
 | `kndo packs inspect <ID>` | Inspect a built-in or local pack's DAG `extends` chain and rules summary |
 | `kndo check [PATH]` | Run all 15 checks (dead code, cycles, dependencies, duplicates, coverage, and declarative graph assertions); default when running `kndo`; `--format sarif` for code scanning |
 | `kndo fix [PATH]` | Deterministically fix findings (`--dry-run`, `-i`, `--cascade`, `--unsafe`, `--since`, `--pack`, `--no-delete-files`) |
-| `kndo health [PATH]` | Summary of files, symbols, dead code, cycles, and per-language resolution accuracy |
+| `kndo health [PATH]` | How far references resolved, by kind and by language, and what there is to clean |
 | `kndo baseline [PATH]` | Snapshot current findings to `.kndo/baseline.json` for gradual adoption |
 | `kndo explore [PATH]` | Interactive full-screen code-graph and findings TUI browser |
 | `kndo find <QUERY>` | Search files and symbols (`--kind`, `--limit`) |
