@@ -723,13 +723,13 @@ fn keep_writes_the_comment_above_the_finding_and_the_finding_leaves_the_report()
         .find(|f| f.check == Check::Unused && f.message.contains("perimeter"))
         .expect("`perimeter` is reported unused");
 
-    let at = ws.keep_at(perimeter).unwrap();
-    assert_eq!((at.path().as_str(), at.line()), ("src/shape.ts", 6));
+    let plan = ws.plan_keep(perimeter).unwrap();
+    assert_eq!((plan.path().as_str(), plan.line()), ("src/shape.ts", 6));
     assert_eq!(
-        at.comment("kept for the plugin API"),
+        plan.comment("kept for the plugin API"),
         "// kndo-ignore: unused -- kept for the plugin API"
     );
-    let outcome = ws.keep(&at, "  kept for the plugin API ").unwrap();
+    let outcome = ws.apply_keep(&plan, "  kept for the plugin API ").unwrap();
     assert_eq!(
         outcome.files_modified,
         vec![ProjectPath::new("src/shape.ts")]
@@ -763,13 +763,13 @@ fn keep_refuses_a_finding_with_no_line_and_writes_nothing() {
         .iter()
         .find(|f| matches!(f.subject, Subject::Dependency { .. }))
         .expect("`left-pad` is reported unused");
-    assert_eq!(ws.keep_at(dependency), Err(kndo::KeepRefused::NoLine));
+    assert_eq!(ws.plan_keep(dependency), Err(kndo::KeepRefused::NoLine));
 
     let mut whole_file = finding_at("src/shape.ts", 1);
     whole_file.lines = None;
-    assert_eq!(ws.keep_at(&whole_file), Err(kndo::KeepRefused::NoLine));
+    assert_eq!(ws.plan_keep(&whole_file), Err(kndo::KeepRefused::NoLine));
     assert_eq!(
-        ws.keep_at(&finding_at("README.md", 1)),
+        ws.plan_keep(&finding_at("README.md", 1)),
         Err(kndo::KeepRefused::NoComment {
             path: ProjectPath::new("README.md")
         })
@@ -781,16 +781,21 @@ fn keep_refuses_an_empty_or_multi_line_reason_and_writes_nothing() {
     let dir = keep_repo();
     let ws = open(dir.path());
     let before = std::fs::read_to_string(dir.path().join("src/shape.ts")).unwrap();
-    let at = ws.keep_at(&finding_at("src/shape.ts", 6)).unwrap();
+    let plan = ws.plan_keep(&finding_at("src/shape.ts", 6)).unwrap();
     for reason in ["", "   ", "first line\nsecond line"] {
         assert!(
-            matches!(ws.keep(&at, reason), Err(kndo::KeepRefused::Reason(_))),
+            matches!(
+                ws.apply_keep(&plan, reason),
+                Err(kndo::KeepRefused::Reason(_))
+            ),
             "reason {reason:?} is refused"
         );
     }
-    let css = ws.keep_at(&finding_at("src/look.css", 3)).unwrap();
+    let css = ws.plan_keep(&finding_at("src/look.css", 3)).unwrap();
     assert_eq!(
-        ws.keep(&css, "ends */ early").unwrap_err().to_string(),
+        ws.apply_keep(&css, "ends */ early")
+            .unwrap_err()
+            .to_string(),
         "a reason cannot hold `*/`, which ends the comment"
     );
     assert_eq!(
@@ -808,16 +813,16 @@ fn keep_refuses_an_edit_that_does_not_parse_clean_or_lands_in_a_string() {
 
     // Line 2 sits inside a block comment: the new comment's `*/` ends it
     // early and leaves the rest of the note as broken CSS.
-    let inside_note = ws.keep_at(&finding_at("src/look.css", 2)).unwrap();
-    let refused = ws.keep(&inside_note, "kept").unwrap_err();
+    let inside_note = ws.plan_keep(&finding_at("src/look.css", 2)).unwrap();
+    let refused = ws.apply_keep(&inside_note, "kept").unwrap_err();
     assert!(
         matches!(&refused, kndo::KeepRefused::Unverified(why) if why.contains("syntax guard")),
         "expected the syntax guard to refuse, got {refused}"
     );
 
     // Line 13 sits inside a template string: a comment there changes the text.
-    let inside_string = ws.keep_at(&finding_at("src/shape.ts", 13)).unwrap();
-    let refused = ws.keep(&inside_string, "kept").unwrap_err();
+    let inside_string = ws.plan_keep(&finding_at("src/shape.ts", 13)).unwrap();
+    let refused = ws.apply_keep(&inside_string, "kept").unwrap_err();
     assert_eq!(
         refused.to_string(),
         "line 13 of `src/shape.ts` is inside code or a string, where a comment would change it"
@@ -848,16 +853,16 @@ fn keep_goes_after_a_byte_order_mark_and_ends_its_line_as_the_file_does() {
     .unwrap();
     let ws = open(dir.path());
 
-    let first_line = ws.keep_at(&finding_at("src/marked.ts", 1)).unwrap();
-    ws.keep(&first_line, "kept").unwrap();
+    let first_line = ws.plan_keep(&finding_at("src/marked.ts", 1)).unwrap();
+    ws.apply_keep(&first_line, "kept").unwrap();
     assert_eq!(
         std::fs::read_to_string(dir.path().join("src/marked.ts")).unwrap(),
         "\u{feff}// kndo-ignore: unused -- kept\nexport const a = 1;\n",
         "the mark stays the first thing in the file"
     );
 
-    let last_line = ws.keep_at(&finding_at("src/crlf.ts", 2)).unwrap();
-    ws.keep(&last_line, "kept").unwrap();
+    let last_line = ws.plan_keep(&finding_at("src/crlf.ts", 2)).unwrap();
+    ws.apply_keep(&last_line, "kept").unwrap();
     assert_eq!(
         std::fs::read_to_string(dir.path().join("src/crlf.ts")).unwrap(),
         "export const a = 1;\r\n// kndo-ignore: unused -- kept\r\nexport const b = 2",
@@ -873,7 +878,7 @@ fn keep_refuses_a_line_under_an_older_keep_and_a_language_it_cannot_check() {
     std::fs::write(dir.path().join("src/page.html"), "<p>hello</p>\n").unwrap();
     let ws = open(dir.path());
 
-    let refused = ws.keep_at(&finding_at("src/kept.ts", 2)).unwrap_err();
+    let refused = ws.plan_keep(&finding_at("src/kept.ts", 2)).unwrap_err();
     assert_eq!(
         refused.to_string(),
         "line 1 already holds a `kndo-ignore` comment: add `unused` to its list"
@@ -883,7 +888,7 @@ fn keep_refuses_a_line_under_an_older_keep_and_a_language_it_cannot_check() {
         kept
     );
     assert_eq!(
-        ws.keep_at(&finding_at("src/page.html", 1)),
+        ws.plan_keep(&finding_at("src/page.html", 1)),
         Err(kndo::KeepRefused::NoComment {
             path: ProjectPath::new("src/page.html")
         })
@@ -897,8 +902,8 @@ fn keep_refuses_a_line_inside_markup_the_first_grammar_cannot_read() {
     std::fs::write(dir.path().join("src/view.js"), view).unwrap();
     let ws = open(dir.path());
 
-    let inside_markup = ws.keep_at(&finding_at("src/view.js", 3)).unwrap();
-    let refused = ws.keep(&inside_markup, "kept").unwrap_err();
+    let inside_markup = ws.plan_keep(&finding_at("src/view.js", 3)).unwrap();
+    let refused = ws.apply_keep(&inside_markup, "kept").unwrap_err();
     assert!(
         matches!(refused, kndo::KeepRefused::Unverified(_)),
         "a comment among the children of an element would be drawn as text, got {refused}"

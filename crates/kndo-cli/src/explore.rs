@@ -31,7 +31,7 @@ use crate::views::fix::{FixCard, Proposal};
 use crate::views::graph::{EdgeDirection, impact_doc, usages_doc};
 use kndo::analyze::CheckOptions;
 use kndo::{
-    Confidence, Finding, Fix, Keep, LineSpan, Pile, ProjectPath, Report, Severity, SymbolKind,
+    Confidence, Finding, Fix, KeepPlan, LineSpan, Pile, ProjectPath, Report, Severity, SymbolKind,
     Triage, Visibility, Workspace,
 };
 use std::collections::{HashMap, HashSet};
@@ -132,7 +132,7 @@ enum Asking {
     /// A reason for the comment that keeps finding `at`.
     Keep {
         at: usize,
-        keep: Keep,
+        plan: KeepPlan,
         reason: TypedLine,
     },
 }
@@ -563,11 +563,11 @@ impl ExploreApp {
         let Some((at, f)) = self.finding() else {
             return;
         };
-        match self.now.ws.keep_at(f) {
-            Ok(keep) => {
+        match self.now.ws.plan_keep(f) {
+            Ok(plan) => {
                 self.asking = Asking::Keep {
                     at,
-                    keep,
+                    plan,
                     reason: TypedLine::holding(""),
                 };
             }
@@ -620,14 +620,14 @@ impl ExploreApp {
         self.analyse_again(said);
     }
 
-    fn write_keep(&mut self, keep: &Keep, reason: &str) {
-        match self.now.ws.keep(keep, reason) {
+    fn write_keep(&mut self, plan: &KeepPlan, reason: &str) {
+        match self.now.ws.apply_keep(plan, reason) {
             Ok(_) => {
                 let said = format!(
                     "kept with `{}` above {}:{}",
-                    keep.comment(reason),
-                    keep.path(),
-                    keep.line()
+                    plan.comment(reason),
+                    plan.path(),
+                    plan.line()
                 );
                 self.analyse_again(said);
             }
@@ -724,11 +724,11 @@ impl ExploreApp {
             },
             Asking::Keep {
                 at,
-                keep,
+                plan,
                 mut reason,
             } => match reason.apply(stroke) {
                 Edit::Editing => {
-                    self.asking = Asking::Keep { at, keep, reason };
+                    self.asking = Asking::Keep { at, plan, reason };
                     Action::keep()
                 }
                 Edit::Answered(typed) if typed.value.trim().is_empty() => {
@@ -739,7 +739,7 @@ impl ExploreApp {
                     Action::keep()
                 }
                 Edit::Answered(typed) => {
-                    self.write_keep(&keep, &typed.value);
+                    self.write_keep(&plan, &typed.value);
                     Action::keep()
                 }
                 Edit::Declined => {
@@ -1319,7 +1319,7 @@ impl ExploreApp {
             .legend(Legend::new().key("esc", "close"))
     }
 
-    fn keep_overlay(&self, at: usize, keep: &Keep, reason: &TypedLine) -> Overlay {
+    fn keep_overlay(&self, at: usize, plan: &KeepPlan, reason: &TypedLine) -> Overlay {
         let name = self
             .now
             .report
@@ -1329,9 +1329,9 @@ impl ExploreApp {
             .unwrap_or_default();
         let asked = Line::new().plain(format!(
             "kndo writes `{}` above line {} of {}",
-            keep.comment("<reason>"),
-            keep.line(),
-            keep.path()
+            plan.comment("<reason>"),
+            plan.line(),
+            plan.path()
         ));
         let answer = TypedAnswer::new(asked, TypedRow::from_line("reason: ", reason))
             .placeholder("why it stays")
@@ -1482,10 +1482,10 @@ impl App for ExploreApp {
                         .legend(Legend::new().key("enter", "apply").key("esc", "cancel")),
                 );
             }
-            Asking::Keep { at, keep, reason } => {
+            Asking::Keep { at, plan, reason } => {
                 screen = screen
                     .typed(true)
-                    .overlay(self.keep_overlay(*at, keep, reason));
+                    .overlay(self.keep_overlay(*at, plan, reason));
             }
             Asking::Fix(card) if card.typing() => screen = screen.typed(true),
             Asking::Fix(_) | Asking::Nothing => {}

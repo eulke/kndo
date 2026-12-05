@@ -17,7 +17,7 @@ pub use config::{ProjectConfig, parse_project_config, parse_rule_pack};
 #[cfg(feature = "analyze")]
 pub use fix::{FixOptions, FixPreview, FixVerification, LineDelta, certain_enough_to_edit};
 #[cfg(feature = "analyze")]
-pub use keep::{Keep, KeepRefused};
+pub use keep::{KeepPlan, KeepRefused};
 #[cfg(feature = "analyze")]
 pub use kndo_analyze as analyze;
 pub use kndo_graph::{
@@ -733,16 +733,16 @@ impl Workspace {
     /// Where the inline `kndo-ignore` comment that keeps `finding` goes, or
     /// why there is no line for one (see [`keep`]).
     #[cfg(feature = "analyze")]
-    pub fn keep_at(&self, finding: &Finding) -> Result<Keep, KeepRefused> {
-        keep::keep_at(self, finding)
+    pub fn plan_keep(&self, finding: &Finding) -> Result<KeepPlan, KeepRefused> {
+        keep::plan_keep(self, finding)
     }
 
-    /// Write the comment `at` describes, with `reason` after its check. The
+    /// Write the comment `plan` describes, with `reason` after its check. The
     /// edited file is parsed again first, and nothing is written when it
     /// fails a check (see [`keep`]).
     #[cfg(feature = "analyze")]
-    pub fn keep(&self, at: &Keep, reason: &str) -> Result<FixOutcome, KeepRefused> {
-        keep::keep(self, at, reason)
+    pub fn apply_keep(&self, plan: &KeepPlan, reason: &str) -> Result<FixOutcome, KeepRefused> {
+        keep::apply_keep(self, plan, reason)
     }
 
     /// Re-open this disk-backed workspace preserving cache config and rule packs.

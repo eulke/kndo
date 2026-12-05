@@ -725,12 +725,12 @@ impl Opening<'_> {
             }
             None => facts.row(label("no fix"), Some(no_fix_said(f))),
         };
-        if let Ok(keep) = self.ws.keep_at(f) {
+        if let Ok(plan) = self.ws.plan_keep(f) {
             facts = facts.row(
                 label("keep it"),
                 Some(format!(
                     "{}, on the line above",
-                    keep.comment("why it stays")
+                    plan.comment("why it stays")
                 )),
             );
         }
