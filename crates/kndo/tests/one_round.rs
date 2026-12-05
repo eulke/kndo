@@ -594,6 +594,38 @@ fn rust_a_used_type_keeps_the_module_it_is_nested_in() {
     assert!(safe.finding("src/screen.rs#fallback_events").is_none());
 }
 
+/// unused × unused, nested: each unused module goes whole, rather than the
+/// type inside it going while the module that only uses it stays.
+#[test]
+fn rust_an_unused_module_goes_before_the_code_nested_in_it() {
+    let module = |name: &str, item: &str, make: &str| {
+        format!(
+            "pub(crate) mod {name} {{\n    pub(crate) struct {item};\n\n    \
+               impl {item} {{\n        pub(crate) fn {make}() -> Self {{\n            \
+               Self\n        }}\n    }}\n}}\n"
+        )
+    };
+    let extra = format!(
+        "{}\n{}",
+        module("events", "Thing", "make"),
+        module("older", "Other", "build")
+    );
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"one-round\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/main.rs",
+            "mod extra;\n\nfn main() {\n    println!(\"{}\", 1);\n}\n",
+        ),
+        ("src/extra.rs", extra.as_str()),
+    ];
+    let (safe, _) = assert_one_round_holds(&files);
+    assert!(safe.wrote_fix_for("src/extra.rs#events"));
+    assert!(safe.wrote_fix_for("src/extra.rs#older"));
+}
+
 /// unused-dependency × unused (an import inside an unused function). The
 /// manifest fixer removes a dependency written on its own line of the array.
 #[test]

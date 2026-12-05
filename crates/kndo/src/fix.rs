@@ -188,7 +188,44 @@ pub fn plan_fixes_for_report(
 
     drop_fixes_missing_dependencies(ws, &report.findings, &mut fixes);
     fixes.retain(|fix| fix.safety == FixSafety::Safe || opts.include_unsafe);
+    order_outer_removals_first(&mut fixes);
     Ok(fixes)
+}
+
+/// Puts each fix after the fixes whose removals hold one of its edits, so
+/// writing them in order writes the outer removal and skips the edits it
+/// already removes, rather than skipping the outer removal that code nested
+/// in it depends on.
+fn order_outer_removals_first(fixes: &mut Vec<Fix>) {
+    let removals: Vec<(usize, &TextEdit)> = fixes
+        .iter()
+        .enumerate()
+        .flat_map(|(i, fix)| {
+            fix.ops.iter().filter_map(move |op| match op {
+                FileOp::Edit(edit) if edit.replacement.trim().is_empty() => Some((i, edit)),
+                _ => None,
+            })
+        })
+        .collect();
+    let inside: Vec<bool> = fixes
+        .iter()
+        .enumerate()
+        .map(|(i, fix)| {
+            fix.ops.iter().any(|op| match op {
+                FileOp::Edit(edit) => removals.iter().any(|&(j, outer)| {
+                    j != i
+                        && outer.path == edit.path
+                        && outer.span != edit.span
+                        && outer.span.start <= edit.span.start
+                        && edit.span.end <= outer.span.end
+                }),
+                FileOp::DeleteFile { .. } => false,
+            })
+        })
+        .collect();
+    let mut ordered: Vec<(bool, Fix)> = inside.into_iter().zip(fixes.drain(..)).collect();
+    ordered.sort_by_key(|(inside, _)| *inside);
+    fixes.extend(ordered.into_iter().map(|(_, fix)| fix));
 }
 
 /// Drops each fix whose finding depends on code that no other fix removes,
