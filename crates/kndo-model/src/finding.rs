@@ -106,6 +106,34 @@ impl Confidence {
     }
 }
 
+/// What a finding asks of its reader, in the order a page shows the piles.
+/// `kndo::triage` holds the rule that puts each finding in one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Pile {
+    /// kndo has a safe fix planned for it.
+    FixNow,
+    /// A warning or an error kndo will not edit, so a person decides.
+    Review,
+    /// One of several findings of one check about one name outside their
+    /// files, which a single change answers together.
+    OneCause,
+    /// Information that asks for nothing.
+    Noted,
+}
+
+impl Pile {
+    pub const ALL: [Pile; 4] = [Pile::FixNow, Pile::Review, Pile::OneCause, Pile::Noted];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FixNow => "fix now",
+            Self::Review => "review",
+            Self::OneCause => "one cause",
+            Self::Noted => "noted",
+        }
+    }
+}
+
 bitflags! {
     /// Reachability colors for a file or symbol in a single pass.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

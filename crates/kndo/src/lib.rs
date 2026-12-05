@@ -30,7 +30,7 @@ pub use kndo_languages::rule_packs;
 pub use kndo_model::*;
 pub use kndo_syntax::{Language, ManifestReader};
 #[cfg(feature = "analyze")]
-pub use triage::{Group, Pile, PlannedFix, Triage};
+pub use triage::{Group, PlannedFix, Triage};
 
 use smol_str::SmolStr;
 use std::collections::HashSet;
