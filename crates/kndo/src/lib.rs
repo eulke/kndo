@@ -543,24 +543,20 @@ impl Workspace {
                 .map_or(file.ir.language.clone(), |language| {
                     SmolStr::new_static(language.name())
                 });
-            let at = match by_language
-                .iter()
-                .position(|seen| seen.language == language)
+            let resolution = ResolutionStats::of_file(&file.ir, &file.ref_resolutions);
+            if let Some(seen) = by_language
+                .iter_mut()
+                .find(|seen| seen.language == language)
             {
-                Some(at) => at,
-                None => {
-                    by_language.push(LanguageResolution {
-                        language,
-                        files: 0,
-                        resolution: ResolutionStats::default(),
-                    });
-                    by_language.len() - 1
-                }
-            };
-            by_language[at].files += 1;
-            by_language[at]
-                .resolution
-                .add(&ResolutionStats::of_file(&file.ir, &file.ref_resolutions));
+                seen.files += 1;
+                seen.resolution.add(&resolution);
+            } else {
+                by_language.push(LanguageResolution {
+                    language,
+                    files: 1,
+                    resolution,
+                });
+            }
         }
         let resolved = |r: &ResolutionStats| r.resolved_project + r.resolved_external;
         by_language.sort_by(|a, b| {

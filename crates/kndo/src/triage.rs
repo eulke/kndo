@@ -85,12 +85,12 @@ impl Group {
             .take_while(|&depth| {
                 paths
                     .iter()
-                    .all(|path| path.len() > depth + 1 && path[depth] == first[depth])
+                    .all(|path| path.len() > depth + 1 && path.get(depth) == first.get(depth))
             })
             .count();
         let mut counts: HashMap<&str, usize> = HashMap::new();
-        for path in &paths {
-            *counts.entry(path[shared]).or_default() += 1;
+        for &place in paths.iter().filter_map(|path| path.get(shared)) {
+            *counts.entry(place).or_default() += 1;
         }
         let mut spread: Vec<(String, usize)> = counts
             .into_iter()
@@ -123,13 +123,17 @@ impl Triage {
             .collect();
         let mut planned: Vec<Option<PlannedFix>> = report.findings.iter().map(|_| None).collect();
         for fix in fixes {
-            if let Some(&at) = at_of.get(&fix.fix.finding_id) {
-                planned[at] = Some(fix);
+            if let Some(slot) = at_of
+                .get(&fix.fix.finding_id)
+                .and_then(|&at| planned.get_mut(at))
+            {
+                *slot = Some(fix);
             }
         }
         let safe = |at: usize| {
-            planned[at]
-                .as_ref()
+            planned
+                .get(at)
+                .and_then(Option::as_ref)
                 .is_some_and(|p| p.fix.safety == FixSafety::Safe)
         };
 
@@ -156,16 +160,19 @@ impl Triage {
             } else {
                 (Pile::Review, None)
             };
-            let group = *group_of.entry((pile, f.check, name)).or_insert_with(|| {
-                groups.push(Group {
-                    pile,
-                    check: f.check,
-                    name: name.map(SmolStr::new),
-                    findings: Vec::new(),
-                });
-                groups.len() - 1
-            });
-            groups[group].findings.push(at);
+            let key = (pile, f.check, name);
+            match group_of.get(&key).and_then(|&group| groups.get_mut(group)) {
+                Some(group) => group.findings.push(at),
+                None => {
+                    group_of.insert(key, groups.len());
+                    groups.push(Group {
+                        pile,
+                        check: f.check,
+                        name: name.map(SmolStr::new),
+                        findings: vec![at],
+                    });
+                }
+            }
         }
         groups.sort_by_key(|group| group.pile);
 
