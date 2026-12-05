@@ -1,9 +1,10 @@
 //! A finding said the same way on every page: its two-line row, and what
 //! kndo says about each check.
 //!
-//! `kndo check` and `kndo fix` both list findings through [`finding_row`]
-//! and word a check through the phrases here, so a check reads the same on
-//! either page. A phrase about one check lives in one function below.
+//! `kndo check`, `kndo fix` and `kndo explore` list findings through
+//! [`finding_row`] and word a check through the phrases here, so a check
+//! reads the same on every page. A phrase about one check lives in one
+//! function below.
 
 use crate::views::finding_label;
 use kndo::{
@@ -11,13 +12,29 @@ use kndo::{
     SymbolId, Workspace, certain_enough_to_edit,
 };
 use surco_core::figures;
-use surco_core::width::INDENT;
+use surco_core::width::{INDENT, cell_width};
 use surco_core::{Glyphs, Line, Mark};
 use surco_tokens::Tone;
 
-/// A finding as two lines: what is wrong, then where it is, the check, how
-/// sure kndo is, and the fix it planned. Every listing of findings uses it.
-pub fn finding_row(f: &Finding, fix: Option<&PlannedFix>, with_id: bool) -> [Line; 2] {
+/// How a finding's row is laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rowed {
+    /// Two lines on a page: what is wrong, then where it is, the check, how
+    /// sure kndo is and the fix it planned; the finding's id too when
+    /// `with_id`.
+    Page { with_id: bool },
+    /// One line `cells` wide in a list a reader moves through: the mark and
+    /// what is wrong, then the file, the line and how sure kndo is. Where
+    /// that does not fit, the finding's name stands for what is wrong.
+    Listed { cells: usize },
+}
+
+/// A finding as a row. Every listing of findings uses it.
+pub fn finding_row(f: &Finding, fix: Option<&PlannedFix>, rowed: Rowed) -> Vec<Line> {
+    let with_id = match rowed {
+        Rowed::Page { with_id } => with_id,
+        Rowed::Listed { cells } => return vec![listed(f, cells)],
+    };
     let said = lead(f.severity).plain(f.message.as_str());
     let mut place = Line::new().plain(INDENT).plain(INDENT).plain(place_of(f));
     if let Some(owner) = owner_of(f) {
@@ -32,7 +49,27 @@ pub fn finding_row(f: &Finding, fix: Option<&PlannedFix>, with_id: bool) -> [Lin
     if with_id {
         place = place.push(Tone::Muted, format!(" · {}", f.id.as_str()));
     }
-    [said, place]
+    vec![said, place]
+}
+
+/// [`Rowed::Listed`]: the message when it fits beside the place, else the
+/// name.
+fn listed(f: &Finding, cells: usize) -> Line {
+    let line = f.lines.map(|l| format!(":{}", l.start)).unwrap_or_default();
+    let short = match path_of(&f.subject) {
+        Some(path) => format!("{}{line}", path.file_name()),
+        None => place_of(f),
+    };
+    let said = marked(f.severity).plain(f.message.as_str()).push(
+        Tone::Muted,
+        format!("  {short} · {}", f.confidence.as_str()),
+    );
+    match cell_width(&said.text()) <= cells {
+        true => said,
+        false => marked(f.severity)
+            .plain(name_of(f))
+            .push(Tone::Muted, format!("  {short}")),
+    }
 }
 
 /// `place` followed by what kndo knows about the finding (or findings) it
@@ -57,16 +94,21 @@ pub fn with_facts(
     }
 }
 
-/// A row's opening: the caution mark for a warning, the failed mark for an
-/// error, and the same width blank for info.
+/// A row's opening: an indent, then [`marked`].
 pub fn lead(severity: Severity) -> Line {
-    let line = Line::new().plain(INDENT);
+    Line::new().plain(INDENT).then(marked(severity))
+}
+
+/// The caution mark for a warning, the failed mark for an error, and the
+/// same width blank for info.
+pub fn marked(severity: Severity) -> Line {
     let mark = match severity {
         Severity::Error => Mark::Failed,
         Severity::Warning => Mark::Caution,
-        Severity::Info => return line.plain("  "),
+        Severity::Info => return Line::new().plain("  "),
     };
-    line.push(mark.tone(), Glyphs::Unicode.mark(mark).to_string())
+    Line::new()
+        .push(mark.tone(), Glyphs::Unicode.mark(mark).to_string())
         .plain(" ")
 }
 

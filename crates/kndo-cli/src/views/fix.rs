@@ -21,8 +21,8 @@
 use crate::views::check::Rerun;
 use crate::views::counted;
 use crate::views::finding::{
-    cascade_said, finding_row, fix_verb, lead, left_by, name_of, named, no_fix_said, path_of,
-    place_of, plural, signed, with_facts,
+    Rowed, cascade_said, finding_row, fix_verb, lead, left_by, name_of, named, no_fix_said,
+    path_of, place_of, plural, signed, with_facts,
 };
 use kndo::{
     Check, Confidence, FileOp, Finding, FindingId, Fix, FixOutcome, FixPreview, FixSafety,
@@ -975,7 +975,7 @@ impl Proposal {
     /// `kndo check` draws it: `path:line › Owner · check · confidence`.
     fn place(&self) -> String {
         match &self.finding {
-            Some(finding) => finding_row(finding, None, false)[1]
+            Some(finding) => finding_row(finding, None, Rowed::Page { with_id: false })[1]
                 .text()
                 .trim()
                 .to_string(),
@@ -1102,19 +1102,20 @@ impl Proposal {
 }
 
 /// One `kndo fix -i` card: a headline saying which fix of how many, above a
-/// Surco card that asks about it.
-struct FixCard<'a> {
-    proposal: &'a Proposal,
+/// Surco card that asks about it. `kndo explore` asks about one fix with
+/// the same card.
+pub(crate) struct FixCard {
+    proposal: Proposal,
     headline: Headline,
     prompt: CardPrompt<DiffAction>,
     legend: Legend,
 }
 
-impl<'a> FixCard<'a> {
+impl FixCard {
     /// The card for `proposal`, fix `at` (from 0) of `total`. `chosen` fixes
     /// are already set to be written; `then_safe` safe fixes come after it.
-    fn new(
-        proposal: &'a Proposal,
+    pub(crate) fn new(
+        proposal: Proposal,
         (at, total): (usize, usize),
         chosen: usize,
         then_safe: usize,
@@ -1177,18 +1178,16 @@ impl<'a> FixCard<'a> {
     }
 }
 
-impl Answerable for FixCard<'_> {
-    type Answer = CardOutcome<DiffAction>;
-
-    fn press(&mut self, stroke: Stroke) -> Press<Self::Answer> {
-        self.prompt.press(stroke)
+impl FixCard {
+    /// The fix the card asks about.
+    pub(crate) fn fix(&self) -> &Fix {
+        &self.proposal.fix
     }
 
-    fn typing(&self) -> bool {
-        self.prompt.typing()
-    }
-
-    fn block(&self, look: &Look) -> Block {
+    /// The card itself, without the headline over it, at `look`'s width:
+    /// the question, where the fix edits, the lines it changes, what the
+    /// syntax guard found, and the choices.
+    pub(crate) fn card(&self, look: &Look) -> Block {
         // The card's edge takes two cells of every row.
         let room = look.width.cells().saturating_sub(2);
         let mut card = match self.prompt.block(look) {
@@ -1200,6 +1199,27 @@ impl Answerable for FixCard<'_> {
             Block::Lines(vec![self.proposal.verified()]),
         ];
         card.legend = self.legend.clone();
+        Block::Card(card)
+    }
+
+    /// The keys the card takes, for a screen's legend.
+    pub(crate) fn legend(&self) -> &Legend {
+        &self.legend
+    }
+}
+
+impl Answerable for FixCard {
+    type Answer = CardOutcome<DiffAction>;
+
+    fn press(&mut self, stroke: Stroke) -> Press<Self::Answer> {
+        self.prompt.press(stroke)
+    }
+
+    fn typing(&self) -> bool {
+        self.prompt.typing()
+    }
+
+    fn block(&self, look: &Look) -> Block {
         let drawn = |block: Block| {
             let block = match look.glyphs {
                 Glyphs::Ascii => block.in_ascii(),
@@ -1208,7 +1228,7 @@ impl Answerable for FixCard<'_> {
             Terminal::on(*look).block(&block)
         };
         let mut lines = drawn(Block::Headline(self.headline.clone()));
-        lines.extend(drawn(Block::Card(card)));
+        lines.extend(drawn(self.card(look)));
         Block::Lines(lines)
     }
 }
@@ -1251,7 +1271,12 @@ pub fn review_fixes_interactively<H: PromptHost + ?Sized>(
             .iter()
             .filter(|later| later.fix.safety == FixSafety::Safe)
             .count();
-        let mut card = FixCard::new(proposal, (at, total), review.chosen.len(), then_safe);
+        let mut card = FixCard::new(
+            proposal.clone(),
+            (at, total),
+            review.chosen.len(),
+            then_safe,
+        );
         let action = match hold(host, &mut card) {
             Ok(outcome) => outcome.value,
             Err(NoAnswer::Declined) => {
@@ -1576,7 +1601,7 @@ export function helperUsed(): number {
     #[test]
     fn fix_card_says_the_finding_where_it_is_and_what_the_edit_removes() {
         let proposal = long_removal();
-        let card = FixCard::new(&proposal, (0, 40), 0, 39);
+        let card = FixCard::new(proposal.clone(), (0, 40), 0, 39);
         let driver = TestDriver::interact_with_host(card, unicode_host()).expect("driver");
         for said in [
             "kndo fix · needs you · fix 1 of 40 · safe",
@@ -1606,7 +1631,7 @@ export function helperUsed(): number {
                 ..Look::default()
             })
             .with_attended(true);
-        let card = FixCard::new(&proposal, (0, 40), 0, 39);
+        let card = FixCard::new(proposal.clone(), (0, 40), 0, 39);
         let ascii_driver = TestDriver::interact_with_host(card, ascii_host).expect("ascii driver");
         ascii_driver.check_ascii().expect("pure ASCII card");
     }
@@ -1615,7 +1640,7 @@ export function helperUsed(): number {
     fn fix_card_quit_says_what_it_writes_once_fixes_are_chosen() {
         let proposals = proposals();
         let last = proposals.last().expect("a proposal");
-        let card = FixCard::new(last, (2, 3), 2, 0);
+        let card = FixCard::new(last.clone(), (2, 3), 2, 0);
         let driver = TestDriver::interact_with_host(card, unicode_host()).expect("driver");
         driver
             .check_contains("fix 3 of 3 · unsafe")

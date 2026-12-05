@@ -1,23 +1,53 @@
-//! Full-screen interactive code-graph and findings browser (`kndo explore`) on `surco-tui`.
+//! `kndo explore`: the findings as a queue to work through, full screen.
+//!
+//! The list holds the piles [`Triage`] sorts findings into, in the order a
+//! reader works them: `review` first, since kndo will not edit those, then
+//! `fix now`, `one cause` and `noted`. The pile the pointer is in shows every
+//! row. Where the screen holds a rail beside the detail, every other pile
+//! shows its first rows; where it holds one pane, only its heading. `one
+//! cause` and `noted` list one row per group, and `enter` opens a group to
+//! its findings.
+//!
+//! A pointed finding opens as `kndo check --full` opens it: beside the rail
+//! when the screen holds both, under its row after `enter` when it holds one
+//! pane.
+//!
+//! Two keys write, and nothing else does. `f` puts the finding's planned fix
+//! on the card `kndo fix -i` shows; `s` asks for a reason and writes the
+//! inline `kndo-ignore` comment that keeps the finding (see [`kndo::keep`]).
+//! Both write through the library's syntax guard, then the page analyses
+//! the project again.
+//!
+//! Surco windows a list from the heading above it, so every list on the page
+//! is a heading followed by its rows: piles, files under their directory,
+//! symbols under their file.
 
 use crate::views;
+use crate::views::check::{Lists, Opening, every_fix, load_source_cached, node_of};
+use crate::views::finding::{
+    Rowed, cause_said, finding_row, finds, marked, named, no_fix_said, plural,
+};
+use crate::views::fix::{FixCard, Proposal};
+use crate::views::graph::{Toward, impact_doc, links_doc};
 use kndo::analyze::CheckOptions;
 use kndo::{
-    Finding, FindingId, FixOptions, FixSafety, LineSpan, ProjectPath, Report, Severity, Subject,
-    SymbolKind, Visibility, Workspace,
+    Confidence, Fix, Keep, LineSpan, Pile, ProjectPath, Report, Severity, SymbolKind, Triage,
+    Visibility, Workspace,
 };
-use std::collections::HashMap;
-use surco_cli::{ColorWhen, TerminalEnv};
+use std::collections::{HashMap, HashSet};
+use surco_cli::interact::DiffAction;
+use surco_cli::{ColorWhen, Terminal, TerminalEnv};
 use surco_core::components::{
-    Cell, Column, FindingList, FindingRow, Headline, Holds, KeyList, Labelled, Legend, Meter,
-    Noted, Overlay, Region, Row, Screen, Severity as SurcoSeverity, Side, Sight, StatusMark, Table,
-    TypedAnswer, TypedRow,
+    Code, Headline, KeyList, Labelled, Legend, Measure, Noted, Overlay, Prose, Region, Screen,
+    Side, Sight, StatusMark, TypedAnswer, TypedRow,
 };
-use surco_core::element::tree;
-use surco_core::glyphs::InAscii;
 use surco_core::prompt::{Edit, TypedLine};
-use surco_core::{Block, Depth, Doc, Glyphs, Line, Look, Mark, Stroke};
+use surco_core::width::{INDENT, cell_width};
+use surco_core::{
+    Answerable, Block, Depth, Doc, Glyphs, Hidden, InAscii, Line, Look, Mark, Press, Stroke, Width,
+};
 use surco_tokens::{Syntax, Tone};
+use surco_tui::layout::{SIDE_FROM, inner_columns};
 use surco_tui::{Action, App, RunConfig, TerminalFailure, TuiEvent};
 
 /// Launch the interactive `kndo explore` TUI for `ws`.
@@ -36,960 +66,1272 @@ fn map_explore_result(result: Result<surco_tui::Exit<()>, TerminalFailure>) -> R
     }
 }
 
+/// The piles in the order a reader works them: what kndo will not edit
+/// first, then what it would.
+const ORDER: [Pile; 4] = [Pile::Review, Pile::FixNow, Pile::OneCause, Pile::Noted];
+
+/// The rows a pile the pointer is not in shows beside the detail, and the
+/// most rows an opened finding keeps above it in one pane.
+const SHOWN: usize = 3;
+
+/// What the list holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ListTab {
-    Findings,
+enum View {
+    Triage,
     Files,
     Symbols,
 }
 
-impl ListTab {
-    const fn index(self) -> usize {
-        match self {
-            Self::Findings => 0,
-            Self::Files => 1,
-            Self::Symbols => 2,
-        }
-    }
+impl View {
+    const ALL: [View; 3] = [View::Triage, View::Files, View::Symbols];
 
-    const fn label(self) -> &'static str {
+    const fn name(self) -> &'static str {
         match self {
-            Self::Findings => "findings",
+            Self::Triage => "triage",
             Self::Files => "files",
             Self::Symbols => "symbols",
         }
     }
+
+    const fn key(self) -> char {
+        match self {
+            Self::Triage => '1',
+            Self::Files => '2',
+            Self::Symbols => '3',
+        }
+    }
 }
 
+/// A row of the triage list a reader can point at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Entry {
+    /// A finding, by its index in the report.
+    Finding(usize),
+    /// A group of `one cause` or `noted`, by its place in the pile.
+    Group(Pile, usize),
+}
+
+/// What the detail says about the pointed row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MainTab {
-    Overview,
+enum Detail {
+    /// The row itself: a finding as `kndo check --full` opens it, a group,
+    /// a file, a symbol.
+    Itself,
     Uses,
     UsedBy,
     Impact,
 }
 
-impl MainTab {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Overview => "overview",
-            Self::Uses => "uses",
-            Self::UsedBy => "used-by",
-            Self::Impact => "impact",
-        }
-    }
-
-    const fn next(self) -> Self {
-        match self {
-            Self::Overview => Self::Uses,
-            Self::Uses => Self::UsedBy,
-            Self::UsedBy => Self::Impact,
-            Self::Impact => Self::Overview,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FocusPane {
-    Side,
-    Main,
-}
-
-impl FocusPane {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Side => "list",
-            Self::Main => "detail",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SortMode {
-    Default,
-    ByLocationOrActivity,
-    ByKindOrCheck,
-}
-
-impl SortMode {
-    const fn next(self) -> Self {
-        match self {
-            Self::Default => Self::ByLocationOrActivity,
-            Self::ByLocationOrActivity => Self::ByKindOrCheck,
-            Self::ByKindOrCheck => Self::Default,
-        }
-    }
-
-    const fn label(self, tab: ListTab) -> &'static str {
-        match (tab, self) {
-            (ListTab::Findings, Self::Default) => "severity",
-            (ListTab::Findings, Self::ByLocationOrActivity) => "path",
-            (ListTab::Findings, Self::ByKindOrCheck) => "check",
-            (ListTab::Files, Self::Default) => "path",
-            (ListTab::Files, Self::ByLocationOrActivity) => "findings",
-            (ListTab::Files, Self::ByKindOrCheck) => "edges",
-            (ListTab::Symbols, Self::Default) => "path",
-            (ListTab::Symbols, Self::ByLocationOrActivity) => "used-by",
-            (ListTab::Symbols, Self::ByKindOrCheck) => "complexity",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveOverlay {
-    None,
+/// What the page is asking the reader, if anything.
+enum Asking {
+    Nothing,
     Help,
     Filter,
-}
-
-struct FindingItem {
-    finding_idx: usize,
-    severity_rank: u8,
-    check_str: String,
-    short_target: String,
-    primary_path: Option<ProjectPath>,
-    target_line: usize,
-    selector: Option<String>,
-    search_text: String,
+    /// The card `kndo fix -i` shows, for the pointed finding's fix.
+    Fix(Box<FixCard>),
+    /// A reason for the comment that keeps finding `at`.
+    Keep {
+        at: usize,
+        keep: Keep,
+        reason: TypedLine,
+    },
 }
 
 struct FileItem {
     path: ProjectPath,
     language: String,
-    symbols_count: usize,
-    uses_count: usize,
-    used_by_count: usize,
-    findings_count: usize,
-    errors_count: usize,
-    warnings_count: usize,
-    search_text: String,
+    symbols: usize,
+    imports: usize,
+    imported_by: usize,
+    text: String,
 }
 
 struct SymbolItem {
     selector: String,
     path: ProjectPath,
-    display_name: String,
+    name: String,
     kind: SymbolKind,
     visibility: Visibility,
     lines: LineSpan,
-    uses_count: usize,
-    used_by_count: usize,
+    uses: usize,
+    used_by: usize,
     cyclomatic: u32,
-    search_text: String,
+    text: String,
 }
 
-enum SelectedRef<'a> {
-    Finding(&'a FindingItem),
-    File(&'a FileItem),
-    Symbol(&'a SymbolItem),
+/// One analysis of the project and what the page lists from it.
+struct Analysis {
+    ws: Workspace,
+    report: Report,
+    triage: Triage,
+    /// The pile each finding sits in, by its index in the report.
+    piles: Vec<Pile>,
+    /// What the filter matches each finding against, lowercased.
+    texts: Vec<String>,
+    files: Vec<FileItem>,
+    symbols: Vec<SymbolItem>,
+}
+
+impl Analysis {
+    fn of(ws: Workspace) -> Self {
+        let report = ws.check(CheckOptions::default());
+        let every = every_fix(&CheckOptions::default(), Confidence::Possible);
+        let fixes = ws
+            .plan_fixes_for_report(&report, &every)
+            .unwrap_or_default();
+        let triage = ws.triage(&report, fixes);
+        let mut piles = vec![Pile::Noted; report.findings.len()];
+        for group in triage.groups() {
+            for &at in &group.findings {
+                piles[at] = group.pile;
+            }
+        }
+        let texts = report
+            .findings
+            .iter()
+            .map(|f| {
+                format!(
+                    "{} {} {} {}",
+                    views::finding_label(f),
+                    views::format_subject_short(&f.subject, f.lines),
+                    f.message,
+                    f.confidence.as_str()
+                )
+                .to_lowercase()
+            })
+            .collect();
+
+        let graph = ws.graph();
+        let mut files: Vec<FileItem> = graph
+            .files
+            .iter()
+            .map(|file| FileItem {
+                path: file.path.clone(),
+                language: file.ir.language.to_string(),
+                symbols: file.ir.symbols.len(),
+                imports: graph.file_imports[file.id.index()].len(),
+                imported_by: graph.file_imported_by[file.id.index()].len(),
+                text: format!("{} {}", file.path, file.ir.language).to_lowercase(),
+            })
+            .collect();
+        files.sort_by(|a, b| {
+            (a.path.dir(), a.path.file_name()).cmp(&(b.path.dir(), b.path.file_name()))
+        });
+        let mut symbols: Vec<SymbolItem> = graph
+            .all_symbols()
+            .map(|(sid, symbol)| {
+                let selector = graph.format_symbol(sid);
+                SymbolItem {
+                    text: format!("{selector} {}", symbol.kind.as_str()).to_lowercase(),
+                    selector,
+                    path: graph.file(sid.file).path.clone(),
+                    name: symbol.name.to_string(),
+                    kind: symbol.kind,
+                    visibility: symbol.visibility,
+                    lines: graph.symbol_line_span(sid),
+                    uses: graph.outgoing_for(sid).len(),
+                    used_by: graph.incoming_for(sid).len(),
+                    cyclomatic: u32::from(symbol.cyclomatic),
+                }
+            })
+            .collect();
+        symbols.sort_by(|a, b| {
+            (a.path.as_str(), a.lines.start).cmp(&(b.path.as_str(), b.lines.start))
+        });
+        Self {
+            ws,
+            report,
+            triage,
+            piles,
+            texts,
+            files,
+            symbols,
+        }
+    }
+
+    fn opening(&self) -> Opening<'_> {
+        Opening {
+            ws: &self.ws,
+            findings: &self.report.findings,
+            triage: &self.triage,
+            lists: Lists::Key,
+        }
+    }
+}
+
+/// How wide the list is drawn and what goes under its pointed row.
+struct Shape {
+    /// The cells a row of the list has.
+    cells: usize,
+    glyphs: Glyphs,
+    /// Whether the list is the only pane.
+    alone: bool,
+    /// The pointed row's detail, when it is opened under the row.
+    opened: Vec<Line>,
 }
 
 /// Interactive TUI application state for `kndo explore`.
 pub struct ExploreApp {
-    ws: Workspace,
-    workspace_label: String,
-    report: Report,
-    fix_safety_by_id: HashMap<FindingId, FixSafety>,
-    findings: Vec<FindingItem>,
-    files: Vec<FileItem>,
-    symbols: Vec<SymbolItem>,
-    list_tab: ListTab,
-    main_tab: MainTab,
-    focus: FocusPane,
-    sort_mode: SortMode,
-    cursors: [usize; 3],
-    main_sight: Sight,
-    max_scroll: usize,
-    filter_query: String,
-    filter_input: TypedLine,
-    overlay: ActiveOverlay,
+    name: String,
+    now: Analysis,
+    view: View,
+    /// The pointed row of the triage list.
+    pointed: Option<Entry>,
+    /// The pointed row of the files and the symbols lists, among those the
+    /// filter keeps.
+    at: [usize; 2],
+    /// The groups opened to their findings.
+    opened: HashSet<(Pile, usize)>,
+    /// Whether the pointed row's detail is opened under it, in one pane.
+    open: bool,
+    detail: Detail,
+    sight: Sight,
+    most: usize,
+    filter: String,
+    typed: TypedLine,
+    asking: Asking,
+    said: Option<Noted>,
 }
 
 impl ExploreApp {
     /// Build an [`ExploreApp`] from an analyzed [`Workspace`].
     pub fn new(ws: Workspace) -> Self {
-        let workspace_label = views::workspace_name(&ws);
-        let report = ws.check(CheckOptions::default());
-        let fix_opts = FixOptions {
-            include_unsafe: true,
-            ..FixOptions::default()
+        let name = views::workspace_name(&ws);
+        let mut app = Self {
+            name,
+            now: Analysis::of(ws),
+            view: View::Triage,
+            pointed: None,
+            at: [0; 2],
+            opened: HashSet::new(),
+            open: false,
+            detail: Detail::Itself,
+            sight: Sight::default(),
+            most: 0,
+            filter: String::new(),
+            typed: TypedLine::holding(""),
+            asking: Asking::Nothing,
+            said: None,
         };
-        let planned_fixes = ws
-            .plan_fixes_for_report(&report, &fix_opts)
-            .unwrap_or_default();
-        let mut fix_safety_by_id: HashMap<FindingId, FixSafety> = HashMap::new();
-        for fix in planned_fixes {
-            fix_safety_by_id.insert(fix.finding_id, fix.safety);
+        app.pointed = app.sequence().first().copied();
+        if app.pointed.is_none() {
+            app.view = View::Files;
         }
+        app
+    }
 
-        let mut findings_per_file: HashMap<ProjectPath, (usize, usize, usize)> = HashMap::new();
-        let findings: Vec<FindingItem> = report
+    fn needle(&self) -> String {
+        self.filter.trim().to_lowercase()
+    }
+
+    fn matches(&self, at: usize) -> bool {
+        let needle = self.needle();
+        needle.is_empty() || self.now.texts[at].contains(&needle)
+    }
+
+    /// The findings of `group` the filter keeps.
+    fn members(&self, group: &kndo::Group) -> Vec<usize> {
+        group
             .findings
             .iter()
-            .enumerate()
-            .map(|(finding_idx, f)| {
-                let primary_path = match &f.subject {
-                    Subject::Cycle { files } => files.first().cloned(),
-                    other => other.path().cloned(),
-                };
-                if let Some(ref p) = primary_path {
-                    let entry = findings_per_file.entry(p.clone()).or_default();
-                    entry.0 += 1;
-                    match f.severity {
-                        Severity::Error => entry.1 += 1,
-                        Severity::Warning => entry.2 += 1,
-                        Severity::Info => {}
+            .copied()
+            .filter(|&at| self.matches(at))
+            .collect()
+    }
+
+    /// The rows of `pile` a reader can point at, in order: findings, or for
+    /// `one cause` and `noted` each group and, when opened, its findings.
+    fn entries(&self, pile: Pile) -> Vec<Entry> {
+        let mut entries = Vec::new();
+        for (index, group) in self.now.triage.pile(pile).enumerate() {
+            let members = self.members(group);
+            if members.is_empty() {
+                continue;
+            }
+            match pile {
+                Pile::Review | Pile::FixNow => {
+                    entries.extend(members.into_iter().map(Entry::Finding))
+                }
+                Pile::OneCause | Pile::Noted => {
+                    entries.push(Entry::Group(pile, index));
+                    if self.opened.contains(&(pile, index)) {
+                        entries.extend(members.into_iter().map(Entry::Finding));
                     }
                 }
-                let check_str = views::finding_label(f);
-                let short_target = views::format_subject_short(&f.subject, f.lines);
-                let selector = selector_for_subject(&f.subject);
-                let target_line = f.lines.map_or(1, |l| l.start as usize);
-                let search_text = format!(
-                    "{check_str} {short_target} {} {}",
-                    f.message,
-                    f.confidence.as_str()
-                )
-                .to_ascii_lowercase();
-                FindingItem {
-                    finding_idx,
-                    severity_rank: kndo::severity_rank(f.severity),
-                    check_str,
-                    short_target,
-                    primary_path,
-                    target_line,
-                    selector,
-                    search_text,
-                }
-            })
-            .collect();
+            }
+        }
+        entries
+    }
 
-        let graph = ws.graph();
-        let files: Vec<FileItem> = graph
+    /// Every row a reader can point at, pile after pile.
+    fn sequence(&self) -> Vec<Entry> {
+        ORDER.iter().flat_map(|&pile| self.entries(pile)).collect()
+    }
+
+    /// The pointed triage row, or the first when the pointed one is gone.
+    fn entry(&self) -> Option<Entry> {
+        let sequence = self.sequence();
+        self.pointed
+            .filter(|entry| sequence.contains(entry))
+            .or_else(|| sequence.first().copied())
+    }
+
+    fn pile_of(&self, entry: Entry) -> Pile {
+        match entry {
+            Entry::Finding(at) => self.now.piles[at],
+            Entry::Group(pile, _) => pile,
+        }
+    }
+
+    fn group(&self, pile: Pile, index: usize) -> Option<&kndo::Group> {
+        self.now.triage.pile(pile).nth(index)
+    }
+
+    /// The pointed finding, when a finding is pointed at.
+    fn finding(&self) -> Option<usize> {
+        match (self.view, self.entry()) {
+            (View::Triage, Some(Entry::Finding(at))) => Some(at),
+            _ => None,
+        }
+    }
+
+    fn files(&self) -> Vec<&FileItem> {
+        let needle = self.needle();
+        self.now
             .files
             .iter()
-            .map(|gf| {
-                let (findings_count, errors_count, warnings_count) = findings_per_file
-                    .get(&gf.path)
-                    .copied()
-                    .unwrap_or((0, 0, 0));
-                let uses_count = graph.file_imports[gf.id.index()].len();
-                let used_by_count = graph.file_imported_by[gf.id.index()].len();
-                let language = gf.ir.language.to_string();
-                let search_text = format!("{} {language}", gf.path).to_ascii_lowercase();
-                FileItem {
-                    path: gf.path.clone(),
-                    language,
-                    symbols_count: gf.ir.symbols.len(),
-                    uses_count,
-                    used_by_count,
-                    findings_count,
-                    errors_count,
-                    warnings_count,
-                    search_text,
-                }
-            })
-            .collect();
+            .filter(|file| file.text.contains(&needle))
+            .collect()
+    }
 
-        let symbols: Vec<SymbolItem> = graph
-            .all_symbols()
-            .map(|(sid, sym)| {
-                let selector = graph.format_symbol(sid);
-                let path = graph.file(sid.file).path.clone();
-                let lines = graph.symbol_line_span(sid);
-                let uses_count = graph.outgoing_for(sid).len();
-                let used_by_count = graph.incoming_for(sid).len();
-                let search_text = format!(
-                    "{selector} {} {}",
-                    sym.kind.as_str(),
-                    sym.visibility.as_str()
-                )
-                .to_ascii_lowercase();
-                SymbolItem {
-                    selector,
-                    path,
-                    display_name: sym.name.to_string(),
-                    kind: sym.kind,
-                    visibility: sym.visibility,
-                    lines,
-                    uses_count,
-                    used_by_count,
-                    cyclomatic: u32::from(sym.cyclomatic),
-                    search_text,
-                }
-            })
-            .collect();
+    fn symbols(&self) -> Vec<&SymbolItem> {
+        let needle = self.needle();
+        self.now
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.text.contains(&needle))
+            .collect()
+    }
 
-        let list_tab = if findings.is_empty() {
-            ListTab::Files
-        } else {
-            ListTab::Findings
-        };
+    fn file(&self) -> Option<&FileItem> {
+        let files = self.files();
+        files
+            .get(self.at[0].min(files.len().saturating_sub(1)))
+            .copied()
+    }
 
-        Self {
-            ws,
-            workspace_label,
-            report,
-            fix_safety_by_id,
-            findings,
-            files,
-            symbols,
-            list_tab,
-            main_tab: MainTab::Overview,
-            focus: FocusPane::Side,
-            sort_mode: SortMode::Default,
-            cursors: [0; 3],
-            main_sight: Sight::default(),
-            max_scroll: 0,
-            filter_query: String::new(),
-            filter_input: TypedLine::holding(""),
-            overlay: ActiveOverlay::None,
+    fn symbol(&self) -> Option<&SymbolItem> {
+        let symbols = self.symbols();
+        symbols
+            .get(self.at[1].min(symbols.len().saturating_sub(1)))
+            .copied()
+    }
+
+    /// The graph node the pointed row names, for `u`, `b` and `i`.
+    fn selector(&self) -> Option<String> {
+        match self.view {
+            View::Triage => {
+                let at = self.finding()?;
+                node_of(&self.now.ws, &self.now.report.findings[at].subject)
+                    .map(|node| node.selector)
+            }
+            View::Files => self.file().map(|file| file.path.to_string()),
+            View::Symbols => self.symbol().map(|symbol| symbol.selector.clone()),
         }
     }
 
-    fn current_cursor(&self) -> usize {
-        self.cursors[self.list_tab.index()]
+    /// Where the pointed row sits in its pile: the pile, which, of how many.
+    fn position(&self) -> Option<(Pile, usize, usize)> {
+        let entry = self.entry()?;
+        let pile = self.pile_of(entry);
+        let rows: Vec<Entry> = match entry {
+            Entry::Group(..) => self
+                .entries(pile)
+                .into_iter()
+                .filter(|e| matches!(e, Entry::Group(..)))
+                .collect(),
+            Entry::Finding(_) => self
+                .now
+                .triage
+                .pile(pile)
+                .flat_map(|group| self.members(group))
+                .map(Entry::Finding)
+                .collect(),
+        };
+        let at = rows.iter().position(|row| *row == entry)?;
+        Some((pile, at + 1, rows.len()))
     }
 
-    fn set_current_cursor(&mut self, value: usize) {
-        self.cursors[self.list_tab.index()] = value;
-    }
+    // Moving.
 
-    fn ordered_indices(&self, tab: ListTab) -> Vec<usize> {
-        let needle = self.filter_query.trim().to_ascii_lowercase();
-        let matches = |haystack: &str| needle.is_empty() || haystack.contains(&needle);
-
-        match tab {
-            ListTab::Findings => {
-                let mut idx: Vec<usize> = (0..self.findings.len())
-                    .filter(|&i| matches(&self.findings[i].search_text))
-                    .collect();
-                idx.sort_by(|&a, &b| {
-                    let fa = &self.findings[a];
-                    let fb = &self.findings[b];
-                    match self.sort_mode {
-                        SortMode::Default => fb
-                            .severity_rank
-                            .cmp(&fa.severity_rank)
-                            .then_with(|| fa.short_target.cmp(&fb.short_target)),
-                        SortMode::ByLocationOrActivity => fa
-                            .primary_path
-                            .as_ref()
-                            .map_or("", ProjectPath::as_str)
-                            .cmp(fb.primary_path.as_ref().map_or("", ProjectPath::as_str))
-                            .then_with(|| fa.target_line.cmp(&fb.target_line))
-                            .then_with(|| fa.check_str.cmp(&fb.check_str)),
-                        SortMode::ByKindOrCheck => fa
-                            .check_str
-                            .cmp(&fb.check_str)
-                            .then_with(|| fb.severity_rank.cmp(&fa.severity_rank))
-                            .then_with(|| fa.short_target.cmp(&fb.short_target)),
-                    }
-                });
-                idx
+    fn step(&mut self, by: isize) {
+        self.sight.top = 0;
+        match self.view {
+            View::Triage => {
+                let sequence = self.sequence();
+                let Some(last) = sequence.len().checked_sub(1) else {
+                    self.pointed = None;
+                    return;
+                };
+                let at = self
+                    .entry()
+                    .and_then(|entry| sequence.iter().position(|e| *e == entry))
+                    .unwrap_or(0);
+                let to = at.saturating_add_signed(by).min(last);
+                self.pointed = Some(sequence[to]);
             }
-            ListTab::Files => {
-                let mut idx: Vec<usize> = (0..self.files.len())
-                    .filter(|&i| matches(&self.files[i].search_text))
-                    .collect();
-                idx.sort_by(|&a, &b| {
-                    let fa = &self.files[a];
-                    let fb = &self.files[b];
-                    match self.sort_mode {
-                        SortMode::Default => fa.path.as_str().cmp(fb.path.as_str()),
-                        SortMode::ByLocationOrActivity => fb
-                            .findings_count
-                            .cmp(&fa.findings_count)
-                            .then_with(|| fa.path.as_str().cmp(fb.path.as_str())),
-                        SortMode::ByKindOrCheck => (fb.used_by_count + fb.uses_count)
-                            .cmp(&(fa.used_by_count + fa.uses_count))
-                            .then_with(|| fa.path.as_str().cmp(fb.path.as_str())),
-                    }
-                });
-                idx
-            }
-            ListTab::Symbols => {
-                let mut idx: Vec<usize> = (0..self.symbols.len())
-                    .filter(|&i| matches(&self.symbols[i].search_text))
-                    .collect();
-                idx.sort_by(|&a, &b| {
-                    let sa = &self.symbols[a];
-                    let sb = &self.symbols[b];
-                    match self.sort_mode {
-                        SortMode::Default => sa
-                            .path
-                            .as_str()
-                            .cmp(sb.path.as_str())
-                            .then_with(|| sa.lines.start.cmp(&sb.lines.start)),
-                        SortMode::ByLocationOrActivity => sb
-                            .used_by_count
-                            .cmp(&sa.used_by_count)
-                            .then_with(|| sa.selector.cmp(&sb.selector)),
-                        SortMode::ByKindOrCheck => sb
-                            .cyclomatic
-                            .cmp(&sa.cyclomatic)
-                            .then_with(|| sa.selector.cmp(&sb.selector)),
-                    }
-                });
-                idx
+            View::Files | View::Symbols => {
+                let (slot, len) = match self.view {
+                    View::Files => (0, self.files().len()),
+                    _ => (1, self.symbols().len()),
+                };
+                let last = len.saturating_sub(1);
+                self.at[slot] = self.at[slot].min(last).saturating_add_signed(by).min(last);
             }
         }
     }
 
-    fn total_in_active_tab(&self) -> usize {
-        match self.list_tab {
-            ListTab::Findings => self.findings.len(),
-            ListTab::Files => self.files.len(),
-            ListTab::Symbols => self.symbols.len(),
-        }
+    fn go_to(&mut self, view: View) {
+        self.view = view;
+        self.detail = Detail::Itself;
+        self.open = false;
+        self.sight.top = 0;
     }
 
-    fn clamp_active_cursor(&mut self, len: usize) {
-        let cur = self.current_cursor();
-        let clamped = if len == 0 { 0 } else { cur.min(len - 1) };
-        self.set_current_cursor(clamped);
+    fn filtered(&mut self, filter: String) {
+        self.filter = filter;
+        self.pointed = self.sequence().first().copied();
+        self.at = [0; 2];
+        self.sight.top = 0;
     }
 
-    fn selected_from_indices<'a>(&'a self, indices: &[usize]) -> Option<(SelectedRef<'a>, usize)> {
-        if indices.is_empty() {
-            return None;
-        }
-        let cursor = self.current_cursor().min(indices.len() - 1);
-        let raw_idx = indices[cursor];
-        let item = match self.list_tab {
-            ListTab::Findings => SelectedRef::Finding(&self.findings[raw_idx]),
-            ListTab::Files => SelectedRef::File(&self.files[raw_idx]),
-            ListTab::Symbols => SelectedRef::Symbol(&self.symbols[raw_idx]),
+    // Acting.
+
+    /// `f`: the card for the pointed finding's fix, or why it has none.
+    fn ask_fix(&mut self) {
+        let Some(at) = self.finding() else {
+            return;
         };
-        Some((item, cursor))
-    }
-
-    fn build_side_and_summary(&self, look: &Look, indices: &[usize]) -> (Side, Vec<Block>) {
-        let total = self.total_in_active_tab();
-        let shown = indices.len();
-        let clamped_cursor = if shown == 0 {
-            0
-        } else {
-            self.current_cursor().min(shown - 1)
-        };
-
-        let mut side_doc = Doc::new();
-        if !self.filter_query.is_empty() {
-            side_doc = side_doc.with(Block::Note(surco_core::components::Note(format!(
-                "filter: {} ({shown}/{total})",
-                self.filter_query
-            ))));
-        }
-
-        if indices.is_empty() {
-            let empty_msg = if self.filter_query.is_empty() {
-                format!("no {} in workspace", self.list_tab.label())
-            } else {
-                format!(
-                    "no {} matching `{}`",
-                    self.list_tab.label(),
-                    self.filter_query
-                )
-            };
-            side_doc = side_doc.with(Block::Lines(vec![Line::new().push(Tone::Muted, empty_msg)]));
-        } else {
-            match self.list_tab {
-                ListTab::Findings => {
-                    let rows: Vec<FindingRow> = indices
-                        .iter()
-                        .map(|&raw_idx| {
-                            let item = &self.findings[raw_idx];
-                            let f = &self.report.findings[item.finding_idx];
-                            let mark = mark_for_severity(f.severity);
-                            let mut row = FindingRow::new(
-                                mark,
-                                item.check_str.as_str(),
-                                item.short_target.clone(),
-                            );
-                            match self.fix_safety_by_id.get(&f.id).copied() {
-                                Some(FixSafety::Safe) => row = row.badged(Mark::Done, "safe"),
-                                Some(FixSafety::Unsafe) => row = row.noted("unsafe"),
-                                None => {}
-                            }
-                            row
-                        })
-                        .collect();
-                    side_doc = side_doc.with(FindingList::new(rows).pointing_at(clamped_cursor));
-                }
-                ListTab::Files => {
-                    let rows: Vec<Line> = indices
-                        .iter()
-                        .enumerate()
-                        .map(|(pos, &raw_idx)| {
-                            let file = &self.files[raw_idx];
-                            let mut line = Line::pointed(pos == clamped_cursor, look.glyphs).push(
-                                if pos == clamped_cursor {
-                                    Tone::Strong
-                                } else {
-                                    Tone::Plain
-                                },
-                                file.path.as_str(),
-                            );
-                            if file.findings_count > 0 {
-                                let tone = if file.errors_count > 0 {
-                                    Tone::Failed
-                                } else if file.warnings_count > 0 {
-                                    Tone::Caution
-                                } else {
-                                    Tone::Muted
-                                };
-                                line = line
-                                    .push(Tone::Muted, " · ")
-                                    .push(tone, views::counted(file.findings_count, "finding"));
-                            }
-                            line
-                        })
-                        .collect();
-                    side_doc = side_doc.with(Block::Rows(rows));
-                }
-                ListTab::Symbols => {
-                    let rows: Vec<Line> = indices
-                        .iter()
-                        .enumerate()
-                        .map(|(pos, &raw_idx)| {
-                            let sym = &self.symbols[raw_idx];
-                            Line::pointed(pos == clamped_cursor, look.glyphs)
-                                .push(Tone::Code(Syntax::Function), sym.display_name.as_str())
-                                .push(Tone::Muted, format!("  {}:{}", sym.path, sym.lines.start))
-                        })
-                        .collect();
-                    side_doc = side_doc.with(Block::Rows(rows));
-                }
-            }
-        }
-
-        let edge_label = if self.filter_query.is_empty() {
-            format!("{total}")
-        } else {
-            format!("{shown}/{total}")
-        };
-        let side_region = Region::new(side_doc)
-            .titled([self.list_tab.label(), self.sort_mode.label(self.list_tab)])
-            .edge(edge_label)
-            .listing_items();
-
-        let selected_label = match self.selected_from_indices(indices) {
-            Some((SelectedRef::Finding(f), _)) => format!("{} · {}", f.check_str, f.short_target),
-            Some((SelectedRef::File(f), _)) => f.path.to_string(),
-            Some((SelectedRef::Symbol(s), _)) => s.selector.clone(),
-            None => "none".to_string(),
-        };
-        let pos_label = if shown == 0 {
-            "0/0".to_string()
-        } else {
-            format!("{}/{}", clamped_cursor + 1, shown)
-        };
-        let mut collapse_line = Line::new()
-            .push(Tone::Strong, self.list_tab.label())
-            .push(Tone::Muted, format!(" [{pos_label}] "))
-            .push(Tone::Plain, selected_label);
-        if !self.filter_query.is_empty() {
-            collapse_line = collapse_line
-                .push(Tone::Muted, " · ")
-                .push(Tone::NeedsYou, format!("filter: {}", self.filter_query));
-        }
-        let instead = vec![Block::Lines(vec![collapse_line])];
-
-        let side = Side::left(side_region)
-            .focused(self.focus == FocusPane::Side)
-            .instead(instead.clone());
-
-        (side, instead)
-    }
-
-    fn build_main_region(&self, indices: &[usize]) -> Region {
-        let Some((selected, _)) = self.selected_from_indices(indices) else {
-            let doc = Doc::new().with(Noted::new(
-                Mark::Caution,
-                "no item selected (press / to adjust filter or 1-3 to switch list)",
+        let Some(planned) = self.now.triage.fix(at) else {
+            let f = &self.now.report.findings[at];
+            self.said = Some(Noted::new(
+                Mark::Skipped,
+                format!("no fix · {}", no_fix_said(f)),
             ));
-            return Region::new(doc)
-                .titled([self.list_tab.label(), self.main_tab.label()])
-                .edge(self.focus.label())
-                .in_sight(self.main_sight);
+            return;
         };
-
-        let mut source_cache: HashMap<ProjectPath, String> = HashMap::new();
-        let (title_item, selector, doc) = match selected {
-            SelectedRef::Finding(item) => {
-                let f = &self.report.findings[item.finding_idx];
-                let doc = match self.main_tab {
-                    MainTab::Overview => self.build_finding_overview(item, f, &mut source_cache),
-                    MainTab::Uses => self.build_uses_doc(item.selector.as_deref(), Some(f)),
-                    MainTab::UsedBy => self.build_used_by_doc(item.selector.as_deref()),
-                    MainTab::Impact => self.build_impact_doc(item.selector.as_deref()),
-                };
-                (item.short_target.clone(), item.selector.as_deref(), doc)
+        let fixes = [planned.fix.clone()];
+        match Proposal::each(&self.now.ws, &self.now.report, &fixes) {
+            Ok(mut proposals) if !proposals.is_empty() => {
+                let card = FixCard::new(proposals.remove(0), (0, 1), 0, 0);
+                self.asking = Asking::Fix(Box::new(card));
             }
-            SelectedRef::File(file) => {
-                let sel = file.path.as_str();
-                let doc = match self.main_tab {
-                    MainTab::Overview => self.build_file_overview(file, &mut source_cache),
-                    MainTab::Uses => self.build_uses_doc(Some(sel), None),
-                    MainTab::UsedBy => self.build_used_by_doc(Some(sel)),
-                    MainTab::Impact => self.build_impact_doc(Some(sel)),
-                };
-                (file.path.to_string(), Some(sel), doc)
-            }
-            SelectedRef::Symbol(sym) => {
-                let sel = sym.selector.as_str();
-                let doc = match self.main_tab {
-                    MainTab::Overview => self.build_symbol_overview(sym, &mut source_cache),
-                    MainTab::Uses => self.build_uses_doc(Some(sel), None),
-                    MainTab::UsedBy => self.build_used_by_doc(Some(sel)),
-                    MainTab::Impact => self.build_impact_doc(Some(sel)),
-                };
-                (sym.selector.clone(), Some(sel), doc)
-            }
-        };
-
-        let edge = match selector.and_then(|s| self.ws.describe(s)) {
-            Some(desc) => format!(
-                "{} | uses {} · used-by {}",
-                self.focus.label(),
-                desc.uses_count,
-                desc.used_by_count
-            ),
-            None => self.focus.label().to_string(),
-        };
-
-        Region::new(doc)
-            .titled([title_item.as_str(), self.main_tab.label()])
-            .edge(edge)
-            .in_sight(self.main_sight)
+            Ok(_) => {}
+            Err(why) => self.said = Some(Noted::new(Mark::Failed, why)),
+        }
     }
 
-    fn build_finding_overview(
-        &self,
-        item: &FindingItem,
-        f: &Finding,
-        source_cache: &mut HashMap<ProjectPath, String>,
-    ) -> Doc {
-        let mut doc = Doc::new();
-        let fix_safety = self.fix_safety_by_id.get(&f.id).copied();
-
-        match f.severity {
-            Severity::Error => {
-                doc = doc.with(views::check::build_problem(
-                    &self.ws,
-                    f,
-                    SurcoSeverity::Error,
-                    fix_safety,
-                    source_cache,
+    /// `s`: ask for the reason that keeps the pointed finding, or say why
+    /// no comment can keep it.
+    fn ask_keep(&mut self) {
+        let Some(at) = self.finding() else {
+            return;
+        };
+        match self.now.ws.keep_at(&self.now.report.findings[at]) {
+            Ok(keep) => {
+                self.asking = Asking::Keep {
+                    at,
+                    keep,
+                    reason: TypedLine::holding(""),
+                };
+            }
+            Err(refused) => {
+                self.said = Some(Noted::new(
+                    Mark::Skipped,
+                    format!("nothing written · {refused}"),
                 ));
             }
-            Severity::Warning => {
-                doc = doc.with(views::check::build_problem(
-                    &self.ws,
-                    f,
-                    SurcoSeverity::Warning,
-                    fix_safety,
-                    source_cache,
-                ));
-            }
-            Severity::Info => {
-                let headline = Headline::new(Mark::Absent, item.check_str.as_str(), "info")
-                    .fact(f.confidence.as_str())
-                    .edge(item.short_target.as_str());
-                let mut info = Labelled::new()
-                    .row(
-                        Line::new().push(Tone::Muted, "message"),
-                        Some(f.message.as_str()),
-                    )
-                    .row(
-                        Line::new().push(Tone::Muted, "target"),
-                        Some(item.short_target.as_str()),
-                    );
-                if let Some(safety) = fix_safety {
-                    info = info.row(
-                        Line::new().push(Tone::Muted, "autofix"),
-                        Some(safety.as_str()),
-                    );
-                }
-                doc = doc.with(headline).with(info);
-            }
         }
+    }
 
-        if let Some(ref path) = item.primary_path
-            && let Some(text) = views::check::load_source_cached(&self.ws, path, source_cache)
+    fn write_fix(&mut self, fix: &Fix) {
+        let outcome = match self
+            .now
+            .ws
+            .apply_selected_fixes(std::slice::from_ref(fix), false)
         {
-            let (snippet, start_line, total_lines) = window_source(text, item.target_line, 8, 24);
-            if !snippet.is_empty() {
-                let mut code = surco_core::components::Code::whole(
-                    path.as_str(),
-                    Some(format!("context around line {}", item.target_line)),
-                    &snippet,
-                )
-                .start_line(start_line)
-                .uncompared();
-                if total_lines > start_line + snippet.lines().count() - 1 {
-                    code = code.cut(24, format!("{total_lines} lines in {path}"));
-                }
-                doc = doc
-                    .with(Block::Heading("source context".to_string()))
-                    .with(code);
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.said = Some(Noted::new(Mark::Failed, err.to_string()));
+                return;
             }
+        };
+        if let Some(skipped) = outcome.skipped.first() {
+            self.said = Some(Noted::new(
+                Mark::Failed,
+                format!("nothing written · {}", skipped.reason),
+            ));
+            return;
         }
+        let written: Vec<String> = outcome
+            .files_modified
+            .iter()
+            .chain(&outcome.files_deleted)
+            .map(ToString::to_string)
+            .collect();
+        let said = format!("{} · written to {}", fix.title, written.join(", "));
+        self.analyse_again(said);
+    }
 
-        if let Some(sel) = item.selector.as_deref()
-            && let Some(desc) = self.ws.describe(sel)
-        {
-            let meta = Labelled::new()
-                .row(
-                    Line::new().push(Tone::Muted, "kind"),
-                    Some(desc.kind.as_str()),
-                )
-                .row(
-                    Line::new().push(Tone::Muted, "visibility"),
-                    Some(desc.visibility.map_or("unknown", Visibility::as_str)),
-                )
-                .row(
-                    Line::new().push(Tone::Muted, "uses"),
-                    Some(desc.uses_count.to_string()),
-                )
-                .row(
-                    Line::new().push(Tone::Muted, "used-by"),
-                    Some(desc.used_by_count.to_string()),
+    fn write_keep(&mut self, keep: &Keep, reason: &str) {
+        match self.now.ws.keep(keep, reason) {
+            Ok(_) => {
+                let said = format!(
+                    "kept with `{}` above {}:{}",
+                    keep.comment(reason),
+                    keep.path(),
+                    keep.line()
                 );
-            doc = doc
-                .with(Block::Heading("node summary".to_string()))
-                .with(meta);
+                self.analyse_again(said);
+            }
+            Err(refused) => {
+                self.said = Some(Noted::new(
+                    Mark::Failed,
+                    format!("nothing written · {refused}"),
+                ));
+            }
         }
+    }
 
+    /// Analyse the project again after a write, keeping the pointer at the
+    /// same place in the queue, and say `written` with what is left.
+    fn analyse_again(&mut self, written: String) {
+        let place = self
+            .entry()
+            .and_then(|entry| self.sequence().iter().position(|e| *e == entry))
+            .unwrap_or(0);
+        match self.now.ws.reopen_after_edits() {
+            Ok(ws) => {
+                self.now = Analysis::of(ws);
+                self.opened.clear();
+                let sequence = self.sequence();
+                self.pointed = sequence
+                    .get(place.min(sequence.len().saturating_sub(1)))
+                    .copied();
+                let left = self.now.report.findings.len();
+                self.said = Some(Noted::new(
+                    Mark::Done,
+                    format!(
+                        "{left} {} left · {written}",
+                        plural(left, "finding", "findings")
+                    ),
+                ));
+            }
+            Err(err) => {
+                self.said = Some(Noted::new(
+                    Mark::Failed,
+                    format!("{written} · kndo could not analyse the project again: {err}"),
+                ));
+            }
+        }
+        self.detail = Detail::Itself;
+        self.sight.top = 0;
+    }
+
+    // Answering.
+
+    fn pressed(&mut self, stroke: Stroke) -> Action {
+        match std::mem::replace(&mut self.asking, Asking::Nothing) {
+            Asking::Nothing => {
+                self.said = None;
+                self.on_the_page(stroke)
+            }
+            Asking::Help => {
+                if !matches!(stroke, Stroke::Decline | Stroke::Insert('?' | 'q')) {
+                    self.asking = Asking::Help;
+                }
+                Action::keep()
+            }
+            Asking::Filter => match self.typed.apply(stroke) {
+                Edit::Editing => {
+                    self.asking = Asking::Filter;
+                    Action::keep()
+                }
+                Edit::Answered(typed) => {
+                    self.filtered(typed.value);
+                    Action::keep()
+                }
+                Edit::Declined => Action::keep(),
+                Edit::Interrupted => Action::interrupt(),
+            },
+            Asking::Fix(mut card) => match card.press(stroke) {
+                Press::Stay | Press::Moved => {
+                    self.asking = Asking::Fix(card);
+                    Action::keep()
+                }
+                Press::Answer(outcome) => {
+                    match outcome.value {
+                        DiffAction::Apply | DiffAction::ApplyAllSafe => self.write_fix(card.fix()),
+                        DiffAction::Skip | DiffAction::Quit => {
+                            self.said = Some(Noted::new(Mark::Skipped, "nothing written"));
+                        }
+                    }
+                    Action::keep()
+                }
+                Press::Decline => {
+                    self.said = Some(Noted::new(Mark::Skipped, "nothing written"));
+                    Action::keep()
+                }
+                Press::Interrupt => Action::interrupt(),
+            },
+            Asking::Keep {
+                at,
+                keep,
+                mut reason,
+            } => match reason.apply(stroke) {
+                Edit::Editing => {
+                    self.asking = Asking::Keep { at, keep, reason };
+                    Action::keep()
+                }
+                Edit::Answered(typed) if typed.value.trim().is_empty() => {
+                    self.said = Some(Noted::new(
+                        Mark::Skipped,
+                        "nothing written · a keep needs a reason",
+                    ));
+                    Action::keep()
+                }
+                Edit::Answered(typed) => {
+                    self.write_keep(&keep, &typed.value);
+                    Action::keep()
+                }
+                Edit::Declined => {
+                    self.said = Some(Noted::new(Mark::Skipped, "nothing written"));
+                    Action::keep()
+                }
+                Edit::Interrupted => Action::interrupt(),
+            },
+        }
+    }
+
+    fn on_the_page(&mut self, stroke: Stroke) -> Action {
+        match stroke {
+            Stroke::Insert('q') => return Action::leave(),
+            Stroke::Decline => {
+                if self.detail != Detail::Itself {
+                    self.detail = Detail::Itself;
+                    self.sight.top = 0;
+                } else if self.open {
+                    self.open = false;
+                } else if !self.filter.is_empty() {
+                    self.filtered(String::new());
+                    self.typed = TypedLine::holding("");
+                } else {
+                    return Action::leave();
+                }
+            }
+            Stroke::Insert('?') => self.asking = Asking::Help,
+            Stroke::Insert('/') => {
+                self.typed = TypedLine::holding(&self.filter);
+                self.asking = Asking::Filter;
+            }
+            Stroke::Insert(key @ '1'..='3') => {
+                if let Some(view) = View::ALL.into_iter().find(|view| view.key() == key) {
+                    self.go_to(view);
+                }
+            }
+            Stroke::Up | Stroke::Insert('k') => self.step(-1),
+            Stroke::Down | Stroke::Insert('j') => self.step(1),
+            Stroke::Home => self.step(isize::MIN / 2),
+            Stroke::End => self.step(isize::MAX / 2),
+            Stroke::PageUp => self.sight.top = self.sight.top.saturating_sub(8),
+            Stroke::PageDown => self.sight.top = (self.sight.top + 8).min(self.most),
+            Stroke::Enter => match (self.view, self.entry()) {
+                (View::Triage, Some(Entry::Group(pile, index))) => {
+                    if !self.opened.remove(&(pile, index)) {
+                        self.opened.insert((pile, index));
+                    }
+                }
+                _ => {
+                    self.open = !self.open || self.detail != Detail::Itself;
+                    self.detail = Detail::Itself;
+                    self.sight.top = 0;
+                }
+            },
+            Stroke::Insert('f') => self.ask_fix(),
+            Stroke::Insert('s') => self.ask_keep(),
+            Stroke::Insert(key @ ('u' | 'b' | 'i')) if self.selector().is_some() => {
+                self.detail = match key {
+                    'u' => Detail::Uses,
+                    'b' => Detail::UsedBy,
+                    _ => Detail::Impact,
+                };
+                self.open = true;
+                self.sight.top = 0;
+            }
+            _ => {}
+        }
+        Action::keep()
+    }
+
+    // Drawing the list.
+
+    fn list(&self, shape: &Shape) -> Doc {
+        match self.view {
+            View::Triage => self.triage_list(shape),
+            View::Files => self.files_list(shape),
+            View::Symbols => self.symbols_list(shape),
+        }
+    }
+
+    fn none_said(&self, what: &str) -> Doc {
+        let said = match self.filter.is_empty() {
+            true => format!("no {what}"),
+            false => format!("no {what} match `{}`", self.filter),
+        };
+        Doc::new().with(Noted::new(Mark::Done, said))
+    }
+
+    fn triage_list(&self, shape: &Shape) -> Doc {
+        let pointed = self.entry();
+        let current = pointed.map(|entry| self.pile_of(entry));
+        let mut doc = Doc::new();
+        for pile in ORDER {
+            let entries = self.entries(pile);
+            if entries.is_empty() {
+                continue;
+            }
+            let count: usize = self
+                .now
+                .triage
+                .pile(pile)
+                .map(|group| self.members(group).len())
+                .sum();
+            let rows = match (Some(pile) == current, shape.alone) {
+                (true, _) => self.current_rows(&entries, pointed, shape),
+                (false, true) => Vec::new(),
+                (false, false) => self.first_rows(pile, &entries, shape),
+            };
+            doc = doc
+                .with(Block::Heading(format!("{} · {count}", pile.as_str())))
+                .with(Block::Rows(rows));
+        }
+        match doc.is_empty() {
+            true => self.none_said("findings"),
+            false => doc,
+        }
+    }
+
+    /// Every row of the pile the pointer is in; in one pane with the
+    /// pointed row opened, at most [`SHOWN`] above it.
+    fn current_rows(&self, entries: &[Entry], pointed: Option<Entry>, shape: &Shape) -> Vec<Line> {
+        let at = entries.iter().position(|entry| Some(*entry) == pointed);
+        let skip = match (shape.opened.is_empty(), at) {
+            (false, Some(at)) => at.saturating_sub(SHOWN),
+            _ => 0,
+        };
+        let mut rows: Vec<Line> = Line::hidden(skip, Hidden::Above, shape.glyphs)
+            .map(|hidden| Line::new().plain(INDENT).then(hidden))
+            .into_iter()
+            .collect();
+        for &entry in &entries[skip..] {
+            let on = Some(entry) == pointed;
+            rows.push(self.entry_row(entry, on, shape));
+            if on {
+                rows.extend(shape.opened.iter().cloned());
+            }
+        }
+        rows
+    }
+
+    /// A pile the pointer is not in, beside the detail: its first rows,
+    /// groups closed, and how many more.
+    fn first_rows(&self, pile: Pile, entries: &[Entry], shape: &Shape) -> Vec<Line> {
+        let closed: Vec<Entry> = entries
+            .iter()
+            .copied()
+            .filter(|entry| {
+                matches!(pile, Pile::Review | Pile::FixNow) || matches!(entry, Entry::Group(..))
+            })
+            .collect();
+        let mut rows: Vec<Line> = closed
+            .iter()
+            .take(SHOWN)
+            .map(|&entry| self.entry_row(entry, false, shape))
+            .collect();
+        if closed.len() > SHOWN {
+            rows.push(Line::new().plain(INDENT).push(
+                Tone::Muted,
+                format!("{} {} more", shape.glyphs.ellipsis(), closed.len() - SHOWN),
+            ));
+        }
+        rows
+    }
+
+    fn entry_row(&self, entry: Entry, on: bool, shape: &Shape) -> Line {
+        let mut lead = Line::pointed(on, shape.glyphs);
+        if let Entry::Finding(at) = entry
+            && matches!(self.now.piles[at], Pile::OneCause | Pile::Noted)
+        {
+            lead = lead.plain(INDENT);
+        }
+        let cells = shape.cells.saturating_sub(cell_width(&lead.text()));
+        let row = match entry {
+            Entry::Finding(at) => finding_row(
+                &self.now.report.findings[at],
+                self.now.triage.fix(at),
+                Rowed::Listed { cells },
+            )
+            .remove(0),
+            Entry::Group(pile, index) => self.group_row(pile, index, cells),
+        };
+        lead.then(row).on_the_selection(on)
+    }
+
+    /// A group in one row: the cause and where it reaches for `one cause`,
+    /// the check and how many for `noted`.
+    fn group_row(&self, pile: Pile, index: usize, cells: usize) -> Line {
+        let Some(group) = self.group(pile, index) else {
+            return Line::new();
+        };
+        let members = self.members(group);
+        let findings = &self.now.report.findings;
+        let severity = members
+            .first()
+            .map_or(Severity::Info, |&at| findings[at].severity);
+        let check = group.check.as_str();
+        let (said, short) = match pile {
+            Pile::OneCause => {
+                let name = group.name.as_deref().unwrap_or_default();
+                let reach = self
+                    .now
+                    .opening()
+                    .reach(&members.iter().map(|&at| &findings[at]).collect::<Vec<_>>());
+                (
+                    marked(severity)
+                        .plain(cause_said(group.check, name))
+                        .push(Tone::Muted, format!("  {reach}")),
+                    marked(severity)
+                        .plain(format!("`{name}`"))
+                        .push(Tone::Muted, format!("  {reach}")),
+                )
+            }
+            _ => (
+                marked(severity).plain(check).push(
+                    Tone::Muted,
+                    format!("  {} · {}", members.len(), finds(group.check)),
+                ),
+                marked(severity)
+                    .plain(check)
+                    .push(Tone::Muted, format!("  {}", members.len())),
+            ),
+        };
+        match cell_width(&said.text()) <= cells {
+            true => said,
+            false => short,
+        }
+    }
+
+    fn files_list(&self, shape: &Shape) -> Doc {
+        let files = self.files();
+        if files.is_empty() {
+            return self.none_said("files");
+        }
+        let pointed = self.at[0].min(files.len() - 1);
+        let mut counts: HashMap<&ProjectPath, usize> = HashMap::new();
+        for f in &self.now.report.findings {
+            if let Some(path) = f.subject.path() {
+                *counts.entry(path).or_default() += 1;
+            }
+        }
+        let mut doc = Doc::new();
+        let mut rows: Vec<Line> = Vec::new();
+        let mut dir: Option<&str> = None;
+        for (at, file) in files.iter().enumerate() {
+            if dir != Some(file.path.dir()) {
+                if let Some(dir) = dir {
+                    doc = doc
+                        .with(Block::Heading(dir_said(dir)))
+                        .with(Block::Rows(rows));
+                    rows = Vec::new();
+                }
+                dir = Some(file.path.dir());
+            }
+            let on = at == pointed;
+            let mut row = Line::pointed(on, shape.glyphs).plain(file.path.file_name());
+            match counts.get(&file.path) {
+                Some(&count) => {
+                    row = row.push(
+                        Tone::Muted,
+                        format!("  {count} {}", plural(count, "finding", "findings")),
+                    );
+                }
+                None => row = row.push(Tone::Muted, format!("  {}", file.language)),
+            }
+            rows.push(row.on_the_selection(on));
+            if on {
+                rows.extend(shape.opened.iter().cloned());
+            }
+        }
+        if let Some(dir) = dir {
+            doc = doc
+                .with(Block::Heading(dir_said(dir)))
+                .with(Block::Rows(rows));
+        }
         doc
     }
 
-    fn build_file_overview(
-        &self,
-        file: &FileItem,
-        source_cache: &mut HashMap<ProjectPath, String>,
-    ) -> Doc {
-        let mark = if file.errors_count > 0 {
-            Mark::Failed
-        } else if file.warnings_count > 0 {
-            Mark::Caution
-        } else {
-            Mark::Done
-        };
-        let headline = Headline::new(mark, file.path.as_str(), &file.language)
-            .fact(views::counted(file.symbols_count, "symbol"))
-            .fact(format!("uses {}", file.uses_count))
-            .fact(format!("used-by {}", file.used_by_count));
-
-        let meta = Labelled::new()
-            .row(
-                Line::new().push(Tone::Muted, "language"),
-                Some(file.language.as_str()),
-            )
-            .row(
-                Line::new().push(Tone::Muted, "findings"),
-                Some(file.findings_count.to_string()),
-            )
-            .row(
-                Line::new().push(Tone::Muted, "imports"),
-                Some(file.uses_count.to_string()),
-            )
-            .row(
-                Line::new().push(Tone::Muted, "imported-by"),
-                Some(file.used_by_count.to_string()),
-            );
-
-        let mut doc = Doc::new().with(headline).with(meta);
-
-        if let Some(text) = views::check::load_source_cached(&self.ws, &file.path, source_cache) {
-            let (snippet, start_line, total_lines) = window_source(text, 1, 0, 50);
-            if !snippet.is_empty() {
-                let mut code = surco_core::components::Code::whole(
-                    file.path.as_str(),
-                    Some(format!("{total_lines} lines")),
-                    &snippet,
-                )
-                .start_line(start_line)
-                .uncompared();
-                if total_lines > 50 {
-                    code = code.cut(50, format!("{total_lines} total lines"));
+    fn symbols_list(&self, shape: &Shape) -> Doc {
+        let symbols = self.symbols();
+        if symbols.is_empty() {
+            return self.none_said("symbols");
+        }
+        let pointed = self.at[1].min(symbols.len() - 1);
+        let mut doc = Doc::new();
+        let mut rows: Vec<Line> = Vec::new();
+        let mut file: Option<&ProjectPath> = None;
+        for (at, symbol) in symbols.iter().enumerate() {
+            if file != Some(&symbol.path) {
+                if let Some(file) = file {
+                    doc = doc
+                        .with(Block::Heading(file.to_string()))
+                        .with(Block::Rows(rows));
+                    rows = Vec::new();
                 }
-                doc = doc
-                    .with(Block::Heading("source preview".to_string()))
-                    .with(code);
+                file = Some(&symbol.path);
+            }
+            let on = at == pointed;
+            rows.push(
+                Line::pointed(on, shape.glyphs)
+                    .push(Tone::Code(Syntax::Function), symbol.name.as_str())
+                    .push(
+                        Tone::Muted,
+                        format!("  {} :{}", symbol.kind.as_str(), symbol.lines.start),
+                    )
+                    .on_the_selection(on),
+            );
+            if on {
+                rows.extend(shape.opened.iter().cloned());
             }
         }
+        if let Some(file) = file {
+            doc = doc
+                .with(Block::Heading(file.to_string()))
+                .with(Block::Rows(rows));
+        }
+        doc
+    }
 
-        let file_findings: Vec<FindingRow> = self
+    // Drawing the detail.
+
+    /// What the pointed row opens to; nothing when no row is pointed, since
+    /// the list says why.
+    fn detail(&self) -> Doc {
+        if self.detail != Detail::Itself {
+            return self.graph(self.selector());
+        }
+        let detail = match self.view {
+            View::Triage => match self.entry() {
+                Some(Entry::Finding(at)) => Some(self.finding_detail(at)),
+                Some(Entry::Group(pile, index)) => Some(self.group_detail(pile, index)),
+                None => None,
+            },
+            View::Files => self.file().map(|file| self.file_detail(file)),
+            View::Symbols => self.symbol().map(|symbol| self.symbol_detail(symbol)),
+        };
+        detail.unwrap_or_default()
+    }
+
+    /// A finding as `kndo check --full` opens it: a warning or error with
+    /// its source, an info finding as its row, then what kndo knows of it.
+    fn finding_detail(&self, at: usize) -> Doc {
+        let opening = self.now.opening();
+        let mut sources = HashMap::new();
+        let problem = opening.problem(at, &mut sources);
+        let facts = opening.facts(at, &problem);
+        let f = &self.now.report.findings[at];
+        let doc = match f.severity {
+            Severity::Info => Doc::new().with(Block::Lines(finding_row(
+                f,
+                self.now.triage.fix(at),
+                Rowed::Page { with_id: false },
+            ))),
+            Severity::Error | Severity::Warning => Doc::new().with(problem),
+        };
+        doc.with(facts)
+    }
+
+    fn group_detail(&self, pile: Pile, index: usize) -> Doc {
+        let Some(group) = self.group(pile, index) else {
+            return Doc::new();
+        };
+        let opening = self.now.opening();
+        match pile {
+            Pile::OneCause => {
+                let mut sources = HashMap::new();
+                Doc::new().with(Block::Lines(opening.cause(group, &mut sources)))
+            }
+            _ => {
+                let members = self.members(group);
+                let severity = members
+                    .first()
+                    .map_or(Severity::Info, |&at| self.now.report.findings[at].severity);
+                Doc::new().with(Block::Lines(vec![
+                    views::finding::lead(severity).plain(format!(
+                        "{} {} · {}",
+                        members.len(),
+                        group.check.as_str(),
+                        finds(group.check)
+                    )),
+                    Line::new()
+                        .plain(INDENT)
+                        .plain(INDENT)
+                        .push(Tone::Muted, opening.spread(group)),
+                ]))
+            }
+        }
+    }
+
+    fn graph(&self, selector: Option<String>) -> Doc {
+        let Some(selector) = selector else {
+            return Doc::new().with(Noted::new(Mark::Absent, "this row names no graph node"));
+        };
+        let ws = &self.now.ws;
+        let doc = match self.detail {
+            Detail::Uses => ws
+                .links_from(&selector)
+                .map(|links| links_doc(&links, Toward::Uses, Depth::Full)),
+            Detail::UsedBy => ws
+                .links_to(&selector)
+                .map(|links| links_doc(&links, Toward::UsedBy, Depth::Full)),
+            Detail::Impact => ws
+                .impact(&selector)
+                .map(|res| impact_doc(ws, &selector, &res, Depth::Full)),
+            Detail::Itself => None,
+        };
+        doc.unwrap_or_else(|| {
+            Doc::new().with(Noted::new(Mark::Caution, format!("not found: {selector}")))
+        })
+    }
+
+    fn file_detail(&self, file: &FileItem) -> Doc {
+        let headline = Headline::new(Mark::Running, file.path.as_str(), &file.language)
+            .fact(views::counted(file.symbols, "symbol"))
+            .fact(format!("imports {}", file.imports))
+            .fact(format!("imported by {}", file.imported_by));
+        let mut doc = Doc::new().with(headline);
+        let rows: Vec<Line> = self
+            .now
             .report
             .findings
             .iter()
-            .filter(|f| f.subject.path() == Some(&file.path))
-            .map(|f| {
-                FindingRow::new(
-                    mark_for_severity(f.severity),
-                    views::finding_label(f),
-                    f.message.clone(),
-                )
+            .enumerate()
+            .filter(|(_, f)| f.subject.path() == Some(&file.path))
+            .flat_map(|(at, f)| {
+                finding_row(f, self.now.triage.fix(at), Rowed::Page { with_id: false })
             })
             .collect();
-        if !file_findings.is_empty() {
-            doc = doc
-                .with(Block::Heading(format!(
-                    "file findings ({})",
-                    file_findings.len()
-                )))
-                .with(FindingList::new(file_findings));
+        if !rows.is_empty() {
+            doc = doc.with(Block::Lines(rows));
         }
-
-        doc
-    }
-
-    fn build_symbol_overview(
-        &self,
-        sym: &SymbolItem,
-        source_cache: &mut HashMap<ProjectPath, String>,
-    ) -> Doc {
-        let headline = Headline::new(Mark::Running, sym.display_name.as_str(), sym.kind.as_str())
-            .fact(sym.visibility.as_str())
-            .fact(format!("lines {}..{}", sym.lines.start, sym.lines.end))
-            .edge(format!("cyclomatic {}", sym.cyclomatic));
-
-        let meta = Labelled::new()
-            .row(
-                Line::new().push(Tone::Muted, "selector"),
-                Some(sym.selector.as_str()),
-            )
-            .row(
-                Line::new().push(Tone::Muted, "uses"),
-                Some(sym.uses_count.to_string()),
-            )
-            .row(
-                Line::new().push(Tone::Muted, "used-by"),
-                Some(sym.used_by_count.to_string()),
-            )
-            .row(
-                Line::new().push(Tone::Muted, "complexity"),
-                Some(sym.cyclomatic.to_string()),
-            );
-
-        let mut doc = Doc::new().with(headline).with(meta);
-
-        if let Some(text) = views::check::load_source_cached(&self.ws, &sym.path, source_cache) {
-            let line_count =
-                (sym.lines.end.saturating_sub(sym.lines.start) as usize + 1).clamp(1, 36);
-            let (snippet, start_line, total_lines) =
-                window_source(text, sym.lines.start as usize, 1, line_count + 2);
+        let mut sources = HashMap::new();
+        if let Some(text) = load_source_cached(&self.now.ws, &file.path, &mut sources) {
+            let (snippet, start, total) = window_source(text, 1, 0, 50);
             if !snippet.is_empty() {
-                let mut code = surco_core::components::Code::whole(
-                    sym.path.as_str(),
-                    Some(format!("definition at L{}", sym.lines.start)),
-                    &snippet,
-                )
-                .start_line(start_line)
-                .uncompared();
-                if total_lines > start_line + snippet.lines().count() - 1 {
-                    code = code.cut(38, format!("{total_lines} lines in {}", sym.path));
+                let mut code = Code::whole(file.path.as_str(), None, &snippet).start_line(start);
+                if total > 50 {
+                    code = code.cut(50, views::counted(total, "line"));
                 }
-                doc = doc
-                    .with(Block::Heading("definition".to_string()))
-                    .with(code);
+                doc = doc.with(code);
             }
         }
-
         doc
     }
 
-    fn build_uses_doc(&self, selector: Option<&str>, finding: Option<&Finding>) -> Doc {
-        let Some(sel) = selector else {
-            if let Some(f) = finding {
-                return Doc::new().with(Noted::new(
-                    Mark::Absent,
-                    format!("`{}` has no code-graph node selector", f.check.as_str()),
-                ));
+    fn symbol_detail(&self, symbol: &SymbolItem) -> Doc {
+        let headline = Headline::new(Mark::Running, symbol.name.as_str(), symbol.kind.as_str())
+            .fact(symbol.visibility.as_str())
+            .fact(format!("{}:{}", symbol.path, symbol.lines.start));
+        let label = |word: &str| Line::new().push(Tone::Muted, word);
+        let facts = Labelled::new()
+            .row(label("selector"), Some(symbol.selector.as_str()))
+            .row(label("uses"), Some(symbol.uses.to_string()))
+            .row(label("used by"), Some(symbol.used_by.to_string()))
+            .row(label("complexity"), Some(symbol.cyclomatic.to_string()));
+        let mut doc = Doc::new().with(headline).with(facts);
+        let mut sources = HashMap::new();
+        if let Some(text) = load_source_cached(&self.now.ws, &symbol.path, &mut sources) {
+            let lines = (symbol.lines.end.saturating_sub(symbol.lines.start) as usize + 1).min(36);
+            let (snippet, start, _) = window_source(text, symbol.lines.start as usize, 0, lines);
+            if !snippet.is_empty() {
+                doc = doc.with(Code::whole(symbol.path.as_str(), None, &snippet).start_line(start));
             }
-            return Doc::new().with(Noted::new(Mark::Absent, "no selector for node"));
-        };
-        let Some(edges) = self.ws.uses(sel) else {
-            return Doc::new().with(Noted::new(Mark::Caution, format!("not found: {sel}")));
-        };
-        let headline = Headline::running("uses")
-            .fact(sel)
-            .fact(views::counted(edges.len(), "edge"));
-        if edges.is_empty() {
-            return Doc::new()
-                .with(headline)
-                .with(Noted::new(Mark::Done, "no outgoing dependencies"));
-        }
-        let mut table = Table::new(vec![
-            Column::new("target", Holds::Rest),
-            Column::new("line", Holds::Id),
-        ]);
-        for e in edges {
-            table = table.row(Row::new(vec![
-                Cell::toned(Tone::Strong, e.to),
-                Cell::toned(Tone::Muted, format!("L{}", e.line)),
-            ]));
-        }
-        Doc::new().with(headline).with(table)
-    }
-
-    fn build_used_by_doc(&self, selector: Option<&str>) -> Doc {
-        let Some(sel) = selector else {
-            return Doc::new().with(Noted::new(Mark::Absent, "no selector for node"));
-        };
-        let Some(edges) = self.ws.used_by(sel) else {
-            return Doc::new().with(Noted::new(Mark::Caution, format!("not found: {sel}")));
-        };
-        let headline = Headline::running("used-by")
-            .fact(sel)
-            .fact(views::counted(edges.len(), "caller"));
-        if edges.is_empty() {
-            return Doc::new()
-                .with(headline)
-                .with(Noted::new(Mark::Done, "no incoming references"));
-        }
-        let mut table = Table::new(vec![
-            Column::new("caller", Holds::Rest),
-            Column::new("line", Holds::Id),
-        ]);
-        for e in edges {
-            table = table.row(Row::new(vec![
-                Cell::toned(Tone::Strong, e.from),
-                Cell::toned(Tone::Muted, format!("L{}", e.line)),
-            ]));
-        }
-        Doc::new().with(headline).with(table)
-    }
-
-    fn build_impact_doc(&self, selector: Option<&str>) -> Doc {
-        let Some(sel) = selector else {
-            return Doc::new().with(Noted::new(Mark::Absent, "no selector for node"));
-        };
-        let Some(res) = self.ws.impact(sel) else {
-            return Doc::new().with(Noted::new(Mark::Caution, format!("not found: {sel}")));
-        };
-        let headline = Headline::running("impact")
-            .fact(res.root.as_str())
-            .fact_toned(
-                if res.affected_files.is_empty() {
-                    Tone::Done
-                } else {
-                    Tone::Caution
-                },
-                views::counted(res.affected_files.len(), "file"),
-            )
-            .fact(views::counted(res.affected_symbols.len(), "symbol"));
-
-        let root_node = views::graph::build_impact_tree(&self.ws, sel, &res.root, Depth::Full);
-        let mut doc = Doc::new()
-            .with(headline)
-            .with(Block::Element(tree(vec![root_node])));
-
-        if res.affected_files.is_empty() && res.affected_symbols.is_empty() {
-            doc = doc.with(Noted::new(Mark::Done, "no transitive dependents"));
         }
         doc
+    }
+
+    /// The detail drawn as lines to go under the pointed row, `cells` wide.
+    fn opened(&self, look: &Look, cells: usize) -> Vec<Line> {
+        let under = INDENT.repeat(2);
+        let look = Look {
+            width: Width::exact(cells.saturating_sub(under.len())),
+            ..*look
+        };
+        Terminal::on(look)
+            .lines(&self.detail())
+            .into_iter()
+            .map(|line| match line.text().is_empty() {
+                true => line,
+                false => line.under(&under),
+            })
+            .collect()
+    }
+
+    // Drawing the screen.
+
+    fn legend(&self, alone: bool) -> Legend {
+        match &self.asking {
+            Asking::Fix(card) => return card.legend().clone(),
+            Asking::Keep { .. } => {
+                return Legend::new()
+                    .key("enter", "write it")
+                    .key("esc", "write nothing");
+            }
+            Asking::Filter => return Legend::new().key("enter", "apply").key("esc", "cancel"),
+            Asking::Help => return Legend::new().key("esc", "close"),
+            Asking::Nothing => {}
+        }
+        let mut legend = Legend::new();
+        if self.view == View::Triage
+            && let Some((pile, at, of)) = self.position()
+        {
+            legend = legend.key(pile.as_str(), format!("{at} of {of}"));
+        }
+        legend = legend.arrows("move");
+        match (self.view, self.entry()) {
+            (View::Triage, Some(Entry::Group(pile, index))) => {
+                let open = self.opened.contains(&(pile, index));
+                legend = legend.key("enter", if open { "close" } else { "open" });
+            }
+            (View::Triage, Some(Entry::Finding(_))) => {
+                if alone {
+                    legend = legend.key("enter", if self.open { "close" } else { "open" });
+                }
+                legend = legend.key("f", "fix").key("s", "keep");
+            }
+            (View::Triage, None) => {}
+            (View::Files | View::Symbols, _) => {
+                if alone {
+                    legend = legend.key("enter", if self.open { "close" } else { "open" });
+                }
+            }
+        }
+        if self.selector().is_some() {
+            legend = legend
+                .key("u", "uses")
+                .key("b", "used by")
+                .key("i", "impact");
+        }
+        if self.detail != Detail::Itself {
+            legend = legend.key("esc", "back");
+        }
+        legend = legend.key("/", "filter");
+        for view in View::ALL {
+            if view != self.view {
+                legend = legend.key(view.key().to_string(), view.name());
+            }
+        }
+        legend.key("?", "keys").key("q", "quit")
+    }
+
+    fn help(&self) -> Overlay {
+        let keys = KeyList {
+            said: Some(
+                "Work through the findings: f writes a fix, s keeps a finding with a reason. \
+                 Nothing else writes."
+                    .to_string(),
+            ),
+            keys: Legend::new()
+                .key("↑↓ / j k", "move")
+                .key(
+                    "enter",
+                    "open the row: a finding, a group, a file, a symbol",
+                )
+                .key("f", "the fix kndo planned, on the card kndo fix -i shows")
+                .key(
+                    "s",
+                    "keep the finding: a kndo-ignore comment with your reason",
+                )
+                .key(
+                    "u / b / i",
+                    "what the row uses, what uses it, what a change reaches",
+                )
+                .key("page up / down", "scroll the detail")
+                .key("/", "filter the list")
+                .key("1 / 2 / 3", "triage, files, symbols")
+                .key("esc", "back, clear the filter, or leave")
+                .key("q", "leave"),
+        };
+        Overlay::new("kndo explore keys", Doc::new().with(keys))
+            .legend(Legend::new().key("esc", "close"))
+    }
+
+    fn keep_overlay(&self, at: usize, keep: &Keep, reason: &TypedLine) -> Overlay {
+        let f = &self.now.report.findings[at];
+        let asked = Line::new().plain(format!(
+            "kndo writes `{}` above line {} of {}",
+            keep.comment("<reason>"),
+            keep.line(),
+            keep.path()
+        ));
+        let answer = TypedAnswer::new(asked, TypedRow::from_line("reason: ", reason))
+            .placeholder("why it stays")
+            .hint("enter writes it · an empty reason or esc writes nothing");
+        Overlay::new(
+            format!("keep {}", named(&self.now.ws, f)),
+            Doc::new().with(answer),
+        )
+        .legend(
+            Legend::new()
+                .key("enter", "write it")
+                .key("esc", "write nothing"),
+        )
+    }
+
+    fn with_tally(&self, mut screen: Screen) -> Screen {
+        let findings = &self.now.report.findings;
+        let failed = kndo::should_fail_findings(findings, Some(Severity::Info));
+        let mut first = true;
+        for (severity, word, words) in [
+            (Severity::Error, "error", "errors"),
+            (Severity::Warning, "warning", "warnings"),
+            (Severity::Info, "info", "info"),
+        ] {
+            let count = findings.iter().filter(|f| f.severity == severity).count();
+            if count == 0 {
+                continue;
+            }
+            let mark = match (first && failed, severity) {
+                (true, _) | (_, Severity::Error) => Mark::Failed,
+                (_, Severity::Warning) => Mark::Caution,
+                (_, Severity::Info) => Mark::Absent,
+            };
+            screen = screen.tally(StatusMark::new(mark, word).with_plural(words), count);
+            first = false;
+        }
+        match first {
+            true => screen.tally(
+                StatusMark::new(Mark::Done, "finding").with_plural("findings"),
+                0,
+            ),
+            false => screen,
+        }
+    }
+}
+
+fn dir_said(dir: &str) -> String {
+    match dir.is_empty() {
+        true => ".".to_string(),
+        false => dir.to_string(),
     }
 }
 
@@ -997,340 +1339,128 @@ impl App for ExploreApp {
     type Event = ();
 
     fn typing(&self) -> bool {
-        self.overlay == ActiveOverlay::Filter
+        match &self.asking {
+            Asking::Filter | Asking::Keep { .. } => true,
+            Asking::Fix(card) => card.typing(),
+            Asking::Nothing | Asking::Help => false,
+        }
     }
 
     fn update(&mut self, event: TuiEvent<Self::Event>) -> Action {
         match event {
             TuiEvent::Laid(laid) => {
-                self.max_scroll = laid.main.most;
-                self.main_sight.top = self.main_sight.top.min(self.max_scroll);
+                self.most = laid.main.most;
+                self.sight.top = self.sight.top.min(self.most);
                 Action::keep()
             }
             TuiEvent::Stroke(Stroke::Interrupt) => Action::interrupt(),
-            TuiEvent::Stroke(stroke) if self.overlay == ActiveOverlay::Filter => {
-                match self.filter_input.apply(stroke) {
-                    Edit::Editing => Action::keep(),
-                    Edit::Answered(typed) => {
-                        self.filter_query = typed.value;
-                        self.overlay = ActiveOverlay::None;
-                        self.set_current_cursor(0);
-                        self.main_sight.top = 0;
-                        Action::keep()
-                    }
-                    Edit::Declined => {
-                        self.filter_input = TypedLine::holding(&self.filter_query);
-                        self.overlay = ActiveOverlay::None;
-                        Action::keep()
-                    }
-                    Edit::Interrupted => Action::interrupt(),
-                }
-            }
-            TuiEvent::Stroke(Stroke::Decline) => {
-                if self.overlay == ActiveOverlay::Help {
-                    self.overlay = ActiveOverlay::None;
-                    Action::keep()
-                } else if !self.filter_query.is_empty() {
-                    self.filter_query.clear();
-                    self.filter_input = TypedLine::holding("");
-                    self.set_current_cursor(0);
-                    self.main_sight.top = 0;
-                    Action::keep()
-                } else {
-                    Action::leave()
-                }
-            }
-            TuiEvent::Stroke(Stroke::Insert('q')) => Action::leave(),
-            TuiEvent::Stroke(Stroke::Insert('?')) => {
-                self.overlay = if self.overlay == ActiveOverlay::Help {
-                    ActiveOverlay::None
-                } else {
-                    ActiveOverlay::Help
-                };
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::Insert('/')) => {
-                self.filter_input = TypedLine::holding(&self.filter_query);
-                self.overlay = ActiveOverlay::Filter;
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::Tab | Stroke::BackTab) => {
-                self.focus = match self.focus {
-                    FocusPane::Side => FocusPane::Main,
-                    FocusPane::Main => FocusPane::Side,
-                };
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::Insert('1')) => {
-                self.list_tab = ListTab::Findings;
-                self.main_sight.top = 0;
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::Insert('2')) => {
-                self.list_tab = ListTab::Files;
-                self.main_sight.top = 0;
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::Insert('3')) => {
-                self.list_tab = ListTab::Symbols;
-                self.main_sight.top = 0;
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::Insert('o')) => {
-                self.sort_mode = self.sort_mode.next();
-                self.set_current_cursor(0);
-                self.main_sight.top = 0;
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::Insert('v')) => {
-                self.main_tab = self.main_tab.next();
-                self.main_sight.top = 0;
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::Insert('u')) => {
-                self.main_tab = MainTab::Uses;
-                self.main_sight.top = 0;
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::Insert('b')) => {
-                self.main_tab = MainTab::UsedBy;
-                self.main_sight.top = 0;
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::Insert('i')) => {
-                self.main_tab = MainTab::Impact;
-                self.main_sight.top = 0;
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::Enter) => {
-                self.main_tab = MainTab::Overview;
-                self.main_sight.top = 0;
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::Up | Stroke::Insert('k')) => {
-                if self.focus == FocusPane::Side {
-                    let len = self.ordered_indices(self.list_tab).len();
-                    self.clamp_active_cursor(len);
-                    let cur = self.current_cursor();
-                    if cur > 0 {
-                        self.set_current_cursor(cur - 1);
-                        self.main_sight.top = 0;
-                    }
-                } else {
-                    self.main_sight.top = self.main_sight.top.saturating_sub(1);
-                }
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::Down | Stroke::Insert('j')) => {
-                if self.focus == FocusPane::Side {
-                    let len = self.ordered_indices(self.list_tab).len();
-                    self.clamp_active_cursor(len);
-                    if len > 0 {
-                        let cur = self.current_cursor();
-                        if cur + 1 < len {
-                            self.set_current_cursor(cur + 1);
-                            self.main_sight.top = 0;
-                        }
-                    }
-                } else {
-                    self.main_sight.top =
-                        self.main_sight.top.saturating_add(1).min(self.max_scroll);
-                }
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::PageUp) => {
-                self.main_sight.top = self.main_sight.top.saturating_sub(8);
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::PageDown) => {
-                self.main_sight.top = self.main_sight.top.saturating_add(8).min(self.max_scroll);
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::Home) => {
-                if self.focus == FocusPane::Side {
-                    self.set_current_cursor(0);
-                }
-                self.main_sight.top = 0;
-                Action::keep()
-            }
-            TuiEvent::Stroke(Stroke::End) => {
-                if self.focus == FocusPane::Side {
-                    let len = self.ordered_indices(self.list_tab).len();
-                    if len > 0 {
-                        self.set_current_cursor(len - 1);
-                        self.main_sight.top = 0;
-                    }
-                } else {
-                    self.main_sight.top = self.max_scroll;
-                }
-                Action::keep()
-            }
+            TuiEvent::Stroke(stroke) => self.pressed(stroke),
             _ => Action::keep(),
         }
     }
 
     fn view(&self, look: &Look) -> Screen {
-        let indices = self.ordered_indices(self.list_tab);
-        let (side, _instead) = self.build_side_and_summary(look, &indices);
-        let main_region = self.build_main_region(&indices);
+        let cells = look.width.cells();
+        let alone = cells < usize::from(inner_columns(SIDE_FROM));
+        let terminal = Terminal::on(*look);
+        let rail = cells / 3;
+        let main_cells = match alone {
+            true => cells,
+            false => cells.saturating_sub(rail + cell_width(&terminal.edge().text())),
+        };
+        // A listing region keeps a cell of air on each side of its rows.
+        let inside = |cells: usize| cells.saturating_sub(2);
+        let main_look = Look {
+            width: Width::exact(main_cells),
+            ..*look
+        };
 
-        let errors = self
-            .report
-            .findings
-            .iter()
-            .filter(|f| f.severity == Severity::Error)
-            .count();
-        let warnings = self
-            .report
-            .findings
-            .iter()
-            .filter(|f| f.severity == Severity::Warning)
-            .count();
-        let infos = self
-            .report
-            .findings
-            .iter()
-            .filter(|f| f.severity == Severity::Info)
-            .count();
-
-        let r = &self.report.health.resolution;
-        let pct = r.decided_ratio() * 100.0;
-
-        let mut screen = Screen::new(main_region)
-            .trail([
-                "kndo",
-                "explore",
-                &self.workspace_label,
-                self.list_tab.label(),
-            ])
-            .side(side)
-            .meter(Meter::new(format!(
-                "{pct:.1}% resolved · {} files · {} symbols",
-                self.files.len(),
-                self.symbols.len()
-            )))
-            .legend(
-                Legend::new()
-                    .arrows("move")
-                    .key("tab", "pane")
-                    .key("1-3", "list")
-                    .key("v", "view")
-                    .key("o", "sort")
-                    .key("/", "filter")
-                    .key("?", "help")
-                    .key("q", "quit"),
-            )
-            .title(format!(
-                "kndo explore · {} · {}",
-                self.workspace_label,
-                self.list_tab.label()
-            ));
-
-        if errors + warnings + infos == 0 {
-            screen = screen.tally(
-                StatusMark::new(Mark::Done, "finding").with_plural("findings"),
-                0,
-            );
-        } else {
-            if errors > 0 {
-                screen = screen.tally(
-                    StatusMark::new(Mark::Failed, "error").with_plural("errors"),
-                    errors,
-                );
+        let main = match (&self.asking, alone) {
+            (Asking::Fix(card), _) => {
+                Region::new(self.detail().with(card.card(&main_look))).in_sight(self.sight)
             }
-            if warnings > 0 {
-                screen = screen.tally(
-                    StatusMark::new(Mark::Caution, "warning").with_plural("warnings"),
-                    warnings,
-                );
-            }
-            if infos > 0 {
-                screen = screen.tally(
-                    StatusMark::new(Mark::Absent, "info").with_plural("info"),
-                    infos,
-                );
-            }
-        }
-
-        match self.overlay {
-            ActiveOverlay::None => {}
-            ActiveOverlay::Help => {
-                let keys = KeyList {
-                    said: Some(
-                        "Navigate code-graph findings, files, and symbols without leaving the terminal."
-                            .to_string(),
-                    ),
-                    keys: Legend::new()
-                        .key("j / k / Up / Down", "move selection or scroll focused pane")
-                        .key("Tab", "switch focus between list and detail pane")
-                        .key("1 / 2 / 3", "switch list: Findings / Files / Symbols")
-                        .key("o", "cycle sort order for active list")
-                        .key("v / Enter", "cycle detail view / return to Overview")
-                        .key("u / b / i", "jump to Uses / Used-By / Impact")
-                        .key("PageUp / PageDown", "scroll detail pane by 8 lines")
-                        .key("/", "filter items by path, symbol, check, or message")
-                        .key("Esc", "close overlay, clear active filter, or quit")
-                        .key("q", "quit immediately")
-                        .key("Ctrl-C", "interrupt and exit (code 2)"),
+            (_, false) => Region::new(self.detail()).in_sight(self.sight),
+            (_, true) => {
+                let opened = match self.open || self.detail != Detail::Itself {
+                    true => self.opened(look, inside(main_cells)),
+                    false => Vec::new(),
                 };
-                screen = screen.overlay(
-                    Overlay::new("kndo explore keybindings", Doc::new().with(keys))
-                        .legend(Legend::new().key("esc", "close")),
-                );
+                let shape = Shape {
+                    cells: inside(main_cells),
+                    glyphs: look.glyphs,
+                    alone,
+                    opened,
+                };
+                Region::new(self.list(&shape)).listing_items()
             }
-            ActiveOverlay::Filter => {
+        };
+        let mut trail = vec![
+            "kndo".to_string(),
+            self.name.clone(),
+            self.view.name().to_string(),
+        ];
+        if !self.filter.is_empty() {
+            trail.push(format!("filter `{}`", self.filter));
+        }
+        let mut screen = Screen::new(main)
+            .trail(trail)
+            .legend(self.legend(alone))
+            .title(format!("kndo explore · {}", self.name));
+        if !alone {
+            let shape = Shape {
+                cells: inside(rail),
+                glyphs: look.glyphs,
+                alone,
+                opened: Vec::new(),
+            };
+            let list = Region::new(self.list(&shape))
+                .listing_items()
+                .measured(Measure::of(rail).from_the_left());
+            screen = screen.side(Side::left(list).focused(true));
+        }
+        screen = self.with_tally(screen);
+        if let Some(said) = &self.said {
+            screen = screen.noted(said.clone());
+        }
+        match &self.asking {
+            Asking::Help => screen = screen.overlay(self.help()),
+            Asking::Filter => {
                 let answer = TypedAnswer::new(
-                    Line::new().plain("Match path, symbol, check, or message:"),
-                    TypedRow::from_line("/ ", &self.filter_input),
+                    Line::new().plain("Keep the rows that match:"),
+                    TypedRow::from_line("/ ", &self.typed),
                 )
-                .placeholder("e.g. unused, cycle, verifyToken")
-                .hint("Enter applies filter · Esc cancels");
+                .placeholder("a path, a name, a check or words of a message")
+                .hint("enter filters · esc cancels");
                 screen = screen.typed(true).overlay(
-                    Overlay::new("filter items", Doc::new().with(answer))
+                    Overlay::new("filter", Doc::new().with(answer))
                         .legend(Legend::new().key("enter", "apply").key("esc", "cancel")),
                 );
             }
+            Asking::Keep { at, keep, reason } => {
+                screen = screen
+                    .typed(true)
+                    .overlay(self.keep_overlay(*at, keep, reason));
+            }
+            Asking::Fix(card) if card.typing() => screen = screen.typed(true),
+            Asking::Fix(_) | Asking::Nothing => {}
         }
-
-        if look.glyphs == Glyphs::Ascii {
-            screen.in_ascii()
-        } else {
-            screen
+        match look.glyphs {
+            Glyphs::Ascii => screen.in_ascii(),
+            Glyphs::Unicode => screen,
         }
     }
 
     fn room_needed(&self, least: (usize, usize), has: (usize, usize)) -> Doc {
-        Doc::new().with(surco_core::components::Prose::new(format!(
+        Doc::new().with(Prose::new(format!(
             "kndo explore needs at least {}x{} cells (currently {}x{}): resize terminal or press q to exit.",
             least.0, least.1, has.0, has.1
         )))
     }
 }
 
-fn mark_for_severity(sev: Severity) -> Mark {
-    match sev {
-        Severity::Error => Mark::Failed,
-        Severity::Warning => Mark::Caution,
-        Severity::Info => Mark::Absent,
-    }
-}
-
-fn selector_for_subject(subject: &Subject) -> Option<String> {
-    match subject {
-        Subject::File { path } | Subject::Import { path, .. } => Some(path.to_string()),
-        Subject::Symbol {
-            path, owner, name, ..
-        } => Some(match owner {
-            Some(o) => format!("{path}#{o}.{name}"),
-            None => format!("{path}#{name}"),
-        }),
-        Subject::Cycle { files } => files.first().map(ProjectPath::to_string),
-        Subject::Dependency { .. } | Subject::Unit { .. } | Subject::Dir { .. } | Subject::Repo => {
-            None
-        }
-    }
-}
-
+/// Up to `max_lines` lines of `text` from `context_before` lines above
+/// `center_line`, with the first line's number and how many lines `text`
+/// has.
 fn window_source(
     text: &str,
     center_line: usize,
@@ -1356,7 +1486,7 @@ fn window_source(
 mod tests {
     use super::*;
     use kndo::Kndo;
-    use surco_test::TestDriver;
+    use surco_test::{TestDriver, TuiDriver};
     use surco_tui::{Exit, Room};
 
     fn sample_explore_workspace() -> Workspace {
@@ -1429,102 +1559,176 @@ export function b(): number {
         .expect("memory workspace")
     }
 
+    fn driven(columns: u16, rows: u16, look: Look) -> TuiDriver<ExploreApp> {
+        TestDriver::tui_with(
+            ExploreApp::new(sample_explore_workspace()),
+            columns,
+            rows,
+            RunConfig::new(look),
+        )
+        .expect("tui driver")
+    }
+
+    fn unicode() -> Look {
+        Look {
+            glyphs: Glyphs::Unicode,
+            ..Look::default()
+        }
+    }
+
+    fn text(driver: &TuiDriver<ExploreApp>) -> String {
+        driver.screen().rows.join("\n")
+    }
+
     #[test]
     fn explore_app_renders_navigates_filters_and_preserves_invariants() {
-        let ws = sample_explore_workspace();
-        let look = Look::default();
-        let mut driver = TestDriver::tui_with(ExploreApp::new(ws), 120, 36, RunConfig::new(look))
-            .expect("tui driver");
+        let look = unicode();
+        let mut driver = driven(120, 36, look);
         driver.assert_layout_invariants(&look);
-        driver.assert_contains("kndo");
-        driver.assert_contains("explore");
-        driver.assert_contains("findings");
+        driver.assert_contains("kndo › explore-demo › triage");
+        driver.assert_contains("fix now · ");
+        driver.assert_contains("deadHelper");
 
-        // Navigate findings list (`j`/`k`), switch tabs (`2` Files, `3` Symbols, `1` Findings), cycle sort (`o`)
         driver.press(Stroke::Insert('j')).expect("down");
         driver.assert_layout_invariants(&look);
 
-        driver.press(Stroke::Insert('2')).expect("files tab");
-        driver.assert_contains("files");
+        // The files list heads each directory, the symbols list each file.
+        driver.press(Stroke::Insert('2')).expect("files view");
+        driver.assert_contains("kndo › explore-demo › files");
+        driver.assert_contains("auth.ts");
+        driver.assert_contains("cycle_a.ts");
+        driver.press(Stroke::Insert('3')).expect("symbols view");
         driver.assert_contains("src/auth.ts");
-
-        driver.press(Stroke::Insert('3')).expect("symbols tab");
-        driver.assert_contains("symbols");
         driver.assert_contains("verifyToken");
+        driver.assert_contains("requireAuth");
 
-        // Jump to Uses (`u`), UsedBy (`b`), Impact (`i`), and cycle (`v`)
-        driver.press(Stroke::Insert('u')).expect("uses view");
-        driver.assert_contains("uses");
-        driver.press(Stroke::Insert('b')).expect("used-by view");
-        driver.assert_contains("used-by");
-        driver.press(Stroke::Insert('i')).expect("impact view");
-        driver.assert_contains("impact");
-        driver
-            .press(Stroke::Insert('v'))
-            .expect("cycle view back to overview");
-        driver.assert_contains("overview");
+        // What the pointed symbol uses, what uses it, what a change reaches.
+        driver.press(Stroke::Insert('u')).expect("uses");
+        driver.assert_contains("esc back");
+        driver.press(Stroke::Insert('b')).expect("used by");
+        driver.press(Stroke::Insert('i')).expect("impact");
+        driver.press(Stroke::Decline).expect("back to the symbol");
+        driver.assert_not_contains("esc back");
 
-        // Sort (`o`)
-        driver.press(Stroke::Insert('o')).expect("sort");
-        driver.assert_layout_invariants(&look);
-
-        // Help overlay (`?`) and dismiss with `Esc` without exiting
+        // Help opens over the page, and esc closes it without leaving.
         driver.press(Stroke::Insert('?')).expect("help");
-        driver.assert_contains("kndo explore keybindings");
-        let esc_help = driver.press(Stroke::Decline).expect("close help");
-        assert!(esc_help.is_none());
-        driver.assert_not_contains("kndo explore keybindings");
+        driver.assert_contains("kndo explore keys");
+        assert!(driver.press(Stroke::Decline).expect("close help").is_none());
+        driver.assert_not_contains("kndo explore keys");
 
-        // Filter overlay (`/`) places hardware cursor, narrows items, and `Esc` clears filter
-        driver.press(Stroke::Insert('1')).expect("back to findings");
+        // The filter takes the cursor, narrows the list, and esc clears it.
+        driver.press(Stroke::Insert('1')).expect("back to triage");
         driver.press(Stroke::Insert('/')).expect("open filter");
         assert!(driver.cursor().is_some(), "expected filter input cursor");
         driver.type_text("deadHelper\n").expect("apply filter");
-        driver.assert_contains("filter: deadHelper");
+        driver.assert_contains("filter `deadHelper`");
         driver.assert_contains("deadHelper");
-        let esc_clear = driver.press(Stroke::Decline).expect("clear filter");
-        assert!(esc_clear.is_none());
-        driver.assert_not_contains("filter: deadHelper");
+        driver.assert_not_contains("onlyInternal");
+        assert!(
+            driver
+                .press(Stroke::Decline)
+                .expect("clear filter")
+                .is_none()
+        );
+        driver.assert_not_contains("filter `deadHelper`");
 
-        // Responsive collapse `< 102` columns
+        // Below the side width the list is the only pane.
         driver.resize(100, 24).expect("narrow resize");
         assert!(driver.laid().is_some_and(|l| l.side.is_none()));
         driver.assert_layout_invariants(&look);
-        driver.assert_contains("findings [1/");
+        driver.assert_contains("enter open");
 
-        // Room::Short guard `< 60x14`
         driver.resize(59, 14).expect("short cols");
         assert_eq!(driver.room(), Room::Short);
         driver.assert_contains("needs at least 60x14");
-
         driver.resize(60, 13).expect("short rows");
         assert_eq!(driver.room(), Room::Short);
         driver.assert_contains("needs at least 60x14");
 
-        // Restore full size
         driver.resize(120, 36).expect("restore size");
         assert_eq!(driver.room(), Room::Enough);
         assert!(driver.laid().is_some_and(|l| l.side.is_some()));
 
-        // Quit cleanly with `q`
         let exit = driver.press(Stroke::Insert('q')).expect("quit");
         assert_eq!(exit, Some(Exit::Left));
     }
 
     #[test]
+    fn explore_lists_the_piles_review_first_with_rows_under_each() {
+        let look = unicode();
+        let driver = driven(120, 36, look);
+        let screen = text(&driver);
+        let at = |heading: &str| {
+            screen
+                .find(heading)
+                .unwrap_or_else(|| panic!("no `{heading}` in:\n{screen}"))
+        };
+        assert!(at("review · 1") < at("fix now · 3"), "{screen}");
+        // Each pile is a list of rows, not one row between counts.
+        for row in [
+            "cycle_b.ts",
+            "deadHelper  auth.ts:11",
+            "verifyToken  auth.ts:3",
+        ] {
+            assert!(screen.contains(row), "no `{row}` in:\n{screen}");
+        }
+        assert!(screen.contains("review 1 of 1"), "{screen}");
+        // The detail pane says what `kndo check --full` says of the pointed one.
+        assert!(
+            screen.contains("no fix  kndo has no edit for this finding"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn explore_alone_opens_the_pointed_finding_under_its_row_on_enter() {
+        let look = unicode();
+        let mut driver = driven(80, 30, look);
+        driver.assert_not_contains("used by");
+        driver.press(Stroke::Enter).expect("open");
+        let screen = text(&driver);
+        let row = screen
+            .lines()
+            .position(|line| line.contains('▸'))
+            .expect("a pointed row");
+        let detail = screen
+            .lines()
+            .position(|line| line.contains("used by") || line.contains("no fix"))
+            .expect("the opened finding");
+        assert!(detail > row, "the finding opens under its row:\n{screen}");
+        driver.assert_contains("enter close");
+        driver.press(Stroke::Decline).expect("close");
+        driver.assert_not_contains("enter close");
+    }
+
+    #[test]
+    fn explore_f_and_s_say_why_when_they_write_nothing() {
+        let look = unicode();
+        let mut driver = driven(120, 36, look);
+        // The import cycle leads the queue, and kndo has no edit for it.
+        driver.press(Stroke::Insert('f')).expect("fix");
+        driver.assert_contains("no fix · kndo has no edit for this finding");
+        // `src/internal.ts` is an unused file: no line takes a comment.
+        driver.press(Stroke::Insert('/')).expect("filter");
+        driver
+            .type_text("src/internal.ts\n")
+            .expect("only the file");
+        driver.press(Stroke::Insert('s')).expect("keep");
+        driver.assert_contains("nothing written · this finding has no line a comment can go above");
+        driver.assert_not_contains("reason:");
+    }
+
+    #[test]
     fn explore_app_ascii_mode_and_ctrl_c_and_info_fidelity() {
-        let ws = sample_explore_workspace();
         let ascii_look = Look {
             glyphs: Glyphs::Ascii,
             ..Look::default()
         };
-        let mut driver =
-            TestDriver::tui_with(ExploreApp::new(ws), 120, 36, RunConfig::new(ascii_look))
-                .expect("ascii tui");
+        let mut driver = driven(120, 36, ascii_look);
         driver.assert_ascii();
         driver.assert_layout_invariants(&ascii_look);
 
-        // Filter to `onlyInternal` (`internal-only`, Severity::Info) and verify not mislabeled as warning
+        // `onlyInternal` is `internal-only`, an info finding: no warning mark.
         driver.press(Stroke::Insert('/')).expect("filter");
         driver
             .type_text("onlyInternal\n")
@@ -1533,8 +1737,6 @@ export function b(): number {
         driver.assert_contains("info");
         driver.assert_ascii();
 
-        // Focus main pane and scroll
-        driver.press(Stroke::Tab).expect("focus main");
         driver.press(Stroke::PageDown).expect("page down");
         driver.press(Stroke::PageUp).expect("page up");
 

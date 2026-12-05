@@ -12,8 +12,8 @@
 //! diagram page.
 
 use crate::views::finding::{
-    cause_said, changed_lines, finding_row, finds, fix_does, lead, no_fix_said, owner_of, path_of,
-    place_of, plural, severity_noun, shared_severity, signed, symbol_of,
+    Rowed, cause_said, changed_lines, finding_row, finds, fix_does, lead, no_fix_said, owner_of,
+    path_of, place_of, plural, severity_noun, shared_severity, signed, symbol_of,
 };
 use crate::views::{
     cache_label, counted, finding_label, format_cycle_chain, one_row, workspace_name,
@@ -175,7 +175,10 @@ pub struct CheckViewCtx<'a> {
 pub fn check_doc(ctx: CheckViewCtx<'_>) -> Doc {
     let fixes = ctx
         .ws
-        .plan_fixes_for_report(ctx.report, &fix_options(&ctx))
+        .plan_fixes_for_report(
+            ctx.report,
+            &every_fix(ctx.check_options, ctx.min_confidence),
+        )
         .unwrap_or_default();
     if is_cycle_only_focus(&ctx.rerun.only, &ctx.report.findings) {
         return cycle_focus_doc(&ctx, fixes);
@@ -200,18 +203,18 @@ pub fn check_doc(ctx: CheckViewCtx<'_>) -> Doc {
     }
 }
 
-/// Every fix kndo could plan for this report, unsafe ones included, one
-/// round deep, so the page can say which findings have one.
-fn fix_options(ctx: &CheckViewCtx<'_>) -> FixOptions {
+/// Every fix kndo could plan for a report of `check_options`, unsafe ones
+/// included, one round deep, so a page can say which findings have one.
+pub(crate) fn every_fix(check_options: &CheckOptions, min_confidence: Confidence) -> FixOptions {
     FixOptions {
         check_options: CheckOptions {
-            checks: ctx.check_options.checks.clone(),
-            packs: ctx.check_options.packs.clone(),
+            checks: check_options.checks.clone(),
+            packs: check_options.packs.clone(),
             custom_checks: Vec::new(),
-            coverage: ctx.check_options.coverage.clone(),
-            crap_threshold: ctx.check_options.crap_threshold,
+            coverage: check_options.coverage.clone(),
+            crap_threshold: check_options.crap_threshold,
         },
-        min_confidence: ctx.min_confidence,
+        min_confidence,
         include_unsafe: true,
         delete_files: true,
         cascade: false,
@@ -335,7 +338,7 @@ impl<'a> Page<'a> {
             (Listing::Summary, Pile::OneCause) => {
                 for group in &groups {
                     doc = doc
-                        .with(Block::Lines(self.cause(group, sources)))
+                        .with(Block::Lines(self.opening().cause(group, sources)))
                         .with(one_row(self.rerun.check(&[group.check], None)));
                 }
                 doc
@@ -414,7 +417,7 @@ impl<'a> Page<'a> {
                     fix_does(group.check),
                     changed_lines(self.triage.lines(group)),
                 ),
-                false => (finds(group.check), self.spread(group)),
+                false => (finds(group.check), self.opening().spread(group)),
             };
             Row::new(vec![
                 Cell::plain(group.findings.len().to_string()),
@@ -423,87 +426,6 @@ impl<'a> Page<'a> {
                 Cell::toned(Tone::Muted, aside),
             ])
         }))
-    }
-
-    /// Where a group's findings sit, most first: every place when four or
-    /// fewer, else the first three and how many more.
-    fn spread(&self, group: &Group) -> String {
-        let spread = group.spread(self.findings);
-        let shown = match spread.len() {
-            0..=4 => spread.len(),
-            _ => 3,
-        };
-        let mut said: Vec<String> = spread[..shown]
-            .iter()
-            .map(|(place, count)| format!("{place} {count}"))
-            .collect();
-        if spread.len() > shown {
-            said.push(format!("{} more", spread.len() - shown));
-        }
-        said.join(" · ")
-    }
-
-    /// A group of findings with one cause, said once: the cause and how far
-    /// it reaches, its first place and line of source, and where the rest sit.
-    fn cause(&self, group: &Group, sources: &mut Sources) -> Vec<Line> {
-        let members: Vec<&Finding> = group
-            .findings
-            .iter()
-            .map(|&at| &self.findings[at])
-            .collect();
-        let Some(first) = members.first() else {
-            return Vec::new();
-        };
-        let name = group.name.as_deref().unwrap_or_default();
-        let said = lead(first.severity).plain(format!(
-            "{}, in {}",
-            cause_said(group.check, name),
-            self.reach(&members)
-        ));
-        let mut place = Line::new()
-            .plain(INDENT)
-            .plain(INDENT)
-            .plain(place_of(first));
-        if let Some(source) = source_line(self.ws, first, sources) {
-            place = place.push(Tone::Muted, " · ").plain(source);
-        }
-        place = place.push(
-            Tone::Muted,
-            format!(
-                " · {} · {}",
-                finding_label(first),
-                first.confidence.as_str()
-            ),
-        );
-        let spread = Line::new()
-            .plain(INDENT)
-            .plain(INDENT)
-            .push(Tone::Muted, self.spread(group));
-        vec![said, place, spread]
-    }
-
-    /// How many files (test files when every one is a test) or units the
-    /// findings sit in.
-    fn reach(&self, members: &[&Finding]) -> String {
-        let paths: BTreeSet<&ProjectPath> =
-            members.iter().filter_map(|f| path_of(&f.subject)).collect();
-        if paths.is_empty() {
-            let units: BTreeSet<String> = members
-                .iter()
-                .filter_map(|f| match &f.subject {
-                    Subject::Dependency { unit, .. } => Some(unit.to_string()),
-                    _ => None,
-                })
-                .collect();
-            return counted(units.len(), "unit");
-        }
-        let graph = self.ws.graph();
-        let tests = paths.iter().all(|path| {
-            graph
-                .file_by_path(path)
-                .is_some_and(|file| file.ir.role == FileRole::Test)
-        });
-        counted(paths.len(), if tests { "test file" } else { "file" })
     }
 
     /// Every finding of a pile opened: warnings and errors with their source
@@ -537,7 +459,7 @@ impl<'a> Page<'a> {
                     }
                 }));
                 doc = doc
-                    .with(self.problem(head, sources))
+                    .with(self.opening().problem(head, sources))
                     .with(Block::Lines(others.collect()));
                 continue;
             }
@@ -546,8 +468,9 @@ impl<'a> Page<'a> {
                     quiet.extend(self.row(at));
                     continue;
                 }
-                let problem = self.problem(at, sources);
-                let facts = self.facts(at, &problem);
+                let opening = self.opening();
+                let problem = opening.problem(at, sources);
+                let facts = opening.facts(at, &problem);
                 doc = doc.with(problem).with(facts);
             }
         }
@@ -557,124 +480,23 @@ impl<'a> Page<'a> {
         }
     }
 
-    fn row(&self, at: usize) -> [Line; 2] {
+    fn opening(&self) -> Opening<'a> {
+        Opening {
+            ws: self.ws,
+            findings: self.findings,
+            triage: self.triage,
+            lists: Lists::Command(self.rerun),
+        }
+    }
+
+    fn row(&self, at: usize) -> Vec<Line> {
         finding_row(
             &self.findings[at],
             self.triage.fix(at),
-            self.depth == Depth::Dig,
+            Rowed::Page {
+                with_id: self.depth == Depth::Dig,
+            },
         )
-    }
-
-    /// A warning or error with its source; the owner, when it has one, beside
-    /// the marked name.
-    fn problem(&self, at: usize, sources: &mut Sources) -> Problem {
-        let f = &self.findings[at];
-        let severity = match f.severity {
-            Severity::Error => SurcoSeverity::Error,
-            Severity::Warning | Severity::Info => SurcoSeverity::Warning,
-        };
-        let mut problem = build_problem(self.ws, f, severity, None, sources);
-        if let (Some(place), Some(owner)) = (problem.at.as_mut(), owner_of(f))
-            && place.note.is_none()
-        {
-            place.note = Some(format!("› {owner}"));
-        }
-        problem
-    }
-
-    /// What kndo knows about one finding: who uses it and what it uses, the
-    /// fix or why there is none, how to keep it, and its id.
-    fn facts(&self, at: usize, problem: &Problem) -> Labelled {
-        let f = &self.findings[at];
-        let lead = match &problem.at {
-            Some(place) => format!("{INDENT}{} ", place.pad()),
-            None => format!("{INDENT}{INDENT}"),
-        };
-        let label = |word: &str| Line::new().plain(lead.as_str()).push(Tone::Muted, word);
-        let mut facts = Labelled::new();
-        if let Some(node) = node_of(self.ws, &f.subject) {
-            let (used_by, uses) = node.reach(self.ws);
-            facts = facts
-                .row(
-                    label("used by"),
-                    Some(self.reached(used_by, "used-by", &node)),
-                )
-                .row(label("uses"), Some(self.reached(uses, "uses", &node)));
-        }
-        facts = match self.triage.fix(at) {
-            Some(planned) => {
-                let word = match planned.fix.safety {
-                    FixSafety::Safe => "fix",
-                    FixSafety::Unsafe => "unsafe fix",
-                };
-                facts.row(label(word), Some(self.fix_said(planned)))
-            }
-            None => facts.row(label("no fix"), Some(no_fix_said(f))),
-        };
-        if path_of(&f.subject).is_some() {
-            facts = facts.row(
-                label("keep it"),
-                Some(format!(
-                    "kndo-ignore: {} -- why it stays, in a comment on the line above",
-                    f.rule_id.as_deref().unwrap_or(f.check.as_str())
-                )),
-            );
-        }
-        facts.row(label("id"), Some(f.id.as_str()))
-    }
-
-    /// `count` edges one way, and the command that lists them when the
-    /// selector names this very node.
-    fn reached(&self, (count, noun): (usize, &str), command: &str, node: &Node) -> String {
-        match (count, node.named_exactly) {
-            (0, _) => "nothing in the graph".to_string(),
-            (count, true) => format!(
-                "{} · {}",
-                counted(count, noun),
-                self.rerun.graph(command, &node.selector)
-            ),
-            (count, false) => counted(count, noun),
-        }
-    }
-
-    /// The planned edit: what it does, which lines, and how many it changes.
-    fn fix_said(&self, planned: &PlannedFix) -> String {
-        let mut said = vec![planned.fix.title.clone()];
-        said.extend(self.edited_lines(&planned.fix));
-        let delta = signed(planned.lines);
-        if !delta.is_empty() {
-            said.push(delta);
-        }
-        said.join(" · ")
-    }
-
-    /// The lines a fix edits, when it edits one file and deletes none.
-    fn edited_lines(&self, fix: &Fix) -> Option<String> {
-        let edits = fix
-            .ops
-            .iter()
-            .map(|op| match op {
-                FileOp::Edit(edit) => Some(edit),
-                FileOp::DeleteFile { .. } => None,
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let path = &edits.first()?.path;
-        if edits.iter().any(|edit| &edit.path != path) {
-            return None;
-        }
-        let file = self.ws.graph().file_by_path(path)?;
-        let start = edits
-            .iter()
-            .map(|edit| file.line_of(edit.span.start))
-            .min()?;
-        let end = edits
-            .iter()
-            .map(|edit| file.line_of(edit.span.end.saturating_sub(1).max(edit.span.start)))
-            .max()?;
-        Some(match start == end {
-            true => format!("line {start}"),
-            false => format!("lines {start} to {end}"),
-        })
     }
 
     /// What to run next, by how deep the page went.
@@ -741,6 +563,228 @@ impl<'a> Page<'a> {
     }
 }
 
+/// How a page opens findings, so `kndo check --full` and `kndo explore`
+/// say one the same way: a warning or error with its source and what kndo
+/// knows about it, a group with one cause said once.
+pub(crate) struct Opening<'a> {
+    pub ws: &'a Workspace,
+    pub findings: &'a [Finding],
+    pub triage: &'a Triage,
+    /// What the `used by` and `uses` facts point at to list the edges.
+    pub lists: Lists<'a>,
+}
+
+/// What the `used by` and `uses` facts point at to list a node's edges.
+pub(crate) enum Lists<'a> {
+    /// The command that lists them, run in this project.
+    Command(&'a Rerun),
+    /// The key that lists them on the page itself: `u` for uses, `b` for
+    /// used by.
+    Key,
+}
+
+impl Opening<'_> {
+    /// Where a group's findings sit, most first: every place when four or
+    /// fewer, else the first three and how many more.
+    pub(crate) fn spread(&self, group: &Group) -> String {
+        let spread = group.spread(self.findings);
+        let shown = match spread.len() {
+            0..=4 => spread.len(),
+            _ => 3,
+        };
+        let mut said: Vec<String> = spread[..shown]
+            .iter()
+            .map(|(place, count)| format!("{place} {count}"))
+            .collect();
+        if spread.len() > shown {
+            said.push(format!("{} more", spread.len() - shown));
+        }
+        said.join(" · ")
+    }
+
+    /// A group of findings with one cause, said once: the cause and how far
+    /// it reaches, its first place and line of source, and where the rest sit.
+    pub(crate) fn cause(&self, group: &Group, sources: &mut Sources) -> Vec<Line> {
+        let members: Vec<&Finding> = group
+            .findings
+            .iter()
+            .map(|&at| &self.findings[at])
+            .collect();
+        let Some(first) = members.first() else {
+            return Vec::new();
+        };
+        let name = group.name.as_deref().unwrap_or_default();
+        let said = lead(first.severity).plain(format!(
+            "{}, in {}",
+            cause_said(group.check, name),
+            self.reach(&members)
+        ));
+        let mut place = Line::new()
+            .plain(INDENT)
+            .plain(INDENT)
+            .plain(place_of(first));
+        if let Some(source) = source_line(self.ws, first, sources) {
+            place = place.push(Tone::Muted, " · ").plain(source);
+        }
+        place = place.push(
+            Tone::Muted,
+            format!(
+                " · {} · {}",
+                finding_label(first),
+                first.confidence.as_str()
+            ),
+        );
+        let spread = Line::new()
+            .plain(INDENT)
+            .plain(INDENT)
+            .push(Tone::Muted, self.spread(group));
+        vec![said, place, spread]
+    }
+
+    /// How many files (test files when every one is a test) or units the
+    /// findings sit in.
+    pub(crate) fn reach(&self, members: &[&Finding]) -> String {
+        let paths: BTreeSet<&ProjectPath> =
+            members.iter().filter_map(|f| path_of(&f.subject)).collect();
+        if paths.is_empty() {
+            let units: BTreeSet<String> = members
+                .iter()
+                .filter_map(|f| match &f.subject {
+                    Subject::Dependency { unit, .. } => Some(unit.to_string()),
+                    _ => None,
+                })
+                .collect();
+            return counted(units.len(), "unit");
+        }
+        let graph = self.ws.graph();
+        let tests = paths.iter().all(|path| {
+            graph
+                .file_by_path(path)
+                .is_some_and(|file| file.ir.role == FileRole::Test)
+        });
+        counted(paths.len(), if tests { "test file" } else { "file" })
+    }
+
+    /// A warning or error with its source; the owner, when it has one, beside
+    /// the marked name.
+    pub(crate) fn problem(&self, at: usize, sources: &mut Sources) -> Problem {
+        let f = &self.findings[at];
+        let severity = match f.severity {
+            Severity::Error => SurcoSeverity::Error,
+            Severity::Warning | Severity::Info => SurcoSeverity::Warning,
+        };
+        let mut problem = build_problem(self.ws, f, severity, None, sources);
+        if let (Some(place), Some(owner)) = (problem.at.as_mut(), owner_of(f))
+            && place.note.is_none()
+        {
+            place.note = Some(format!("› {owner}"));
+        }
+        problem
+    }
+
+    /// What kndo knows about one finding: who uses it and what it uses, the
+    /// fix or why there is none, how to keep it, and its id.
+    pub(crate) fn facts(&self, at: usize, problem: &Problem) -> Labelled {
+        let f = &self.findings[at];
+        let lead = match &problem.at {
+            Some(place) => format!("{INDENT}{} ", place.pad()),
+            None => format!("{INDENT}{INDENT}"),
+        };
+        let label = |word: &str| Line::new().plain(lead.as_str()).push(Tone::Muted, word);
+        let mut facts = Labelled::new();
+        if let Some(node) = node_of(self.ws, &f.subject) {
+            let (used_by, uses) = node.reach(self.ws);
+            facts = facts
+                .row(
+                    label("used by"),
+                    Some(self.reached(used_by, "used-by", &node)),
+                )
+                .row(label("uses"), Some(self.reached(uses, "uses", &node)));
+        }
+        facts = match self.triage.fix(at) {
+            Some(planned) => {
+                let word = match planned.fix.safety {
+                    FixSafety::Safe => "fix",
+                    FixSafety::Unsafe => "unsafe fix",
+                };
+                facts.row(label(word), Some(self.fix_said(planned)))
+            }
+            None => facts.row(label("no fix"), Some(no_fix_said(f))),
+        };
+        if let Ok(keep) = self.ws.keep_at(f) {
+            facts = facts.row(
+                label("keep it"),
+                Some(format!(
+                    "{}, on the line above",
+                    keep.comment("why it stays")
+                )),
+            );
+        }
+        facts.row(label("id"), Some(f.id.as_str()))
+    }
+
+    /// `count` edges one way, and the command that lists them when the
+    /// selector names this very node.
+    fn reached(&self, (count, noun): (usize, &str), command: &str, node: &Node) -> String {
+        match (count, node.named_exactly, &self.lists) {
+            (0, _, _) => "nothing in the graph".to_string(),
+            (count, true, Lists::Command(rerun)) => format!(
+                "{} · {}",
+                counted(count, noun),
+                rerun.graph(command, &node.selector)
+            ),
+            (count, true, Lists::Key) => {
+                let key = match command {
+                    "uses" => 'u',
+                    _ => 'b',
+                };
+                format!("{} · press {key} to list them", counted(count, noun))
+            }
+            (count, false, _) => counted(count, noun),
+        }
+    }
+
+    /// The planned edit: what it does, which lines, and how many it changes.
+    fn fix_said(&self, planned: &PlannedFix) -> String {
+        let mut said = vec![planned.fix.title.clone()];
+        said.extend(self.edited_lines(&planned.fix));
+        let delta = signed(planned.lines);
+        if !delta.is_empty() {
+            said.push(delta);
+        }
+        said.join(" · ")
+    }
+
+    /// The lines a fix edits, when it edits one file and deletes none.
+    fn edited_lines(&self, fix: &Fix) -> Option<String> {
+        let edits = fix
+            .ops
+            .iter()
+            .map(|op| match op {
+                FileOp::Edit(edit) => Some(edit),
+                FileOp::DeleteFile { .. } => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let path = &edits.first()?.path;
+        if edits.iter().any(|edit| &edit.path != path) {
+            return None;
+        }
+        let file = self.ws.graph().file_by_path(path)?;
+        let start = edits
+            .iter()
+            .map(|edit| file.line_of(edit.span.start))
+            .min()?;
+        let end = edits
+            .iter()
+            .map(|edit| file.line_of(edit.span.end.saturating_sub(1).max(edit.span.start)))
+            .max()?;
+        Some(match start == end {
+            true => format!("line {start}"),
+            false => format!("lines {start} to {end}"),
+        })
+    }
+}
+
 /// The source line a finding starts on, trimmed.
 fn source_line(ws: &Workspace, f: &Finding, sources: &mut Sources) -> Option<String> {
     let path = path_of(&f.subject)?;
@@ -751,12 +795,12 @@ fn source_line(ws: &Workspace, f: &Finding, sources: &mut Sources) -> Option<Str
 }
 
 /// The graph node a finding is about, and the selector that names it.
-struct Node {
-    at: NodeRef,
-    selector: String,
+pub(crate) struct Node {
+    pub(crate) at: NodeRef,
+    pub(crate) selector: String,
     /// Whether the selector resolves to this node and not to an overload
     /// declared before it.
-    named_exactly: bool,
+    pub(crate) named_exactly: bool,
 }
 
 impl Node {
@@ -783,7 +827,7 @@ impl Node {
     }
 }
 
-fn node_of(ws: &Workspace, subject: &Subject) -> Option<Node> {
+pub(crate) fn node_of(ws: &Workspace, subject: &Subject) -> Option<Node> {
     let graph = ws.graph();
     match subject {
         Subject::Symbol {
@@ -912,7 +956,15 @@ pub fn diff_doc(
         let rows: Vec<Line> = diff
             .added
             .iter()
-            .flat_map(|f| finding_row(f, None, depth == Depth::Dig))
+            .flat_map(|f| {
+                finding_row(
+                    f,
+                    None,
+                    Rowed::Page {
+                        with_id: depth == Depth::Dig,
+                    },
+                )
+            })
             .collect();
         doc = doc
             .with(Block::Heading(format!("added ({})", diff.added.len())))
