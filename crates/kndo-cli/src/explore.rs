@@ -35,7 +35,7 @@ use crate::views::graph::{EdgeDirection, impact_doc, usages_doc};
 use kndo::analyze::CheckOptions;
 use kndo::{
     Confidence, Finding, Fix, KeepPlan, LineSpan, Pile, ProjectPath, Report, Severity, SymbolKind,
-    Triage, Visibility, Workspace,
+    Triage, Visibility, Workspace, dependency_fixes,
 };
 use std::collections::{HashMap, HashSet};
 use surco_cli::interact::DiffAction;
@@ -554,10 +554,29 @@ impl ExploreApp {
             ));
             return;
         };
-        let fixes = [planned.fix.clone()];
+        let planned_fixes: Vec<Fix> = (0..self.analysis.report.findings.len())
+            .filter_map(|at| self.analysis.triage.fix(at))
+            .map(|planned| planned.fix.clone())
+            .collect();
+        let Some(mut with) = dependency_fixes(
+            &self.analysis.ws,
+            &self.analysis.report.findings,
+            &planned_fixes,
+            &planned.fix,
+        ) else {
+            self.status = Some(Noted::new(
+                Mark::Skipped,
+                format!(
+                    "no fix · {}",
+                    no_fix_reason(&self.analysis.ws, &self.analysis.report.findings, f)
+                ),
+            ));
+            return;
+        };
+        let fixes = [with.remove(0)];
         match Proposal::from_fixes(&self.analysis.ws, &self.analysis.report, &fixes) {
             Ok(mut proposals) if !proposals.is_empty() => {
-                let card = FixCard::new(proposals.remove(0), (0, 1), 0, 0);
+                let card = FixCard::new(proposals.remove(0), with, (0, 1), 0, 0);
                 self.overlay = ActiveOverlay::Fix(Box::new(card));
             }
             Ok(_) => {}
@@ -603,32 +622,42 @@ impl ExploreApp {
         self.stale
     }
 
-    fn write_fix(&mut self, fix: &Fix) {
-        let outcome = match self
-            .analysis
-            .ws
-            .apply_selected_fixes(std::slice::from_ref(fix), false)
-        {
+    /// Write `fixes`, the selected finding's and those it needs, saying
+    /// what was written and what was not.
+    fn write_fixes(&mut self, fixes: &[Fix]) {
+        let outcome = match self.analysis.ws.apply_selected_fixes(
+            &self.analysis.report.findings,
+            fixes,
+            false,
+        ) {
             Ok(outcome) => outcome,
             Err(err) => {
                 self.status = Some(Noted::new(Mark::Failed, err.to_string()));
                 return;
             }
         };
-        if let Some(skipped) = outcome.skipped.first() {
-            self.status = Some(Noted::new(
-                Mark::Failed,
-                format!("nothing written · {}", skipped.reason),
-            ));
+        let Some(first) = outcome.applied.first() else {
+            let why = outcome
+                .skipped
+                .first()
+                .map_or("", |skip| skip.reason.as_str());
+            self.status = Some(Noted::new(Mark::Failed, format!("nothing written · {why}")));
             return;
-        }
+        };
         let written: Vec<String> = outcome
             .files_modified
             .iter()
             .chain(&outcome.files_deleted)
             .map(ToString::to_string)
             .collect();
-        let said = format!("{} · written to {}", fix.title, written.join(", "));
+        let mut said = match outcome.applied.len() {
+            1 => first.title.clone(),
+            n => format!("{} and {} more", first.title, views::counted(n - 1, "fix")),
+        };
+        said.push_str(&format!(" · written to {}", written.join(", ")));
+        if let Some(skip) = outcome.skipped.first() {
+            said.push_str(&format!(" · not written: {}: {}", skip.title, skip.reason));
+        }
         self.reanalyze(said);
     }
 
@@ -721,7 +750,9 @@ impl ExploreApp {
                 }
                 Press::Answer(outcome) => {
                     match outcome.value {
-                        DiffAction::Apply | DiffAction::ApplyAllSafe => self.write_fix(card.fix()),
+                        DiffAction::Apply | DiffAction::ApplyAllSafe => {
+                            self.write_fixes(&card.fixes());
+                        }
                         DiffAction::Skip | DiffAction::Quit => {
                             self.status = Some(Noted::new(Mark::Skipped, "nothing written"));
                         }
@@ -1791,6 +1822,36 @@ export function b(): number {
         driver.assert_contains("enter close");
         driver.press(Stroke::Decline).expect("close");
         driver.assert_not_contains("enter close");
+    }
+
+    /// `f` on a finding whose fix needs another writes both, and the card
+    /// says so before anything is written.
+    #[test]
+    fn explore_f_writes_a_fix_with_the_fixes_it_needs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (path, text) in crate::views::fix::tests::NEEDS_STALE {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, text).expect("write");
+        }
+        let ws = Kndo::builder()
+            .source(kndo::DiskSource::new(dir.path()).expect("source"))
+            .no_cache()
+            .build()
+            .expect("workspace");
+        let mut driver =
+            TestDriver::tui_with(ExploreApp::new(ws), 120, 36, RunConfig::new(unicode()))
+                .expect("tui driver");
+        driver.press(Stroke::Insert('/')).expect("filter");
+        driver.type_text("legacy\n").expect("only legacy");
+        driver.press(Stroke::Insert('f')).expect("fix");
+        driver.assert_contains("with  delete unused file `src/stale.ts`");
+        driver.assert_contains("write it and the 1 fix it needs");
+        driver.press(Stroke::Insert('y')).expect("apply");
+        driver.assert_contains("written to src/h.ts, src/stale.ts");
+        assert!(!dir.path().join("src/stale.ts").exists());
+        let h = std::fs::read_to_string(dir.path().join("src/h.ts")).expect("h.ts");
+        assert!(!h.contains("legacy"), "{h}");
     }
 
     #[test]

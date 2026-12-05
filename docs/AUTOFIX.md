@@ -67,7 +67,7 @@ When new findings have a safe fix, `next` offers `kndo fix --cascade <path>`. Af
 
 ## Interactive Review (`-i`)
 
-`kndo fix -i` asks about each eligible fix on a card under `◆ kndo fix · needs you · fix 1 of 40 · safe`. The card opens with the finding's message, then where it is (`path:line › Owner · check · confidence`), then the lines the edit changes, then what the guard found (`verified  the file parses with 0 syntax errors after the edit (tree-sitter-rust)`, or `package.json is JSON valid after the edit`). A longer change shows two lines above the finding's line and three from it on, and says how many lines it leaves out; `kndo fix --dry-run --full` prints them all. Each option says what choosing it does. Chosen fixes are written when the review ends, and the page that follows names the ones you skipped under `skipped by you`.
+`kndo fix -i` asks about each eligible fix on a card under `◆ kndo fix · needs you · fix 1 of 40 · safe`. The card opens with the finding's message, then where it is (`path:line › Owner · check · confidence`), then the lines the edit changes, then what the guard found (`verified  the file parses with 0 syntax errors after the edit (tree-sitter-rust)`, or `package.json is JSON valid after the edit`). A longer change shows two lines above the finding's line and three from it on, and says how many lines it leaves out; `kndo fix --dry-run --full` prints them all. Each option says what choosing it does. Chosen fixes are written when the review ends, and the page that follows names the ones you skipped under `skipped by you`. A fix that needs one you skipped gets no card, since kndo would not write it; the page lists it under `skipped` with what it needed.
 
 | Key | Action |
 |---|---|
@@ -105,7 +105,7 @@ When new findings have a safe fix, `next` offers `kndo fix --cascade <path>`. Af
 | `internal-only` (Go) | Go | Renames `Foo` → `foo` at the declaration and every resolved package reference site (only when no collision or keyword conflict exists) |
 | `private-type-leak` | TS/JS, Rust, Java, Kotlin, Swift | Promotes the leaked private type to public (`export`, `pub`, `public`) |
 
-A finding that lists `depends_on` gets its fix written only together with a fix that removes the code of each finding it depends on, its own or one that removes the code it sits in, and that fix is as unsafe as the safest such fix: kndo never removes what code that stays still uses.
+A finding that lists `depends_on` gets its fix written only together with a fix that removes the code of each finding it depends on, its own or one that removes the code it sits in, and that fix is as unsafe as the safest such fix: kndo never removes what code that stays still uses. The rule holds when the fixes are written, whoever writes them (`kndo fix`, `kndo fix -i`, `kndo explore`, MCP `apply_fixes`): a fix the syntax guard or an overlap turns back, or one you skip, turns back the fixes that need it, before anything is written. Each is listed under `skipped` with what it needed (``needs the fix for `src/stale.ts`, which is not written``).
 
 ### Intentionally Diagnostic-Only (Never Autofixed)
 

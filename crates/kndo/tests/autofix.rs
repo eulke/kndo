@@ -560,7 +560,7 @@ fn syntax_guard_rejects_broken_edit_and_preserves_file_intact() {
         })],
     };
 
-    let outcome = ws.apply_selected_fixes(&[bad_fix], false).unwrap();
+    let outcome = ws.apply_selected_fixes(&[], &[bad_fix], false).unwrap();
     assert!(
         outcome.applied.is_empty(),
         "broken edit must not be applied"

@@ -26,8 +26,8 @@ use crate::views::finding::{
 };
 use kndo::{
     Check, Confidence, FileOp, Finding, FindingId, Fix, FixOutcome, FixPreview, FixSafety,
-    FixVerification, LineDelta, PlannedFix, ProjectPath, Report, Severity, Triage, Workspace,
-    certain_enough_to_edit,
+    FixVerification, LineDelta, PlannedFix, ProjectPath, Report, Severity, SkippedFix, Triage,
+    Workspace, certain_enough_to_edit, drop_fixes_missing_dependencies,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
@@ -1119,16 +1119,21 @@ impl Proposal {
 /// the same card.
 pub(crate) struct FixCard {
     proposal: Proposal,
+    /// The fixes written with it, which remove the code its finding depends
+    /// on.
+    with: Vec<Fix>,
     headline: Headline,
     prompt: CardPrompt<DiffAction>,
     legend: Legend,
 }
 
 impl FixCard {
-    /// The card for `proposal`, fix `at` (from 0) of `total`. `chosen` fixes
-    /// are already set to be written; `then_safe` safe fixes come after it.
+    /// The card for `proposal`, written `with` the fixes it needs, fix `at`
+    /// (from 0) of `total`. `chosen` fixes are already set to be written;
+    /// `then_safe` safe fixes come after it.
     pub(crate) fn new(
         proposal: Proposal,
+        with: Vec<Fix>,
         (at, total): (usize, usize),
         chosen: usize,
         then_safe: usize,
@@ -1145,9 +1150,13 @@ impl FixCard {
             0 => "stop here: nothing has been written".to_string(),
             n => format!("stop here and write only the {} chosen", counted(n, "fix")),
         };
+        let apply = match with.len() {
+            0 => format!("write the edit to {}", proposal.preview.path),
+            n => format!("write it and the {} it needs", counted(n, "fix")),
+        };
         let mut actions = vec![
             CardAction::new("apply", DiffAction::Apply)
-                .said(format!("write the edit to {}", proposal.preview.path))
+                .said(apply)
                 .shortcut('y'),
             CardAction::new("skip", DiffAction::Skip)
                 .said(skip)
@@ -1184,6 +1193,7 @@ impl FixCard {
             .emit_noted(false);
         Self {
             proposal,
+            with,
             headline,
             prompt,
             legend: legend.key("q", "quit"),
@@ -1192,9 +1202,11 @@ impl FixCard {
 }
 
 impl FixCard {
-    /// The fix the card asks about.
-    pub(crate) fn fix(&self) -> &Fix {
-        &self.proposal.fix
+    /// The fix the card asks about, then those written with it.
+    pub(crate) fn fixes(&self) -> Vec<Fix> {
+        let mut fixes = vec![self.proposal.fix.clone()];
+        fixes.extend(self.with.iter().cloned());
+        fixes
     }
 
     /// The card itself, without the headline over it, at `look`'s width:
@@ -1211,6 +1223,20 @@ impl FixCard {
             Block::Lines(self.proposal.change_lines(room, look.glyphs)),
             Block::Lines(vec![self.proposal.verification_line()]),
         ];
+        if !self.with.is_empty() {
+            card.blocks.push(Block::Lines(
+                self.with
+                    .iter()
+                    .map(|fix| {
+                        Line::new()
+                            .push(Tone::Muted, "with")
+                            .plain("  ")
+                            .plain(fix.title.as_str())
+                            .cut(room, look.glyphs)
+                    })
+                    .collect(),
+            ));
+        }
         card.legend = self.legend.clone();
         Block::Card(card)
     }
@@ -1251,15 +1277,21 @@ impl Answerable for FixCard {
 pub struct InteractiveReview {
     pub chosen: Vec<Fix>,
     pub user_skipped: Vec<(ProjectPath, String)>,
+    /// Fixes the review did not ask about, since a fix each needs was
+    /// skipped, with what it needed.
+    pub skipped: Vec<SkippedFix>,
     pub quit_early: bool,
     pub cancelled: bool,
 }
 
 /// `kndo fix -i`: one card per proposal, in order. Picking `apply all` on a
 /// safe fix takes every safe fix after it without asking; unsafe ones still
-/// get a card.
+/// get a card. A fix that needs one the reader skipped gets no card, since
+/// kndo would not write it: `findings` are those the fixes answer.
 pub fn review_fixes_interactively<H: PromptHost + ?Sized>(
     host: &mut H,
+    ws: &Workspace,
+    findings: &[Finding],
     proposals: &[Proposal],
 ) -> Result<InteractiveReview, String> {
     if proposals.is_empty() {
@@ -1274,11 +1306,25 @@ pub fn review_fixes_interactively<H: PromptHost + ?Sized>(
     let mut review = InteractiveReview::default();
     let mut auto_accept_safe = false;
     let total = proposals.len();
+    let mut declined: HashSet<&FindingId> = HashSet::new();
     for (at, proposal) in proposals.iter().enumerate() {
         let fix = &proposal.fix;
         if auto_accept_safe && fix.safety == FixSafety::Safe {
             review.chosen.push(fix.clone());
             continue;
+        }
+        if !declined.is_empty() {
+            let mut kept: Vec<Fix> = proposals
+                .iter()
+                .filter(|p| !declined.contains(&p.fix.finding_id))
+                .map(|p| p.fix.clone())
+                .collect();
+            let dropped = drop_fixes_missing_dependencies(ws, findings, &mut kept);
+            if let Some(skip) = dropped.into_iter().find(|d| d.finding_id == fix.finding_id) {
+                declined.insert(&fix.finding_id);
+                review.skipped.push(skip);
+                continue;
+            }
         }
         let then_safe = proposals
             .iter()
@@ -1287,6 +1333,7 @@ pub fn review_fixes_interactively<H: PromptHost + ?Sized>(
             .count();
         let mut card = FixCard::new(
             proposal.clone(),
+            Vec::new(),
             (at, total),
             review.chosen.len(),
             then_safe,
@@ -1334,9 +1381,12 @@ pub fn review_fixes_interactively<H: PromptHost + ?Sized>(
 
         match action {
             DiffAction::Apply => review.chosen.push(fix.clone()),
-            DiffAction::Skip => review
-                .user_skipped
-                .push((proposal.preview.path.clone(), fix.title.clone())),
+            DiffAction::Skip => {
+                declined.insert(&fix.finding_id);
+                review
+                    .user_skipped
+                    .push((proposal.preview.path.clone(), fix.title.clone()));
+            }
             DiffAction::ApplyAllSafe => {
                 review.chosen.push(fix.clone());
                 auto_accept_safe = true;
@@ -1360,7 +1410,7 @@ pub fn review_fixes_interactively<H: PromptHost + ?Sized>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use kndo::{Check, FileOp, FixOptions, FixVerification, Kndo, Span, Subject, TextEdit};
     use surco_cli::interact::MockHost;
@@ -1615,7 +1665,7 @@ export function helperUsed(): number {
     #[test]
     fn fix_card_says_the_finding_where_it_is_and_what_the_edit_removes() {
         let proposal = long_removal();
-        let card = FixCard::new(proposal.clone(), (0, 40), 0, 39);
+        let card = FixCard::new(proposal.clone(), Vec::new(), (0, 40), 0, 39);
         let driver = TestDriver::interact_with_host(card, unicode_host()).expect("driver");
         for said in [
             "kndo fix · needs you · fix 1 of 40 · safe",
@@ -1645,7 +1695,7 @@ export function helperUsed(): number {
                 ..Look::default()
             })
             .with_attended(true);
-        let card = FixCard::new(proposal.clone(), (0, 40), 0, 39);
+        let card = FixCard::new(proposal.clone(), Vec::new(), (0, 40), 0, 39);
         let ascii_driver = TestDriver::interact_with_host(card, ascii_host).expect("ascii driver");
         ascii_driver.check_ascii().expect("pure ASCII card");
     }
@@ -1654,7 +1704,7 @@ export function helperUsed(): number {
     fn fix_card_quit_says_what_it_writes_once_fixes_are_chosen() {
         let proposals = proposals();
         let last = proposals.last().expect("a proposal");
-        let card = FixCard::new(last.clone(), (2, 3), 2, 0);
+        let card = FixCard::new(last.clone(), Vec::new(), (2, 3), 2, 0);
         let driver = TestDriver::interact_with_host(card, unicode_host()).expect("driver");
         driver
             .check_contains("fix 3 of 3 · unsafe")
@@ -1671,15 +1721,16 @@ export function helperUsed(): number {
 
     #[test]
     fn review_fixes_interactively_handles_y_n_a_q_esc_ctrl_c_eof_and_unattended() {
+        let ws = sample_ts_workspace();
         let items = proposals();
 
         // Unattended non-TTY returns error
         let mut unattended = MockHost::new(90, 26).with_attended(false);
-        let err = review_fixes_interactively(&mut unattended, &items).unwrap_err();
+        let err = review_fixes_interactively(&mut unattended, &ws, &[], &items).unwrap_err();
         assert!(err.contains("requires an interactive terminal"), "{err}");
 
         // Empty items returns cleanly even when unattended
-        let empty = review_fixes_interactively(&mut unattended, &[]).expect("empty ok");
+        let empty = review_fixes_interactively(&mut unattended, &ws, &[], &[]).expect("empty ok");
         assert!(empty.chosen.is_empty());
         assert!(!empty.cancelled);
 
@@ -1691,7 +1742,7 @@ export function helperUsed(): number {
             Stroke::Insert('y'),
         ]);
         let run_yny = TestDriver::run_interact(host_yny, |h| {
-            Ok(review_fixes_interactively(h, &items).expect("yny"))
+            Ok(review_fixes_interactively(h, &ws, &[], &items).expect("yny"))
         })
         .expect("run yny");
         assert_eq!(run_yny.scrollback().len(), 3);
@@ -1703,7 +1754,7 @@ export function helperUsed(): number {
         let mut host_a_n = MockHost::new(96, 26);
         host_a_n.push_strokes([Stroke::Insert('a'), Stroke::Insert('n')]);
         let run_a_n = TestDriver::run_interact(host_a_n, |h| {
-            Ok(review_fixes_interactively(h, &items).expect("a then n"))
+            Ok(review_fixes_interactively(h, &ws, &[], &items).expect("a then n"))
         })
         .expect("run a_n");
         let res_a_n = run_a_n.into_result().expect("a_n result");
@@ -1714,7 +1765,7 @@ export function helperUsed(): number {
         // `y` then `q` applies first and skips remaining 2
         let mut host_yq = MockHost::new(96, 26);
         host_yq.push_strokes([Stroke::Insert('y'), Stroke::Insert('q')]);
-        let res_yq = review_fixes_interactively(&mut host_yq, &items).expect("yq");
+        let res_yq = review_fixes_interactively(&mut host_yq, &ws, &[], &items).expect("yq");
         assert_eq!(res_yq.chosen.len(), 1);
         assert_eq!(res_yq.user_skipped.len(), 2);
         assert!(res_yq.quit_early);
@@ -1722,24 +1773,89 @@ export function helperUsed(): number {
         // `Esc` (`Stroke::Decline`) cancels with zero chosen
         let mut host_esc = MockHost::new(96, 26);
         host_esc.push_strokes([Stroke::Insert('y'), Stroke::Decline]);
-        let res_esc = review_fixes_interactively(&mut host_esc, &items).expect("esc");
+        let res_esc = review_fixes_interactively(&mut host_esc, &ws, &[], &items).expect("esc");
         assert!(res_esc.cancelled);
         assert!(res_esc.chosen.is_empty());
 
         // `Ctrl-C` (`Stroke::Interrupt`) aborts with error
         let mut host_int = MockHost::new(96, 26);
         host_int.push_stroke(Stroke::Interrupt);
-        let err_int = review_fixes_interactively(&mut host_int, &items).unwrap_err();
+        let err_int = review_fixes_interactively(&mut host_int, &ws, &[], &items).unwrap_err();
         assert!(err_int.contains("interrupted"), "{err_int}");
 
         // UnexpectedEof returns error
         let mut host_eof = MockHost::new(96, 26).with_eof_on_empty(true);
-        let err_eof = review_fixes_interactively(&mut host_eof, &items).unwrap_err();
+        let err_eof = review_fixes_interactively(&mut host_eof, &ws, &[], &items).unwrap_err();
         assert!(err_eof.contains("failed"), "{err_eof}");
+    }
+
+    /// A project where removing `legacy` needs `src/stale.ts`, the only
+    /// file that imports it, deleted with it.
+    pub(crate) const NEEDS_STALE: [(&str, &str); 4] = [
+        (
+            "package.json",
+            "{\n  \"name\": \"needs\",\n  \"private\": true,\n  \"main\": \"src/main.ts\"\n}\n",
+        ),
+        (
+            "src/main.ts",
+            "import { other } from './h';\n\nexport function main(): number {\n  return other();\n}\n",
+        ),
+        (
+            "src/h.ts",
+            "export function other(): number {\n  return 3;\n}\n\n\
+             export function legacy(): number {\n  return 5;\n}\n",
+        ),
+        (
+            "src/stale.ts",
+            "import { legacy } from './h';\n\nexport function stale(): number {\n  return legacy();\n}\n",
+        ),
+    ];
+
+    #[test]
+    fn review_fixes_interactively_asks_nothing_about_a_fix_whose_dependency_was_skipped() {
+        let ws = Kndo::from_memory(NEEDS_STALE).expect("workspace");
+        let report = ws.check(kndo::analyze::CheckOptions::default());
+        let fixes = ws
+            .plan_fixes_for_report(&report, &FixOptions::default())
+            .expect("plan fixes");
+        let mut items = Proposal::from_fixes(&ws, &report, &fixes).expect("proposals");
+        // The file first, then the function only it imports.
+        items.sort_by_key(|p| p.fix.title.contains("legacy"));
+        let titles: Vec<&str> = items.iter().map(|p| p.fix.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "delete unused file `src/stale.ts`",
+                "remove unused function `legacy`"
+            ]
+        );
+        let mut host = MockHost::new(96, 26);
+        host.push_strokes([Stroke::Insert('n')]);
+        let run = TestDriver::run_interact(host, |h| {
+            Ok(review_fixes_interactively(h, &ws, &report.findings, &items).expect("n"))
+        })
+        .expect("run n");
+        assert_eq!(run.scrollback().len(), 1, "one card asked");
+        let review = run.into_result().expect("n result");
+        assert!(review.chosen.is_empty());
+        assert_eq!(review.user_skipped.len(), 1);
+        let skipped: Vec<(&str, &str)> = review
+            .skipped
+            .iter()
+            .map(|skip| (skip.title.as_str(), skip.reason.as_str()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [(
+                "remove unused function `legacy`",
+                "needs the fix for `src/stale.ts`, which is not written"
+            )]
+        );
     }
 
     #[test]
     fn review_fixes_interactively_a_then_q_applies_trailing_safe_and_skips_unsafe() {
+        let ws = sample_ts_workspace();
         let mut items = proposals();
         // Reorder to [Safe, Unsafe, Safe]
         items.swap(1, 2);
@@ -1748,7 +1864,7 @@ export function helperUsed(): number {
         let mut host_aq = MockHost::new(96, 26);
         host_aq.push_strokes([Stroke::Insert('a'), Stroke::Insert('q')]);
         let run_aq = TestDriver::run_interact(host_aq, |h| {
-            Ok(review_fixes_interactively(h, &items).expect("a then q"))
+            Ok(review_fixes_interactively(h, &ws, &[], &items).expect("a then q"))
         })
         .expect("run a_q");
         let res_aq = run_aq.into_result().expect("a_q result");
@@ -1764,7 +1880,7 @@ export function helperUsed(): number {
         // `y` on Safe[0], then `q` on Unsafe[1] -> only Safe[0] chosen; Unsafe[1] and Safe[2] skipped
         let mut host_yq = MockHost::new(96, 26);
         host_yq.push_strokes([Stroke::Insert('y'), Stroke::Insert('q')]);
-        let res_yq = review_fixes_interactively(&mut host_yq, &items).expect("y then q");
+        let res_yq = review_fixes_interactively(&mut host_yq, &ws, &[], &items).expect("y then q");
         assert!(res_yq.quit_early);
         assert_eq!(res_yq.chosen.len(), 1);
         assert_eq!(res_yq.user_skipped.len(), 2);
@@ -1772,7 +1888,8 @@ export function helperUsed(): number {
         // `a` on Safe[0], then `Esc` on Unsafe[1] -> cancelled, 0 chosen
         let mut host_a_esc = MockHost::new(96, 26);
         host_a_esc.push_strokes([Stroke::Insert('a'), Stroke::Decline]);
-        let res_a_esc = review_fixes_interactively(&mut host_a_esc, &items).expect("a then esc");
+        let res_a_esc =
+            review_fixes_interactively(&mut host_a_esc, &ws, &[], &items).expect("a then esc");
         assert!(res_a_esc.cancelled);
         assert!(res_a_esc.chosen.is_empty());
         assert!(res_a_esc.user_skipped.is_empty());
@@ -1780,7 +1897,7 @@ export function helperUsed(): number {
         // `a` on Safe[0], then `Ctrl-C` on Unsafe[1] -> interrupted error
         let mut host_a_int = MockHost::new(96, 26);
         host_a_int.push_strokes([Stroke::Insert('a'), Stroke::Interrupt]);
-        let err_a_int = review_fixes_interactively(&mut host_a_int, &items).unwrap_err();
+        let err_a_int = review_fixes_interactively(&mut host_a_int, &ws, &[], &items).unwrap_err();
         assert!(err_a_int.contains("interrupted"), "{err_a_int}");
     }
 }

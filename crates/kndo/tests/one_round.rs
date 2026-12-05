@@ -68,7 +68,9 @@ fn one_round(files: &[(&str, &str)], include_unsafe: bool) -> Round {
         ..FixOptions::default()
     };
     let fixes = ws.plan_fixes_for_report(&first, &opts).unwrap();
-    let written = ws.apply_selected_fixes(&fixes, false).unwrap();
+    let written = ws
+        .apply_selected_fixes(&first.findings, &fixes, false)
+        .unwrap();
     let edited = open(dir.path());
     let second = edited.check(CheckOptions::default());
     let after = import_bindings(&edited);
@@ -693,6 +695,76 @@ fn typescript_a_symbol_an_import_names_goes_only_with_the_import() {
     assert_eq!(legacy.depends_on, std::slice::from_ref(&stale.id));
     assert!(safe.wrote_fix_for("src/stale.ts"));
     assert!(safe.wrote_fix_for("src/h.ts#legacy"));
+}
+
+/// The rule holds at write time: a fix is written only with the fixes that
+/// remove what it depends on, so when the fix that deletes `src/stale.ts`
+/// is not among those written, the fix that removes the `legacy` it imports
+/// is not written either, and the run says what it needed.
+#[test]
+fn typescript_a_fix_is_written_only_with_what_it_depends_on() {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, text) in [
+        (
+            "package.json",
+            "{\n  \"name\": \"one-round\",\n  \"private\": true,\n  \"main\": \"src/main.ts\"\n}\n",
+        ),
+        (
+            "src/main.ts",
+            "import { other } from './h';\n\nexport function main(): number {\n  return other();\n}\n",
+        ),
+        (
+            "src/h.ts",
+            "export function other(): number {\n  return 3;\n}\n\n\
+             export function legacy(): number {\n  return 5;\n}\n",
+        ),
+        (
+            "src/stale.ts",
+            "import { legacy } from './h';\n\nexport function stale(): number {\n  return legacy();\n}\n",
+        ),
+    ] {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let ws = open(dir.path());
+    let report = ws.check(CheckOptions::default());
+    let fixes = ws
+        .plan_fixes_for_report(&report, &FixOptions::default())
+        .unwrap();
+    let id_of = |rendered: &str| {
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.subject.render() == rendered);
+        finding.unwrap().id.clone()
+    };
+    let (stale, legacy) = (id_of("src/stale.ts"), id_of("src/h.ts#legacy"));
+    assert!(fixes.iter().any(|fix| fix.finding_id == legacy));
+    let without_stale: Vec<Fix> = fixes
+        .into_iter()
+        .filter(|fix| fix.finding_id != stale)
+        .collect();
+    for dry_run in [true, false] {
+        let outcome = ws
+            .apply_selected_fixes(&report.findings, &without_stale, dry_run)
+            .unwrap();
+        assert!(outcome.applied.is_empty(), "{outcome:?}");
+        let skipped: Vec<(&FindingId, &str)> = outcome
+            .skipped
+            .iter()
+            .map(|skip| (&skip.finding_id, skip.reason.as_str()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [(
+                &legacy,
+                "needs the fix for `src/stale.ts`, which is not written"
+            )]
+        );
+    }
+    let h = std::fs::read_to_string(dir.path().join("src/h.ts")).unwrap();
+    assert!(h.contains("legacy"), "{h}");
 }
 
 /// unused × unused: a type used through a re-export keeps the module it is

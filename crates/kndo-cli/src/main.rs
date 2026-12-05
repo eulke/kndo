@@ -737,6 +737,7 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                     }
                 }
                 let mut quit_early = false;
+                let mut unasked = Vec::new();
                 let chosen = match host.as_mut() {
                     None => fix_round.eligible.clone(),
                     Some(host) => {
@@ -745,7 +746,12 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                             &fix_round.report,
                             &fix_round.eligible,
                         )?;
-                        let review = views::fix::review_fixes_interactively(host, &proposals)?;
+                        let review = views::fix::review_fixes_interactively(
+                            host,
+                            &ws,
+                            &fix_round.report.findings,
+                            &proposals,
+                        )?;
                         if review.cancelled && round == 1 {
                             emit_fix_cancelled(ctx)?;
                             return Ok(false);
@@ -761,12 +767,14 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                         }
                         user_skipped.extend(review.user_skipped);
                         quit_early = review.quit_early;
+                        unasked = review.skipped;
                         review.chosen
                     }
                 };
-                let written = ws
-                    .apply_selected_fixes(&chosen, dry_run)
+                let mut written = ws
+                    .apply_selected_fixes(&fix_round.report.findings, &chosen, dry_run)
                     .map_err(|e| e.to_string())?;
+                written.skipped.extend(unasked);
                 if page {
                     let applied: HashSet<&FindingId> =
                         written.applied.iter().map(|fix| &fix.finding_id).collect();

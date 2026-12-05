@@ -17,7 +17,7 @@ pub use config::{ProjectConfig, parse_project_config, parse_rule_pack};
 #[cfg(feature = "analyze")]
 pub use fix::{
     FixOptions, FixPreview, FixVerification, LineDelta, SyntaxErrors, certain_enough_to_edit,
-    used_importers,
+    dependency_fixes, drop_fixes_missing_dependencies, used_importers,
 };
 #[cfg(feature = "analyze")]
 pub use keep::{KeepPlan, KeepRefused};
@@ -691,14 +691,16 @@ impl Workspace {
         fix::apply_fixes(self, opts, dry_run)
     }
 
-    /// Apply a caller-selected subset of planned `Fix`es (used by interactive confirmation flows).
+    /// Write `fixes`, planned from `findings`, each only with the fixes that
+    /// remove what it depends on (see [`fix::apply_selected_fixes`]).
     #[cfg(feature = "analyze")]
     pub fn apply_selected_fixes(
         &self,
+        findings: &[Finding],
         fixes: &[Fix],
         dry_run: bool,
     ) -> Result<FixOutcome, KndoError> {
-        fix::apply_selected_fixes(self, fixes, dry_run)
+        fix::apply_selected_fixes(self, findings, fixes, dry_run)
     }
 
     /// Preview the unified diff for one planned `Fix` without touching disk.
