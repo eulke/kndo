@@ -86,3 +86,38 @@ pub struct FixOutcome {
     pub files_deleted: Vec<ProjectPath>,
     pub unified_diff: String,
 }
+
+impl FixOutcome {
+    /// Folds in `round`, cascade iteration `iteration`, written after this
+    /// outcome: its fixes, its skips, the files it touched (a file it deleted
+    /// is no longer counted as modified) and its diff. A round that wrote
+    /// nothing adds only its skips and leaves `iterations` alone. Returns
+    /// whether the round wrote anything, so a cascade knows to stop.
+    pub fn absorb(&mut self, round: FixOutcome, iteration: u32) -> bool {
+        if round.applied.is_empty() {
+            self.skipped.extend(round.skipped);
+            return false;
+        }
+        self.iterations = iteration;
+        self.applied.extend(round.applied);
+        self.skipped.extend(round.skipped);
+        let mut modified: std::collections::BTreeSet<ProjectPath> =
+            self.files_modified.drain(..).collect();
+        let mut deleted: std::collections::BTreeSet<ProjectPath> =
+            self.files_deleted.drain(..).collect();
+        modified.extend(round.files_modified);
+        for path in round.files_deleted {
+            modified.remove(&path);
+            deleted.insert(path);
+        }
+        self.files_modified = modified.into_iter().collect();
+        self.files_deleted = deleted.into_iter().collect();
+        if !round.unified_diff.is_empty() {
+            if !self.unified_diff.is_empty() && !self.unified_diff.ends_with('\n') {
+                self.unified_diff.push('\n');
+            }
+            self.unified_diff.push_str(&round.unified_diff);
+        }
+        true
+    }
+}

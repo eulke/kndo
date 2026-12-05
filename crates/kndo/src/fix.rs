@@ -193,41 +193,17 @@ pub fn apply_fixes(
     }
 
     let root = ws.root_dir().ok_or(KndoError::NoDiskRoot)?;
-    let max_iter = opts.max_iterations.max(1);
-    let mut all_modified: BTreeSet<ProjectPath> = outcome.files_modified.iter().cloned().collect();
-    let mut all_deleted: BTreeSet<ProjectPath> = outcome.files_deleted.iter().cloned().collect();
-
-    for iter in 2..=max_iter {
+    for iter in 2..=opts.max_iterations.max(1) {
         let next_ws = rebuild_disk_workspace(root, ws)?;
         let next_fixes = plan_fixes(&next_ws, opts)?;
         if next_fixes.is_empty() {
             break;
         }
         let round = apply_selected_fixes(&next_ws, &next_fixes, false)?;
-        if round.applied.is_empty() {
-            outcome.skipped.extend(round.skipped);
+        if !outcome.absorb(round, iter) {
             break;
         }
-        outcome.iterations = iter;
-        outcome.applied.extend(round.applied);
-        outcome.skipped.extend(round.skipped);
-        for p in round.files_modified {
-            all_modified.insert(p);
-        }
-        for p in round.files_deleted {
-            all_modified.remove(&p);
-            all_deleted.insert(p);
-        }
-        if !round.unified_diff.is_empty() {
-            if !outcome.unified_diff.is_empty() && !outcome.unified_diff.ends_with('\n') {
-                outcome.unified_diff.push('\n');
-            }
-            outcome.unified_diff.push_str(&round.unified_diff);
-        }
     }
-
-    outcome.files_modified = all_modified.into_iter().collect();
-    outcome.files_deleted = all_deleted.into_iter().collect();
     Ok(outcome)
 }
 

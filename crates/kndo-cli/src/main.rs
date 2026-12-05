@@ -10,7 +10,7 @@ use kndo::{
     FixSafety, FixVerification, GitSource, Kndo, ProjectPath, RulePack, Severity, Workspace,
     format, rule_packs,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -686,171 +686,75 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
             packs,
         } => {
             let t0 = Instant::now();
-            let check_opts = parse_check_options(only.as_deref())?;
+            let check_options = parse_check_options(only.as_deref())?;
             let cli_packs = load_cli_packs(&packs)?;
             let mut ws = open_workspace_with_packs(&path, ctx.no_cache, cli_packs)?;
-            let only_paths = if let Some(ref since_ref) = since {
-                let root = ws
-                    .root_dir()
-                    .ok_or_else(|| "--since requires a disk-backed git repository".to_string())?;
-                Some(kndo::git_changed_files(root, since_ref).map_err(|e| e.to_string())?)
-            } else {
-                None
+            let only_paths = match since {
+                Some(ref since_ref) => {
+                    let root = ws.root_dir().ok_or_else(|| {
+                        "--since requires a disk-backed git repository".to_string()
+                    })?;
+                    Some(kndo::git_changed_files(root, since_ref).map_err(|e| e.to_string())?)
+                }
+                None => None,
             };
-            let min_conf = min_confidence.into_confidence();
-            let fix_opts = FixOptions {
-                check_options: clone_check_options(&check_opts),
-                min_confidence: min_conf,
+            let planning = Planning {
+                check_options,
+                min_confidence: min_confidence.into_confidence(),
+                only_paths,
                 include_unsafe,
                 delete_files: !no_delete_files,
-                cascade,
-                max_iterations: 10,
-                only_paths: only_paths.clone(),
             };
 
-            let PlannedFixSplit {
-                eligible: planned,
-                mut gated_unsafe,
-                finding_by_id,
-            } = plan_fix_split(
-                &ws,
-                &check_opts,
-                min_conf,
-                only_paths.as_ref(),
-                include_unsafe,
-                !no_delete_files,
-            )?;
-
+            let mut plan = planning.plan(&ws)?;
+            let mut host = interactive.then(|| CrosstermHost::detect().with_color(ctx.color));
+            let mut outcome = FixOutcome::default();
             let mut user_skipped: Vec<(ProjectPath, String)> = Vec::new();
-            let outcome = if interactive {
-                if planned.is_empty() {
-                    ws.apply_selected_fixes(&[], dry_run)
-                        .map_err(|e| e.to_string())?
-                } else {
-                    let items = build_interactive_items(&ws, &planned, &finding_by_id)?;
-                    let mut host = CrosstermHost::detect().with_color(ctx.color);
-                    let review = views::fix::review_fixes_interactively(&mut host, &items)?;
-                    if review.cancelled {
-                        match ctx.format {
-                            OutputFormat::Json => {
-                                let empty = FixOutcome {
-                                    dry_run: true,
-                                    iterations: 1,
-                                    ..FixOutcome::default()
-                                };
-                                write_json(serde_json::to_string_pretty(&empty))?;
-                            }
-                            _ => {
-                                let doc = Doc::new().with(surco_core::components::Noted::new(
-                                    surco_core::Mark::Caution,
-                                    "cancelled interactive fix review; no files modified",
-                                ));
-                                emit_doc(&doc, ctx.format, ctx.color, "kndo fix")?;
-                            }
-                        }
-                        return Ok(false);
-                    }
-                    user_skipped.extend(review.user_skipped);
-                    let mut outcome = ws
-                        .apply_selected_fixes(&review.chosen, dry_run)
-                        .map_err(|e| e.to_string())?;
-
-                    if cascade && !dry_run && !review.quit_early && !review.chosen.is_empty() {
-                        let mut all_modified: BTreeSet<ProjectPath> =
-                            outcome.files_modified.iter().cloned().collect();
-                        let mut all_deleted: BTreeSet<ProjectPath> =
-                            outcome.files_deleted.iter().cloned().collect();
-                        for iter in 2..=fix_opts.max_iterations {
-                            ws = ws.reopen_after_edits().map_err(|e| e.to_string())?;
-                            let PlannedFixSplit {
-                                eligible: next_planned,
-                                gated_unsafe: next_gated,
-                                finding_by_id: next_findings,
-                            } = plan_fix_split(
-                                &ws,
-                                &check_opts,
-                                min_conf,
-                                only_paths.as_ref(),
-                                include_unsafe,
-                                !no_delete_files,
-                            )?;
-                            gated_unsafe = next_gated;
-                            if next_planned.is_empty() {
-                                break;
-                            }
-                            let next_items =
-                                build_interactive_items(&ws, &next_planned, &next_findings)?;
-                            let next_review =
-                                views::fix::review_fixes_interactively(&mut host, &next_items)?;
-                            if next_review.cancelled {
-                                for f in &next_planned {
-                                    let p = f
-                                        .ops
-                                        .first()
-                                        .map(|op| op.path().clone())
-                                        .unwrap_or_else(|| ProjectPath::new(""));
-                                    user_skipped.push((p, f.title.clone()));
-                                }
-                                break;
-                            }
-                            user_skipped.extend(next_review.user_skipped);
-                            if next_review.chosen.is_empty() {
-                                break;
-                            }
-                            let round = ws
-                                .apply_selected_fixes(&next_review.chosen, false)
-                                .map_err(|e| e.to_string())?;
-                            outcome.iterations = iter;
-                            outcome.applied.extend(round.applied);
-                            outcome.skipped.extend(round.skipped);
-                            for p in round.files_modified {
-                                all_modified.insert(p);
-                            }
-                            for p in round.files_deleted {
-                                all_modified.remove(&p);
-                                all_deleted.insert(p);
-                            }
-                            if !round.unified_diff.is_empty() {
-                                if !outcome.unified_diff.is_empty()
-                                    && !outcome.unified_diff.ends_with('\n')
-                                {
-                                    outcome.unified_diff.push('\n');
-                                }
-                                outcome.unified_diff.push_str(&round.unified_diff);
-                            }
-                            if next_review.quit_early {
-                                break;
-                            }
-                        }
-                        outcome.files_modified = all_modified.into_iter().collect();
-                        outcome.files_deleted = all_deleted.into_iter().collect();
-                    }
-                    outcome
-                }
-            } else if cascade && !dry_run {
-                let outcome = ws
-                    .apply_fixes(&fix_opts, false)
-                    .map_err(|e| e.to_string())?;
-                if !include_unsafe
-                    && !outcome.applied.is_empty()
-                    && ctx.format != OutputFormat::Json
-                {
+            for round in 1..=MAX_FIX_ROUNDS {
+                if round > 1 {
                     ws = ws.reopen_after_edits().map_err(|e| e.to_string())?;
-                    let split = plan_fix_split(
-                        &ws,
-                        &check_opts,
-                        min_conf,
-                        only_paths.as_ref(),
-                        false,
-                        !no_delete_files,
-                    )?;
-                    gated_unsafe = split.gated_unsafe;
+                    plan = planning.plan(&ws)?;
+                    if plan.eligible.is_empty() {
+                        break;
+                    }
                 }
-                outcome
-            } else {
-                ws.apply_selected_fixes(&planned, dry_run)
-                    .map_err(|e| e.to_string())?
-            };
+                let mut quit_early = false;
+                let chosen = match host.as_mut() {
+                    None => plan.eligible.clone(),
+                    Some(host) => {
+                        let items = build_interactive_items(&ws, &plan)?;
+                        let review = views::fix::review_fixes_interactively(host, &items)?;
+                        if review.cancelled && round == 1 {
+                            emit_fix_cancelled(ctx)?;
+                            return Ok(false);
+                        }
+                        if review.cancelled {
+                            user_skipped.extend(
+                                plan.eligible
+                                    .iter()
+                                    .map(|fix| (fix_path(fix), fix.title.clone())),
+                            );
+                            break;
+                        }
+                        user_skipped.extend(review.user_skipped);
+                        quit_early = review.quit_early;
+                        review.chosen
+                    }
+                };
+                let written = ws
+                    .apply_selected_fixes(&chosen, dry_run)
+                    .map_err(|e| e.to_string())?;
+                let wrote = match round {
+                    1 => {
+                        outcome = written;
+                        !outcome.applied.is_empty()
+                    }
+                    _ => outcome.absorb(written, round),
+                };
+                if dry_run || !cascade || quit_early || !wrote {
+                    break;
+                }
+            }
 
             match ctx.format {
                 OutputFormat::Json => write_json(serde_json::to_string_pretty(&outcome))?,
@@ -858,7 +762,7 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                     let manifest_labels = collect_manifest_labels(&ws, &outcome);
                     let summary_ctx = views::fix::FixSummaryCtx {
                         include_unsafe,
-                        gated_unsafe,
+                        gated_unsafe: plan.gated_unsafe,
                         user_skipped,
                         manifest_labels,
                     };
@@ -1114,73 +1018,99 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
     }
 }
 
-struct PlannedFixSplit {
-    eligible: Vec<Fix>,
-    gated_unsafe: Vec<Fix>,
-    finding_by_id: HashMap<FindingId, Finding>,
-}
+/// The most rounds `kndo fix --cascade` writes before it stops.
+const MAX_FIX_ROUNDS: u32 = 10;
 
-fn plan_fix_split(
-    ws: &Workspace,
-    check_opts: &CheckOptions,
+/// The flags that decide which fixes `kndo fix` plans.
+struct Planning {
+    check_options: CheckOptions,
     min_confidence: Confidence,
-    only_paths: Option<&HashSet<ProjectPath>>,
+    only_paths: Option<HashSet<ProjectPath>>,
     include_unsafe: bool,
     delete_files: bool,
-) -> Result<PlannedFixSplit, String> {
-    let mut report = ws.check(clone_check_options(check_opts));
-    kndo::filter_report_by_confidence(&mut report, min_confidence);
-    if let Some(paths) = only_paths {
-        kndo::filter_report_by_paths(&mut report, paths);
+}
+
+/// One round of `kndo fix`: the findings it read, the fixes this run may
+/// write, and the unsafe fixes it leaves out without `--unsafe`.
+struct Plan {
+    report: kndo::Report,
+    eligible: Vec<Fix>,
+    gated_unsafe: Vec<Fix>,
+}
+
+impl Planning {
+    fn plan(&self, ws: &Workspace) -> Result<Plan, String> {
+        let mut report = ws.check(clone_check_options(&self.check_options));
+        kndo::filter_report_by_confidence(&mut report, self.min_confidence);
+        if let Some(paths) = &self.only_paths {
+            kndo::filter_report_by_paths(&mut report, paths);
+        }
+        let every_fix = FixOptions {
+            check_options: clone_check_options(&self.check_options),
+            min_confidence: self.min_confidence,
+            include_unsafe: true,
+            delete_files: self.delete_files,
+            cascade: false,
+            max_iterations: 1,
+            only_paths: self.only_paths.clone(),
+        };
+        let (eligible, gated_unsafe) = ws
+            .plan_fixes_for_report(&report, &every_fix)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .partition(|fix| fix.safety == FixSafety::Safe || self.include_unsafe);
+        Ok(Plan {
+            report,
+            eligible,
+            gated_unsafe,
+        })
     }
-    let all_opts = FixOptions {
-        check_options: clone_check_options(check_opts),
-        min_confidence,
-        include_unsafe: true,
-        delete_files,
-        cascade: false,
-        max_iterations: 1,
-        only_paths: only_paths.cloned(),
-    };
-    let all_fixes = ws
-        .plan_fixes_for_report(&report, &all_opts)
-        .map_err(|e| e.to_string())?;
-    let finding_by_id: HashMap<FindingId, Finding> = report
-        .findings
-        .into_iter()
-        .map(|f| (f.id.clone(), f))
-        .collect();
-    let mut eligible = Vec::new();
-    let mut gated_unsafe = Vec::new();
-    for fix in all_fixes {
-        if fix.safety == FixSafety::Safe || include_unsafe {
-            eligible.push(fix);
-        } else {
-            gated_unsafe.push(fix);
+}
+
+/// The file a fix edits first, which names it to the reader.
+fn fix_path(fix: &Fix) -> ProjectPath {
+    fix.ops
+        .first()
+        .map(|op| op.path().clone())
+        .unwrap_or_else(|| ProjectPath::new(""))
+}
+
+fn emit_fix_cancelled(ctx: &RunCtx) -> Result<(), String> {
+    match ctx.format {
+        OutputFormat::Json => {
+            let empty = FixOutcome {
+                dry_run: true,
+                iterations: 1,
+                ..FixOutcome::default()
+            };
+            write_json(serde_json::to_string_pretty(&empty))
+        }
+        _ => {
+            let doc = Doc::new().with(surco_core::components::Noted::new(
+                surco_core::Mark::Caution,
+                "cancelled interactive fix review; no files modified",
+            ));
+            emit_doc(&doc, ctx.format, ctx.color, "kndo fix")
         }
     }
-    Ok(PlannedFixSplit {
-        eligible,
-        gated_unsafe,
-        finding_by_id,
-    })
 }
 
 fn build_interactive_items(
     ws: &Workspace,
-    planned: &[Fix],
-    finding_by_id: &HashMap<FindingId, Finding>,
+    plan: &Plan,
 ) -> Result<Vec<(Fix, surco_cli::interact::DiffFix)>, String> {
-    let total = planned.len();
+    let finding_by_id: HashMap<&FindingId, &Finding> =
+        plan.report.findings.iter().map(|f| (&f.id, f)).collect();
+    let total = plan.eligible.len();
     let mut items = Vec::with_capacity(total);
-    for (idx, fix) in planned.iter().enumerate() {
+    for (idx, fix) in plan.eligible.iter().enumerate() {
         let preview = ws.inspect_fix(fix).map_err(|e| e.to_string())?;
         let df = views::fix::build_diff_fix(
             idx,
             total,
             fix,
             &preview,
-            finding_by_id.get(&fix.finding_id),
+            finding_by_id.get(&fix.finding_id).copied(),
         );
         items.push((fix.clone(), df));
     }
