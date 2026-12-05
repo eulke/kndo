@@ -23,6 +23,10 @@ crates/kndo-mcp        Thin stdio MCP server (`kndo-mcp`) with live incremental 
 
 This rule is enforced on every PR by `crates/kndo/tests/architecture_guard.rs`.
 
+### Safe Rust
+
+Every crate inherits the lints in the root [`Cargo.toml`](Cargo.toml)'s `[workspace.lints]` with `[lints] workspace = true`. They forbid `unsafe` and deny production code that can panic or exit. When clippy flags a line, rewrite it so it cannot panic. Where an invariant really holds, state it with `#[expect(clippy::<lint>, reason = "<the invariant>")]` on the smallest item that needs it. Tests are exempt through the root [`clippy.toml`](clippy.toml), and each file in `crates/*/tests/` starts with `#![cfg(test)]` so clippy treats its helpers as test code too. `architecture_guard.rs` fails for a crate that does not inherit the lints.
+
 ---
 
 ## Toolchain & Local Verification
