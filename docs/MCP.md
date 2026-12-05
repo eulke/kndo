@@ -38,12 +38,12 @@ If `kndo-mcp` is installed to `~/.local/bin` and your GUI editor doesn't inherit
 
 | Tool | Arguments | Purpose |
 |---|---|---|
-| `check` | `path?`, `only?`, `min_confidence?`, `since?` | Run static analysis checks (supports all 15 checks including `boundary`, `metric`, `pattern`, emitting `{check}/{rule_id}`) |
+| `check` | `path?`, `only?`, `min_confidence?`, `since?` | Run static analysis checks (supports all 15 checks including `boundary`, `metric`, `pattern`, emitting `{check}/{rule_id}`); says when kndo found no entry point, so only code nothing refers to is reported unused |
 | `plan_fixes` | `path?`, `include_unsafe?`, `delete_files?`, `only?`, `since?`, `min_confidence?` | Preview deterministic fixes and unified diff without touching disk |
 | `apply_fixes` | `path?`, `include_unsafe?`, `delete_files?`, `only?`, `since?`, `min_confidence?` | Apply the deterministic fixes planned from one analysis, each with the Tree-sitter syntax guard and only with the fixes it depends on, through the same calls as `kndo fix`; a write that fails partway puts back every file it already changed and returns an error naming the file |
 | `packs` | `path?` | List built-in rule pack catalog and local `.kndo/packs/*.toml` packs with `[detected]` / `[active]` / `[local]` status |
 | `packs_inspect` | `id`, `path?` | Inspect a built-in or local rule pack (DAG inheritance chain, origin, and rules summary) |
-| `health` | `path?` | File/symbol counts, dead-code totals, cycles, and resolution accuracy |
+| `health` | `path?` | File/symbol counts, the files reached from an entry point (`live_files`), dead-code totals, cycles, and resolution accuracy |
 | `find` | `query`, `path?`, `kind?`, `limit?` | Search files and symbols by name |
 | `describe` | `selector`, `path?` | Inspect one file or symbol (`path`, `path#name`, `path#Owner.name`) |
 | `uses` | `selector`, `path?` | Direct outgoing dependencies of a file or symbol |

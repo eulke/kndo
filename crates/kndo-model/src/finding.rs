@@ -401,10 +401,23 @@ pub fn sort_findings(findings: &mut [Finding]) {
 pub struct Health {
     pub files: u64,
     pub symbols: u64,
+    /// The files the liveness flood reached from the project's entry points.
+    /// Zero with files present means kndo found no entry point, so any
+    /// reference counts as use and only code nothing refers to is unused.
+    #[serde(default)]
+    pub live_files: u64,
     pub unused_files: u64,
     pub unused_symbols: u64,
     pub cycles: u64,
     pub resolution: ResolutionStats,
+}
+
+impl Health {
+    /// Whether the project has files and the flood reached none of them
+    /// (see [`Health::live_files`]).
+    pub fn found_no_entry(&self) -> bool {
+        self.files > 0 && self.live_files == 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

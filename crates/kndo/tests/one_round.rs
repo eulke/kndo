@@ -6,7 +6,9 @@
 //! removed. Nothing new, nothing else missing, and no fix removes what code
 //! that stays still uses, nor leaves an import that stays naming nothing.
 //! Each project pairs a fix with the checks its edit could change, and runs
-//! as `kndo fix` and as `kndo fix --unsafe`.
+//! as `kndo fix` and as `kndo fix --unsafe`. It holds only where kndo finds
+//! an entry point: without one any reference counts as use, so code only
+//! removed code used first shows in the second analysis.
 #![cfg(test)]
 
 use kndo::analyze::CheckOptions;

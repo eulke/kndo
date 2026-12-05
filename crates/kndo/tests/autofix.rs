@@ -1491,9 +1491,54 @@ fn what_is_left_keeps_a_metric_as_it_was() {
     assert_eq!(left, [metric.id]);
 }
 
-/// The plan says why each finding without a fix has none: a file this
-/// run keeps, a function whose fix needs that file gone, and a cycle kndo
-/// has no edit for.
+/// Without an entry the flood reaches no file, so any reference counts as
+/// use: the first report names only `old`, and `helper`, which only `old`
+/// calls, shows once `old` is gone. The report says so with no live file.
+#[test]
+fn without_an_entry_the_report_says_no_file_is_live() {
+    let files = [(
+        "main.py",
+        "def helper():\n    return 2\n\nclass Thing:\n    def old(self):\n        return helper()\n\nif __name__ == \"__main__\":\n    print(Thing())\n",
+    )];
+    let (dir, ws) = project(&files);
+    let report = ws.check(CheckOptions::default());
+    assert_eq!(report.health.files, 1);
+    assert_eq!(report.health.live_files, 0);
+    let named: Vec<String> = report.findings.iter().map(|f| f.subject.render()).collect();
+    assert_eq!(named, ["main.py#Thing.old"]);
+
+    let fixes = ws
+        .plan_fixes_for_report(&report, &FixOptions::default())
+        .unwrap();
+    let written = ws
+        .apply_selected_fixes(&report.findings, &fixes, false)
+        .unwrap();
+    assert!(kndo::remaining_findings(&ws, &report.findings, &written.applied).is_empty());
+    let fresh: Vec<String> = open(dir.path())
+        .check(CheckOptions::default())
+        .findings
+        .iter()
+        .map(|f| f.subject.render())
+        .collect();
+    assert_eq!(fresh, ["main.py#helper"]);
+}
+
+/// With an entry the report counts the files the flood reached.
+#[test]
+fn with_an_entry_the_report_counts_the_live_files() {
+    let (_dir, ws) = project(&[
+        (
+            "package.json",
+            r#"{"name":"rooted","private":true,"main":"src/main.ts"}"#,
+        ),
+        ("src/main.ts", "import { used } from \"./lib\";\nused();\n"),
+        ("src/lib.ts", "export function used() {}\n"),
+        ("src/stale.ts", "export function stale() {}\n"),
+    ]);
+    let health = ws.check(CheckOptions::default()).health;
+    assert_eq!((health.files, health.live_files), (3, 2));
+}
+
 /// A leak through an export that is itself reported is resolved by that
 /// finding's fix. Promoting the leaked type instead would export a type only
 /// that export exposes, which the next analysis reports as internal-only.
@@ -1566,6 +1611,9 @@ export function make(): Shape {
     );
 }
 
+/// The plan says why each finding without a fix has none: a file this
+/// run keeps, a function whose fix needs that file gone, and a cycle kndo
+/// has no edit for.
 #[test]
 fn the_plan_says_why_a_finding_has_no_fix() {
     let (_dir, ws) = project(&[

@@ -197,6 +197,7 @@ pub fn compute_health(graph: &CodeGraph, unused: &UnusedCode) -> Health {
     Health {
         files: graph.files.len() as u64,
         symbols,
+        live_files: unused.live_files() as u64,
         unused_files,
         unused_symbols,
         cycles,

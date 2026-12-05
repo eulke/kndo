@@ -56,12 +56,20 @@ pub struct UnusedCode {
     /// Index into `findings` of each unused symbol the user does not keep, and
     /// of the nearest such symbol for code nested in one.
     symbols: HashMap<SymbolId, usize>,
+    /// The files the liveness flood reached.
+    live_files: usize,
 }
 
 impl UnusedCode {
     /// Every `unused` finding, including the ones the runner then suppresses.
     pub fn findings(&self) -> &[Finding] {
         &self.findings
+    }
+
+    /// The files the liveness flood reached. With none, any reference counts
+    /// as use, so only code nothing refers to is unused.
+    pub fn live_files(&self) -> usize {
+        self.live_files
     }
 
     /// The `unused` finding that removes the code at `symbol` in `file` (`None`
@@ -183,7 +191,12 @@ pub fn compute_unused_code(
     let keeps_all = overrides.is_check_disabled(Check::Unused);
     let is_kept =
         |f: &Finding| keeps_all || is_suppressed(graph, f) || overrides.is_exempt(graph, f);
-    let has_any_live_file = graph.files.iter().any(|f| liveness.is_file_alive(f.id));
+    let live_files = graph
+        .files
+        .iter()
+        .filter(|f| liveness.is_file_alive(f.id))
+        .count();
+    let has_any_live_file = live_files > 0;
     let candidates = collect_candidates(graph, liveness, packs, has_any_live_file, &is_kept);
 
     let candidate_of: HashMap<SymbolId, usize> = candidates
@@ -396,14 +409,16 @@ pub fn compute_unused_code(
     }
 
     let candidates = propagate_confidence(candidates, &dependencies);
-    build_unused_code(
+    let mut out = build_unused_code(
         graph,
         &candidates,
         &dependencies,
         &used_importers,
         &unused,
         &is_alive_or_candidate,
-    )
+    );
+    out.live_files = live_files;
+    out
 }
 
 /// The nearest unused symbol `sid` is or is nested in, stopping at used code:
