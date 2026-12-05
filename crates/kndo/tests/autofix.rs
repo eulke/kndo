@@ -658,6 +658,46 @@ export function runA(): number {
     assert_eq!(total, report.findings.len());
 }
 
+/// kndo narrows an export only when it is certain nothing else reaches it.
+/// The analysis lowers an `internal-only` finding only through code whose
+/// own fix the planner then lacks, so the report here is lowered by hand.
+#[test]
+fn a_probable_internal_only_finding_gets_no_fix() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"narrow","private":true,"main":"src/index.ts"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/index.ts"),
+        "import { run } from './a';\nexport function main() { return run(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/a.ts"),
+        "export function helper(): number {\n  return 7;\n}\n\n\
+         export function run(): number {\n  return helper();\n}\n",
+    )
+    .unwrap();
+    let ws = open(dir.path());
+    let mut report = ws.check(CheckOptions::default());
+    let narrows = |report: &kndo::Report| {
+        ws.plan_fixes_for_report(report, &FixOptions::default())
+            .unwrap()
+            .iter()
+            .any(|fix| fix.check == Check::InternalOnly)
+    };
+    assert!(narrows(&report));
+    for finding in &mut report.findings {
+        if finding.check == Check::InternalOnly {
+            finding.confidence = kndo::Confidence::Probable;
+        }
+    }
+    assert!(!narrows(&report));
+}
+
 /// A TypeScript project with an unused method in a class, an unused
 /// dependency and a stylesheet, for the keep tests.
 fn keep_repo() -> tempfile::TempDir {
