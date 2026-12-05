@@ -1,5 +1,6 @@
 use crate::liveness::Liveness;
 use crate::packs::{ImpliedDepsIndex, OverrideSet, RuntimeOverlay};
+use crate::runner::is_suppressed;
 use crate::unused_code::{UnusedCode, dependency_names, unused_names};
 use kndo_graph::{CodeGraph, ResolvedEdge};
 use kndo_model::{
@@ -147,9 +148,15 @@ pub fn test_only(
 ///
 /// Built directly on real resolved `incoming_refs` — zero receiver-guessing heuristics!
 /// Unused code keeps nothing exported: what refers to a symbol from it, re-exports
-/// it or names it in a signature goes away with it.
-pub fn internal_only(graph: &CodeGraph, liveness: &Liveness, unused: &UnusedCode) -> Vec<Finding> {
-    let mut out = Vec::new();
+/// it or names it in a signature goes away with it. A symbol the user keeps
+/// exported, by a suppression or a `packs` exemption, keeps exposing the types
+/// in its signature.
+pub fn internal_only(
+    graph: &CodeGraph,
+    liveness: &Liveness,
+    unused: &UnusedCode,
+    packs: &[RulePack],
+) -> Vec<Finding> {
     // Pre-index symbols explicitly re-exported by name from another file (`export { X } from`,
     // `pub use foo::X`) — including transitively through intermediate barrel files — so narrowing
     // a symbol cannot break a named re-exporter's compilation.
@@ -231,7 +238,9 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness, unused: &UnusedCode
         }
     }
 
-    let mut reported: Vec<SymbolId> = Vec::new();
+    let mut found: Vec<(SymbolId, Finding)> = Vec::new();
+    // The exposers of each type found, as `exposers` gives them.
+    let mut exposed_by: HashMap<SymbolId, Vec<SymbolId>> = HashMap::new();
     for f in &graph.files {
         let in_non_prod_unit = f.unit.is_some_and(|u| {
             matches!(
@@ -316,13 +325,21 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness, unused: &UnusedCode
                         f.path
                     ),
                 );
+                let by = match sym.kind.is_type_like() {
+                    true => exposers(graph, sid),
+                    false => Vec::new(),
+                };
                 internal_only_dependencies(
                     graph,
                     unused,
                     &unused_reexports,
                     sid,
+                    &by,
                     &mut dependencies,
                 );
+                if !by.is_empty() {
+                    exposed_by.insert(sid, by);
+                }
                 if !dependencies.is_empty() {
                     finding.message = format!(
                         "{} `{}` is exported but only used inside `{}` and by {}",
@@ -333,73 +350,99 @@ pub fn internal_only(graph: &CodeGraph, liveness: &Liveness, unused: &UnusedCode
                     );
                     finding.depend_on(dependencies);
                 }
-                out.push(finding);
-                reported.push(sid);
+                found.push((sid, finding));
             }
         }
     }
-    drop_exposed_types(graph, unused, &mut reported, &mut out);
-    out
+    let overrides = OverrideSet::from_packs(packs);
+    let is_kept = |f: &Finding| is_suppressed(graph, f) || overrides.is_exempt(graph, f);
+    drop_exposed_types(unused, &is_kept, &exposed_by, found)
 }
 
-/// Drops the findings for types that an exported symbol names in its
-/// signature, unless that symbol is unused or internal-only itself, since
-/// narrowing it leaves the type unexposed: a greatest fixed point. A type
-/// such a symbol exposes depends on its finding, names it, and is never more
-/// confident than it. `reported[i]` is the subject of `out[i]`.
+/// The findings of `found`, less those for types an exported symbol exposes
+/// (see [`exposers`]) unless that symbol is unused or internal-only itself,
+/// since narrowing it leaves the type unexposed: a greatest fixed point. A
+/// symbol whose finding `is_kept` holds stays exported, so it exposes. A type
+/// an internal-only symbol exposes depends on its finding, names it, and is
+/// never more confident than it.
 fn drop_exposed_types(
-    graph: &CodeGraph,
     unused: &UnusedCode,
-    reported: &mut Vec<SymbolId>,
-    out: &mut Vec<Finding>,
-) {
-    let mut internal: HashSet<SymbolId> = reported.iter().copied().collect();
-    loop {
-        let exposed: Vec<SymbolId> = internal
-            .iter()
-            .copied()
-            .filter(|&sid| {
-                graph.symbol(sid).kind.is_type_like()
-                    && is_exposed_in_exported_api(graph, sid.file, sid.index, |s| {
-                        !internal.contains(&s) && unused.finding_for(s.file, Some(s)).is_none()
-                    })
-            })
-            .collect();
-        if exposed.is_empty() {
-            break;
-        }
-        for sid in &exposed {
-            internal.remove(sid);
+    is_kept: &impl Fn(&Finding) -> bool,
+    exposed_by: &HashMap<SymbolId, Vec<SymbolId>>,
+    found: Vec<(SymbolId, Finding)>,
+) -> Vec<Finding> {
+    let kept: HashSet<SymbolId> = found
+        .iter()
+        .filter(|(_, f)| is_kept(f))
+        .map(|&(sid, _)| sid)
+        .collect();
+    let mut internal: HashSet<SymbolId> = found.iter().map(|&(sid, _)| sid).collect();
+    let stays = |s: SymbolId, internal: &HashSet<SymbolId>| {
+        (kept.contains(&s) || !internal.contains(&s))
+            && unused.finding_for(s.file, Some(s)).is_none()
+    };
+    let mut exposes: HashMap<SymbolId, Vec<SymbolId>> = HashMap::new();
+    for (&sid, by) in exposed_by {
+        for &s in by {
+            exposes.entry(s).or_default().push(sid);
         }
     }
-    let mut kept = reported.iter().map(|sid| internal.contains(sid));
-    out.retain(|_| kept.next().unwrap_or(false));
-    reported.retain(|sid| internal.contains(sid));
-
-    let exposers: Vec<Vec<usize>> = reported
+    let mut exposed: Vec<SymbolId> = exposed_by
         .iter()
-        .map(|&sid| {
-            let exposes = |s: SymbolId| {
-                s != sid
-                    && s.file == sid.file
-                    && is_exposed_in_exported_api(graph, sid.file, sid.index, |t| t == s)
-            };
-            match graph.symbol(sid).kind.is_type_like() {
-                true => (0..reported.len())
-                    .filter(|&j| reported.get(j).is_some_and(|&s| exposes(s)))
-                    .collect(),
-                false => Vec::new(),
-            }
-        })
+        .filter(|(_, by)| by.iter().any(|&s| stays(s, &internal)))
+        .map(|(&sid, _)| sid)
         .collect();
-    for (i, on) in exposers.iter().enumerate() {
-        let on: Vec<&Finding> = on.iter().filter_map(|&j| out.get(j)).collect();
-        if on.is_empty() {
+    for sid in &exposed {
+        internal.remove(sid);
+    }
+    // A type that leaves the set and stays exposes what it names in turn.
+    while let Some(sid) = exposed.pop() {
+        if !stays(sid, &internal) {
             continue;
         }
-        let message = format!(" and exposed by {}", dependency_names(&on, "internal-only"));
-        let ids: Vec<FindingId> = on.iter().map(|f| f.id.clone()).collect();
-        if let Some(finding) = out.get_mut(i) {
+        for &t in exposes.get(&sid).into_iter().flatten() {
+            if internal.remove(&t) {
+                exposed.push(t);
+            }
+        }
+    }
+
+    let mut out: Vec<(SymbolId, Finding)> = found
+        .into_iter()
+        .filter(|(sid, _)| internal.contains(sid))
+        .collect();
+    let index: HashMap<SymbolId, usize> = out
+        .iter()
+        .enumerate()
+        .map(|(i, &(sid, _))| (sid, i))
+        .collect();
+    // The findings of the internal-only exposers of each finding's subject.
+    let exposers_of = |sid: SymbolId| -> Vec<usize> {
+        let by = exposed_by.get(&sid).into_iter().flatten();
+        let mut on: Vec<usize> = by
+            .filter(|&&s| s.file == sid.file && internal.contains(&s))
+            .filter_map(|s| index.get(s).copied())
+            .collect();
+        on.sort_unstable();
+        on.dedup();
+        on
+    };
+    let on: Vec<Vec<usize>> = out.iter().map(|&(sid, _)| exposers_of(sid)).collect();
+    for (i, on) in on.iter().enumerate() {
+        let names: Vec<&Finding> = on
+            .iter()
+            .filter_map(|&j| out.get(j))
+            .map(|(_, f)| f)
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        let message = format!(
+            " and exposed by {}",
+            dependency_names(&names, "internal-only")
+        );
+        let ids: Vec<FindingId> = names.iter().map(|f| f.id.clone()).collect();
+        if let Some((_, finding)) = out.get_mut(i) {
             finding.message.push_str(&message);
             finding.depends_on.extend(ids);
             finding.depends_on.sort();
@@ -409,13 +452,13 @@ fn drop_exposed_types(
     // Along a chain of exposers each pass lowers at least one finding.
     for _ in 0..=out.len() {
         let mut lowered = false;
-        for (i, on) in exposers.iter().enumerate() {
+        for (i, on) in on.iter().enumerate() {
             let least = on
                 .iter()
                 .filter_map(|&j| out.get(j))
-                .map(|f| f.confidence)
+                .map(|(_, f)| f.confidence)
                 .max();
-            if let (Some(least), Some(finding)) = (least, out.get_mut(i))
+            if let (Some(least), Some((_, finding))) = (least, out.get_mut(i))
                 && finding.confidence < least
             {
                 finding.confidence = least;
@@ -426,6 +469,7 @@ fn drop_exposed_types(
             break;
         }
     }
+    out.into_iter().map(|(_, f)| f).collect()
 }
 
 /// What the re-exports of an unused file reach, as `internal_only` indexes them.
@@ -437,12 +481,13 @@ struct UnusedReexports<'a> {
 
 /// Adds the `unused` findings of the unused code an `internal-only` finding for
 /// `sid` relies on: code in another file that refers to it or to a member of
-/// it, imports or re-exports it, or names it in an exported signature.
+/// it, imports or re-exports it, or is one of its `exposers`.
 fn internal_only_dependencies<'a>(
     graph: &CodeGraph,
     unused: &'a UnusedCode,
     unused_reexports: &[UnusedReexports<'a>],
     sid: SymbolId,
+    exposers: &[SymbolId],
     dependencies: &mut Vec<&'a Finding>,
 ) {
     let members = graph.type_members.get(&sid).into_iter().flatten();
@@ -467,21 +512,11 @@ fn internal_only_dependencies<'a>(
             dependencies.push(reexports.finding);
         }
     }
-    if sym.kind.is_type_like() {
-        // Only exported code can expose it, in its file or through a type edge.
-        let file = graph.file(sid.file);
-        let exposing = (0..file.ir.symbols.len())
-            .map(|j| SymbolId::new(sid.file, DeclIdx(j as u32)))
-            .chain(graph.incoming_for(sid).iter().filter_map(|e| e.from_symbol))
-            .filter(|&s| s != sid && graph.symbol(s).visibility == Visibility::Exported);
-        for s in exposing {
-            if let Some(finding) = unused.finding_for(s.file, Some(s))
-                && is_exposed_in_exported_api(graph, sid.file, sid.index, |t| t == s)
-            {
-                dependencies.push(finding);
-            }
-        }
-    }
+    dependencies.extend(
+        exposers
+            .iter()
+            .filter_map(|s| unused.finding_for(s.file, Some(*s))),
+    );
 }
 
 /// Indexes what the `Reexport` imports of `file_id` re-export: the (file, name)
@@ -671,102 +706,83 @@ fn collect_type_expr_names_simple(ty: &TypeExpr, out: &mut HashSet<String>) {
     }
 }
 
-/// True if type/interface `decl` in `file_id` is exposed in the signature, field type,
-/// trait/supertype relation, or type bound of any OTHER exported symbol in the same file
-/// (including transitively through same-file type aliases), so narrowing its visibility
-/// would break compilation / create a private-type leak.
-/// Only the exported symbols `counts` accepts expose it.
-fn is_exposed_in_exported_api(
-    graph: &CodeGraph,
-    file_id: FileId,
-    decl: DeclIdx,
-    counts: impl Fn(SymbolId) -> bool,
-) -> bool {
-    let f = graph.file(file_id);
-    let sym = &f.ir.symbols[decl.index()];
-    let name = sym.name.as_str();
-    let sid = SymbolId::new(file_id, decl);
-
-    let mut exposed_names: HashSet<String> = HashSet::new();
-    for (j, other) in f.ir.symbols.iter().enumerate() {
-        if j == decl.index()
-            || other.visibility != Visibility::Exported
-            || !counts(SymbolId::new(file_id, DeclIdx(j as u32)))
+/// The exported symbols other than type `sid` that expose it: name it in
+/// their signature, field type, supertype or bound, directly or through the
+/// file's type aliases, or refer to it as a type from the same unit. While one
+/// of them stays exported, narrowing `sid` would leak it.
+fn exposers(graph: &CodeGraph, sid: SymbolId) -> Vec<SymbolId> {
+    let f = graph.file(sid.file);
+    let name = graph.symbol(sid).name.as_str();
+    // The names each type alias of the file stands for.
+    let mut aliases: HashMap<&str, HashSet<String>> = HashMap::new();
+    for (j, alias) in f.ir.symbols.iter().enumerate() {
+        if j != sid.index.index()
+            && alias.kind == SymbolKind::Type
+            && let Some(rhs) = &alias.declared_type
         {
+            collect_type_expr_names_simple(rhs, aliases.entry(alias.name.as_str()).or_default());
+        }
+    }
+    let mut named: HashMap<usize, HashSet<String>> = HashMap::new();
+    for (j, other) in f.ir.symbols.iter().enumerate() {
+        if j == sid.index.index() || other.visibility != Visibility::Exported {
             continue;
         }
-        if let Some(t) = &other.declared_type {
-            collect_type_expr_names_simple(t, &mut exposed_names);
-        }
-        if let Some(t) = &other.return_type {
-            collect_type_expr_names_simple(t, &mut exposed_names);
-        }
-        for p in &other.params {
-            if let Some(t) = &p.ty {
-                collect_type_expr_names_simple(t, &mut exposed_names);
-            }
-        }
-        if let Some(t) = &other.owner_type {
-            collect_type_expr_names_simple(t, &mut exposed_names);
+        let names = named.entry(j).or_default();
+        let types = other.declared_type.iter().chain(&other.return_type);
+        let params = other.params.iter().filter_map(|p| p.ty.as_ref());
+        for t in types.chain(params).chain(&other.owner_type) {
+            collect_type_expr_names_simple(t, names);
         }
     }
     for rel in &f.ir.relations {
-        if rel.from != decl
-            && f.ir.symbols[rel.from.index()].visibility == Visibility::Exported
-            && counts(SymbolId::new(file_id, rel.from))
+        if let Some(names) = named.get_mut(&rel.from.index()) {
+            collect_type_expr_names_simple(&rel.target, names);
+        }
+    }
+    let reaches = |names: &HashSet<String>| {
+        let mut queue: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut seen: HashSet<&str> = queue.iter().copied().collect();
+        while let Some(n) = queue.pop() {
+            if n == name {
+                return true;
+            }
+            for next in aliases.get(n).into_iter().flatten() {
+                if seen.insert(next.as_str()) {
+                    queue.push(next.as_str());
+                }
+            }
+        }
+        false
+    };
+    let mut found: Vec<SymbolId> = named
+        .iter()
+        .filter(|(_, names)| reaches(names))
+        .map(|(&j, _)| SymbolId::new(sid.file, DeclIdx(j as u32)))
+        .collect();
+    // Bounds and annotations in generic signatures (`fn foo<C: Spawning>()`)
+    // reach the type as resolved type references.
+    for edge in graph.incoming_for(sid) {
+        if let Some(from) = edge.from_symbol
+            && from != sid
+            && graph.symbol(from).visibility == Visibility::Exported
         {
-            collect_type_expr_names_simple(&rel.target, &mut exposed_names);
-        }
-    }
-    if exposed_names.contains(name) {
-        return true;
-    }
-
-    // Expand transitive same-file type aliases referenced by exported APIs.
-    let mut queue: VecDeque<String> = exposed_names.iter().cloned().collect();
-    let mut visited: HashSet<String> = exposed_names;
-    while let Some(cur_name) = queue.pop_front() {
-        for (j, alias_sym) in f.ir.symbols.iter().enumerate() {
-            if j != decl.index()
-                && alias_sym.kind == SymbolKind::Type
-                && alias_sym.name.as_str() == cur_name
-                && let Some(rhs) = &alias_sym.declared_type
+            let from_f = graph.file(edge.from_file);
+            let is_type = from_f
+                .ir
+                .references
+                .get(edge.ref_index.index())
+                .is_some_and(|r| r.kind == RefKind::Type);
+            if is_type
+                && (edge.from_file == sid.file || (from_f.unit == f.unit && f.unit.is_some()))
             {
-                let mut next = HashSet::new();
-                collect_type_expr_names_simple(rhs, &mut next);
-                if next.contains(name) {
-                    return true;
-                }
-                for n in next {
-                    if visited.insert(n.clone()) {
-                        queue.push_back(n);
-                    }
-                }
+                found.push(from);
             }
         }
     }
-
-    // Also catch trait/interface bounds and type annotations in generic signatures
-    // (e.g. `pub fn foo<C: Spawning>(...)`) where the bound appears as a resolved `RefKind::Type`
-    // incoming edge from an exported symbol.
-    if sym.kind.is_type_like() {
-        for edge in graph.incoming_for(sid) {
-            if let Some(from_sym) = edge.from_symbol
-                && from_sym != sid
-                && graph.symbol(from_sym).visibility == Visibility::Exported
-                && counts(from_sym)
-            {
-                let from_f = graph.file(edge.from_file);
-                if (edge.from_file == file_id || (from_f.unit == f.unit && from_f.unit.is_some()))
-                    && from_f.ir.references[edge.ref_index.index()].kind == RefKind::Type
-                {
-                    return true;
-                }
-            }
-        }
-    }
-
-    false
+    found.sort();
+    found.dedup();
+    found
 }
 
 /// Detect strongly connected components (load-time import cycles) via Tarjan's algorithm.

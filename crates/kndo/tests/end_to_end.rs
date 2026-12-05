@@ -4849,3 +4849,47 @@ fn an_undeclared_package_unused_code_imports_stays_with_what_resolves_it() {
         )
     );
 }
+
+#[test]
+fn an_export_the_user_keeps_still_exposes_the_types_in_its_signature() {
+    let run = |keep: &str| {
+        format!(
+            "export interface Shape {{\n  n: number;\n}}\n{keep}\
+             export function makeShape(): Shape {{\n  return {{ n: 0 }};\n}}\n\
+             export function run(): number {{\n  return makeShape().n;\n}}\n"
+        )
+    };
+    let suppressed = run("// kndo-ignore: internal-only -- consumed by a plugin\n");
+    let exempt = run("");
+    for (run, config) in [
+        (suppressed.as_str(), ""),
+        (
+            exempt.as_str(),
+            "[overrides]\nexempt_symbols = [\"*#makeShape\"]\n",
+        ),
+    ] {
+        let ws = Kndo::from_memory([
+            (
+                "package.json",
+                r#"{"name":"fixture","private":true,"main":"src/index.ts"}"#,
+            ),
+            (
+                "src/index.ts",
+                "import { run } from './run';\nexport function main(): number {\n  return run();\n}\n",
+            ),
+            ("src/run.ts", run),
+            ("kndo.toml", config),
+        ])
+        .unwrap();
+
+        let report = ws.check(CheckOptions::default());
+
+        let internal_only: Vec<String> = report
+            .findings
+            .iter()
+            .filter(|f| f.check == Check::InternalOnly)
+            .map(|f| f.message.clone())
+            .collect();
+        assert!(internal_only.is_empty(), "{config}: {internal_only:?}");
+    }
+}

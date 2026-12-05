@@ -2668,7 +2668,7 @@ fn fn1_scoped_ambiguous_names_respects_units_visibility_ecosystems_and_modes() {
         "test-only ambiguity must NOT suppress `TestOnly` check: {test_only_res:?}"
     );
 
-    let internal_res = internal_only(&g, &liv, &compute_unused_code(&g, &liv, &[]));
+    let internal_res = internal_only(&g, &liv, &compute_unused_code(&g, &liv, &[]), &[]);
     assert!(
         internal_res
             .iter()

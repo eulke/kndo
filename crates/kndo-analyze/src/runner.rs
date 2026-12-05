@@ -81,7 +81,7 @@ pub fn run_checks(graph: &CodeGraph, opts: &CheckOptions) -> Report {
     let runs = |check| opts.checks.contains(&check) && !overrides.is_check_disabled(check);
     let not_kept = |f: &&Finding| !overrides.is_exempt(graph, f) && !is_suppressed(graph, f);
     let internal_only = match runs(Check::InternalOnly) {
-        true => checks::internal_only(graph, &liveness, &unused),
+        true => checks::internal_only(graph, &liveness, &unused, &opts.packs),
         false => Vec::new(),
     };
     let unused_dependencies = match runs(Check::UnusedDependency) {

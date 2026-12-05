@@ -1311,7 +1311,7 @@ mod tests {
 
         let liveness = compute_liveness(&fx.graph, &[]);
         let unused = compute_unused_code(&fx.graph, &liveness, &[]);
-        let internal_only = crate::checks::internal_only(&fx.graph, &liveness, &unused);
+        let internal_only = crate::checks::internal_only(&fx.graph, &liveness, &unused, &[]);
 
         let old = finding(&unused, "old").unwrap();
         let messages: Vec<(&str, &[FindingId])> = internal_only
