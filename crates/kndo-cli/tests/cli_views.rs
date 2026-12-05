@@ -650,8 +650,21 @@ fn health_init_packs_baseline_and_navigation_commands() {
     let fix_dry = run_kndo(root, &["fix", ".", "--dry-run"], &[]);
     assert!(fix_dry.status.success());
     let fix_str = String::from_utf8_lossy(&fix_dry.stdout);
-    assert!(fix_str.contains("planned"), "{fix_str}");
-    assert!(fix_str.contains("changed files"), "{fix_str}");
+    assert!(
+        fix_str.contains("acme-web · dry run · 2 safe fixes in 2 files · nothing written"),
+        "{fix_str}"
+    );
+    assert!(fix_str.contains("remove · 2 unused · −5"), "{fix_str}");
+    assert!(
+        fix_str.contains("src/auth/token.ts:5  function `unusedLegacyHelper`"),
+        "{fix_str}"
+    );
+    assert!(
+        fix_str.contains("left out · 3 unsafe fixes: kndo writes them only with --unsafe"),
+        "{fix_str}"
+    );
+    assert!(fix_str.contains("dependency `unused-pkg`"), "{fix_str}");
+    assert!(fix_str.contains("kndo fix -i"), "{fix_str}");
     assert_eq!(
         fs::read_to_string(root.join("src/auth/token.ts")).expect("read token after"),
         before_token
@@ -1485,8 +1498,8 @@ fn color_always_and_never_honored_across_all_doc_commands() {
     assert!(fix_never.status.success());
     let fix_never_out = String::from_utf8_lossy(&fix_never.stdout);
     assert!(!fix_never_out.contains('\x1b'));
-    assert!(fix_never_out.contains("planned"));
-    assert!(fix_never_out.contains("changed files"));
+    assert!(fix_never_out.contains("dry run"), "{fix_never_out}");
+    assert!(fix_never_out.contains("nothing written"), "{fix_never_out}");
 }
 
 #[test]
@@ -1899,4 +1912,115 @@ fn adversarial_raw_ansi_escapes_stripped_in_markdown_and_html() {
         !html.stdout.contains(&0x07u8),
         "raw BEL (0x07) leaked into html output"
     );
+}
+
+/// A project where `deadCaller` is the only caller of `onlyForDead`: removing
+/// the first leaves the second without a caller.
+fn create_chained_unused_repo() -> TempDir {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{
+  "name": "leaves-demo",
+  "version": "1.0.0",
+  "private": true,
+  "main": "src/main.ts"
+}
+"#,
+    )
+    .expect("write package.json");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    fs::write(
+        root.join("src/main.ts"),
+        r#"import { used } from "./lib";
+
+export function run(): number {
+  return used();
+}
+"#,
+    )
+    .expect("write main.ts");
+    fs::write(
+        root.join("src/lib.ts"),
+        r#"export function used(): number {
+  return 1;
+}
+
+export function deadCaller(): number {
+  return onlyForDead();
+}
+
+function onlyForDead(): number {
+  return 2;
+}
+"#,
+    )
+    .expect("write lib.ts");
+    dir
+}
+
+#[test]
+fn fix_write_names_the_findings_its_fixes_leave_behind() {
+    let dir = create_chained_unused_repo();
+    let root = dir.path();
+
+    let dry = run_kndo(root, &["fix", ".", "--dry-run", "--color", "never"], &[]);
+    assert!(dry.status.success());
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(
+        !dry_out.contains("what is left"),
+        "a dry run must not analyse again: {dry_out}"
+    );
+
+    let written = run_kndo(root, &["fix", ".", "--color", "never"], &[]);
+    assert!(written.status.success());
+    let out = String::from_utf8_lossy(&written.stdout);
+    let lib = fs::read_to_string(root.join("src/lib.ts")).expect("read lib.ts");
+    assert!(!lib.contains("deadCaller"), "{lib}");
+    assert!(lib.contains("onlyForDead"), "{lib}");
+
+    assert!(
+        out.contains("leaves-demo · finished · 1 fix written in 1 file"),
+        "{out}"
+    );
+    assert!(
+        out.contains("the edit parsed again with 0 syntax errors"),
+        "{out}"
+    );
+    assert!(out.contains("what is left · 1 finding: 1 warning"), "{out}");
+    assert!(
+        out.contains("1 new unused in the file `deadCaller` was removed from"),
+        "{out}"
+    );
+    assert!(
+        out.contains("src/lib.ts · unused · certain · safe fix −3"),
+        "{out}"
+    );
+    assert!(out.contains("`onlyForDead`"), "{out}");
+    assert!(
+        out.contains(
+            "kndo fix --cascade   remove that one and whatever it leaves without a caller"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn fix_cascade_says_its_rounds_and_offers_no_further_cascade() {
+    let dir = create_chained_unused_repo();
+    let root = dir.path();
+
+    let written = run_kndo(root, &["fix", ".", "--cascade", "--color", "never"], &[]);
+    assert!(written.status.success());
+    let out = String::from_utf8_lossy(&written.stdout);
+    let lib = fs::read_to_string(root.join("src/lib.ts")).expect("read lib.ts");
+    assert!(!lib.contains("onlyForDead"), "{lib}");
+
+    assert!(
+        out.contains("2 fixes written in 1 file · 2 rounds"),
+        "{out}"
+    );
+    assert!(out.contains("what is left · no findings"), "{out}");
+    assert!(!out.contains("--cascade"), "{out}");
 }

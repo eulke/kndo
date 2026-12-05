@@ -7,8 +7,8 @@
 
 use crate::views::finding_label;
 use kndo::{
-    Check, Finding, FixSafety, LineDelta, PlannedFix, ProjectPath, Severity, Subject,
-    certain_enough_to_edit,
+    Check, DeclIdx, Finding, FixSafety, LineDelta, PlannedFix, ProjectPath, Severity, Subject,
+    SymbolId, Workspace, certain_enough_to_edit,
 };
 use surco_core::figures;
 use surco_core::width::INDENT;
@@ -176,6 +176,133 @@ pub fn fix_does(check: Check) -> &'static str {
         | Check::Metric
         | Check::Pattern => "apply the planned edit",
     }
+}
+
+/// What a fix for `check` does, said as the verb that opens its group of
+/// fixes: `remove · 9 unused`.
+pub fn fix_verb(check: Check) -> &'static str {
+    match check {
+        Check::Unused | Check::UnusedDependency => "remove",
+        Check::InternalOnly => "make private",
+        Check::PrivateTypeLeak => "make public",
+        Check::Cyclic => "import as types",
+        Check::TestOnly
+        | Check::UndeclaredDependency
+        | Check::UnresolvedImport
+        | Check::VersionSkew
+        | Check::Duplicate
+        | Check::Untested
+        | Check::Crap
+        | Check::Boundary
+        | Check::Metric
+        | Check::Pattern => "edit",
+    }
+}
+
+/// Where new findings sit, said from the fixes of `check` written in their
+/// file, named by `names`, `count` of them.
+pub fn left_by(check: Check, names: &str, count: usize) -> String {
+    match check {
+        Check::Unused | Check::UnusedDependency => format!(
+            "in the file {names} {} removed from",
+            plural(count, "was", "were")
+        ),
+        Check::InternalOnly
+        | Check::PrivateTypeLeak
+        | Check::Cyclic
+        | Check::TestOnly
+        | Check::UndeclaredDependency
+        | Check::UnresolvedImport
+        | Check::VersionSkew
+        | Check::Duplicate
+        | Check::Untested
+        | Check::Crap
+        | Check::Boundary
+        | Check::Metric
+        | Check::Pattern => format!("in the file kndo edited for {names}"),
+    }
+}
+
+/// What `kndo fix --cascade` would do with `count` new safe fixes, all of
+/// `check` when it is `Some`.
+pub fn cascade_said(check: Option<Check>, count: usize) -> String {
+    let (those, they) = match count {
+        1 => ("that one".to_string(), "it"),
+        n => (format!("those {n}"), "they"),
+    };
+    match check {
+        Some(Check::Unused) => {
+            let leave = plural(count, "leaves", "leave");
+            format!("remove {those} and whatever {they} {leave} without a caller")
+        }
+        _ => format!(
+            "write {those} and whatever {they} {}",
+            plural(count, "leads to", "lead to")
+        ),
+    }
+}
+
+/// The name a finding is about: a symbol's name, a file's path, an import's
+/// specifier, a package.
+pub fn name_of(f: &Finding) -> String {
+    match &f.subject {
+        Subject::Symbol { name, .. } => name.to_string(),
+        Subject::File { path } => path.to_string(),
+        Subject::Import { specifier, .. } => specifier.to_string(),
+        Subject::Dependency { package, .. } => package.to_string(),
+        Subject::Cycle { .. } | Subject::Unit { .. } | Subject::Dir { .. } | Subject::Repo => {
+            place_of(f)
+        }
+    }
+}
+
+/// What a finding is about, its kind before its name: method `push_commit`,
+/// or the whole file. `ws` is the workspace the finding was raised in, which
+/// still holds the symbol.
+pub fn named(ws: &Workspace, f: &Finding) -> String {
+    let kind = match &f.subject {
+        Subject::File { .. } => return "the whole file".to_string(),
+        Subject::Symbol {
+            path,
+            owner,
+            name,
+            nth,
+        } => symbol_of(ws, path, owner.as_deref(), name, *nth)
+            .map(|sid| ws.graph().symbol(sid).kind.as_str())
+            .unwrap_or("symbol"),
+        Subject::Import { .. } => "import",
+        Subject::Dependency { .. } => "dependency",
+        Subject::Cycle { .. } | Subject::Unit { .. } | Subject::Dir { .. } | Subject::Repo => {
+            return name_of(f);
+        }
+    };
+    format!("{kind} `{}`", name_of(f))
+}
+
+/// The symbol a `Subject::Symbol` names: the `nth` declaration of `name`
+/// under `owner` in `path`.
+pub fn symbol_of(
+    ws: &Workspace,
+    path: &ProjectPath,
+    owner: Option<&str>,
+    name: &str,
+    nth: u32,
+) -> Option<SymbolId> {
+    let graph = ws.graph();
+    let file = graph.file_by_path(path)?;
+    file.ir
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, symbol)| symbol.name == name)
+        .map(|(at, _)| SymbolId::new(file.id, DeclIdx(at as u32)))
+        .filter(|sid| {
+            graph
+                .symbol_owner(*sid)
+                .map(|o| graph.symbol(o).name.as_str())
+                == owner
+        })
+        .nth(nth as usize)
 }
 
 /// What a check finds, said for the noted tally.

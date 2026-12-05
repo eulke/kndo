@@ -7,10 +7,9 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use kndo::analyze::{Baseline, CheckOptions, CoverageMap};
 use kndo::{
     CacheConfig, Check, Confidence, DiskSource, Finding, FindingId, Fix, FixOptions, FixOutcome,
-    FixSafety, FixVerification, GitSource, Kndo, ProjectPath, RulePack, Severity, Workspace,
-    format, rule_packs,
+    FixSafety, GitSource, Kndo, ProjectPath, RulePack, Severity, Workspace, format, rule_packs,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -706,16 +705,40 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                 delete_files: !no_delete_files,
             };
 
+            let rerun = fix_rerun(FixRerun {
+                path: &path,
+                only: parse_only(only.as_deref())?,
+                packs: &packs,
+                min_confidence: planning.min_confidence,
+                since: since.as_deref(),
+                include_unsafe,
+                no_delete_files,
+            });
+            let page = ctx.format != OutputFormat::Json;
+
             let mut plan = planning.plan(&ws)?;
+            let before = plan.report.clone();
+            let before_triage = plan.triage(&ws);
+            let gated = views::fix::Fixing::listed(&ws, &before, &before_triage, |fix| {
+                !planning.allows(fix)
+            });
+            let mut fixed: Vec<views::fix::Fixing> = Vec::new();
             let mut host = interactive.then(|| CrosstermHost::detect().with_color(ctx.color));
             let mut outcome = FixOutcome::default();
             let mut user_skipped: Vec<(ProjectPath, String)> = Vec::new();
+            // Whether `plan` was made from the project as it stands on disk.
+            let mut fresh = true;
             for round in 1..=MAX_FIX_ROUNDS {
+                let mut round_triage = None;
                 if round > 1 {
                     ws = ws.reopen_after_edits().map_err(|e| e.to_string())?;
                     plan = planning.plan(&ws)?;
+                    fresh = true;
                     if plan.eligible.is_empty() {
                         break;
+                    }
+                    if page {
+                        round_triage = Some(plan.triage(&ws));
                     }
                 }
                 let mut quit_early = false;
@@ -744,6 +767,18 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                 let written = ws
                     .apply_selected_fixes(&chosen, dry_run)
                     .map_err(|e| e.to_string())?;
+                if page {
+                    let applied: HashSet<&FindingId> =
+                        written.applied.iter().map(|fix| &fix.finding_id).collect();
+                    let triage = round_triage.as_ref().unwrap_or(&before_triage);
+                    fixed.extend(views::fix::Fixing::listed(
+                        &ws,
+                        &plan.report,
+                        triage,
+                        |fix| applied.contains(&fix.finding_id),
+                    ));
+                }
+                fresh &= dry_run || written.applied.is_empty();
                 let wrote = match round {
                     1 => {
                         outcome = written;
@@ -756,25 +791,46 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                 }
             }
 
-            match ctx.format {
-                OutputFormat::Json => write_json(serde_json::to_string_pretty(&outcome))?,
-                _ => {
-                    let manifest_labels = collect_manifest_labels(&ws, &outcome);
-                    let summary_ctx = views::fix::FixSummaryCtx {
-                        include_unsafe,
-                        gated_unsafe: plan.gated_unsafe,
-                        user_skipped,
-                        manifest_labels,
-                    };
-                    let doc = views::fix::fix_outcome_doc_with_ctx(
-                        &outcome,
-                        t0.elapsed().as_millis(),
-                        ctx.depth,
-                        &summary_ctx,
-                    );
-                    emit_doc(&doc, ctx.format, ctx.color, "kndo fix")?;
-                }
+            if !page {
+                write_json(serde_json::to_string_pretty(&outcome))?;
+                return Ok(false);
             }
+            let (parsed, left) = match dry_run {
+                true => (views::fix::Parsed::planned(&ws, &outcome.applied), None),
+                false => {
+                    if !fresh {
+                        ws = ws.reopen_after_edits().map_err(|e| e.to_string())?;
+                        plan = planning.plan(&ws)?;
+                    }
+                    let left = views::fix::Left {
+                        triage: plan.triage(&ws),
+                        report: plan.report,
+                    };
+                    (
+                        views::fix::Parsed::written(&ws, &outcome.applied),
+                        Some(left),
+                    )
+                }
+            };
+            let doc = views::fix::fix_doc(&views::fix::FixViewCtx {
+                name: views::workspace_name(&ws),
+                before: &before,
+                before_triage: &before_triage,
+                fixed: &fixed,
+                gated: &gated,
+                outcome: &outcome,
+                parsed: &parsed,
+                user_skipped: &user_skipped,
+                left: left.as_ref(),
+                cascade,
+                in_git: ws
+                    .root_dir()
+                    .is_some_and(|root| root.ancestors().any(|dir| dir.join(".git").exists())),
+                depth: ctx.depth,
+                elapsed: t0.elapsed(),
+                rerun: &rerun,
+            });
+            emit_doc(&doc, ctx.format, ctx.color, "kndo fix")?;
             Ok(false)
         }
         Command::Init {
@@ -1039,6 +1095,12 @@ struct Plan {
 }
 
 impl Planning {
+    /// Whether this run may write `fix`: every safe fix, and unsafe ones
+    /// only with `--unsafe`.
+    fn allows(&self, fix: &Fix) -> bool {
+        fix.safety == FixSafety::Safe || self.include_unsafe
+    }
+
     fn plan(&self, ws: &Workspace) -> Result<Plan, String> {
         let mut report = ws.check(clone_check_options(&self.check_options));
         kndo::filter_report_by_confidence(&mut report, self.min_confidence);
@@ -1058,12 +1120,22 @@ impl Planning {
             .plan_fixes_for_report(&report, &every_fix)
             .map_err(|e| e.to_string())?
             .into_iter()
-            .partition(|fix| fix.safety == FixSafety::Safe || self.include_unsafe);
+            .partition(|fix| self.allows(fix));
         Ok(Plan {
             report,
             eligible,
             gated_unsafe,
         })
+    }
+}
+
+impl Plan {
+    /// The findings of this round in their piles, with the lines each fix
+    /// planned, written or not, would change. Read before anything is
+    /// written, since it reads the files as they stand.
+    fn triage(&self, ws: &Workspace) -> kndo::Triage {
+        let fixes = self.eligible.iter().chain(&self.gated_unsafe).cloned();
+        ws.triage(&self.report, fixes.collect())
     }
 }
 
@@ -1115,35 +1187,6 @@ fn build_interactive_items(
         items.push((fix.clone(), df));
     }
     Ok(items)
-}
-
-fn collect_manifest_labels(
-    ws: &Workspace,
-    outcome: &FixOutcome,
-) -> BTreeMap<ProjectPath, &'static str> {
-    let mut labels = BTreeMap::new();
-    if outcome.dry_run {
-        for fix in &outcome.applied {
-            if let Ok(preview) = ws.inspect_fix(fix)
-                && let FixVerification::ManifestValid { label } = preview.verification
-                && outcome.files_modified.contains(&preview.path)
-            {
-                labels.insert(preview.path, label);
-            }
-        }
-        return labels;
-    }
-    let Some(root) = ws.root_dir() else {
-        return labels;
-    };
-    for path in &outcome.files_modified {
-        if let Ok(bytes) = std::fs::read(root.join(path.as_str()))
-            && let Some(Ok(label)) = ws.validate_manifest_bytes(path, &bytes)
-        {
-            labels.insert(path.clone(), label);
-        }
-    }
-    labels
 }
 
 fn clone_check_options(opts: &CheckOptions) -> CheckOptions {
@@ -1253,6 +1296,38 @@ fn parse_only(only: Option<&str>) -> Result<Vec<Check>, String> {
         selected.push(check);
     }
     Ok(selected)
+}
+
+/// The `kndo fix` flags a page repeats in the commands it prints.
+struct FixRerun<'a> {
+    path: &'a std::path::Path,
+    only: Vec<Check>,
+    packs: &'a [String],
+    min_confidence: Confidence,
+    since: Option<&'a str>,
+    include_unsafe: bool,
+    no_delete_files: bool,
+}
+
+/// How to run `kndo fix` and `kndo check` again on what this fix run saw.
+fn fix_rerun(ran: FixRerun<'_>) -> views::check::Rerun {
+    let mut rerun = check_rerun(CheckRerun {
+        path: ran.path,
+        only: ran.only,
+        packs: ran.packs,
+        min_confidence: ran.min_confidence,
+        since: ran.since,
+        staged: false,
+        coverage: &[],
+        crap_threshold: None,
+    });
+    if ran.include_unsafe {
+        rerun.fix_flags.push("--unsafe".to_string());
+    }
+    if ran.no_delete_files {
+        rerun.fix_flags.push("--no-delete-files".to_string());
+    }
+    rerun
 }
 
 /// The `kndo check` flags a page repeats in the commands it prints.

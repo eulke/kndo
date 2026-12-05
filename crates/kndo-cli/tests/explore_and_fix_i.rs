@@ -138,12 +138,23 @@ fn fix_flags_cascade_unsafe_dry_run_no_delete_files_and_formats() {
     let dry_unsafe = run_kndo(
         root,
         &["fix", ".", "--unsafe", "--dry-run", "--color", "never"],
-        &[("COLUMNS", "140")],
+        &[("COLUMNS", "140"), ("LC_ALL", "en_US.UTF-8")],
     );
     assert!(dry_unsafe.status.success());
     let dry_text = String::from_utf8_lossy(&dry_unsafe.stdout);
-    assert!(dry_text.contains("planned"), "{dry_text}");
-    assert!(dry_text.contains("JSON valid"), "{dry_text}");
+    let dry_said = dry_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        dry_said.contains("dry run · 4 fixes (1 unsafe) in 3 files · nothing written"),
+        "{dry_text}"
+    );
+    assert!(
+        dry_said.contains("1 manifest edit is JSON valid"),
+        "{dry_text}"
+    );
+    assert!(
+        dry_text.contains("remove · 1 unused-dependency · unsafe"),
+        "{dry_text}"
+    );
     assert!(
         fs::read_to_string(root.join("package.json"))
             .expect("read pkg")
@@ -155,7 +166,7 @@ fn fix_flags_cascade_unsafe_dry_run_no_delete_files_and_formats() {
         let out = run_kndo(root, &["fix", ".", "--dry-run", "--format", fmt], &[]);
         assert!(out.status.success(), "fix --format {fmt} failed");
         let s = String::from_utf8_lossy(&out.stdout);
-        assert!(s.contains("changed files"), "{fmt}: {s}");
+        assert!(s.contains("remove · 3 unused"), "{fmt}: {s}");
     }
 
     // `--no-delete-files` keeps `src/orphan.ts` on disk while still applying safe symbol fixes
@@ -169,12 +180,18 @@ fn fix_flags_cascade_unsafe_dry_run_no_delete_files_and_formats() {
             "--color",
             "never",
         ],
-        &[],
+        &[("LC_ALL", "en_US.UTF-8")],
     );
     assert!(no_del.status.success());
     let no_del_text = String::from_utf8_lossy(&no_del.stdout);
-    assert!(no_del_text.contains("applied"), "{no_del_text}");
-    assert!(no_del_text.contains("requires --unsafe"), "{no_del_text}");
+    assert!(
+        no_del_text.contains("2 fixes written in 1 file"),
+        "{no_del_text}"
+    );
+    assert!(
+        no_del_text.contains("see the 1 unsafe fix left out"),
+        "{no_del_text}"
+    );
     assert!(
         no_del_text.contains("kndo fix --unsafe --dry-run"),
         "{no_del_text}"
@@ -397,9 +414,8 @@ fn pty_kndo_fix_interactive_applies_y_and_stops_on_q() {
     let out = String::from_utf8_lossy(&raw);
     assert!(out.contains("needs you"), "{out}");
     assert!(out.contains("tree-sitter-typescript: 0 errors"), "{out}");
-    assert!(out.contains("applied 1 safe fix"), "{out}");
-    assert!(out.contains("2 skipped"), "{out}");
-    assert!(out.contains("(skipped)"), "{out}");
+    assert!(out.contains("1 fix written in 1 file"), "{out}");
+    assert!(out.contains("skipped by you · 1 fix"), "{out}");
 }
 
 #[cfg(unix)]
@@ -516,13 +532,21 @@ export function publicCaller(): number {
         pkg_after.contains("left-pad"),
         "expected Unsafe fix on package.json to be skipped on `q`; package.json={pkg_after}"
     );
-    assert!(out.contains("applied 2 fixes"), "{out}");
-    assert!(out.contains("1 skipped by user"), "{out}");
+    assert!(out.contains("2 fixes written in 2 files"), "{out}");
+    assert!(out.contains("skipped by you · 1 fix"), "{out}");
     assert!(out.contains("package.json"), "{out}");
 }
 
 #[test]
-fn fix_dry_run_preserves_manifest_validation_labels_at_80_columns() {
+fn fix_dry_run_says_each_manifest_edit_stays_valid_at_80_columns() {
+    // The verification line wraps at 80 columns, so read it as words.
+    let said = |stdout: &[u8]| {
+        String::from_utf8_lossy(stdout)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
     // npm `package.json` -> `JSON valid` at COLUMNS=80
     let npm_dir = create_fixable_repo();
     let npm_out = run_kndo(
@@ -531,14 +555,14 @@ fn fix_dry_run_preserves_manifest_validation_labels_at_80_columns() {
         &[("COLUMNS", "80")],
     );
     assert!(npm_out.status.success());
-    let npm_stdout = String::from_utf8_lossy(&npm_out.stdout);
-    let pkg_line = npm_stdout
-        .lines()
-        .find(|l| l.contains("package.json"))
-        .expect("package.json row");
+    let npm_said = said(&npm_out.stdout);
     assert!(
-        pkg_line.contains("JSON valid"),
-        "expected JSON valid at 80 cols: {pkg_line}"
+        npm_said.contains("1 manifest edit is JSON valid"),
+        "expected JSON valid at 80 cols: {npm_said}"
+    );
+    assert!(
+        npm_said.contains("package.json dependency `left-pad`"),
+        "expected the manifest fix named: {npm_said}"
     );
 
     // Cargo `Cargo.toml` -> `TOML valid` at COLUMNS=80
@@ -565,14 +589,14 @@ unused_crate = "0.1.0"
         &[("COLUMNS", "80")],
     );
     assert!(cargo_out.status.success());
-    let cargo_stdout = String::from_utf8_lossy(&cargo_out.stdout);
-    let cargo_line = cargo_stdout
-        .lines()
-        .find(|l| l.contains("Cargo.toml"))
-        .expect("Cargo.toml row");
+    let cargo_said = said(&cargo_out.stdout);
     assert!(
-        cargo_line.contains("TOML valid"),
-        "expected TOML valid at 80 cols: {cargo_line}"
+        cargo_said.contains("the manifest edit is TOML valid"),
+        "expected TOML valid at 80 cols: {cargo_said}"
+    );
+    assert!(
+        cargo_said.contains("Cargo.toml dependency `unused_crate`"),
+        "expected the manifest fix named: {cargo_said}"
     );
 }
 

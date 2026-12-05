@@ -1162,7 +1162,10 @@ fn find_symbol(
     None
 }
 
-fn language_for_path<'a>(ws: &'a Workspace, path: &ProjectPath) -> Option<&'a dyn Language> {
+pub(crate) fn language_for_path<'a>(
+    ws: &'a Workspace,
+    path: &ProjectPath,
+) -> Option<&'a dyn Language> {
     let ext = path.extension()?;
     ws.languages
         .iter()

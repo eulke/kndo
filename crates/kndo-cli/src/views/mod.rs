@@ -10,6 +10,7 @@ pub mod misc;
 
 use kndo::{Finding, LineSpan, Subject, Workspace};
 use surco_cli::{ColorWhen, Terminal, TerminalEnv};
+use surco_core::components::Gist;
 use surco_core::{Doc, Glyphs, InAscii, Surface};
 use surco_markdown::Markdown;
 use surco_web::Html;
@@ -38,6 +39,15 @@ pub fn render_doc(doc: &Doc, surface: DocSurface, color: ColorWhen, title: &str)
         }
         DocSurface::Markdown => Markdown::new().draw(doc),
         DocSurface::Html => Html::new().with_title(title).draw(doc),
+    }
+}
+
+/// `said` on a row of its own, hanging under the block above, as written:
+/// no period added, none taken away.
+pub fn one_row(said: String) -> Gist {
+    Gist {
+        said,
+        on_one_row: true,
     }
 }
 

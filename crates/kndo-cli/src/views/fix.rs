@@ -1,24 +1,865 @@
-//! `kndo fix` summary (`Headline`, `Diffstat`, `Next`) and `kndo fix -i` `DiffReviewer` session.
+//! `kndo fix` as a Surco `Doc`, and the `kndo fix -i` review.
+//!
+//! The page opens with what the run did: a dry run writes nothing, a run
+//! without `--dry-run` writes every fix it planned. A dry run names every
+//! fix, grouped by check in the order [`Triage`] gives: a group whose fixes
+//! each edit one line in place lists one row per file with the names it
+//! edits, any other group one row per fix, largest first. The form follows
+//! the lines each fix changes, never the check. Findings kndo will not edit
+//! sit under `left alone` with the reason.
+//!
+//! After writing, kndo analyses the project again and says what is left:
+//! how many findings remain, and which are new, by finding id, against the
+//! analysis the fixes were planned from. A dry run never runs that second
+//! analysis.
 
+use crate::views::check::Rerun;
 use crate::views::counted;
-use kndo::{Finding, Fix, FixOutcome, FixPreview, FixSafety, ProjectPath};
-use std::collections::BTreeMap;
+use crate::views::finding::{
+    cascade_said, fix_verb, lead, left_by, name_of, named, no_fix_said, path_of, place_of, plural,
+    signed, with_facts,
+};
+use kndo::{
+    Check, Confidence, FileOp, Finding, FindingId, Fix, FixOutcome, FixSafety, FixVerification,
+    LineDelta, PlannedFix, ProjectPath, Report, Severity, Triage, Workspace,
+    certain_enough_to_edit,
+};
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
+use surco_core::components::{
+    Cell, Column, Gist, Headline, Holds, Marked, Next, Prose, Row, Table,
+};
+use surco_core::figures;
+use surco_core::width::INDENT;
+use surco_core::{Block, Depth, Doc, Line, Mark};
+use surco_tokens::Tone;
+
+/// A fix kndo planned and the finding it answers, with what it edits said
+/// while the workspace still holds it.
+#[derive(Debug, Clone)]
+pub struct Fixing {
+    finding: Finding,
+    planned: PlannedFix,
+    /// What the fix edits, its kind before its name: method `push_commit`.
+    what: String,
+}
+
+impl Fixing {
+    /// The fixes `triage` planned that `keep` accepts, in the order the
+    /// triage gives. `ws` is the workspace `report` was raised in.
+    pub fn listed(
+        ws: &Workspace,
+        report: &Report,
+        triage: &Triage,
+        keep: impl Fn(&Fix) -> bool,
+    ) -> Vec<Fixing> {
+        triage
+            .groups()
+            .iter()
+            .flat_map(|group| &group.findings)
+            .filter_map(|&at| {
+                let planned = triage.fix(at)?;
+                let finding = report.findings.get(at)?;
+                keep(&planned.fix).then(|| Fixing {
+                    finding: finding.clone(),
+                    planned: planned.clone(),
+                    what: named(ws, finding),
+                })
+            })
+            .collect()
+    }
+
+    /// The file the fix edits first.
+    fn path(&self) -> Option<&ProjectPath> {
+        self.planned.fix.ops.first().map(FileOp::path)
+    }
+
+    /// The file and line the fix edits: the finding's place, or the file
+    /// the fix edits when the finding names no file.
+    fn place(&self) -> (String, u32) {
+        let line = self.finding.lines.map_or(0, |lines| lines.start);
+        match (path_of(&self.finding.subject), self.path()) {
+            (Some(path), _) | (None, Some(path)) => (path.to_string(), line),
+            (None, None) => (place_of(&self.finding), line),
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.planned.lines.added + self.planned.lines.removed
+    }
+}
+
+/// What the syntax guard read in the files the fixes edit.
+#[derive(Debug, Clone, Default)]
+pub struct Parsed {
+    /// By grammar: how many edits it read, and the syntax errors left in
+    /// each file they edit.
+    grammars: BTreeMap<&'static str, (usize, BTreeMap<ProjectPath, usize>)>,
+    /// Manifest edits, by what their reader checked: `JSON valid`.
+    manifests: BTreeMap<&'static str, usize>,
+    /// Fixes that delete a whole file, which leave nothing to parse.
+    deletes: usize,
+    /// Whether kndo read the files again after writing them.
+    again: bool,
+}
+
+impl Parsed {
+    /// Each fix checked on its own before anything is written.
+    pub fn planned(ws: &Workspace, fixes: &[Fix]) -> Self {
+        let mut parsed = Self::default();
+        for fix in fixes {
+            let Ok(preview) = ws.inspect_fix(fix) else {
+                continue;
+            };
+            match preview.verification {
+                FixVerification::TreeSitter {
+                    language_id,
+                    after_errors,
+                    ..
+                } => parsed.read(language_id, preview.path, after_errors),
+                FixVerification::ManifestValid { label } => {
+                    *parsed.manifests.entry(label).or_default() += 1;
+                }
+                FixVerification::NotApplicable | FixVerification::Rejected { .. } => {
+                    parsed.deletes += usize::from(deletes(fix));
+                }
+            }
+        }
+        parsed
+    }
+
+    /// The files each written fix edits, read again from disk. `ws` reads
+    /// the project as written.
+    pub fn written(ws: &Workspace, fixes: &[Fix]) -> Self {
+        let mut parsed = Self {
+            again: true,
+            ..Self::default()
+        };
+        for fix in fixes {
+            let edited = fix.ops.iter().find_map(|op| match op {
+                FileOp::Edit(edit) => Some(&edit.path),
+                FileOp::DeleteFile { .. } => None,
+            });
+            let Some(path) = edited else {
+                parsed.deletes += usize::from(deletes(fix));
+                continue;
+            };
+            if let Some((grammar, errors)) = ws.syntax_errors(path) {
+                parsed.read(grammar, path.clone(), errors);
+            } else if let Some(root) = ws.root_dir()
+                && let Ok(bytes) = std::fs::read(root.join(path.as_str()))
+                && let Some(Ok(label)) = ws.validate_manifest_bytes(path, &bytes)
+            {
+                *parsed.manifests.entry(label).or_default() += 1;
+            }
+        }
+        parsed
+    }
+
+    fn read(&mut self, grammar: &'static str, path: ProjectPath, errors: usize) {
+        let (edits, files) = self.grammars.entry(grammar).or_default();
+        *edits += 1;
+        files.insert(path, errors);
+    }
+
+    /// What the guard found, said for `fixes` fixes: `all 40 edits parse
+    /// with 0 syntax errors (tree-sitter-rust)`.
+    fn said(&self, fixes: usize) -> Vec<String> {
+        let mut said = Vec::new();
+        let read: usize = self.grammars.values().map(|(edits, _)| edits).sum();
+        if read > 0 {
+            let errors: usize = self
+                .grammars
+                .values()
+                .flat_map(|(_, files)| files.values())
+                .sum();
+            let verb = match (self.again, read) {
+                (true, _) => "parsed again",
+                (false, 1) => "parses",
+                (false, _) => "parse",
+            };
+            let found = match errors {
+                0 => "0 syntax errors".to_string(),
+                n => format!(
+                    "the {n} syntax {} their files already had",
+                    plural(n, "error", "errors")
+                ),
+            };
+            let mut line = format!("{} {verb} with {found}", every(read, fixes, "edit"));
+            if !self.again {
+                let grammars: Vec<String> = self
+                    .grammars
+                    .keys()
+                    .map(|grammar| format!("tree-sitter-{grammar}"))
+                    .collect();
+                line.push_str(&format!(" ({})", grammars.join(", ")));
+            }
+            said.push(line);
+        }
+        for (label, &count) in &self.manifests {
+            let are = plural(count, "is", "are");
+            said.push(format!(
+                "{} {are} {label}",
+                every(count, fixes, "manifest edit")
+            ));
+        }
+        if self.deletes > 0 {
+            said.push(format!(
+                "{} deleted whole",
+                every(self.deletes, fixes, "file")
+            ));
+        }
+        said
+    }
+}
+
+/// `count` of `noun` out of `of`: `the edit`, `both edits`, `all 40 edits`,
+/// `3 edits`.
+fn every(count: usize, of: usize, noun: &str) -> String {
+    match (count, of) {
+        (1, 1) => format!("the {noun}"),
+        (2, 2) => format!("both {noun}s"),
+        (count, of) if count == of => format!("all {count} {noun}s"),
+        (count, _) => counted(count, noun),
+    }
+}
+
+fn deletes(fix: &Fix) -> bool {
+    fix.ops
+        .iter()
+        .any(|op| matches!(op, FileOp::DeleteFile { .. }))
+}
+
+/// The project analysed again after the fixes were written.
+pub struct Left {
+    pub report: Report,
+    pub triage: Triage,
+}
+
+/// Everything the `kndo fix` page says.
+pub struct FixViewCtx<'a> {
+    pub name: String,
+    /// The analysis the first round of fixes was planned from.
+    pub before: &'a Report,
+    pub before_triage: &'a Triage,
+    /// The fixes the run wrote, or would write on a dry run, in triage order.
+    pub fixed: &'a [Fixing],
+    /// Unsafe fixes left out because the run had no `--unsafe`.
+    pub gated: &'a [Fixing],
+    pub outcome: &'a FixOutcome,
+    pub parsed: &'a Parsed,
+    /// Fixes the reader skipped in `kndo fix -i`: the file and the fix title.
+    pub user_skipped: &'a [(ProjectPath, String)],
+    /// The second analysis; `None` on a dry run.
+    pub left: Option<&'a Left>,
+    pub cascade: bool,
+    /// Whether the project sits in a git work tree, so `git diff` reads it.
+    pub in_git: bool,
+    pub depth: Depth,
+    pub elapsed: Duration,
+    pub rerun: &'a Rerun,
+}
+
+/// The `kndo fix` page.
+pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
+    let outcome = ctx.outcome;
+    let mut doc = Doc::new().with(headline(ctx));
+    let mut changed = Vec::new();
+    let lines = diff_lines(&outcome.unified_diff);
+    if !signed(lines).is_empty() {
+        changed.push(format!("{} lines", signed(lines)));
+    }
+    changed.extend(ctx.parsed.said(outcome.applied.len()));
+    if !changed.is_empty() {
+        // Wrapped rather than cut: every part of the line is a fact.
+        doc = doc.with(Gist {
+            said: changed.join(" · "),
+            on_one_row: false,
+        });
+    }
+
+    let full = ctx.depth.reaches(Depth::Full);
+    if outcome.dry_run || full {
+        for batch in batches(ctx.fixed) {
+            doc = doc
+                .with(Block::Heading(batch.heading()))
+                .with(fix_table(&batch.fixes));
+        }
+    }
+    doc = not_written(doc, ctx);
+    if outcome.dry_run {
+        if !ctx.gated.is_empty() {
+            let gated: Vec<&Fixing> = ctx.gated.iter().collect();
+            doc = doc
+                .with(Block::Heading(format!(
+                    "left out · {} {}: kndo writes them only with --unsafe",
+                    ctx.gated.len(),
+                    plural(ctx.gated.len(), "unsafe fix", "unsafe fixes")
+                )))
+                .with(fix_table(&gated));
+        }
+        for (heading, names) in left_alone(ctx.before, ctx.before_triage) {
+            doc = doc.with(Block::Heading(heading)).with(Prose(names));
+        }
+    }
+    if let Some(left) = ctx.left {
+        doc = what_is_left(doc, ctx, left);
+    }
+    if full && !outcome.unified_diff.trim().is_empty() {
+        doc = doc
+            .with(Block::Heading(format!(
+                "diff · {}",
+                counted(outcome.unified_diff.lines().count(), "line")
+            )))
+            .with(Block::Lines(
+                outcome.unified_diff.lines().map(diff_line).collect(),
+            ));
+    }
+    let next = next(ctx);
+    if !next.steps.is_empty() {
+        doc = doc.with(next);
+    }
+    doc
+}
+
+/// The first line: a dry run or what was written, how many fixes in how
+/// many files, and how long it took.
+fn headline(ctx: &FixViewCtx<'_>) -> Headline {
+    let outcome = ctx.outcome;
+    let fixes = outcome.applied.len();
+    let files = counted(
+        outcome.files_modified.len() + outcome.files_deleted.len(),
+        "file",
+    );
+    let unsafe_fixes = outcome
+        .applied
+        .iter()
+        .filter(|fix| fix.safety == FixSafety::Unsafe)
+        .count();
+    let name = ctx.name.clone();
+    let mut headline = match (outcome.dry_run, fixes) {
+        (true, 0) => Headline::new(Mark::Absent, name, "dry run")
+            .fact("no fix to write")
+            .fact("nothing written"),
+        (true, _) => {
+            let planned = match unsafe_fixes {
+                0 => counted(fixes, "safe fix"),
+                some => format!("{} ({some} unsafe)", counted(fixes, "fix")),
+            };
+            Headline::new(Mark::Absent, name, "dry run")
+                .fact(format!("{planned} in {files}"))
+                .fact("nothing written")
+        }
+        (false, 0) => match outcome.skipped.is_empty() && ctx.user_skipped.is_empty() {
+            true => Headline::new(Mark::Done, name, "finished").fact("nothing to fix"),
+            false => Headline::new(Mark::Caution, name, "finished").fact("nothing written"),
+        },
+        (false, _) => {
+            let mark = match outcome.skipped.is_empty() {
+                true => Mark::Done,
+                false => Mark::Caution,
+            };
+            let mut written = format!("{} written in {files}", counted(fixes, "fix"));
+            if unsafe_fixes > 0 {
+                written.push_str(&format!(" ({unsafe_fixes} unsafe)"));
+            }
+            Headline::new(mark, name, "finished").fact(written)
+        }
+    };
+    if ctx.cascade && !outcome.dry_run {
+        headline = headline.fact(counted(outcome.iterations as usize, "round"));
+    }
+    headline.edge(figures::latency(ctx.elapsed))
+}
+
+/// Lines the whole diff adds and removes.
+fn diff_lines(diff: &str) -> LineDelta {
+    parse_diff_line_counts(diff)
+        .into_values()
+        .map(|(added, removed)| LineDelta {
+            added: added as usize,
+            removed: removed as usize,
+        })
+        .sum()
+}
+
+/// Fixes of one check and one safety, the way the page lists them.
+struct Batch<'a> {
+    check: Check,
+    safety: FixSafety,
+    fixes: Vec<&'a Fixing>,
+}
+
+impl Batch<'_> {
+    /// The batch's verb, how many fixes of which check, and the lines they
+    /// change: `remove · 9 unused · −117`.
+    fn heading(&self) -> String {
+        let mut said = format!(
+            "{} · {} {}",
+            fix_verb(self.check),
+            self.fixes.len(),
+            self.check.as_str()
+        );
+        if in_place(&self.fixes) {
+            let files: HashSet<Option<&ProjectPath>> =
+                self.fixes.iter().map(|fix| fix.path()).collect();
+            said.push_str(&format!(" in {}", counted(files.len(), "file")));
+        }
+        if self.safety == FixSafety::Unsafe {
+            said.push_str(" · unsafe");
+        }
+        let lines = signed(self.fixes.iter().map(|fix| fix.planned.lines).sum());
+        if !lines.is_empty() {
+            said.push_str(&format!(" · {lines}"));
+        }
+        said
+    }
+}
+
+/// `fixed` grouped by check and safety, each group where its first fix
+/// stands.
+fn batches(fixed: &[Fixing]) -> Vec<Batch<'_>> {
+    let mut batches: Vec<Batch<'_>> = Vec::new();
+    for fixing in fixed {
+        let (check, safety) = (fixing.planned.fix.check, fixing.planned.fix.safety);
+        match batches
+            .iter_mut()
+            .find(|batch| batch.check == check && batch.safety == safety)
+        {
+            Some(batch) => batch.fixes.push(fixing),
+            None => batches.push(Batch {
+                check,
+                safety,
+                fixes: vec![fixing],
+            }),
+        }
+    }
+    batches
+}
+
+/// Whether every fix edits one line in place, so the fixes read best one
+/// file at a time.
+fn in_place(fixes: &[&Fixing]) -> bool {
+    fixes.iter().all(|fix| {
+        fix.planned.lines
+            == LineDelta {
+                added: 1,
+                removed: 1,
+            }
+    })
+}
+
+/// Every fix named: one row per file with the names it edits when each fix
+/// edits one line in place, otherwise one row per fix, largest first.
+fn fix_table(fixes: &[&Fixing]) -> Table {
+    if in_place(fixes) {
+        let mut files: BTreeMap<String, Vec<&Fixing>> = BTreeMap::new();
+        for fix in fixes {
+            files.entry(fix.place().0).or_default().push(fix);
+        }
+        let mut files: Vec<(String, Vec<&Fixing>)> = files.into_iter().collect();
+        files.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+        return Table::new(vec![
+            Column::new("", Holds::Words),
+            Column::new("", Holds::Prose),
+        ])
+        .rows(files.into_iter().map(|(path, mut fixes)| {
+            fixes.sort_by_key(|fix| fix.place().1);
+            let names: Vec<String> = fixes
+                .iter()
+                .map(|fix| format!("`{}`", name_of(&fix.finding)))
+                .collect();
+            Row::new(vec![Cell::plain(path), Cell::plain(names.join(" "))])
+        }));
+    }
+    let mut fixes = fixes.to_vec();
+    fixes.sort_by(|a, b| {
+        b.size()
+            .cmp(&a.size())
+            .then_with(|| a.place().cmp(&b.place()))
+    });
+    Table::new(vec![
+        Column::new("", Holds::Words),
+        Column::new("", Holds::Rest),
+        Column::new("", Holds::Figure),
+    ])
+    .rows(fixes.into_iter().map(|fix| {
+        let (path, line) = fix.place();
+        let place = match line {
+            0 => path,
+            line => format!("{path}:{line}"),
+        };
+        Row::new(vec![
+            Cell::plain(place),
+            Cell::plain(fix.what.as_str()),
+            Cell::toned(Tone::Muted, signed(fix.planned.lines)),
+        ])
+    }))
+}
+
+/// Fixes kndo planned but did not write: those the guard turned back, and
+/// those the reader skipped in `kndo fix -i`.
+fn not_written(mut doc: Doc, ctx: &FixViewCtx<'_>) -> Doc {
+    let skipped = &ctx.outcome.skipped;
+    if !skipped.is_empty() {
+        doc = doc
+            .with(Block::Heading(format!(
+                "skipped · {} kndo could not write",
+                counted(skipped.len(), "fix")
+            )))
+            .with(Marked::new(
+                Mark::Caution,
+                skipped
+                    .iter()
+                    .map(|skip| format!("{}: {}", skip.title, skip.reason))
+                    .collect::<Vec<_>>(),
+            ));
+    }
+    if !ctx.user_skipped.is_empty() {
+        doc = doc
+            .with(Block::Heading(format!(
+                "skipped by you · {}",
+                counted(ctx.user_skipped.len(), "fix")
+            )))
+            .with(Marked::new(
+                Mark::Skipped,
+                ctx.user_skipped
+                    .iter()
+                    .map(|(path, title)| format!("{path} · {title}"))
+                    .collect::<Vec<_>>(),
+            ));
+    }
+    doc
+}
+
+/// Findings kndo plans no fix for because it is not certain enough to edit,
+/// per check and confidence: the heading with the reason, and the names.
+fn left_alone(report: &Report, triage: &Triage) -> Vec<(String, String)> {
+    let mut groups: Vec<((Check, Confidence), Vec<&Finding>)> = Vec::new();
+    for (at, finding) in report.findings.iter().enumerate() {
+        if triage.fix(at).is_some() || certain_enough_to_edit(finding) {
+            continue;
+        }
+        let key = (finding.check, finding.confidence);
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, members)) => members.push(finding),
+            None => groups.push((key, vec![finding])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|((check, confidence), members)| {
+            let heading = format!(
+                "left alone · {} {} {} `{}`: {}",
+                members.len(),
+                check.as_str(),
+                plural(members.len(), "is", "are"),
+                confidence.as_str(),
+                no_fix_said(members[0])
+            );
+            let names: Vec<String> = members
+                .iter()
+                .map(|f| format!("`{}`", name_of(f)))
+                .collect();
+            (heading, names.join(" "))
+        })
+        .collect()
+}
+
+/// What the second analysis found: how many findings remain, the new ones
+/// grouped by check and file, and the warnings that were there before.
+fn what_is_left(doc: Doc, ctx: &FixViewCtx<'_>, left: &Left) -> Doc {
+    let findings = &left.report.findings;
+    let heading = match findings.len() {
+        0 => "what is left · no findings".to_string(),
+        n => format!(
+            "what is left · {}: {}",
+            counted(n, "finding"),
+            by_severity(findings)
+        ),
+    };
+    let before: HashSet<&FindingId> = ctx.before.findings.iter().map(|f| &f.id).collect();
+    let mut lines = Vec::new();
+    for group in new_groups(left, &before) {
+        lines.extend(group.lines(ctx, left));
+    }
+    lines.extend(
+        as_they_were(findings, &before)
+            .map(|said| Line::new().plain(INDENT).push(Tone::Muted, said)),
+    );
+    let doc = doc.with(Block::Heading(heading));
+    match lines.is_empty() {
+        true => doc,
+        false => doc.with(Block::Lines(lines)),
+    }
+}
+
+/// `86 warnings, 187 info`.
+fn by_severity(findings: &[Finding]) -> String {
+    [
+        (Severity::Error, "error", "errors"),
+        (Severity::Warning, "warning", "warnings"),
+        (Severity::Info, "info", "info"),
+    ]
+    .into_iter()
+    .filter_map(|(severity, one, many)| {
+        let count = findings.iter().filter(|f| f.severity == severity).count();
+        (count > 0).then(|| format!("{count} {}", plural(count, one, many)))
+    })
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+/// New findings of one check in one file, at one confidence, sharing
+/// whether kndo has a fix for them.
+struct NewGroup {
+    check: Check,
+    place: String,
+    path: Option<ProjectPath>,
+    findings: Vec<usize>,
+}
+
+fn new_groups(left: &Left, before: &HashSet<&FindingId>) -> Vec<NewGroup> {
+    type Key = (Check, String, Confidence, Option<FixSafety>);
+    let mut groups: Vec<(Key, NewGroup)> = Vec::new();
+    for (at, finding) in left.report.findings.iter().enumerate() {
+        if before.contains(&finding.id) {
+            continue;
+        }
+        let path = path_of(&finding.subject).cloned();
+        let place = match &path {
+            Some(path) => path.to_string(),
+            None => place_of(finding),
+        };
+        let key: Key = (
+            finding.check,
+            place.clone(),
+            finding.confidence,
+            left.triage.fix(at).map(|planned| planned.fix.safety),
+        );
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, group)) => group.findings.push(at),
+            None => groups.push((
+                key,
+                NewGroup {
+                    check: finding.check,
+                    place,
+                    path,
+                    findings: vec![at],
+                },
+            )),
+        }
+    }
+    groups.into_iter().map(|(_, group)| group).collect()
+}
+
+impl NewGroup {
+    /// Three lines: how many are new and the fix that left them, where they
+    /// are with what kndo knows of them, and their names.
+    fn lines(&self, ctx: &FixViewCtx<'_>, left: &Left) -> [Line; 3] {
+        let members: Vec<&Finding> = self
+            .findings
+            .iter()
+            .filter_map(|&at| left.report.findings.get(at))
+            .collect();
+        let first = members[0];
+        let mut said = format!("{} new {}", self.findings.len(), self.check.as_str());
+        let here: Vec<&Fixing> = ctx
+            .fixed
+            .iter()
+            .filter(|fix| self.path.is_some() && fix.path() == self.path.as_ref())
+            .collect();
+        let same: Vec<&Fixing> = here
+            .iter()
+            .copied()
+            .filter(|fix| fix.planned.fix.check == self.check)
+            .collect();
+        let by = match same.is_empty() {
+            true => here,
+            false => same,
+        };
+        if let Some(fix) = by.first() {
+            let names = match by.len() {
+                1 => format!("`{}`", name_of(&fix.finding)),
+                n => format!("`{}` and {} more", name_of(&fix.finding), n - 1),
+            };
+            said.push(' ');
+            said.push_str(&left_by(fix.planned.fix.check, &names, by.len()));
+        }
+        let planned: Vec<&PlannedFix> = self
+            .findings
+            .iter()
+            .filter_map(|&at| left.triage.fix(at))
+            .collect();
+        let fix = planned.first().map(|first| {
+            (
+                first.fix.safety,
+                planned.iter().map(|planned| planned.lines).sum(),
+            )
+        });
+        let place = with_facts(
+            Line::new().plain(INDENT).plain(INDENT).plain(&self.place),
+            &crate::views::finding_label(first),
+            first.confidence.as_str(),
+            fix,
+        );
+        let mut by_line = members.clone();
+        by_line.sort_by_key(|f| f.lines.map(|lines| lines.start));
+        let names: Vec<String> = by_line
+            .iter()
+            .map(|f| format!("`{}`", name_of(f)))
+            .collect();
+        [
+            lead(first.severity).plain(said),
+            place,
+            Line::new()
+                .plain(INDENT)
+                .plain(INDENT)
+                .plain(names.join(" ")),
+        ]
+    }
+}
+
+/// The warnings and errors that were there before the fixes, per check:
+/// `the 4 `probable` unused and the 77 unresolved-import are as they were`.
+fn as_they_were(findings: &[Finding], before: &HashSet<&FindingId>) -> Option<String> {
+    let mut groups: Vec<(Check, Vec<&Finding>)> = Vec::new();
+    for finding in findings {
+        if finding.severity == Severity::Info || !before.contains(&finding.id) {
+            continue;
+        }
+        match groups.iter_mut().find(|(check, _)| *check == finding.check) {
+            Some((_, members)) => members.push(finding),
+            None => groups.push((finding.check, vec![finding])),
+        }
+    }
+    let total: usize = groups.iter().map(|(_, members)| members.len()).sum();
+    let said: Vec<String> = groups
+        .iter()
+        .map(|(check, members)| {
+            let confidence = members[0].confidence;
+            let shared = members.iter().all(|f| f.confidence == confidence);
+            match shared && confidence != Confidence::Certain {
+                true => format!(
+                    "the {} `{}` {}",
+                    members.len(),
+                    confidence.as_str(),
+                    check.as_str()
+                ),
+                false => format!("the {} {}", members.len(), check.as_str()),
+            }
+        })
+        .collect();
+    let (last, rest) = said.split_last()?;
+    let listed = match rest.is_empty() {
+        true => last.clone(),
+        false => format!("{} and {last}", rest.join(", ")),
+    };
+    Some(format!(
+        "{listed} {}",
+        plural(total, "is as it was", "are as they were")
+    ))
+}
+
+/// The commands that come next, with the path and flags the reader typed.
+fn next(ctx: &FixViewCtx<'_>) -> Next {
+    let outcome = ctx.outcome;
+    let fixes = outcome.applied.len();
+    let mut next = Next::new();
+    let mut cascades = false;
+    if outcome.dry_run && fixes > 0 {
+        next.push(
+            ctx.rerun.fix(""),
+            format!("write the {}", counted(fixes, "fix")),
+        );
+        next.push(ctx.rerun.fix("-i"), "decide each one");
+        if !ctx.depth.reaches(Depth::Full) {
+            next.push(
+                ctx.rerun.fix("--dry-run --full"),
+                format!(
+                    "the whole diff, {}",
+                    counted(outcome.unified_diff.lines().count(), "line")
+                ),
+            );
+        }
+    }
+    if let Some(left) = ctx.left {
+        let before: HashSet<&FindingId> = ctx.before.findings.iter().map(|f| &f.id).collect();
+        let fresh: Vec<&PlannedFix> = left
+            .report
+            .findings
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !before.contains(&f.id))
+            .filter_map(|(at, _)| left.triage.fix(at))
+            .filter(|planned| planned.fix.safety == FixSafety::Safe)
+            .collect();
+        if !fresh.is_empty() && !ctx.cascade {
+            let check = fresh[0].fix.check;
+            let one_check = fresh.iter().all(|planned| planned.fix.check == check);
+            next.push(
+                ctx.rerun.fix("--cascade"),
+                cascade_said(one_check.then_some(check), fresh.len()),
+            );
+            cascades = true;
+        }
+        if ctx.in_git && fixes > 0 {
+            next.push(ctx.rerun.git_diff(), "read what was written");
+        }
+        let remain = left.report.findings.len();
+        if remain > 0 {
+            next.push(
+                ctx.rerun.check(&ctx.rerun.only, None),
+                format!("the {remain} that remain"),
+            );
+        }
+    }
+    if !ctx.gated.is_empty() {
+        next.push(
+            ctx.rerun.fix("--unsafe --dry-run"),
+            format!(
+                "see the {} {} left out",
+                ctx.gated.len(),
+                plural(ctx.gated.len(), "unsafe fix", "unsafe fixes")
+            ),
+        );
+    }
+    let overlapped = outcome
+        .skipped
+        .iter()
+        .filter(|skip| skip.reason.contains("--cascade"))
+        .count();
+    if overlapped > 0 && !ctx.cascade && !cascades {
+        next.push(
+            ctx.rerun.fix("--cascade"),
+            format!(
+                "write the {} that overlapped, a round at a time",
+                overlapped
+            ),
+        );
+    }
+    next
+}
+
+/// A line of the unified diff in the tone of what it does.
+fn diff_line(line: &str) -> Line {
+    let tone = if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("@@") {
+        Tone::Muted
+    } else if line.starts_with('+') {
+        Tone::Added
+    } else if line.starts_with('-') {
+        Tone::Removed
+    } else {
+        Tone::Plain
+    };
+    Line::new().push(tone, line)
+}
+
+use kndo::FixPreview;
 use surco_cli::interact::{
     DiffAction, DiffFix, DiffReviewer, NoAnswer, PromptHost, emit_noted, hold,
 };
-use surco_core::components::{Code, Diffstat, FileRow, Headline, Marked, Next, Noted};
-use surco_core::{Block, Depth, Doc, Mark};
-use surco_tokens::Tone;
-
-/// Additional context enriching `kndo fix` summary rendering without changing
-/// the `--format json` [`FixOutcome`] schema.
-#[derive(Debug, Clone, Default)]
-pub struct FixSummaryCtx {
-    pub include_unsafe: bool,
-    pub gated_unsafe: Vec<Fix>,
-    pub user_skipped: Vec<(ProjectPath, String)>,
-    pub manifest_labels: BTreeMap<ProjectPath, &'static str>,
-}
+use surco_core::components::Noted;
 
 /// Outcome of an interactive [`review_fixes_interactively`] session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -27,181 +868,6 @@ pub struct InteractiveReview {
     pub user_skipped: Vec<(ProjectPath, String)>,
     pub quit_early: bool,
     pub cancelled: bool,
-}
-
-/// Build the Surco `Doc` for a `FixOutcome` summary with gated-unsafe, user-skipped,
-/// and manifest validation context.
-pub fn fix_outcome_doc_with_ctx(
-    outcome: &FixOutcome,
-    elapsed_ms: u128,
-    depth: Depth,
-    ctx: &FixSummaryCtx,
-) -> Doc {
-    let total_skipped = outcome.skipped.len() + ctx.gated_unsafe.len() + ctx.user_skipped.len();
-    let mark = if !outcome.applied.is_empty() || total_skipped == 0 {
-        Mark::Done
-    } else {
-        Mark::Caution
-    };
-
-    let verb = if outcome.dry_run {
-        "planned"
-    } else {
-        "applied"
-    };
-    let fix_noun = if !ctx.include_unsafe && !outcome.applied.is_empty() {
-        "safe fix"
-    } else {
-        "fix"
-    };
-    let subject = format!("{verb} {}", counted(outcome.applied.len(), fix_noun));
-
-    let mut headline = Headline::new(mark, subject, "");
-    if outcome.dry_run {
-        headline = headline.fact_toned(Tone::Running, "dry-run");
-    }
-    if total_skipped > 0 {
-        let label = if outcome.skipped.is_empty() && ctx.user_skipped.is_empty() {
-            format!("{} skipped (unsafe)", ctx.gated_unsafe.len())
-        } else if outcome.skipped.is_empty() && ctx.gated_unsafe.is_empty() {
-            format!("{} skipped by user", ctx.user_skipped.len())
-        } else {
-            format!("{total_skipped} skipped")
-        };
-        headline = headline.fact_toned(Tone::Caution, label);
-    }
-    if outcome.iterations > 1 {
-        headline = headline.fact(format!("{} cascade passes", outcome.iterations));
-    }
-    headline = headline.edge(format!("{elapsed_ms} ms"));
-
-    let mut doc = Doc::new().with(headline);
-
-    let line_counts = parse_diff_line_counts(&outcome.unified_diff);
-    let mut notes_by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for f in &outcome.applied {
-        let mut touched: Vec<String> = f
-            .ops
-            .iter()
-            .map(|op| op.path().as_str().to_string())
-            .collect();
-        touched.sort();
-        touched.dedup();
-        for p in touched {
-            notes_by_file.entry(p).or_default().push(f.title.clone());
-        }
-    }
-
-    let mut all_files: Vec<(&ProjectPath, bool)> = outcome
-        .files_modified
-        .iter()
-        .map(|p| (p, false))
-        .chain(outcome.files_deleted.iter().map(|p| (p, true)))
-        .collect();
-    all_files.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-
-    if !all_files.is_empty() {
-        let mut diffstat = Diffstat::new();
-        for (path, is_deleted) in all_files {
-            let (added, removed) = line_counts.get(path.as_str()).copied().unwrap_or((0, 0));
-            let mut row = FileRow::new(path.as_str(), added, removed);
-            if is_deleted {
-                row = row.with_note("deleted unused file");
-            } else if let Some(titles) = notes_by_file.get(path.as_str()) {
-                let summary = if titles.len() == 1 {
-                    titles[0].clone()
-                } else {
-                    format!("{} ({} fixes)", titles[0], titles.len())
-                };
-                let note = match ctx.manifest_labels.get(path) {
-                    Some(label) => format!("{label} · {summary}"),
-                    None => summary,
-                };
-                row = row.with_note(note);
-            } else if let Some(label) = ctx.manifest_labels.get(path) {
-                row = row.with_note(*label);
-            }
-            diffstat = diffstat.file(row);
-        }
-        doc = doc
-            .with(Block::Heading("changed files".to_string()))
-            .with(diffstat);
-    } else if outcome.applied.is_empty() && total_skipped == 0 {
-        doc = doc.with(Noted::new(Mark::Done, "no eligible fixes"));
-    }
-
-    let mut skipped_items = Vec::new();
-    for s in &outcome.skipped {
-        skipped_items.push(format!("{} — {}", s.title, s.reason));
-    }
-    for f in &ctx.gated_unsafe {
-        let path = fix_primary_path(f);
-        if path.is_empty() {
-            skipped_items.push(format!("{} (requires --unsafe)", f.title));
-        } else {
-            skipped_items.push(format!("{path}  {} (requires --unsafe)", f.title));
-        }
-    }
-    for (path, title) in &ctx.user_skipped {
-        skipped_items.push(format!("{path}  {title} (skipped)"));
-    }
-    if !skipped_items.is_empty() {
-        doc = doc
-            .with(Block::Heading(format!("skipped ({})", skipped_items.len())))
-            .with(Marked::new(Mark::Caution, skipped_items));
-    }
-
-    if (depth.reaches(Depth::Full) || outcome.dry_run) && !outcome.unified_diff.trim().is_empty() {
-        let mut code = Code::whole(
-            "diff",
-            Some("unified diff".to_string()),
-            &outcome.unified_diff,
-        );
-        if !depth.reaches(Depth::Full) {
-            code = code.cut(40, "run with --full for complete diff");
-        }
-        doc = doc.with(Block::Heading("diff".to_string())).with(code);
-    }
-
-    let mut next = Next::new();
-    if outcome.dry_run && !outcome.applied.is_empty() {
-        let apply_note = if ctx.include_unsafe {
-            "apply planned fixes"
-        } else {
-            "apply planned safe fixes"
-        };
-        next = next
-            .step("kndo fix", apply_note)
-            .step("kndo fix -i", "review and apply each fix interactively");
-    } else if !outcome.applied.is_empty() {
-        next = next
-            .step("git diff", "review applied edits")
-            .step("kndo check", "verify remaining findings");
-    }
-    if !ctx.gated_unsafe.is_empty() {
-        next = next.step(
-            "kndo fix --unsafe --dry-run",
-            format!(
-                "preview {}",
-                counted(ctx.gated_unsafe.len(), "remaining unsafe fix")
-            ),
-        );
-    }
-    if outcome
-        .skipped
-        .iter()
-        .any(|s| s.reason.contains("--cascade"))
-    {
-        next = next.step(
-            "kndo fix --cascade",
-            "re-run iteratively to resolve overlapping edits",
-        );
-    }
-    if !next.steps.is_empty() {
-        doc = doc.with(next);
-    }
-
-    doc
 }
 
 /// Build a [`DiffFix`] card payload from a planned [`Fix`] and its [`FixPreview`].
@@ -358,13 +1024,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-fn fix_primary_path(fix: &Fix) -> &str {
-    fix.ops
-        .first()
-        .map(|op| op.path().as_str())
-        .unwrap_or_default()
-}
-
 fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
     let rest = line.strip_prefix("@@ -")?;
     let (old_part, after_old) = rest.split_once(" +")?;
@@ -444,13 +1103,9 @@ fn parse_diff_line_counts(unified_diff: &str) -> BTreeMap<String, (u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::views::{DocSurface, render_doc};
-    use kndo::{
-        Check, FileOp, FixOptions, FixVerification, Kndo, SkippedFix, Span, Subject, TextEdit,
-    };
+    use kndo::{Check, FileOp, FixOptions, FixVerification, Kndo, Span, Subject, TextEdit};
     use surco_cli::interact::MockHost;
-    use surco_cli::{ColorWhen, Terminal};
-    use surco_core::{Glyphs, InAscii, Look, Stroke, Surface, Width};
+    use surco_core::{Glyphs, Look, Stroke};
     use surco_test::TestDriver;
 
     fn sample_ts_workspace() -> kndo::Workspace {
@@ -605,85 +1260,6 @@ export function helperUsed(): number {
         let counts = parse_diff_line_counts(diff);
         assert_eq!(counts.get("src/query.sql"), Some(&(1, 1)));
         assert_eq!(counts.len(), 1);
-    }
-
-    #[test]
-    fn fix_outcome_doc_with_ctx_renders_truthful_summary_across_formats() {
-        let mut manifest_labels = BTreeMap::new();
-        manifest_labels.insert(ProjectPath::new("package.json"), "JSON valid");
-        let outcome = FixOutcome {
-            dry_run: false,
-            iterations: 2,
-            applied: vec![Fix {
-                finding_id: kndo::FindingId::derive(
-                    Check::UnusedDependency,
-                    None,
-                    &Subject::Dependency {
-                        unit: "demo".into(),
-                        package: "left-pad".into(),
-                    },
-                ),
-                check: Check::UnusedDependency,
-                title: "rm `left-pad`".to_string(),
-                safety: FixSafety::Unsafe,
-                ops: vec![FileOp::Edit(TextEdit {
-                    path: ProjectPath::new("package.json"),
-                    span: Span::new(0, 1),
-                    replacement: String::new(),
-                })],
-            }],
-            skipped: vec![SkippedFix {
-                finding_id: kndo::FindingId::derive(
-                    Check::Unused,
-                    None,
-                    &Subject::File {
-                        path: ProjectPath::new("src/a.ts"),
-                    },
-                ),
-                title: "remove `foo`".to_string(),
-                reason: "overlaps another edit in `src/a.ts` (re-run with --cascade)".to_string(),
-            }],
-            files_modified: vec![ProjectPath::new("package.json")],
-            files_deleted: vec![],
-            unified_diff: "--- a/package.json\n+++ b/package.json\n@@ -4,1 +4,0 @@\n-    \"left-pad\": \"^1.3.0\"\n".to_string(),
-        };
-        let ctx = FixSummaryCtx {
-            include_unsafe: false,
-            gated_unsafe: vec![Fix {
-                finding_id: kndo::FindingId::derive(
-                    Check::UnusedDependency,
-                    None,
-                    &Subject::Dependency {
-                        unit: "demo".into(),
-                        package: "chalk".into(),
-                    },
-                ),
-                check: Check::UnusedDependency,
-                title: "remove unused dep `chalk`".to_string(),
-                safety: FixSafety::Unsafe,
-                ops: vec![FileOp::Edit(TextEdit {
-                    path: ProjectPath::new("package.json"),
-                    span: Span::new(0, 1),
-                    replacement: String::new(),
-                })],
-            }],
-            user_skipped: vec![(
-                ProjectPath::new("src/calc.ts"),
-                "unexport `helper`".to_string(),
-            )],
-            manifest_labels,
-        };
-
-        let doc = fix_outcome_doc_with_ctx(&outcome, 68, Depth::Full, &ctx);
-        for surface in [DocSurface::Text, DocSurface::Markdown, DocSurface::Html] {
-            let out = render_doc(&doc, surface, ColorWhen::Never, "kndo fix");
-            assert!(out.contains("applied 1 safe fix"), "{out}");
-            assert!(out.contains("2 cascade passes"), "{out}");
-            assert!(out.contains("JSON valid"), "{out}");
-            assert!(out.contains("requires --unsafe"), "{out}");
-            assert!(out.contains("kndo fix --unsafe --dry-run"), "{out}");
-            assert!(out.contains("kndo fix --cascade"), "{out}");
-        }
     }
 
     fn make_test_items() -> Vec<(Fix, DiffFix)> {
@@ -921,110 +1497,5 @@ export function helperUsed(): number {
         host_a_int.push_strokes([Stroke::Insert('a'), Stroke::Interrupt]);
         let err_a_int = review_fixes_interactively(&mut host_a_int, &items).unwrap_err();
         assert!(err_a_int.contains("interrupted"), "{err_a_int}");
-    }
-
-    #[test]
-    fn diffstat_preserves_manifest_validation_labels_at_80_columns() {
-        let mut manifest_labels = BTreeMap::new();
-        manifest_labels.insert(ProjectPath::new("Cargo.toml"), "TOML valid");
-        manifest_labels.insert(ProjectPath::new("pyproject.toml"), "TOML valid");
-        manifest_labels.insert(ProjectPath::new("package.json"), "JSON valid");
-
-        let mk_fix = |path: &str, pkg: &str| Fix {
-            finding_id: kndo::FindingId::derive(
-                Check::UnusedDependency,
-                None,
-                &Subject::Dependency {
-                    unit: "demo".into(),
-                    package: pkg.into(),
-                },
-            ),
-            check: Check::UnusedDependency,
-            title: format!("remove unused dependency `{pkg}` from `{path}`"),
-            safety: FixSafety::Unsafe,
-            ops: vec![FileOp::Edit(TextEdit {
-                path: ProjectPath::new(path),
-                span: Span::new(0, 1),
-                replacement: String::new(),
-            })],
-        };
-
-        let outcome = FixOutcome {
-            dry_run: true,
-            iterations: 1,
-            applied: vec![
-                mk_fix("Cargo.toml", "unused_crate"),
-                mk_fix("pyproject.toml", "requests"),
-                mk_fix("package.json", "left-pad"),
-            ],
-            skipped: vec![],
-            files_modified: vec![
-                ProjectPath::new("Cargo.toml"),
-                ProjectPath::new("pyproject.toml"),
-                ProjectPath::new("package.json"),
-            ],
-            files_deleted: vec![],
-            unified_diff: "\
---- a/Cargo.toml
-+++ b/Cargo.toml
-@@ -4,1 +4,0 @@
--unused_crate = \"0.1\"
---- a/pyproject.toml
-+++ b/pyproject.toml
-@@ -4,1 +4,0 @@
--    \"requests\",
---- a/package.json
-+++ b/package.json
-@@ -4,1 +4,0 @@
--    \"left-pad\": \"^1.3.0\"
-"
-            .to_string(),
-        };
-        let ctx = FixSummaryCtx {
-            include_unsafe: true,
-            gated_unsafe: vec![],
-            user_skipped: vec![],
-            manifest_labels,
-        };
-
-        let doc = fix_outcome_doc_with_ctx(&outcome, 12, Depth::Glance, &ctx);
-
-        for glyphs in [Glyphs::Unicode, Glyphs::Ascii] {
-            let look = Look {
-                width: Width::exact(80),
-                glyphs,
-                ..Look::default()
-            };
-            let term = Terminal::on(look);
-            let rendered = if glyphs == Glyphs::Ascii {
-                term.draw(&doc.in_ascii())
-            } else {
-                term.draw(&doc)
-            };
-            let cargo_line = rendered
-                .lines()
-                .find(|l| l.contains("Cargo.toml"))
-                .expect("Cargo.toml line");
-            assert!(
-                cargo_line.contains("TOML valid"),
-                "expected TOML valid in 80-col Cargo.toml row: {cargo_line}"
-            );
-            let py_line = rendered
-                .lines()
-                .find(|l| l.contains("pyproject.toml"))
-                .expect("pyproject.toml line");
-            assert!(
-                py_line.contains("TOML valid"),
-                "expected TOML valid in 80-col pyproject.toml row: {py_line}"
-            );
-            let npm_line = rendered
-                .lines()
-                .find(|l| l.contains("package.json"))
-                .expect("package.json line");
-            assert!(
-                npm_line.contains("JSON valid"),
-                "expected JSON valid in 80-col package.json row: {npm_line}"
-            );
-        }
     }
 }

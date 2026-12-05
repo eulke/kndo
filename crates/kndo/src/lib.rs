@@ -644,6 +644,16 @@ impl Workspace {
         fix::inspect_single_fix(self, f)
     }
 
+    /// The syntax errors the grammar that reads `path` finds in the file as
+    /// it stands now, with that grammar's language id. `None` when no
+    /// grammar reads the file or it cannot be read.
+    #[cfg(feature = "analyze")]
+    pub fn syntax_errors(&self, path: &ProjectPath) -> Option<(&'static str, usize)> {
+        let language = fix::language_for_path(self, path)?;
+        let source = self.source.read_file(path).ok()?;
+        Some((language.id(), language.count_syntax_errors(path, &source)?))
+    }
+
     /// Validate raw bytes for a claimed manifest path using registered `ManifestReader`s.
     #[cfg(feature = "analyze")]
     pub fn validate_manifest_bytes(

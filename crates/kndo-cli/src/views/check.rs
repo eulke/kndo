@@ -13,12 +13,14 @@
 
 use crate::views::finding::{
     cause_said, changed_lines, finding_row, finds, fix_does, lead, no_fix_said, owner_of, path_of,
-    place_of, plural, severity_noun, shared_severity, signed,
+    place_of, plural, severity_noun, shared_severity, signed, symbol_of,
 };
-use crate::views::{cache_label, counted, finding_label, format_cycle_chain, workspace_name};
+use crate::views::{
+    cache_label, counted, finding_label, format_cycle_chain, one_row, workspace_name,
+};
 use kndo::analyze::CheckOptions;
 use kndo::{
-    Check, Confidence, DeclIdx, DiffReport, FileOp, FileRole, Finding, FindingId, Fix, FixOptions,
+    Check, Confidence, DiffReport, FileOp, FileRole, Finding, FindingId, Fix, FixOptions,
     FixSafety, Group, ImportResolution, ImportShape, ImportTiming, NodeRef, Pile, PlannedFix,
     ProjectPath, Receiver, RefKind, Report, Resolution, Severity, Span, Subject, SymbolId, Triage,
     Workspace,
@@ -66,7 +68,7 @@ impl Rerun {
         }
     }
 
-    fn check(&self, only: &[Check], depth: Option<&str>) -> String {
+    pub(crate) fn check(&self, only: &[Check], depth: Option<&str>) -> String {
         let mut said = vec!["kndo check".to_string()];
         said.extend(self.at());
         if !only.is_empty() {
@@ -77,7 +79,7 @@ impl Rerun {
         said.join(" ")
     }
 
-    fn fix(&self, mode: &str) -> String {
+    pub(crate) fn fix(&self, mode: &str) -> String {
         let mut said = vec!["kndo fix".to_string()];
         said.extend((!mode.is_empty()).then(|| mode.to_string()));
         said.extend(self.at());
@@ -107,6 +109,14 @@ impl Rerun {
         match self.at() {
             Some(root) => format!("kndo {command} {} --root {root}", shell_word(selector)),
             None => format!("kndo {command} {}", shell_word(selector)),
+        }
+    }
+
+    /// `git diff` over this project.
+    pub(crate) fn git_diff(&self) -> String {
+        match self.at() {
+            Some(root) => format!("git -C {root} diff"),
+            None => "git diff".to_string(),
         }
     }
 
@@ -251,15 +261,6 @@ fn resolved(report: &Report) -> Gist {
         said.push_str(&format!(" · {} suppressed", report.suppressed));
     }
     one_row(said)
-}
-
-/// `said` on a row of its own, hanging under the block above, as written:
-/// no period added, none taken away.
-fn one_row(said: String) -> Gist {
-    Gist {
-        said,
-        on_one_row: true,
-    }
 }
 
 /// How much of each pile the page shows.
@@ -800,32 +801,6 @@ fn node_of(ws: &Workspace, subject: &Subject) -> Option<Node> {
         }),
         _ => None,
     }
-}
-
-/// The symbol a `Subject::Symbol` names: the `nth` declaration of `name`
-/// under `owner` in `path`.
-fn symbol_of(
-    ws: &Workspace,
-    path: &ProjectPath,
-    owner: Option<&str>,
-    name: &str,
-    nth: u32,
-) -> Option<SymbolId> {
-    let graph = ws.graph();
-    let file = graph.file_by_path(path)?;
-    file.ir
-        .symbols
-        .iter()
-        .enumerate()
-        .filter(|(_, symbol)| symbol.name == name)
-        .map(|(at, _)| SymbolId::new(file.id, DeclIdx(at as u32)))
-        .filter(|sid| {
-            graph
-                .symbol_owner(*sid)
-                .map(|o| graph.symbol(o).name.as_str())
-                == owner
-        })
-        .nth(nth as usize)
 }
 
 /// How the graph resolved, for `--dig`.
