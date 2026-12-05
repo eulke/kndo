@@ -9,7 +9,7 @@
 
 use crate::views::check::Rerun;
 use crate::views::finding::plural;
-use crate::views::{counted, titled, workspace_name};
+use crate::views::{counted, titled_column, workspace_name};
 use kndo::{
     Check, FindingId, FixOptions, FixSafety, LanguageResolution, Report, ResolutionStats, Subject,
     Workspace,
@@ -51,13 +51,13 @@ pub fn health_doc(ctx: HealthViewCtx<'_>) -> Doc {
         ))
         .fact(counted(health.files as usize, "file"))
         .fact(counted(health.symbols as usize, "symbol"));
-    let cleanup = Cleanup::of(ctx.ws, ctx.report);
+    let cleanup = Cleanup::new(ctx.ws, ctx.report);
     let doc = Doc::new()
         .with(headline)
         .with(Block::Element(references_bar(resolution)))
-        .with(references(resolution, ctx.depth))
+        .with(references_table(resolution, ctx.depth))
         .with(languages_table(&languages, ctx.glyphs))
-        .with(to_clean(ctx.report, &cleanup));
+        .with(cleanup_table(ctx.report, &cleanup));
     let next = next(ctx.rerun, ctx.report, &cleanup);
     match next.is_empty() {
         true => doc,
@@ -67,7 +67,7 @@ pub fn health_doc(ctx: HealthViewCtx<'_>) -> Doc {
 
 /// The three kinds of counted reference, each with the status whose glyph
 /// and tone draw its part of the bar and lead its row.
-fn kinds(r: &ResolutionStats) -> [(StatusMark, &'static str, u64); 3] {
+fn reference_kinds(r: &ResolutionStats) -> [(StatusMark, &'static str, u64); 3] {
     [
         (
             StatusMark::new(Mark::Done, "in the project"),
@@ -91,7 +91,7 @@ fn kinds(r: &ResolutionStats) -> [(StatusMark, &'static str, u64); 3] {
 /// is two and a half percent of them.
 fn references_bar(r: &ResolutionStats) -> Element {
     let total = r.total_cross_file().max(1) as f64;
-    let parts = kinds(r).map(|(status, _, count)| {
+    let parts = reference_kinds(r).map(|(status, _, count)| {
         let thousandths = (count as f64 / total * 1000.0).round() as u32;
         Segment::new(status, thousandths)
     });
@@ -101,15 +101,15 @@ fn references_bar(r: &ResolutionStats) -> Element {
 /// The legend of the bar: each kind of reference, how many, its share of the
 /// counted ones, and whether it counts as resolved. Locals, and with `--dig`
 /// the spans kndo could not parse, stand under them, not counted.
-fn references(r: &ResolutionStats, depth: Depth) -> Table {
+fn references_table(r: &ResolutionStats, depth: Depth) -> Table {
     let mut table = Table::new(vec![
         Column::new("", Holds::State),
-        titled("references", Holds::Words),
-        titled("count", Holds::Figure),
-        titled("share", Holds::Figure),
+        titled_column("references", Holds::Words),
+        titled_column("count", Holds::Figure),
+        titled_column("share", Holds::Figure),
         Column::new("", Holds::Rest),
     ]);
-    let kinds = kinds(r);
+    let kinds = reference_kinds(r);
     let counts: Vec<u64> = kinds.iter().map(|(_, _, count)| *count).collect();
     let shares = shares(&counts);
     for ((status, said, count), share) in kinds.into_iter().zip(shares) {
@@ -160,9 +160,9 @@ fn nothing_resolved(language: &LanguageResolution) -> bool {
 /// resolved, and that share as a bar; a caution where nothing resolved.
 fn languages_table(languages: &[LanguageResolution], glyphs: Glyphs) -> Table {
     let mut table = Table::new(vec![
-        titled("language", Holds::Words),
-        titled("files", Holds::Figure),
-        titled("resolved", Holds::Figure),
+        titled_column("language", Holds::Words),
+        titled_column("files", Holds::Figure),
+        titled_column("resolved", Holds::Figure),
         Column::new("", Holds::Words),
         Column::new("", Holds::Rest),
     ]);
@@ -209,7 +209,7 @@ fn share(part: u64, whole: u64) -> String {
         0 => String::new(),
         whole => {
             let tenths = (part as f64 / whole as f64 * 1000.0).round() as u64;
-            said_share(part, whole, tenths)
+            format_share(part, whole, tenths)
         }
     }
 }
@@ -235,14 +235,14 @@ fn shares(parts: &[u64]) -> Vec<String> {
     parts
         .iter()
         .zip(tenths)
-        .map(|(&part, tenths)| said_share(part, whole, tenths))
+        .map(|(&part, tenths)| format_share(part, whole, tenths))
         .collect()
 }
 
 /// `tenths` of a percent of `whole` as written, never rounded to none or to
 /// all: a part too small to show reads `<0.1%`, a part short of the whole by
 /// too little `>99.9%`.
-fn said_share(part: u64, whole: u64, tenths: u64) -> String {
+fn format_share(part: u64, whole: u64, tenths: u64) -> String {
     match tenths {
         0 if part > 0 => "<0.1%".to_string(),
         1000 if part < whole => ">99.9%".to_string(),
@@ -259,7 +259,7 @@ fn share_or_whole(part: u64, whole: u64) -> String {
     }
 }
 
-/// How many of the findings [`to_clean`] counts have a safe fix, by row.
+/// How many of the findings [`cleanup_table`] counts have a safe fix, by row.
 struct Cleanup {
     unused_symbols: usize,
     unused_files: usize,
@@ -269,7 +269,7 @@ struct Cleanup {
 impl Cleanup {
     /// The safe fixes `kndo fix` would plan by default for the unused and
     /// cyclic findings of `report`.
-    fn of(ws: &Workspace, report: &Report) -> Self {
+    fn new(ws: &Workspace, report: &Report) -> Self {
         let mut cleanup = report.clone();
         cleanup
             .findings
@@ -318,7 +318,7 @@ impl Cleanup {
 
 /// What there is to clean: unused symbols and files, each out of all there
 /// are, and import cycles, with how many have a safe fix.
-fn to_clean(report: &Report, cleanup: &Cleanup) -> Table {
+fn cleanup_table(report: &Report, cleanup: &Cleanup) -> Table {
     let health = &report.health;
     let fixable = |count: usize| match count {
         0 => String::new(),
@@ -345,9 +345,9 @@ fn to_clean(report: &Report, cleanup: &Cleanup) -> Table {
         ),
     ];
     Table::new(vec![
-        titled("to clean", Holds::Words),
-        titled("count", Holds::Figure),
-        titled("of", Holds::Figure),
+        titled_column("to clean", Holds::Words),
+        titled_column("count", Holds::Figure),
+        titled_column("of", Holds::Figure),
         Column::new("", Holds::Rest),
     ])
     .rows(rows.into_iter().map(|(said, count, of, fixes)| {

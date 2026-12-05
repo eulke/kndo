@@ -33,14 +33,14 @@ pub enum RowLayout {
 pub fn finding_row(f: &Finding, fix: Option<&PlannedFix>, layout: RowLayout) -> Vec<Line> {
     let with_id = match layout {
         RowLayout::Page { with_id } => with_id,
-        RowLayout::Listed { cells } => return vec![listed(f, cells)],
+        RowLayout::Listed { cells } => return vec![list_row(f, cells)],
     };
-    let said = lead(f.severity).plain(f.message.as_str());
+    let said = indented_mark(f.severity).plain(f.message.as_str());
     let mut place = Line::new().plain(INDENT).plain(INDENT).plain(place_of(f));
     if let Some(owner) = owner_of(f) {
         place = place.push(Tone::Muted, format!(" › {owner}"));
     }
-    place = with_facts(
+    place = append_facts(
         place,
         &finding_label(f),
         f.confidence.as_str(),
@@ -54,19 +54,19 @@ pub fn finding_row(f: &Finding, fix: Option<&PlannedFix>, layout: RowLayout) -> 
 
 /// [`RowLayout::Listed`]: the message when it fits beside the place, else the
 /// name.
-fn listed(f: &Finding, cells: usize) -> Line {
+fn list_row(f: &Finding, cells: usize) -> Line {
     let line = f.lines.map(|l| format!(":{}", l.start)).unwrap_or_default();
     let short = match path_of(&f.subject) {
         Some(path) => format!("{}{line}", path.file_name()),
         None => place_of(f),
     };
-    let said = marked(f.severity).plain(f.message.as_str()).push(
+    let said = severity_mark(f.severity).plain(f.message.as_str()).push(
         Tone::Muted,
         format!("  {short} · {}", f.confidence.as_str()),
     );
     match cell_width(&said.text()) <= cells {
         true => said,
-        false => marked(f.severity)
+        false => severity_mark(f.severity)
             .plain(name_of(f))
             .push(Tone::Muted, format!("  {short}")),
     }
@@ -74,7 +74,7 @@ fn listed(f: &Finding, cells: usize) -> Line {
 
 /// `place` followed by what kndo knows about the finding (or findings) it
 /// names: the check, how sure kndo is, and the fix planned, if any.
-pub fn with_facts(
+pub fn append_facts(
     place: Line,
     label: &str,
     confidence: &str,
@@ -84,7 +84,7 @@ pub fn with_facts(
     match fix {
         Some((FixSafety::Safe, lines)) => {
             let place = place.push(Tone::Muted, " · ").push(Tone::Done, "safe fix");
-            match signed(lines) {
+            match signed_delta(lines) {
                 delta if delta.is_empty() => place,
                 delta => place.push(Tone::Muted, format!(" {delta}")),
             }
@@ -94,14 +94,14 @@ pub fn with_facts(
     }
 }
 
-/// A row's opening: an indent, then [`marked`].
-pub fn lead(severity: Severity) -> Line {
-    Line::new().plain(INDENT).then(marked(severity))
+/// A row's opening: an indent, then [`severity_mark`].
+pub fn indented_mark(severity: Severity) -> Line {
+    Line::new().plain(INDENT).then(severity_mark(severity))
 }
 
 /// The caution mark for a warning, the failed mark for an error, and the
 /// same width blank for info.
-pub fn marked(severity: Severity) -> Line {
+pub fn severity_mark(severity: Severity) -> Line {
     let mark = match severity {
         Severity::Error => Mark::Failed,
         Severity::Warning => Mark::Caution,
@@ -176,7 +176,7 @@ pub fn plural(count: usize, one: &'static str, many: &'static str) -> &'static s
 }
 
 /// Lines added and removed, signed: `+31 −31`, `−117`, or nothing.
-pub fn signed(delta: LineDelta) -> String {
+pub fn signed_delta(delta: LineDelta) -> String {
     figures::signed_lines(delta.added as u64, delta.removed as u64, Glyphs::Unicode)
         .into_iter()
         .filter(|said| !said.is_empty())
@@ -185,14 +185,14 @@ pub fn signed(delta: LineDelta) -> String {
 }
 
 pub fn changed_lines(delta: LineDelta) -> String {
-    match signed(delta) {
+    match signed_delta(delta) {
         said if said.is_empty() => said,
         said => format!("{said} lines"),
     }
 }
 
 /// Why kndo plans no fix for a finding.
-pub fn no_fix_said(f: &Finding) -> &'static str {
+pub fn no_fix_reason(f: &Finding) -> &'static str {
     match certain_enough_to_edit(f) {
         false => "kndo edits only what it is certain about",
         true => "kndo has no edit for this finding",
@@ -200,7 +200,7 @@ pub fn no_fix_said(f: &Finding) -> &'static str {
 }
 
 /// What a check's safe fixes do, said for the fix now tally.
-pub fn fix_does(check: Check) -> &'static str {
+pub fn fix_description(check: Check) -> &'static str {
     match check {
         Check::Unused => "remove code nothing uses",
         Check::InternalOnly => "make exported items private to their file",
@@ -243,7 +243,7 @@ pub fn fix_verb(check: Check) -> &'static str {
 
 /// Where new findings sit, said from the fixes of `check` written in their
 /// file, named by `names`, `count` of them.
-pub fn left_by(check: Check, names: &str, count: usize) -> String {
+pub fn new_findings_origin(check: Check, names: &str, count: usize) -> String {
     match check {
         Check::Unused | Check::UnusedDependency => format!(
             "in the file {names} {} removed from",
@@ -267,7 +267,7 @@ pub fn left_by(check: Check, names: &str, count: usize) -> String {
 
 /// What `kndo fix --cascade` would do with `count` new safe fixes, all of
 /// `check` when it is `Some`.
-pub fn cascade_said(check: Option<Check>, count: usize) -> String {
+pub fn cascade_hint(check: Option<Check>, count: usize) -> String {
     let (those, they) = match count {
         1 => ("that one".to_string(), "it"),
         n => (format!("those {n}"), "they"),
@@ -301,7 +301,7 @@ pub fn name_of(f: &Finding) -> String {
 /// What a finding is about, its kind before its name: method `push_commit`,
 /// or the whole file. `ws` is the workspace the finding was raised in, which
 /// still holds the symbol.
-pub fn named(ws: &Workspace, f: &Finding) -> String {
+pub fn kind_and_name(ws: &Workspace, f: &Finding) -> String {
     let kind = match &f.subject {
         Subject::File { .. } => return "the whole file".to_string(),
         Subject::Symbol {
@@ -348,7 +348,7 @@ pub fn symbol_of(
 }
 
 /// What a check finds, said for the noted tally.
-pub fn finds(check: Check) -> &'static str {
+pub fn check_description(check: Check) -> &'static str {
     match check {
         Check::Unused => "code nothing uses",
         Check::InternalOnly => "exports only their own file uses",
@@ -369,7 +369,7 @@ pub fn finds(check: Check) -> &'static str {
 }
 
 /// The one cause a group of findings shares, said once for all of them.
-pub fn cause_said(check: Check, name: &str) -> String {
+pub fn cause_description(check: Check, name: &str) -> String {
     match check {
         Check::UnresolvedImport => format!("import `{name}` could not be resolved"),
         Check::UndeclaredDependency => format!("package `{name}` is imported but not declared"),

@@ -12,8 +12,9 @@
 //! diagram page.
 
 use crate::views::finding::{
-    RowLayout, cause_said, changed_lines, finding_row, finds, fix_does, lead, no_fix_said,
-    owner_of, path_of, place_of, plural, severity_noun, shared_severity, signed, symbol_of,
+    RowLayout, cause_description, changed_lines, check_description, finding_row, fix_description,
+    indented_mark, no_fix_reason, owner_of, path_of, place_of, plural, severity_noun,
+    shared_severity, signed_delta, symbol_of,
 };
 use crate::views::{
     cache_label, counted, finding_label, format_cycle_chain, one_row, workspace_name,
@@ -70,9 +71,9 @@ impl Rerun {
 
     pub(crate) fn check(&self, only: &[Check], depth: Option<&str>) -> String {
         let mut said = vec!["kndo check".to_string()];
-        said.extend(self.at());
+        said.extend(self.path_arg());
         if !only.is_empty() {
-            said.push(format!("--only {}", listed(only)));
+            said.push(format!("--only {}", join_checks(only)));
         }
         said.extend(depth.map(str::to_string));
         said.extend(self.check_flags.iter().cloned());
@@ -82,9 +83,9 @@ impl Rerun {
     pub(crate) fn fix(&self, mode: &str) -> String {
         let mut said = vec!["kndo fix".to_string()];
         said.extend((!mode.is_empty()).then(|| mode.to_string()));
-        said.extend(self.at());
+        said.extend(self.path_arg());
         if !self.only.is_empty() {
-            said.push(format!("--only {}", listed(&self.only)));
+            said.push(format!("--only {}", join_checks(&self.only)));
         }
         said.extend(self.fix_flags.iter().cloned());
         said.join(" ")
@@ -92,21 +93,21 @@ impl Rerun {
 
     fn explore(&self) -> String {
         std::iter::once("kndo explore".to_string())
-            .chain(self.at())
+            .chain(self.path_arg())
             .collect::<Vec<_>>()
             .join(" ")
     }
 
     fn baseline(&self) -> String {
         std::iter::once("kndo baseline".to_string())
-            .chain(self.at())
+            .chain(self.path_arg())
             .collect::<Vec<_>>()
             .join(" ")
     }
 
     /// A graph query (`uses`, `used-by`, `impact`) about `selector` in this project.
     pub(crate) fn graph(&self, command: &str, selector: &str) -> String {
-        match self.at() {
+        match self.path_arg() {
             Some(root) => format!("kndo {command} {} --root {root}", shell_word(selector)),
             None => format!("kndo {command} {}", shell_word(selector)),
         }
@@ -116,7 +117,7 @@ impl Rerun {
     /// when one is named, showing up to `limit` matches.
     pub(crate) fn find(&self, query: &str, kind: Option<&str>, limit: Option<usize>) -> String {
         let mut said = vec![format!("kndo find {}", shell_word(query))];
-        said.extend(self.at().map(|root| format!("--root {root}")));
+        said.extend(self.path_arg().map(|root| format!("--root {root}")));
         said.extend(kind.map(|kind| format!("--kind {}", shell_word(kind))));
         said.extend(limit.map(|limit| format!("--limit {limit}")));
         said.join(" ")
@@ -124,18 +125,18 @@ impl Rerun {
 
     /// `git diff` over this project.
     pub(crate) fn git_diff(&self) -> String {
-        match self.at() {
+        match self.path_arg() {
             Some(root) => format!("git -C {root} diff"),
             None => "git diff".to_string(),
         }
     }
 
-    fn at(&self) -> Option<String> {
+    fn path_arg(&self) -> Option<String> {
         (!self.path.is_empty()).then(|| self.path.clone())
     }
 }
 
-fn listed(checks: &[Check]) -> String {
+fn join_checks(checks: &[Check]) -> String {
     checks
         .iter()
         .map(|check| check.as_str())
@@ -177,21 +178,23 @@ pub fn check_doc(ctx: CheckViewCtx<'_>) -> Doc {
         .ws
         .plan_fixes_for_report(
             ctx.report,
-            &every_fix(ctx.check_options, ctx.min_confidence),
+            &all_fixes_options(ctx.check_options, ctx.min_confidence),
         )
         .unwrap_or_default();
     if is_cycle_only_focus(&ctx.rerun.only, &ctx.report.findings) {
         return cycle_focus_doc(&ctx, fixes);
     }
     let triage = ctx.ws.triage(ctx.report, fixes);
-    let mut doc = Doc::new().with(verdict(&ctx)).with(resolved(ctx.report));
+    let mut doc = Doc::new()
+        .with(verdict(&ctx))
+        .with(resolution_summary(ctx.report));
     if ctx.depth == Depth::Dig {
-        doc = with_graph_and_resolution(doc, ctx.ws, ctx.report, ctx.no_cache);
+        doc = append_graph_and_resolution(doc, ctx.ws, ctx.report, ctx.no_cache);
     }
     if ctx.report.findings.is_empty() {
         return doc;
     }
-    let page = Page::new(&ctx, &triage, Listing::of(ctx.depth, ctx.rerun));
+    let page = Page::new(&ctx, &triage, Listing::new(ctx.depth, ctx.rerun));
     let mut sources = Sources::new();
     for pile in Pile::ALL {
         doc = page.pile(doc, pile, &mut sources);
@@ -205,7 +208,10 @@ pub fn check_doc(ctx: CheckViewCtx<'_>) -> Doc {
 
 /// Every fix kndo could plan for a report of `check_options`, unsafe ones
 /// included, one round deep, so a page can say which findings have one.
-pub(crate) fn every_fix(check_options: &CheckOptions, min_confidence: Confidence) -> FixOptions {
+pub(crate) fn all_fixes_options(
+    check_options: &CheckOptions,
+    min_confidence: Confidence,
+) -> FixOptions {
     FixOptions {
         check_options: CheckOptions {
             checks: check_options.checks.clone(),
@@ -263,7 +269,7 @@ fn verdict(ctx: &CheckViewCtx<'_>) -> Headline {
 
 /// The line under the verdict: how much of the graph kndo resolved, over
 /// how many files and symbols.
-fn resolved(report: &Report) -> Gist {
+fn resolution_summary(report: &Report) -> Gist {
     let pct = report.health.resolution.decided_ratio() * 100.0;
     let mut said = format!(
         "{pct:.1}% resolved · {} · {}",
@@ -284,13 +290,13 @@ enum Listing {
     /// Every finding of the checks `--only` named, one two-line row each.
     Rows,
     /// Every finding: warnings and errors with their source and facts.
-    Whole,
+    Full,
 }
 
 impl Listing {
-    fn of(depth: Depth, rerun: &Rerun) -> Self {
+    fn new(depth: Depth, rerun: &Rerun) -> Self {
         match (depth, rerun.only.is_empty()) {
-            (Depth::Full | Depth::Dig, _) => Self::Whole,
+            (Depth::Full | Depth::Dig, _) => Self::Full,
             (Depth::Glance, false) => Self::Rows,
             (Depth::Glance, true) => Self::Summary,
         }
@@ -350,7 +356,7 @@ impl<'a> Page<'a> {
                     .flat_map(|&at| self.row(at))
                     .collect(),
             )),
-            (Listing::Whole, _) => self.opened(doc, &groups, sources),
+            (Listing::Full, _) => self.full_listing(doc, &groups, sources),
         }
     }
 
@@ -362,7 +368,7 @@ impl<'a> Page<'a> {
             .filter_map(|&at| self.findings.get(at))
             .collect();
         let count = members.len();
-        if self.listing == Listing::Whole {
+        if self.listing == Listing::Full {
             return format!("{} · {count}", pile.as_str());
         }
         let severity = shared_severity(&members);
@@ -414,10 +420,13 @@ impl<'a> Page<'a> {
         .rows(groups.iter().map(|group| {
             let (said, aside) = match fixes {
                 true => (
-                    fix_does(group.check),
+                    fix_description(group.check),
                     changed_lines(self.triage.lines(group)),
                 ),
-                false => (finds(group.check), self.finding_detail().spread(group)),
+                false => (
+                    check_description(group.check),
+                    self.finding_detail().directory_summary(group),
+                ),
             };
             Row::new(vec![
                 Cell::plain(group.findings.len().to_string()),
@@ -431,7 +440,7 @@ impl<'a> Page<'a> {
     /// Every finding of a pile opened: warnings and errors with their source
     /// and facts, a group with one cause with its source once and one place a
     /// line, info findings as rows at the end.
-    fn opened(&self, mut doc: Doc, groups: &[&Group], sources: &mut Sources) -> Doc {
+    fn full_listing(&self, mut doc: Doc, groups: &[&Group], sources: &mut Sources) -> Doc {
         let mut quiet: Vec<Line> = Vec::new();
         for group in groups {
             let Some((head, rest)) = group.findings.split_first() else {
@@ -530,7 +539,7 @@ impl<'a> Page<'a> {
                     next.push(self.rerun.fix("--dry-run"), see_fixes);
                 }
             }
-            (_, Listing::Whole) => {
+            (_, Listing::Full) => {
                 if fix_now > 0 {
                     next.push(self.rerun.fix("-i"), "decide each fix, one at a time");
                 }
@@ -596,19 +605,19 @@ pub(crate) enum EdgeListHint<'a> {
 impl FindingDetail<'_> {
     /// Where a group's findings sit, most first: every place when four or
     /// fewer, else the first three and how many more.
-    pub(crate) fn spread(&self, group: &Group) -> String {
-        let spread = group.directory_counts(self.findings);
-        let shown = match spread.len() {
-            0..=4 => spread.len(),
+    pub(crate) fn directory_summary(&self, group: &Group) -> String {
+        let counts = group.directory_counts(self.findings);
+        let shown = match counts.len() {
+            0..=4 => counts.len(),
             _ => 3,
         };
-        let mut said: Vec<String> = spread
+        let mut said: Vec<String> = counts
             .iter()
             .take(shown)
             .map(|(place, count)| format!("{place} {count}"))
             .collect();
-        if spread.len() > shown {
-            said.push(format!("{} more", spread.len() - shown));
+        if counts.len() > shown {
+            said.push(format!("{} more", counts.len() - shown));
         }
         said.join(" · ")
     }
@@ -625,10 +634,10 @@ impl FindingDetail<'_> {
             return Vec::new();
         };
         let name = group.name.as_deref().unwrap_or_default();
-        let said = lead(first.severity).plain(format!(
+        let said = indented_mark(first.severity).plain(format!(
             "{}, in {}",
-            cause_said(group.check, name),
-            self.reach(&members)
+            cause_description(group.check, name),
+            self.count_places(&members)
         ));
         let mut place = Line::new()
             .plain(INDENT)
@@ -645,16 +654,16 @@ impl FindingDetail<'_> {
                 first.confidence.as_str()
             ),
         );
-        let spread = Line::new()
+        let places = Line::new()
             .plain(INDENT)
             .plain(INDENT)
-            .push(Tone::Muted, self.spread(group));
-        vec![said, place, spread]
+            .push(Tone::Muted, self.directory_summary(group));
+        vec![said, place, places]
     }
 
     /// How many files (test files when every one is a test) or units the
     /// findings sit in.
-    pub(crate) fn reach(&self, members: &[&Finding]) -> String {
+    pub(crate) fn count_places(&self, members: &[&Finding]) -> String {
         let paths: BTreeSet<&ProjectPath> =
             members.iter().filter_map(|f| path_of(&f.subject)).collect();
         if paths.is_empty() {
@@ -707,13 +716,13 @@ impl FindingDetail<'_> {
         let label = |word: &str| Line::new().plain(lead.as_str()).push(Tone::Muted, word);
         let mut facts = Labelled::new();
         if let Some(node) = node_of(self.ws, &f.subject) {
-            let (used_by, uses) = node.reach(self.ws);
+            let (used_by, uses) = node.edge_counts(self.ws);
             facts = facts
                 .row(
                     label("used by"),
-                    Some(self.reached(used_by, "used-by", &node)),
+                    Some(self.edge_fact(used_by, "used-by", &node)),
                 )
-                .row(label("uses"), Some(self.reached(uses, "uses", &node)));
+                .row(label("uses"), Some(self.edge_fact(uses, "uses", &node)));
         }
         facts = match fix {
             Some(planned) => {
@@ -721,9 +730,9 @@ impl FindingDetail<'_> {
                     FixSafety::Safe => "fix",
                     FixSafety::Unsafe => "unsafe fix",
                 };
-                facts.row(label(word), Some(self.fix_said(planned)))
+                facts.row(label(word), Some(self.fix_summary(planned)))
             }
-            None => facts.row(label("no fix"), Some(no_fix_said(f))),
+            None => facts.row(label("no fix"), Some(no_fix_reason(f))),
         };
         if let Ok(plan) = self.ws.plan_keep(f) {
             facts = facts.row(
@@ -739,8 +748,8 @@ impl FindingDetail<'_> {
 
     /// `count` edges one way, and the command that lists them when the
     /// selector names this very node.
-    fn reached(&self, (count, noun): (usize, &str), command: &str, node: &Node) -> String {
-        match (count, node.named_exactly, &self.edge_list_hint) {
+    fn edge_fact(&self, (count, noun): (usize, &str), command: &str, node: &Node) -> String {
+        match (count, node.selector_is_exact, &self.edge_list_hint) {
             (0, _, _) => "nothing in the graph".to_string(),
             (count, true, EdgeListHint::Command(rerun)) => format!(
                 "{} · {}",
@@ -759,10 +768,10 @@ impl FindingDetail<'_> {
     }
 
     /// The planned edit: what it does, which lines, and how many it changes.
-    fn fix_said(&self, planned: &PlannedFix) -> String {
+    fn fix_summary(&self, planned: &PlannedFix) -> String {
         let mut said = vec![planned.fix.title.clone()];
         said.extend(self.edited_lines(&planned.fix));
-        let delta = signed(planned.lines);
+        let delta = signed_delta(planned.lines);
         if !delta.is_empty() {
             said.push(delta);
         }
@@ -810,18 +819,18 @@ fn source_line(ws: &Workspace, f: &Finding, sources: &mut Sources) -> Option<Str
 
 /// The graph node a finding is about, and the selector that names it.
 pub(crate) struct Node {
-    pub(crate) at: NodeRef,
+    pub(crate) node_ref: NodeRef,
     pub(crate) selector: String,
     /// Whether the selector resolves to this node and not to an overload
     /// declared before it.
-    pub(crate) named_exactly: bool,
+    pub(crate) selector_is_exact: bool,
 }
 
 impl Node {
     /// Edges into the node and out of it, each with what it counts.
-    fn reach(&self, ws: &Workspace) -> ((usize, &'static str), (usize, &'static str)) {
+    fn edge_counts(&self, ws: &Workspace) -> ((usize, &'static str), (usize, &'static str)) {
         let graph = ws.graph();
-        match self.at {
+        match self.node_ref {
             NodeRef::Symbol(sid) => {
                 let uses: BTreeSet<SymbolId> = graph
                     .outgoing_for(sid)
@@ -861,24 +870,24 @@ pub(crate) fn node_of(ws: &Workspace, subject: &Subject) -> Option<Node> {
                 Some(owner) => format!("{path}#{owner}.{name}"),
                 None => format!("{path}#{name}"),
             };
-            let named_exactly = graph.resolve_selector(&selector) == Some(NodeRef::Symbol(sid));
+            let selector_is_exact = graph.resolve_selector(&selector) == Some(NodeRef::Symbol(sid));
             Some(Node {
-                at: NodeRef::Symbol(sid),
+                node_ref: NodeRef::Symbol(sid),
                 selector,
-                named_exactly,
+                selector_is_exact,
             })
         }
         Subject::File { path } => Some(Node {
-            at: NodeRef::File(graph.file_by_path(path)?.id),
+            node_ref: NodeRef::File(graph.file_by_path(path)?.id),
             selector: path.to_string(),
-            named_exactly: true,
+            selector_is_exact: true,
         }),
         _ => None,
     }
 }
 
 /// How the graph resolved, for `--dig`.
-fn with_graph_and_resolution(doc: Doc, ws: &Workspace, report: &Report, no_cache: bool) -> Doc {
+fn append_graph_and_resolution(doc: Doc, ws: &Workspace, report: &Report, no_cache: bool) -> Doc {
     let r = &report.health.resolution;
     let pct = r.decided_ratio() * 100.0;
     let cs = &ws.graph().cache_stats;
@@ -1148,14 +1157,14 @@ fn cycle_focus_doc(ctx: &CheckViewCtx<'_>, fixes: Vec<Fix>) -> Doc {
 
     if ctx.depth.reaches(Depth::Full) {
         let triage = ws.triage(ctx.report, fixes);
-        let page = Page::new(ctx, &triage, Listing::Whole);
+        let page = Page::new(ctx, &triage, Listing::Full);
         let mut sources = Sources::new();
         for pile in Pile::ALL {
             doc = page.pile(doc, pile, &mut sources);
         }
     }
     if ctx.depth.reaches(Depth::Dig) {
-        doc = with_graph_and_resolution(doc, ws, ctx.report, ctx.no_cache);
+        doc = append_graph_and_resolution(doc, ws, ctx.report, ctx.no_cache);
     }
 
     let only = &ctx.rerun.only;

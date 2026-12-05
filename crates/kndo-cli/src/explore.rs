@@ -23,9 +23,12 @@
 //! symbols under their file.
 
 use crate::views;
-use crate::views::check::{EdgeListHint, FindingDetail, every_fix, load_source_cached, node_of};
+use crate::views::check::{
+    EdgeListHint, FindingDetail, all_fixes_options, load_source_cached, node_of,
+};
 use crate::views::finding::{
-    RowLayout, cause_said, finding_row, finds, marked, named, no_fix_said, plural,
+    RowLayout, cause_description, check_description, finding_row, kind_and_name, no_fix_reason,
+    plural, severity_mark,
 };
 use crate::views::fix::{FixCard, Proposal};
 use crate::views::graph::{EdgeDirection, impact_doc, usages_doc};
@@ -176,7 +179,7 @@ struct Analysis {
 impl Analysis {
     fn of(ws: Workspace) -> Self {
         let report = ws.check(CheckOptions::default());
-        let every = every_fix(&CheckOptions::default(), Confidence::Possible);
+        let every = all_fixes_options(&CheckOptions::default(), Confidence::Possible);
         let fixes = ws
             .plan_fixes_for_report(&report, &every)
             .unwrap_or_default();
@@ -540,12 +543,12 @@ impl ExploreApp {
         let Some(planned) = self.analysis.triage.fix(at) else {
             self.status = Some(Noted::new(
                 Mark::Skipped,
-                format!("no fix · {}", no_fix_said(f)),
+                format!("no fix · {}", no_fix_reason(f)),
             ));
             return;
         };
         let fixes = [planned.fix.clone()];
-        match Proposal::each(&self.analysis.ws, &self.analysis.report, &fixes) {
+        match Proposal::from_fixes(&self.analysis.ws, &self.analysis.report, &fixes) {
             Ok(mut proposals) if !proposals.is_empty() => {
                 let card = FixCard::new(proposals.remove(0), (0, 1), 0, 0);
                 self.overlay = ActiveOverlay::Fix(Box::new(card));
@@ -956,27 +959,27 @@ impl ExploreApp {
         let (said, short) = match pile {
             Pile::OneCause => {
                 let name = group.name.as_deref().unwrap_or_default();
-                let reach = self.analysis.finding_detail().reach(
+                let reach = self.analysis.finding_detail().count_places(
                     &members
                         .iter()
                         .filter_map(|&at| findings.get(at))
                         .collect::<Vec<_>>(),
                 );
                 (
-                    marked(severity)
-                        .plain(cause_said(group.check, name))
+                    severity_mark(severity)
+                        .plain(cause_description(group.check, name))
                         .push(Tone::Muted, format!("  {reach}")),
-                    marked(severity)
+                    severity_mark(severity)
                         .plain(format!("`{name}`"))
                         .push(Tone::Muted, format!("  {reach}")),
                 )
             }
             _ => (
-                marked(severity).plain(check).push(
+                severity_mark(severity).plain(check).push(
                     Tone::Muted,
-                    format!("  {} · {}", members.len(), finds(group.check)),
+                    format!("  {} · {}", members.len(), check_description(group.check)),
                 ),
-                marked(severity)
+                severity_mark(severity)
                     .plain(check)
                     .push(Tone::Muted, format!("  {}", members.len())),
             ),
@@ -1135,16 +1138,16 @@ impl ExploreApp {
                     .and_then(|&at| self.analysis.report.findings.get(at))
                     .map_or(Severity::Info, |f| f.severity);
                 Doc::new().with(Block::Lines(vec![
-                    views::finding::lead(severity).plain(format!(
+                    views::finding::indented_mark(severity).plain(format!(
                         "{} {} · {}",
                         members.len(),
                         group.check.as_str(),
-                        finds(group.check)
+                        check_description(group.check)
                     )),
                     Line::new()
                         .plain(INDENT)
                         .plain(INDENT)
-                        .push(Tone::Muted, detail.spread(group)),
+                        .push(Tone::Muted, detail.directory_summary(group)),
                 ]))
             }
         }
@@ -1346,7 +1349,7 @@ impl ExploreApp {
             .report
             .findings
             .get(finding)
-            .map(|f| named(&self.analysis.ws, f))
+            .map(|f| kind_and_name(&self.analysis.ws, f))
             .unwrap_or_default();
         let asked = Line::new().plain(format!(
             "kndo writes `{}` above line {} of {}",

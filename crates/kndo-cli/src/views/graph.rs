@@ -227,7 +227,7 @@ pub fn usages_doc(usages: &Usages, direction: EdgeDirection, depth: Depth) -> Do
     };
     let lines = direction == EdgeDirection::UsedBy;
     for group in &shown {
-        doc = group.drawn(doc, full, lines);
+        doc = group.append_to(doc, full, lines);
     }
     if full {
         return doc;
@@ -267,7 +267,7 @@ pub fn usages_doc(usages: &Usages, direction: EdgeDirection, depth: Depth) -> Do
     }
     let symbols_left = shown
         .iter()
-        .any(|group| !group.own && group.symbols.len() > SHOWN_SYMBOLS);
+        .any(|group| !group.own_file && group.symbols.len() > SHOWN_SYMBOLS);
     let more = match (whole_files, direction) {
         (true, _) => (!said.is_empty()).then_some("lists every file"),
         (false, EdgeDirection::UsedBy) => Some("lists every reference with its line"),
@@ -357,7 +357,7 @@ struct Group<'a> {
     file: &'a ProjectPath,
     in_test: bool,
     /// The far file is the node's own.
-    own: bool,
+    own_file: bool,
     usages: Vec<&'a Usage>,
     /// Each symbol with the lines of its usages, most usages first.
     symbols: Vec<(&'a str, Vec<u32>)>,
@@ -373,7 +373,7 @@ fn groups(usages: &Usages) -> Vec<Group<'_>> {
                 let mut group = Group {
                     file: &usage.file,
                     in_test: usage.in_test,
-                    own: usage.file == usages.file,
+                    own_file: usage.file == usages.file,
                     usages: Vec::new(),
                     symbols: Vec::new(),
                 };
@@ -414,15 +414,15 @@ impl<'a> Group<'a> {
     /// symbols with how many usages each. With `lines`, the first symbol says
     /// where its first usage is, or with `--full` every symbol gives every
     /// line. By default the node's own file is the heading alone.
-    fn drawn(&self, doc: Doc, full: bool, lines: bool) -> Doc {
+    fn append_to(&self, doc: Doc, full: bool, lines: bool) -> Doc {
         let count = self.usages.len();
-        let heading = match (self.symbols.is_empty(), self.own) {
+        let heading = match (self.symbols.is_empty(), self.own_file) {
             (true, _) => self.file.to_string(),
             (false, true) => format!("{} · {count}, its own file", self.file),
             (false, false) => format!("{} · {count}", self.file),
         };
         let doc = doc.with(Block::Heading(heading));
-        if self.symbols.is_empty() || (self.own && !full) {
+        if self.symbols.is_empty() || (self.own_file && !full) {
             return doc;
         }
         let (listed, rest) = match full {

@@ -60,15 +60,15 @@ fn terminal_look(color: ColorWhen) -> Look {
 
 /// A column headed `title` and never narrower than it: Surco sizes a
 /// `Words` column to its widest value alone, and cuts a longer title.
-pub fn titled(title: &str, holds: Holds) -> Column {
+pub fn titled_column(title: &str, holds: Holds) -> Column {
     Column::new(title, holds).with_min_width(cell_width(title))
 }
 
-/// `said` on a row of its own, hanging under the block above, as written:
+/// `text` on a row of its own, hanging under the block above, as written:
 /// no period added, none taken away.
-pub fn one_row(said: String) -> Gist {
+pub fn one_row(text: String) -> Gist {
     Gist {
-        said,
+        said: text,
         on_one_row: true,
     }
 }

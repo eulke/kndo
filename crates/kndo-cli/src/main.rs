@@ -711,12 +711,13 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
             let page = ctx.format != OutputFormat::Json;
 
             let mut fix_round = plan_options.plan_round(&ws)?;
-            let before = fix_round.report.clone();
-            let before_triage = fix_round.triage(&ws);
-            let gated = views::fix::FixEntry::listed(&ws, &before, &before_triage, |fix| {
-                !plan_options.allows(fix)
-            });
-            let mut fixed: Vec<views::fix::FixEntry> = Vec::new();
+            let initial_report = fix_round.report.clone();
+            let initial_triage = fix_round.triage(&ws);
+            let gated_unsafe =
+                views::fix::FixEntry::from_triage(&ws, &initial_report, &initial_triage, |fix| {
+                    !plan_options.allows(fix)
+                });
+            let mut fixes: Vec<views::fix::FixEntry> = Vec::new();
             let mut host = interactive.then(|| CrosstermHost::detect().with_color(ctx.color));
             let mut outcome = FixOutcome::default();
             let mut user_skipped: Vec<(ProjectPath, String)> = Vec::new();
@@ -739,7 +740,7 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                 let chosen = match host.as_mut() {
                     None => fix_round.eligible.clone(),
                     Some(host) => {
-                        let proposals = views::fix::Proposal::each(
+                        let proposals = views::fix::Proposal::from_fixes(
                             &ws,
                             &fix_round.report,
                             &fix_round.eligible,
@@ -769,8 +770,8 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                 if page {
                     let applied: HashSet<&FindingId> =
                         written.applied.iter().map(|fix| &fix.finding_id).collect();
-                    let triage = round_triage.as_ref().unwrap_or(&before_triage);
-                    fixed.extend(views::fix::FixEntry::listed(
+                    let triage = round_triage.as_ref().unwrap_or(&initial_triage);
+                    fixes.extend(views::fix::FixEntry::from_triage(
                         &ws,
                         &fix_round.report,
                         triage,
@@ -816,10 +817,10 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
             };
             let doc = views::fix::fix_doc(&views::fix::FixViewCtx {
                 name: views::workspace_name(&ws),
-                before: &before,
-                before_triage: &before_triage,
-                fixed: &fixed,
-                gated: &gated,
+                initial_report: &initial_report,
+                initial_triage: &initial_triage,
+                fixes: &fixes,
+                gated_unsafe: &gated_unsafe,
                 outcome: &outcome,
                 syntax_guard: &syntax_guard,
                 user_skipped: &user_skipped,
@@ -1315,21 +1316,21 @@ struct FixRerun<'a> {
 }
 
 /// How to run `kndo fix` and `kndo check` again on what this fix run saw.
-fn fix_rerun(ran: FixRerun<'_>) -> views::check::Rerun {
+fn fix_rerun(flags: FixRerun<'_>) -> views::check::Rerun {
     let mut rerun = check_rerun(CheckRerun {
-        path: ran.path,
-        only: ran.only,
-        packs: ran.packs,
-        min_confidence: ran.min_confidence,
-        since: ran.since,
+        path: flags.path,
+        only: flags.only,
+        packs: flags.packs,
+        min_confidence: flags.min_confidence,
+        since: flags.since,
         staged: false,
         coverage: &[],
         crap_threshold: None,
     });
-    if ran.include_unsafe {
+    if flags.include_unsafe {
         rerun.fix_flags.push("--unsafe".to_string());
     }
-    if ran.no_delete_files {
+    if flags.no_delete_files {
         rerun.fix_flags.push("--no-delete-files".to_string());
     }
     rerun
@@ -1349,33 +1350,37 @@ struct CheckRerun<'a> {
 
 /// How to run `kndo check` and `kndo fix` again on what this run saw: the
 /// flags that change which findings come back, and the subset `fix` takes.
-fn check_rerun(ran: CheckRerun<'_>) -> views::check::Rerun {
+fn check_rerun(flags: CheckRerun<'_>) -> views::check::Rerun {
     use views::check::shell_word;
-    let mut shared: Vec<String> = ran
+    let mut shared: Vec<String> = flags
         .packs
         .iter()
         .map(|pack| format!("--pack {}", shell_word(pack)))
         .collect();
-    if ran.min_confidence != Confidence::Possible {
-        shared.push(format!("--min-confidence {}", ran.min_confidence.as_str()));
+    if flags.min_confidence != Confidence::Possible {
+        shared.push(format!(
+            "--min-confidence {}",
+            flags.min_confidence.as_str()
+        ));
     }
-    if let Some(since) = ran.since {
+    if let Some(since) = flags.since {
         shared.push(format!("--since {}", shell_word(since)));
     }
     let mut check_flags = shared.clone();
-    if ran.staged {
+    if flags.staged {
         check_flags.push("--staged".to_string());
     }
     check_flags.extend(
-        ran.coverage
+        flags
+            .coverage
             .iter()
             .map(|path| format!("--coverage {}", shell_word(&path.to_string_lossy()))),
     );
-    if let Some(threshold) = ran.crap_threshold {
+    if let Some(threshold) = flags.crap_threshold {
         check_flags.push(format!("--crap-threshold {threshold}"));
     }
-    let mut rerun = views::check::Rerun::new(ran.path);
-    rerun.only = ran.only;
+    let mut rerun = views::check::Rerun::new(flags.path);
+    rerun.only = flags.only;
     rerun.check_flags = check_flags;
     rerun.fix_flags = shared;
     rerun

@@ -21,8 +21,8 @@
 use crate::views::check::Rerun;
 use crate::views::counted;
 use crate::views::finding::{
-    RowLayout, cascade_said, finding_row, fix_verb, lead, left_by, name_of, named, no_fix_said,
-    path_of, place_of, plural, signed, with_facts,
+    RowLayout, append_facts, cascade_hint, finding_row, fix_verb, indented_mark, kind_and_name,
+    name_of, new_findings_origin, no_fix_reason, path_of, place_of, plural, signed_delta,
 };
 use kndo::{
     Check, Confidence, FileOp, Finding, FindingId, Fix, FixOutcome, FixPreview, FixSafety,
@@ -50,17 +50,17 @@ pub struct FixEntry {
     finding: Finding,
     planned: PlannedFix,
     /// What the fix edits, its kind before its name: method `push_commit`.
-    what: String,
+    target: String,
 }
 
 impl FixEntry {
-    /// The fixes `triage` planned that `keep` accepts, in the order the
+    /// The fixes `triage` planned that `include` accepts, in the order the
     /// triage gives. `ws` is the workspace `report` was raised in.
-    pub fn listed(
+    pub fn from_triage(
         ws: &Workspace,
         report: &Report,
         triage: &Triage,
-        keep: impl Fn(&Fix) -> bool,
+        include: impl Fn(&Fix) -> bool,
     ) -> Vec<FixEntry> {
         triage
             .groups()
@@ -69,10 +69,10 @@ impl FixEntry {
             .filter_map(|&at| {
                 let planned = triage.fix(at)?;
                 let finding = report.findings.get(at)?;
-                keep(&planned.fix).then(|| FixEntry {
+                include(&planned.fix).then(|| FixEntry {
                     finding: finding.clone(),
                     planned: planned.clone(),
-                    what: named(ws, finding),
+                    target: kind_and_name(ws, finding),
                 })
             })
             .collect()
@@ -107,9 +107,9 @@ pub struct SyntaxGuardSummary {
     /// Manifest edits, by what their reader checked: `JSON valid`.
     manifests: BTreeMap<&'static str, usize>,
     /// Fixes that delete a whole file, which leave nothing to parse.
-    deletes: usize,
+    deleted_files: usize,
     /// Whether kndo read the files again after writing them.
-    again: bool,
+    reparsed: bool,
 }
 
 impl SyntaxGuardSummary {
@@ -125,12 +125,12 @@ impl SyntaxGuardSummary {
                     language_id,
                     after_errors,
                     ..
-                } => summary.read(language_id, preview.path, after_errors),
+                } => summary.record(language_id, preview.path, after_errors),
                 FixVerification::ManifestValid { label } => {
                     *summary.manifests.entry(label).or_default() += 1;
                 }
                 FixVerification::NotApplicable | FixVerification::Rejected { .. } => {
-                    summary.deletes += usize::from(deletes(fix));
+                    summary.deleted_files += usize::from(deletes_file(fix));
                 }
             }
         }
@@ -141,7 +141,7 @@ impl SyntaxGuardSummary {
     /// the project as written.
     pub fn written(ws: &Workspace, fixes: &[Fix]) -> Self {
         let mut summary = Self {
-            again: true,
+            reparsed: true,
             ..Self::default()
         };
         for fix in fixes {
@@ -150,11 +150,11 @@ impl SyntaxGuardSummary {
                 FileOp::DeleteFile { .. } => None,
             });
             let Some(path) = edited else {
-                summary.deletes += usize::from(deletes(fix));
+                summary.deleted_files += usize::from(deletes_file(fix));
                 continue;
             };
             if let Some(errors) = ws.syntax_errors(path) {
-                summary.read(errors.language_id, path.clone(), errors.count);
+                summary.record(errors.language_id, path.clone(), errors.count);
             } else if let Some(root) = ws.root_dir()
                 && let Ok(bytes) = std::fs::read(root.join(path.as_str()))
                 && let Some(Ok(label)) = ws.validate_manifest_bytes(path, &bytes)
@@ -165,7 +165,7 @@ impl SyntaxGuardSummary {
         summary
     }
 
-    fn read(&mut self, grammar: &'static str, path: ProjectPath, errors: usize) {
+    fn record(&mut self, grammar: &'static str, path: ProjectPath, errors: usize) {
         let (edits, files) = self.grammars.entry(grammar).or_default();
         *edits += 1;
         files.insert(path, errors);
@@ -173,8 +173,8 @@ impl SyntaxGuardSummary {
 
     /// What the guard found, said for `fixes` fixes: `all 40 edits parse
     /// with 0 syntax errors (tree-sitter-rust)`.
-    fn said(&self, fixes: usize) -> Vec<String> {
-        let mut said = Vec::new();
+    fn lines(&self, fixes: usize) -> Vec<String> {
+        let mut lines = Vec::new();
         let read: usize = self.grammars.values().map(|(edits, _)| edits).sum();
         if read > 0 {
             let errors: usize = self
@@ -182,7 +182,7 @@ impl SyntaxGuardSummary {
                 .values()
                 .flat_map(|(_, files)| files.values())
                 .sum();
-            let verb = match (self.again, read) {
+            let verb = match (self.reparsed, read) {
                 (true, _) => "parsed again",
                 (false, 1) => "parses",
                 (false, _) => "parse",
@@ -194,8 +194,8 @@ impl SyntaxGuardSummary {
                     plural(n, "error", "errors")
                 ),
             };
-            let mut line = format!("{} {verb} with {found}", every(read, fixes, "edit"));
-            if !self.again {
+            let mut line = format!("{} {verb} with {found}", count_phrase(read, fixes, "edit"));
+            if !self.reparsed {
                 let grammars: Vec<String> = self
                     .grammars
                     .keys()
@@ -203,28 +203,28 @@ impl SyntaxGuardSummary {
                     .collect();
                 line.push_str(&format!(" ({})", grammars.join(", ")));
             }
-            said.push(line);
+            lines.push(line);
         }
         for (label, &count) in &self.manifests {
             let are = plural(count, "is", "are");
-            said.push(format!(
+            lines.push(format!(
                 "{} {are} {label}",
-                every(count, fixes, "manifest edit")
+                count_phrase(count, fixes, "manifest edit")
             ));
         }
-        if self.deletes > 0 {
-            said.push(format!(
+        if self.deleted_files > 0 {
+            lines.push(format!(
                 "{} deleted whole",
-                every(self.deletes, fixes, "file")
+                count_phrase(self.deleted_files, fixes, "file")
             ));
         }
-        said
+        lines
     }
 }
 
 /// `count` of `noun` out of `of`: `the edit`, `both edits`, `all 40 edits`,
 /// `3 edits`.
-fn every(count: usize, of: usize, noun: &str) -> String {
+fn count_phrase(count: usize, of: usize, noun: &str) -> String {
     match (count, of) {
         (1, 1) => format!("the {noun}"),
         (2, 2) => format!("both {noun}s"),
@@ -233,7 +233,7 @@ fn every(count: usize, of: usize, noun: &str) -> String {
     }
 }
 
-fn deletes(fix: &Fix) -> bool {
+fn deletes_file(fix: &Fix) -> bool {
     fix.ops
         .iter()
         .any(|op| matches!(op, FileOp::DeleteFile { .. }))
@@ -249,12 +249,12 @@ pub struct Reanalysis {
 pub struct FixViewCtx<'a> {
     pub name: String,
     /// The analysis the first round of fixes was planned from.
-    pub before: &'a Report,
-    pub before_triage: &'a Triage,
+    pub initial_report: &'a Report,
+    pub initial_triage: &'a Triage,
     /// The fixes the run wrote, or would write on a dry run, in triage order.
-    pub fixed: &'a [FixEntry],
+    pub fixes: &'a [FixEntry],
     /// Unsafe fixes left out because the run had no `--unsafe`.
-    pub gated: &'a [FixEntry],
+    pub gated_unsafe: &'a [FixEntry],
     pub outcome: &'a FixOutcome,
     pub syntax_guard: &'a SyntaxGuardSummary,
     /// Fixes the reader skipped in `kndo fix -i`: the file and the fix title.
@@ -274,11 +274,11 @@ pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
     let outcome = ctx.outcome;
     let mut doc = Doc::new().with(headline(ctx));
     let mut changed = Vec::new();
-    let lines = diff_lines(&outcome.unified_diff);
-    if !signed(lines).is_empty() {
-        changed.push(format!("{} lines", signed(lines)));
+    let lines = diff_line_delta(&outcome.unified_diff);
+    if !signed_delta(lines).is_empty() {
+        changed.push(format!("{} lines", signed_delta(lines)));
     }
-    changed.extend(ctx.syntax_guard.said(outcome.applied.len()));
+    changed.extend(ctx.syntax_guard.lines(outcome.applied.len()));
     if !changed.is_empty() {
         // Wrapped rather than cut: every part of the line is a fact.
         doc = doc.with(Gist {
@@ -289,30 +289,30 @@ pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
 
     let full = ctx.depth.reaches(Depth::Full);
     if outcome.dry_run || full {
-        for batch in batches(ctx.fixed) {
+        for batch in batches(ctx.fixes) {
             doc = doc
                 .with(Block::Heading(batch.heading()))
                 .with(fix_table(&batch.fixes));
         }
     }
-    doc = not_written(doc, ctx);
+    doc = append_skipped(doc, ctx);
     if outcome.dry_run {
-        if !ctx.gated.is_empty() {
-            let gated: Vec<&FixEntry> = ctx.gated.iter().collect();
+        if !ctx.gated_unsafe.is_empty() {
+            let gated_unsafe: Vec<&FixEntry> = ctx.gated_unsafe.iter().collect();
             doc = doc
                 .with(Block::Heading(format!(
                     "left out · {} {}: kndo writes them only with --unsafe",
-                    ctx.gated.len(),
-                    plural(ctx.gated.len(), "unsafe fix", "unsafe fixes")
+                    ctx.gated_unsafe.len(),
+                    plural(ctx.gated_unsafe.len(), "unsafe fix", "unsafe fixes")
                 )))
-                .with(fix_table(&gated));
+                .with(fix_table(&gated_unsafe));
         }
-        for (heading, names) in left_alone(ctx.before, ctx.before_triage) {
+        for (heading, names) in uncertain_groups(ctx.initial_report, ctx.initial_triage) {
             doc = doc.with(Block::Heading(heading)).with(Prose(names));
         }
     }
     if let Some(reanalysis) = ctx.reanalysis {
-        doc = what_is_left(doc, ctx, reanalysis);
+        doc = append_reanalysis(doc, ctx, reanalysis);
     }
     if full && !outcome.unified_diff.trim().is_empty() {
         doc = doc
@@ -321,7 +321,7 @@ pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
                 counted(outcome.unified_diff.lines().count(), "line")
             )))
             .with(Block::Lines(
-                outcome.unified_diff.lines().map(diff_line).collect(),
+                outcome.unified_diff.lines().map(styled_diff_line).collect(),
             ));
     }
     let next = next(ctx);
@@ -382,7 +382,7 @@ fn headline(ctx: &FixViewCtx<'_>) -> Headline {
 }
 
 /// Lines the whole diff adds and removes.
-fn diff_lines(diff: &str) -> LineDelta {
+fn diff_line_delta(diff: &str) -> LineDelta {
     parse_diff_lines(diff)
         .iter()
         .map(|row| LineDelta {
@@ -409,7 +409,7 @@ impl Batch<'_> {
             self.fixes.len(),
             self.check.as_str()
         );
-        if in_place(&self.fixes) {
+        if edits_in_place(&self.fixes) {
             let files: HashSet<Option<&ProjectPath>> =
                 self.fixes.iter().map(|fix| fix.path()).collect();
             said.push_str(&format!(" in {}", counted(files.len(), "file")));
@@ -417,7 +417,7 @@ impl Batch<'_> {
         if self.safety == FixSafety::Unsafe {
             said.push_str(" · unsafe");
         }
-        let lines = signed(self.fixes.iter().map(|fix| fix.planned.lines).sum());
+        let lines = signed_delta(self.fixes.iter().map(|fix| fix.planned.lines).sum());
         if !lines.is_empty() {
             said.push_str(&format!(" · {lines}"));
         }
@@ -425,11 +425,11 @@ impl Batch<'_> {
     }
 }
 
-/// `fixed` grouped by check and safety, each group where its first fix
+/// `fixes` grouped by check and safety, each group where its first fix
 /// stands.
-fn batches(fixed: &[FixEntry]) -> Vec<Batch<'_>> {
+fn batches(fixes: &[FixEntry]) -> Vec<Batch<'_>> {
     let mut batches: Vec<Batch<'_>> = Vec::new();
-    for entry in fixed {
+    for entry in fixes {
         let (check, safety) = (entry.planned.fix.check, entry.planned.fix.safety);
         match batches
             .iter_mut()
@@ -448,7 +448,7 @@ fn batches(fixed: &[FixEntry]) -> Vec<Batch<'_>> {
 
 /// Whether every fix edits one line in place, so the fixes read best one
 /// file at a time.
-fn in_place(fixes: &[&FixEntry]) -> bool {
+fn edits_in_place(fixes: &[&FixEntry]) -> bool {
     fixes.iter().all(|fix| {
         fix.planned.lines
             == LineDelta {
@@ -461,7 +461,7 @@ fn in_place(fixes: &[&FixEntry]) -> bool {
 /// Every fix named: one row per file with the names it edits when each fix
 /// edits one line in place, otherwise one row per fix, largest first.
 fn fix_table(fixes: &[&FixEntry]) -> Table {
-    if in_place(fixes) {
+    if edits_in_place(fixes) {
         let mut files: BTreeMap<String, Vec<&FixEntry>> = BTreeMap::new();
         for fix in fixes {
             files.entry(fix.place().0).or_default().push(fix);
@@ -500,15 +500,15 @@ fn fix_table(fixes: &[&FixEntry]) -> Table {
         };
         Row::new(vec![
             Cell::plain(place),
-            Cell::plain(fix.what.as_str()),
-            Cell::toned(Tone::Muted, signed(fix.planned.lines)),
+            Cell::plain(fix.target.as_str()),
+            Cell::toned(Tone::Muted, signed_delta(fix.planned.lines)),
         ])
     }))
 }
 
 /// Fixes kndo planned but did not write: those the guard turned back, and
 /// those the reader skipped in `kndo fix -i`.
-fn not_written(mut doc: Doc, ctx: &FixViewCtx<'_>) -> Doc {
+fn append_skipped(mut doc: Doc, ctx: &FixViewCtx<'_>) -> Doc {
     let skipped = &ctx.outcome.skipped;
     if !skipped.is_empty() {
         doc = doc
@@ -543,7 +543,7 @@ fn not_written(mut doc: Doc, ctx: &FixViewCtx<'_>) -> Doc {
 
 /// Findings kndo plans no fix for because it is not certain enough to edit,
 /// per check and confidence: the heading with the reason, and the names.
-fn left_alone(report: &Report, triage: &Triage) -> Vec<(String, String)> {
+fn uncertain_groups(report: &Report, triage: &Triage) -> Vec<(String, String)> {
     let mut groups: Vec<((Check, Confidence), Vec<&Finding>)> = Vec::new();
     for (at, finding) in report.findings.iter().enumerate() {
         if triage.fix(at).is_some() || certain_enough_to_edit(finding) {
@@ -564,7 +564,7 @@ fn left_alone(report: &Report, triage: &Triage) -> Vec<(String, String)> {
                 check.as_str(),
                 plural(members.len(), "is", "are"),
                 confidence.as_str(),
-                no_fix_said(members.first()?)
+                no_fix_reason(members.first()?)
             );
             let names: Vec<String> = members
                 .iter()
@@ -577,23 +577,24 @@ fn left_alone(report: &Report, triage: &Triage) -> Vec<(String, String)> {
 
 /// What the second analysis found: how many findings remain, the new ones
 /// grouped by check and file, and the warnings that were there before.
-fn what_is_left(doc: Doc, ctx: &FixViewCtx<'_>, reanalysis: &Reanalysis) -> Doc {
+fn append_reanalysis(doc: Doc, ctx: &FixViewCtx<'_>, reanalysis: &Reanalysis) -> Doc {
     let findings = &reanalysis.report.findings;
     let heading = match findings.len() {
         0 => "what is left · no findings".to_string(),
         n => format!(
             "what is left · {}: {}",
             counted(n, "finding"),
-            by_severity(findings)
+            severity_counts(findings)
         ),
     };
-    let before: HashSet<&FindingId> = ctx.before.findings.iter().map(|f| &f.id).collect();
+    let initial_ids: HashSet<&FindingId> =
+        ctx.initial_report.findings.iter().map(|f| &f.id).collect();
     let mut lines = Vec::new();
-    for group in new_groups(reanalysis, &before) {
+    for group in new_groups(reanalysis, &initial_ids) {
         lines.extend(group.lines(ctx, reanalysis).into_iter().flatten());
     }
     lines.extend(
-        as_they_were(findings, &before)
+        unchanged_summary(findings, &initial_ids)
             .map(|said| Line::new().plain(INDENT).push(Tone::Muted, said)),
     );
     let doc = doc.with(Block::Heading(heading));
@@ -604,7 +605,7 @@ fn what_is_left(doc: Doc, ctx: &FixViewCtx<'_>, reanalysis: &Reanalysis) -> Doc 
 }
 
 /// `86 warnings, 187 info`.
-fn by_severity(findings: &[Finding]) -> String {
+fn severity_counts(findings: &[Finding]) -> String {
     [
         (Severity::Error, "error", "errors"),
         (Severity::Warning, "warning", "warnings"),
@@ -628,11 +629,11 @@ struct NewGroup {
     findings: Vec<usize>,
 }
 
-fn new_groups(reanalysis: &Reanalysis, before: &HashSet<&FindingId>) -> Vec<NewGroup> {
+fn new_groups(reanalysis: &Reanalysis, initial_ids: &HashSet<&FindingId>) -> Vec<NewGroup> {
     type Key = (Check, String, Confidence, Option<FixSafety>);
     let mut groups: Vec<(Key, NewGroup)> = Vec::new();
     for (at, finding) in reanalysis.report.findings.iter().enumerate() {
-        if before.contains(&finding.id) {
+        if initial_ids.contains(&finding.id) {
             continue;
         }
         let path = path_of(&finding.subject).cloned();
@@ -674,7 +675,7 @@ impl NewGroup {
         let first = *members.first()?;
         let mut said = format!("{} new {}", self.findings.len(), self.check.as_str());
         let here: Vec<&FixEntry> = ctx
-            .fixed
+            .fixes
             .iter()
             .filter(|fix| self.path.is_some() && fix.path() == self.path.as_ref())
             .collect();
@@ -693,7 +694,11 @@ impl NewGroup {
                 n => format!("`{}` and {} more", name_of(&fix.finding), n - 1),
             };
             said.push(' ');
-            said.push_str(&left_by(fix.planned.fix.check, &names, by.len()));
+            said.push_str(&new_findings_origin(
+                fix.planned.fix.check,
+                &names,
+                by.len(),
+            ));
         }
         let planned: Vec<&PlannedFix> = self
             .findings
@@ -706,7 +711,7 @@ impl NewGroup {
                 planned.iter().map(|planned| planned.lines).sum(),
             )
         });
-        let place = with_facts(
+        let place = append_facts(
             Line::new().plain(INDENT).plain(INDENT).plain(&self.place),
             &crate::views::finding_label(first),
             first.confidence.as_str(),
@@ -719,7 +724,7 @@ impl NewGroup {
             .map(|f| format!("`{}`", name_of(f)))
             .collect();
         Some([
-            lead(first.severity).plain(said),
+            indented_mark(first.severity).plain(said),
             place,
             Line::new()
                 .plain(INDENT)
@@ -731,10 +736,10 @@ impl NewGroup {
 
 /// The warnings and errors that were there before the fixes, per check:
 /// `the 4 `probable` unused and the 77 unresolved-import are as they were`.
-fn as_they_were(findings: &[Finding], before: &HashSet<&FindingId>) -> Option<String> {
+fn unchanged_summary(findings: &[Finding], initial_ids: &HashSet<&FindingId>) -> Option<String> {
     let mut groups: Vec<(Check, Vec<&Finding>)> = Vec::new();
     for finding in findings {
-        if finding.severity == Severity::Info || !before.contains(&finding.id) {
+        if finding.severity == Severity::Info || !initial_ids.contains(&finding.id) {
             continue;
         }
         match groups.iter_mut().find(|(check, _)| *check == finding.check) {
@@ -795,13 +800,14 @@ fn next(ctx: &FixViewCtx<'_>) -> Next {
         }
     }
     if let Some(reanalysis) = ctx.reanalysis {
-        let before: HashSet<&FindingId> = ctx.before.findings.iter().map(|f| &f.id).collect();
+        let initial_ids: HashSet<&FindingId> =
+            ctx.initial_report.findings.iter().map(|f| &f.id).collect();
         let fresh: Vec<&PlannedFix> = reanalysis
             .report
             .findings
             .iter()
             .enumerate()
-            .filter(|(_, f)| !before.contains(&f.id))
+            .filter(|(_, f)| !initial_ids.contains(&f.id))
             .filter_map(|(at, _)| reanalysis.triage.fix(at))
             .filter(|planned| planned.fix.safety == FixSafety::Safe)
             .collect();
@@ -812,7 +818,7 @@ fn next(ctx: &FixViewCtx<'_>) -> Next {
             let one_check = fresh.iter().all(|planned| planned.fix.check == check);
             next.push(
                 ctx.rerun.fix("--cascade"),
-                cascade_said(one_check.then_some(check), fresh.len()),
+                cascade_hint(one_check.then_some(check), fresh.len()),
             );
             cascades = true;
         }
@@ -827,13 +833,13 @@ fn next(ctx: &FixViewCtx<'_>) -> Next {
             );
         }
     }
-    if !ctx.gated.is_empty() {
+    if !ctx.gated_unsafe.is_empty() {
         next.push(
             ctx.rerun.fix("--unsafe --dry-run"),
             format!(
                 "see the {} {} left out",
-                ctx.gated.len(),
-                plural(ctx.gated.len(), "unsafe fix", "unsafe fixes")
+                ctx.gated_unsafe.len(),
+                plural(ctx.gated_unsafe.len(), "unsafe fix", "unsafe fixes")
             ),
         );
     }
@@ -855,7 +861,7 @@ fn next(ctx: &FixViewCtx<'_>) -> Next {
 }
 
 /// A line of the unified diff in the tone of what it does.
-fn diff_line(line: &str) -> Line {
+fn styled_diff_line(line: &str) -> Line {
     let tone = if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("@@") {
         Tone::Muted
     } else if line.starts_with('+') {
@@ -873,7 +879,7 @@ fn diff_line(line: &str) -> Line {
 /// added, and its text.
 struct DiffLine<'a> {
     path: &'a str,
-    at: usize,
+    line: usize,
     added: bool,
     text: &'a str,
 }
@@ -899,7 +905,7 @@ fn parse_diff_lines(diff: &str) -> Vec<DiffLine<'_>> {
                     };
                     lines.push(DiffLine {
                         path,
-                        at: side.0,
+                        line: side.0,
                         added,
                         text: &line[1..],
                     });
@@ -924,7 +930,7 @@ fn parse_diff_lines(diff: &str) -> Vec<DiffLine<'_>> {
             }
             continue;
         }
-        if let Some((before, after)) = hunk_header(line) {
+        if let Some((before, after)) = parse_hunk_header(line) {
             (old, new) = (before, after);
         }
     }
@@ -933,7 +939,7 @@ fn parse_diff_lines(diff: &str) -> Vec<DiffLine<'_>> {
 
 /// `@@ -a,b +c,d @@`: where a hunk starts in the file before and after, and
 /// how many lines it spans in each.
-fn hunk_header(line: &str) -> Option<((usize, usize), (usize, usize))> {
+fn parse_hunk_header(line: &str) -> Option<((usize, usize), (usize, usize))> {
     let rest = line.strip_prefix("@@ -")?;
     let (before, rest) = rest.split_once(" +")?;
     let (after, _) = rest.split_once(" @@")?;
@@ -958,7 +964,11 @@ pub struct Proposal {
 impl Proposal {
     /// One proposal per fix, in the order given. `report` holds the
     /// findings the fixes answer.
-    pub fn each(ws: &Workspace, report: &Report, fixes: &[Fix]) -> Result<Vec<Proposal>, String> {
+    pub fn from_fixes(
+        ws: &Workspace,
+        report: &Report,
+        fixes: &[Fix],
+    ) -> Result<Vec<Proposal>, String> {
         fixes
             .iter()
             .map(|fix| {
@@ -992,7 +1002,7 @@ impl Proposal {
     /// The lines the fix changes in the file it edits first, cut to what a
     /// card shows: up to two above the finding's line and three from it
     /// on, each run closed by how many lines it leaves out.
-    fn change(&self, room: usize, glyphs: Glyphs) -> Vec<Line> {
+    fn change_lines(&self, room: usize, glyphs: Glyphs) -> Vec<Line> {
         let rows: Vec<DiffLine<'_>> = parse_diff_lines(&self.preview.unified_diff)
             .into_iter()
             .filter(|row| row.path == self.preview.path.as_str())
@@ -1004,7 +1014,7 @@ impl Proposal {
             .map_or(0, |lines| lines.start as usize);
         let width = rows
             .iter()
-            .map(|row| row.at.to_string().len())
+            .map(|row| row.line.to_string().len())
             .max()
             .unwrap_or(1);
         let numbered = |at: String| {
@@ -1013,7 +1023,7 @@ impl Proposal {
                 .push(Tone::Faint, format!("{} ", glyphs.gutter()))
         };
         let (above, rest): (Vec<&DiffLine<'_>>, Vec<&DiffLine<'_>>) =
-            rows.iter().partition(|row| row.at < from);
+            rows.iter().partition(|row| row.line < from);
         let mut lines = Vec::new();
         for (run, most) in [(above, 2), (rest, 3)] {
             // A run one row longer than `most` shows that row instead of a
@@ -1028,7 +1038,7 @@ impl Proposal {
                     false => (Tone::Removed, "−"),
                 };
                 lines.push(
-                    numbered(row.at.to_string())
+                    numbered(row.line.to_string())
                         .push(tone, format!("{sign}{}", row.text))
                         .cut(room, glyphs),
                 );
@@ -1063,7 +1073,7 @@ impl Proposal {
     }
 
     /// What the syntax guard found when it parsed the file after the edit.
-    fn verified(&self) -> Line {
+    fn verification_line(&self) -> Line {
         let (word, tone, said) = match &self.preview.verification {
             FixVerification::TreeSitter {
                 language_id,
@@ -1088,7 +1098,7 @@ impl Proposal {
             FixVerification::Rejected { reason } => {
                 ("rejected", Mark::Failed.tone(), reason.clone())
             }
-            FixVerification::NotApplicable => match deletes(&self.fix) {
+            FixVerification::NotApplicable => match deletes_file(&self.fix) {
                 true => (
                     "deletes",
                     Tone::Muted,
@@ -1199,8 +1209,8 @@ impl FixCard {
             other => return other,
         };
         card.blocks = vec![
-            Block::Lines(self.proposal.change(room, look.glyphs)),
-            Block::Lines(vec![self.proposal.verified()]),
+            Block::Lines(self.proposal.change_lines(room, look.glyphs)),
+            Block::Lines(vec![self.proposal.verification_line()]),
         ];
         card.legend = self.legend.clone();
         Block::Card(card)
@@ -1501,11 +1511,11 @@ export function helperUsed(): number {
         let lines = parse_diff_lines(diff);
         assert_eq!(lines.len(), 2);
         assert!(lines.iter().all(|row| row.path == "src/query.sql"));
-        assert_eq!((lines[0].at, lines[0].added), (2, false));
+        assert_eq!((lines[0].line, lines[0].added), (2, false));
         assert_eq!(lines[0].text, "-- legacy SQL comment");
-        assert_eq!((lines[1].at, lines[1].added), (2, true));
+        assert_eq!((lines[1].line, lines[1].added), (2, true));
         assert_eq!(
-            diff_lines(diff),
+            diff_line_delta(diff),
             LineDelta {
                 added: 1,
                 removed: 1
@@ -1528,7 +1538,7 @@ export function helperUsed(): number {
             )
             .expect("plan fixes");
         fixes.sort_by_key(|fix| fix.safety);
-        let proposals = Proposal::each(&ws, &report, &fixes).expect("proposals");
+        let proposals = Proposal::from_fixes(&ws, &report, &fixes).expect("proposals");
         let safety: Vec<FixSafety> = proposals.iter().map(|p| p.fix.safety).collect();
         assert_eq!(
             safety,
