@@ -413,7 +413,17 @@ fn pty_kndo_fix_interactive_applies_y_and_stops_on_q() {
     );
     let out = String::from_utf8_lossy(&raw);
     assert!(out.contains("needs you"), "{out}");
-    assert!(out.contains("tree-sitter-typescript: 0 errors"), "{out}");
+    assert!(
+        out.contains("function `secondUnused` is never used"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "the file parses with 0 syntax errors after the edit (tree-sitter-typescript)"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("leave it and go to fix 2 of 2"), "{out}");
     assert!(out.contains("1 fix written in 1 file"), "{out}");
     assert!(out.contains("skipped by you · 1 fix"), "{out}");
 }

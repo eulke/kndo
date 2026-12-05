@@ -6,10 +6,10 @@ mod views;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use kndo::analyze::{Baseline, CheckOptions, CoverageMap};
 use kndo::{
-    CacheConfig, Check, Confidence, DiskSource, Finding, FindingId, Fix, FixOptions, FixOutcome,
-    FixSafety, GitSource, Kndo, ProjectPath, RulePack, Severity, Workspace, format, rule_packs,
+    CacheConfig, Check, Confidence, DiskSource, FindingId, Fix, FixOptions, FixOutcome, FixSafety,
+    GitSource, Kndo, ProjectPath, RulePack, Severity, Workspace, format, rule_packs,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -745,8 +745,9 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
                 let chosen = match host.as_mut() {
                     None => plan.eligible.clone(),
                     Some(host) => {
-                        let items = build_interactive_items(&ws, &plan)?;
-                        let review = views::fix::review_fixes_interactively(host, &items)?;
+                        let proposals =
+                            views::fix::Proposal::each(&ws, &plan.report, &plan.eligible)?;
+                        let review = views::fix::review_fixes_interactively(host, &proposals)?;
                         if review.cancelled && round == 1 {
                             emit_fix_cancelled(ctx)?;
                             return Ok(false);
@@ -1165,28 +1166,6 @@ fn emit_fix_cancelled(ctx: &RunCtx) -> Result<(), String> {
             emit_doc(&doc, ctx.format, ctx.color, "kndo fix")
         }
     }
-}
-
-fn build_interactive_items(
-    ws: &Workspace,
-    plan: &Plan,
-) -> Result<Vec<(Fix, surco_cli::interact::DiffFix)>, String> {
-    let finding_by_id: HashMap<&FindingId, &Finding> =
-        plan.report.findings.iter().map(|f| (&f.id, f)).collect();
-    let total = plan.eligible.len();
-    let mut items = Vec::with_capacity(total);
-    for (idx, fix) in plan.eligible.iter().enumerate() {
-        let preview = ws.inspect_fix(fix).map_err(|e| e.to_string())?;
-        let df = views::fix::build_diff_fix(
-            idx,
-            total,
-            fix,
-            &preview,
-            finding_by_id.get(&fix.finding_id).copied(),
-        );
-        items.push((fix.clone(), df));
-    }
-    Ok(items)
 }
 
 fn clone_check_options(opts: &CheckOptions) -> CheckOptions {
