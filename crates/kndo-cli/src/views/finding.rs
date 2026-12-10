@@ -12,7 +12,7 @@ use kndo::{
     Subject, SymbolId, Workspace,
 };
 use surco_core::figures;
-use surco_core::width::{INDENT, cell_width};
+use surco_core::width::INDENT;
 use surco_core::{Glyphs, Line, Mark};
 use surco_tokens::Tone;
 
@@ -23,18 +23,11 @@ pub enum RowLayout {
     /// sure kndo is and the fix it planned; the finding's id too when
     /// `with_id`.
     Page { with_id: bool },
-    /// One line `cells` wide in a list a reader moves through: the mark and
-    /// what is wrong, then the file, the line and how sure kndo is. Where
-    /// that does not fit, the finding's name stands for what is wrong.
-    Listed { cells: usize },
 }
 
 /// A finding as a row. Every listing of findings uses it.
 pub fn finding_row(f: &Finding, fix: Option<&PlannedFix>, layout: RowLayout) -> Vec<Line> {
-    let with_id = match layout {
-        RowLayout::Page { with_id } => with_id,
-        RowLayout::Listed { cells } => return vec![list_row(f, cells)],
-    };
+    let RowLayout::Page { with_id } = layout;
     let said = indented_mark(f.severity).plain(f.message.as_str());
     let mut place = Line::new().plain(INDENT).plain(INDENT).plain(place_of(f));
     if let Some(owner) = owner_of(f) {
@@ -52,24 +45,22 @@ pub fn finding_row(f: &Finding, fix: Option<&PlannedFix>, layout: RowLayout) -> 
     vec![said, place]
 }
 
-/// [`RowLayout::Listed`]: the message when it fits beside the place, else the
-/// name.
-fn list_row(f: &Finding, cells: usize) -> Line {
+/// A finding's `(wide, narrow)` single-row forms for a list a reader moves
+/// through: the message when it fits beside the place, else the name.
+pub fn finding_list_lines(f: &Finding) -> (Line, Line) {
     let line = f.lines.map(|l| format!(":{}", l.start)).unwrap_or_default();
     let short = match path_of(&f.subject) {
         Some(path) => format!("{}{line}", path.file_name()),
         None => place_of(f),
     };
-    let said = severity_mark(f.severity).plain(f.message.as_str()).push(
+    let wide = severity_mark(f.severity).plain(f.message.as_str()).push(
         Tone::Muted,
         format!("  {short} · {}", f.confidence.as_str()),
     );
-    match cell_width(&said.text()) <= cells {
-        true => said,
-        false => severity_mark(f.severity)
-            .plain(name_of(f))
-            .push(Tone::Muted, format!("  {short}")),
-    }
+    let narrow = severity_mark(f.severity)
+        .plain(name_of(f))
+        .push(Tone::Muted, format!("  {short}"));
+    (wide, narrow)
 }
 
 /// `place` followed by what kndo knows about the finding (or findings) it

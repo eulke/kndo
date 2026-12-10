@@ -14,7 +14,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
-use surco_cli::interact::CrosstermHost;
 use surco_cli::{ColorWhen, TerminalEnv, clap_styles};
 use surco_core::{Depth, Doc};
 
@@ -22,8 +21,8 @@ use views::DocSurface;
 
 fn cli_styles(color: ColorWhen) -> clap::builder::Styles {
     let env = TerminalEnv::detect();
-    let look = env.look(env.is_stdout_tty(), None, color);
-    clap_styles(look.paint)
+    let paint = env.paint(env.is_stdout_tty(), color);
+    clap_styles(paint)
 }
 
 #[derive(Parser)]
@@ -340,9 +339,16 @@ fn main() -> ExitCode {
         }
     };
 
+    let depth = if cli.dig {
+        Depth::Dig
+    } else if cli.full {
+        Depth::Full
+    } else {
+        Depth::Glance
+    };
     let ctx = RunCtx {
         no_cache: cli.no_cache,
-        depth: Depth::of(cli.full, cli.dig),
+        depth,
         color: cli.color,
         format: cli.format,
     };
@@ -722,7 +728,7 @@ fn run(cmd: Command, ctx: &RunCtx) -> Result<bool, String> {
             let chosen = match interactive {
                 false => plan.fixes.clone(),
                 true => {
-                    let mut host = CrosstermHost::detect().with_color(ctx.color);
+                    let mut host = views::fix::TerminalFixHost::detect(ctx.color);
                     let proposals = views::fix::Proposal::from_fixes(&ws, &report, &plan.fixes)?;
                     let review = views::fix::review_fixes_interactively(
                         &mut host,

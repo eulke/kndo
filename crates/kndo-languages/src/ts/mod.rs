@@ -396,14 +396,10 @@ impl Language for TypeScriptLanguage {
         // `module.exports = ...`), CJS object-literal export bindings (`module.exports = { greet }`),
         // and top-level object-member definition LHS (`req.get = ...`, `Cls.prototype.bar = ...`)
         // so export/member definitions never emit spurious self-reads.
-        if is_cjs_export_lhs_node(node, source)
+        is_cjs_export_lhs_node(node, source)
             || is_cjs_export_rhs_obj_ident(node, source)
             || is_top_obj_member_lhs_node(node, source)
             || is_this_field_def_lhs_node(node, source)
-        {
-            return true;
-        }
-        false
     }
 
     fn is_non_symbol_node(&self, decl_node: Node<'_>, source: &[u8]) -> bool {

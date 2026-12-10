@@ -10,6 +10,13 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_kndo")
 }
 
+fn normalized_words(text: &str) -> Vec<String> {
+    surco_cli::strip_sgr(text)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
 fn create_sample_repo() -> TempDir {
     let dir = TempDir::new().expect("tempdir");
     let root = dir.path();
@@ -549,8 +556,8 @@ fn color_flags_and_no_color_env_are_honored() {
     let always_out = String::from_utf8_lossy(&always.stdout);
     assert!(!never_out.contains('\x1b'));
     assert_eq!(
-        surco_test::normalized_words(&always_out),
-        surco_test::normalized_words(&surco_cli::strip_sgr(&always_out)),
+        normalized_words(&always_out),
+        normalized_words(&surco_cli::strip_sgr(&always_out)),
         "color escapes must never alter extracted facts"
     );
     assert!(
@@ -1109,18 +1116,13 @@ export default function Page(): number {
 fn surco_tui_surface_renders_kndo_screen() {
     let doc =
         surco_core::Doc::new().with(surco_core::components::Headline::done("kndo").fact("ready"));
-    let screen =
-        surco_core::components::Screen::new(surco_core::components::Region::of_a_page(doc));
-    let (bytes, laid, _buf) = surco_tui::draw_screen_ansi(
-        &screen,
-        100,
-        24,
-        &surco_core::Look::plain(),
-        Some(&surco_tokens::Theme::dark()),
-    )
-    .expect("surco-tui draws screen");
+    let screen = surco_core::components::Screen::new(surco_core::components::Region::new(doc));
+    let sc = screen.cells(&surco_core::Cells::unicode(100), 24);
+    let mut differ =
+        surco_tui::FrameDiffer::new(surco_cli::Paint::Plain, surco_tokens::Theme::dark());
+    let bytes = differ.diff(&sc.lines, 100, 24, None);
     assert!(!bytes.is_empty());
-    assert!(laid.main.page > 0);
+    assert!(sc.laid.main.shown > 0);
 }
 
 #[test]
@@ -1763,8 +1765,8 @@ fn color_always_and_never_honored_across_all_doc_commands() {
             "unexpected ANSI escape under --color never for {base_args:?}: {never_out}"
         );
         assert_eq!(
-            surco_test::normalized_words(&never_out),
-            surco_test::normalized_words(&surco_cli::strip_sgr(&always_out)),
+            normalized_words(&never_out),
+            normalized_words(&surco_cli::strip_sgr(&always_out)),
             "color mode altered extracted facts for {base_args:?}"
         );
     }
@@ -1782,8 +1784,8 @@ fn color_always_and_never_honored_across_all_doc_commands() {
         "expected ANSI escapes under `fix --dry-run --color always`: {fix_always_out}"
     );
     assert_eq!(
-        surco_test::normalized_words(&fix_always_out),
-        surco_test::normalized_words(&surco_cli::strip_sgr(&fix_always_out))
+        normalized_words(&fix_always_out),
+        normalized_words(&surco_cli::strip_sgr(&fix_always_out))
     );
 
     let fix_never = run_kndo(

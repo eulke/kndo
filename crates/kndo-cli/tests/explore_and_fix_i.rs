@@ -15,7 +15,9 @@ fn run_kndo(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> std::process::O
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .env_remove("SURCO_GLYPHS")
+        .env("TERM", "xterm-256color");
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -1226,14 +1228,158 @@ sys.exit(code)
         .filter(|o| !o.is_empty())
         .map(|o| {
             let upto: usize = o.parse().expect("offset");
-            surco_test::replay_frames(cols, rows, &out.stdout[..upto])
-                .expect("replay")
-                .last()
-                .map(|screen| screen.rows.join("\n"))
-                .unwrap_or_default()
+            replay_screen(cols, rows, &out.stdout[..upto])
         })
         .collect();
     (out.status.code().unwrap_or(-1), screens)
+}
+
+#[cfg(unix)]
+fn replay_screen(cols: u16, rows: u16, bytes: &[u8]) -> String {
+    let w = usize::from(cols.max(1));
+    let h = usize::from(rows.max(1));
+    let mut grid: Vec<Vec<Option<char>>> = vec![vec![Some(' '); w]; h];
+    let mut row = 0usize;
+    let mut col = 0usize;
+
+    let text = String::from_utf8_lossy(bytes);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    let mut params = String::new();
+                    let mut final_byte = None;
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            final_byte = Some(c);
+                            break;
+                        }
+                        params.push(c);
+                    }
+                    let nums: Vec<usize> = params
+                        .trim_start_matches(['?', '>'])
+                        .split(';')
+                        .map(|p| p.parse::<usize>().unwrap_or(0))
+                        .collect();
+                    match final_byte {
+                        Some('H' | 'f') => {
+                            let r = nums.first().copied().unwrap_or(1).max(1);
+                            let c = nums.get(1).copied().unwrap_or(1).max(1);
+                            row = (r - 1).min(h - 1);
+                            col = (c - 1).min(w - 1);
+                        }
+                        Some('A') => {
+                            let n = nums.first().copied().unwrap_or(1).max(1);
+                            row = row.saturating_sub(n);
+                        }
+                        Some('B') => {
+                            let n = nums.first().copied().unwrap_or(1).max(1);
+                            row = (row + n).min(h - 1);
+                        }
+                        Some('C') => {
+                            let n = nums.first().copied().unwrap_or(1).max(1);
+                            col = (col + n).min(w - 1);
+                        }
+                        Some('D') => {
+                            let n = nums.first().copied().unwrap_or(1).max(1);
+                            col = col.saturating_sub(n);
+                        }
+                        Some('J') => {
+                            let mode = nums.first().copied().unwrap_or(0);
+                            match mode {
+                                2 | 3 => {
+                                    for r in &mut grid {
+                                        r.fill(Some(' '));
+                                    }
+                                }
+                                1 => {
+                                    for r in grid.iter_mut().take(row) {
+                                        r.fill(Some(' '));
+                                    }
+                                    for cell in grid[row].iter_mut().take(col + 1) {
+                                        *cell = Some(' ');
+                                    }
+                                }
+                                _ => {
+                                    for cell in grid[row].iter_mut().skip(col) {
+                                        *cell = Some(' ');
+                                    }
+                                    for r in grid.iter_mut().skip(row + 1) {
+                                        r.fill(Some(' '));
+                                    }
+                                }
+                            }
+                        }
+                        Some('K') => {
+                            let mode = nums.first().copied().unwrap_or(0);
+                            match mode {
+                                2 => grid[row].fill(Some(' ')),
+                                1 => {
+                                    for cell in grid[row].iter_mut().take(col + 1) {
+                                        *cell = Some(' ');
+                                    }
+                                }
+                                _ => {
+                                    for cell in grid[row].iter_mut().skip(col) {
+                                        *cell = Some(' ');
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\r' => col = 0,
+            '\n' => {
+                if row + 1 < h {
+                    row += 1;
+                }
+            }
+            '\x08' => col = col.saturating_sub(1),
+            c if !c.is_control() => {
+                let mut buf = [0u8; 4];
+                let cw = surco_core::width::cell_width(c.encode_utf8(&mut buf));
+                if cw == 0 {
+                    continue;
+                }
+                if col < w {
+                    grid[row][col] = Some(c);
+                    if cw > 1 && col + 1 < w {
+                        grid[row][col + 1] = None;
+                    }
+                    col = (col + cw).min(w);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    grid.into_iter()
+        .map(|r| {
+            let line: String = r.into_iter().flatten().collect();
+            line.trim_end().to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Where `needle` first shows on `screen`, failing with the screen.
