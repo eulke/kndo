@@ -11,7 +11,7 @@ fn bin() -> &'static str {
 }
 
 fn normalized_words(text: &str) -> Vec<String> {
-    surco_tty::strip_sgr(text)
+    surco_cli::strip_sgr(text)
         .split_whitespace()
         .map(str::to_string)
         .collect()
@@ -557,7 +557,7 @@ fn color_flags_and_no_color_env_are_honored() {
     assert!(!never_out.contains('\x1b'));
     assert_eq!(
         normalized_words(&always_out),
-        normalized_words(&surco_tty::strip_sgr(&always_out)),
+        normalized_words(&surco_cli::strip_sgr(&always_out)),
         "color escapes must never alter extracted facts"
     );
     assert!(
@@ -1766,7 +1766,7 @@ fn color_always_and_never_honored_across_all_doc_commands() {
         );
         assert_eq!(
             normalized_words(&never_out),
-            normalized_words(&surco_tty::strip_sgr(&always_out)),
+            normalized_words(&surco_cli::strip_sgr(&always_out)),
             "color mode altered extracted facts for {base_args:?}"
         );
     }
@@ -1785,7 +1785,7 @@ fn color_always_and_never_honored_across_all_doc_commands() {
     );
     assert_eq!(
         normalized_words(&fix_always_out),
-        normalized_words(&surco_tty::strip_sgr(&fix_always_out))
+        normalized_words(&surco_cli::strip_sgr(&fix_always_out))
     );
 
     let fix_never = run_kndo(

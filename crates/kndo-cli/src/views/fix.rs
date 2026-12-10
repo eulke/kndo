@@ -1418,7 +1418,7 @@ pub(crate) mod tests {
     use surco_cli::{Paint, hold_scripted};
     use surco_core::{Cells, Glyphs, Letters, Motion, Stroke, Width};
     use surco_tokens::Theme;
-    use surco_tty::Event;
+    use surco_cli::Event;
 
     fn sample_ts_workspace() -> kndo::Workspace {
         Kndo::from_memory([
