@@ -17,10 +17,10 @@ use kndo::{
 use std::collections::HashSet;
 use surco_core::bars::{BAR_WIDTH, FineBar, fine_bar};
 use surco_core::components::{
-    Cell, Column, Headline, Holds, Next, Row, Segment, StatusMark, Table,
+    Cell, Column, Headline, Holds, Next, Row, Segment, SegmentBar, StatusMark, Table,
 };
 use surco_core::glyphs::Plow;
-use surco_core::{Block, Depth, Doc, Element, Glyphs, Mark};
+use surco_core::{Depth, Doc, Glyphs, Mark};
 use surco_tokens::Tone;
 
 /// Inputs for `kndo health`: the report of a default `kndo check`, whose
@@ -54,7 +54,7 @@ pub fn health_doc(ctx: HealthViewCtx<'_>) -> Doc {
     let cleanup = Cleanup::new(ctx.ws, ctx.report);
     let doc = Doc::new()
         .with(headline)
-        .with(Block::Element(references_bar(resolution)))
+        .with(references_bar(resolution))
         .with(references_table(resolution, ctx.depth))
         .with(languages_table(&languages, ctx.glyphs))
         .with(cleanup_table(ctx.report, &cleanup));
@@ -87,15 +87,14 @@ fn reference_kinds(r: &ResolutionStats) -> [(StatusMark, &'static str, u64); 3] 
     ]
 }
 
-/// The counted references side by side: twice a language bar, so each cell
-/// is two and a half percent of them.
-fn references_bar(r: &ResolutionStats) -> Element {
+/// The counted references side by side as a weighted segment bar.
+fn references_bar(r: &ResolutionStats) -> SegmentBar {
     let total = r.total_cross_file().max(1) as f64;
     let parts = reference_kinds(r).map(|(status, _, count)| {
         let thousandths = (count as f64 / total * 1000.0).round() as u32;
         Segment::new(status, thousandths)
     });
-    Element::bar_segmented(parts).cells(2 * BAR_WIDTH)
+    SegmentBar::weighted(parts)
 }
 
 /// The legend of the bar: each kind of reference, how many, its share of the

@@ -30,13 +30,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
 use surco_core::components::{
-    Cell, Column, Fix as SurcoFix, Gist, Headline, Holds, Labelled, Marked, Next, Noted, Place,
-    Problem, Row, Severity as SurcoSeverity, Table,
+    Cell, Column, Fix as SurcoFix, Gist, Heading, Headline, Holds, Labelled, Lines, Marked, Next,
+    Noted, Place, Problem, Row, Severity as SurcoSeverity, Table,
 };
-use surco_core::diagram::{Diagram, Direction, Flowchart, Node as DiagramNode, Stroke};
+use surco_core::diagram::{Diagram, Direction, EdgeKind, Flowchart, Node as DiagramNode};
 use surco_core::figures;
 use surco_core::width::INDENT;
-use surco_core::{Block, Depth, Doc, Line, Mark};
+use surco_core::{Depth, Doc, Line, Mark};
 use surco_tokens::{Syntax, Tone};
 
 /// Source files read for snippets, by path, so each is read once per page.
@@ -337,7 +337,7 @@ impl<'a> Page<'a> {
         if groups.is_empty() {
             return doc;
         }
-        doc = doc.with(Block::Heading(self.heading(pile, &groups)));
+        doc = doc.with(Heading::new(self.heading(pile, &groups)));
         match (self.listing, pile) {
             (Listing::Summary, Pile::FixNow) => doc
                 .with(self.tally(&groups, pile))
@@ -350,12 +350,12 @@ impl<'a> Page<'a> {
             (Listing::Summary, Pile::OneCause) => {
                 for group in &groups {
                     doc = doc
-                        .with(Block::Lines(self.finding_detail().cause(group, sources)))
+                        .with(Lines::new(self.finding_detail().cause(group, sources)))
                         .with(one_row(self.rerun.check(&[group.check], None)));
                 }
                 doc
             }
-            (Listing::Summary, Pile::Review) | (Listing::Rows, _) => doc.with(Block::Lines(
+            (Listing::Summary, Pile::Review) | (Listing::Rows, _) => doc.with(Lines::new(
                 groups
                     .iter()
                     .flat_map(|group| &group.findings)
@@ -486,7 +486,7 @@ impl<'a> Page<'a> {
                 );
                 doc = doc
                     .with(self.finding_detail().problem(head, sources))
-                    .with(Block::Lines(others.collect()));
+                    .with(Lines::new(others.collect()));
                 continue;
             }
             for &at in &group.findings {
@@ -505,7 +505,7 @@ impl<'a> Page<'a> {
         }
         match quiet.is_empty() {
             true => doc,
-            false => doc.with(Block::Lines(quiet)),
+            false => doc.with(Lines::new(quiet)),
         }
     }
 
@@ -948,8 +948,7 @@ fn append_graph_and_resolution(doc: Doc, ws: &Workspace, report: &Report, no_cac
             Some(resolved_val),
         );
 
-    doc.with(Block::Heading("graph & resolution".to_string()))
-        .with(meta)
+    doc.with(Heading::new("graph & resolution")).with(meta)
 }
 
 /// Build the Surco `Doc` for `kndo check --diff` or `kndo check --baseline`.
@@ -1007,8 +1006,8 @@ pub fn diff_doc(
             })
             .collect();
         doc = doc
-            .with(Block::Heading(format!("added ({})", diff.added.len())))
-            .with(Block::Lines(rows));
+            .with(Heading::new(format!("added ({})", diff.added.len())))
+            .with(Lines::new(rows));
     }
 
     if !diff.fixed.is_empty() {
@@ -1018,7 +1017,7 @@ pub fn diff_doc(
             .map(|id| id.as_str().to_string())
             .collect();
         doc = doc
-            .with(Block::Heading(format!("fixed ({})", diff.fixed.len())))
+            .with(Heading::new(format!("fixed ({})", diff.fixed.len())))
             .with(Marked::new(Mark::Done, items));
     }
 
@@ -1118,17 +1117,17 @@ fn cycle_focus_doc(ctx: &CheckViewCtx<'_>, plan: &FixPlan) -> Doc {
         }
         for (idx, edge) in edges.iter().enumerate() {
             let next_idx = (idx + 1) % ordered_files.len();
-            let stroke = if edge.type_only {
-                Stroke::Dotted
+            let kind = if edge.type_only {
+                EdgeKind::Dotted
             } else {
-                Stroke::Arrow
+                EdgeKind::Arrow
             };
             let label = if edge.type_only {
                 Some("type-only edge".to_string())
             } else {
                 None
             };
-            chart.link_ids(&format!("n{idx}"), &format!("n{next_idx}"), stroke, label);
+            chart.connect_ids(&format!("n{idx}"), &format!("n{next_idx}"), kind, label);
         }
 
         doc = doc.with(Diagram::from_flowchart(chart));
@@ -1162,13 +1161,11 @@ fn cycle_focus_doc(ctx: &CheckViewCtx<'_>, plan: &FixPlan) -> Doc {
             edge_lines.push(line);
         }
         if !edge_lines.is_empty() {
-            doc = doc
-                .with(Block::Heading("edges".to_string()))
-                .with(Block::Lines(edge_lines));
+            doc = doc.with(Heading::new("edges")).with(Lines::new(edge_lines));
         }
     }
 
-    if ctx.depth.reaches(Depth::Full) {
+    if ctx.depth >= Depth::Full {
         let triage = ws.triage(ctx.report, plan);
         let page = Page::new(ctx, &triage, Listing::Full);
         let mut sources = Sources::new();
@@ -1176,7 +1173,7 @@ fn cycle_focus_doc(ctx: &CheckViewCtx<'_>, plan: &FixPlan) -> Doc {
             doc = page.pile(doc, pile, &mut sources);
         }
     }
-    if ctx.depth.reaches(Depth::Dig) {
+    if ctx.depth >= Depth::Dig {
         doc = append_graph_and_resolution(doc, ws, ctx.report, ctx.no_cache);
     }
 
@@ -1188,12 +1185,12 @@ fn cycle_focus_doc(ctx: &CheckViewCtx<'_>, plan: &FixPlan) -> Doc {
             "convert type-only cycle edges to `import type`",
         );
     }
-    if !ctx.depth.reaches(Depth::Full) {
+    if ctx.depth < Depth::Full {
         next = next.step(
             ctx.rerun.check(only, Some("--full")),
             "show cycle import source locations",
         );
-    } else if !ctx.depth.reaches(Depth::Dig) {
+    } else if ctx.depth < Depth::Dig {
         next = next.step(
             ctx.rerun.check(only, Some("--dig")),
             "include stable finding IDs and resolution stats",

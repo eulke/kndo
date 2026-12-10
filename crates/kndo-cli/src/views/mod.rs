@@ -12,9 +12,7 @@ use kndo::{Finding, LineSpan, Subject, Workspace};
 use surco_cli::{ColorWhen, Terminal, TerminalEnv};
 use surco_core::components::{Column, Gist, Holds};
 use surco_core::width::cell_width;
-use surco_core::{Doc, Glyphs, InAscii, Look, Surface};
-use surco_markdown::Markdown;
-use surco_web::Html;
+use surco_core::{Doc, Glyphs};
 
 /// Non-JSON Surco output surfaces supported by `kndo-cli`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,21 +22,23 @@ pub enum DocSurface {
     Html,
 }
 
-/// Render a Surco `Doc` to the requested surface, enforcing ASCII folding on
-/// caller-provided strings when the terminal look uses [`Glyphs::Ascii`].
+/// Render a Surco `Doc` to the requested surface.
 pub fn render_doc(doc: &Doc, surface: DocSurface, color: ColorWhen, title: &str) -> String {
     match surface {
         DocSurface::Text => {
-            let look = terminal_look(color);
-            let term = Terminal::on(look);
-            if look.glyphs == Glyphs::Ascii {
-                term.draw(&doc.in_ascii())
-            } else {
-                term.draw(doc)
-            }
+            let env = TerminalEnv::detect();
+            let cells = env.cells(None);
+            let paint = env.paint(env.is_stdout_tty(), color);
+            Terminal::new(cells, paint).draw(doc)
         }
-        DocSurface::Markdown => Markdown::new().draw(doc),
-        DocSurface::Html => Html::new().with_title(title).draw(doc),
+        DocSurface::Markdown => {
+            let mut rendered = surco_markdown::page(doc);
+            if !rendered.is_empty() && !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
+            rendered
+        }
+        DocSurface::Html => surco_web::Page::new(title).draw(doc),
     }
 }
 
@@ -46,16 +46,11 @@ pub fn render_doc(doc: &Doc, surface: DocSurface, color: ColorWhen, title: &str)
 /// its environment names no UTF-8 locale, and Unicode everywhere else. A
 /// view that draws a figure into a cell's text draws it in these, since
 /// folding to ASCII after the fact has no form for a bar's eighths.
-pub fn glyphs(surface: DocSurface, color: ColorWhen) -> Glyphs {
+pub fn glyphs(surface: DocSurface, _color: ColorWhen) -> Glyphs {
     match surface {
-        DocSurface::Text => terminal_look(color).glyphs,
+        DocSurface::Text => TerminalEnv::detect().glyphs(),
         DocSurface::Markdown | DocSurface::Html => Glyphs::Unicode,
     }
-}
-
-fn terminal_look(color: ColorWhen) -> Look {
-    let env = TerminalEnv::detect();
-    env.look(env.is_stdout_tty(), None, color)
 }
 
 /// A column headed `title` and never narrower than it: Surco sizes a

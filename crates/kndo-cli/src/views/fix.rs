@@ -30,18 +30,20 @@ use kndo::{
     SkippedFix, Triage, Workspace, drop_fixes_missing_dependencies,
 };
 use std::collections::{BTreeMap, HashSet};
+use std::io::IsTerminal;
 use std::time::Duration;
-use surco_cli::Terminal;
-use surco_cli::interact::{
-    CardAction, CardOutcome, CardPrompt, DiffAction, NoAnswer, PromptHost, emit_noted, hold,
-};
+use surco_cli::{ColorWhen, NoAnswer, Terminal, TerminalEnv};
 use surco_core::components::{
-    Cell, Column, Gist, Headline, Holds, Legend, Marked, Next, Noted, Prose, Row, Table,
+    Card, Cell, ChoiceRow, Column, Gist, Heading, Headline, Holds, Legend, Lines, Marked, Next,
+    Noted, Prose, Row, Table,
 };
 use surco_core::figures;
 use surco_core::width::INDENT;
-use surco_core::{Answerable, Block, Depth, Doc, Glyphs, InAscii, Line, Look, Mark, Press, Stroke};
-use surco_tokens::Tone;
+use surco_core::{
+    Asked, Asks, Boxes, CardPrompt, Cells, Depth, Doc, Element, Line, Mark, Markup, PartId, Piece,
+    Press, Stroke,
+};
+use surco_tokens::{Tone, TypeRole};
 
 /// A fix kndo planned and the finding it answers, with what it edits said
 /// while the workspace still holds it.
@@ -281,11 +283,11 @@ pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
         });
     }
 
-    let full = ctx.depth.reaches(Depth::Full);
+    let full = ctx.depth >= Depth::Full;
     if outcome.dry_run || full {
         for batch in batches(ctx.fixes) {
             doc = doc
-                .with(Block::Heading(batch.heading()))
+                .with(Heading::new(batch.heading()))
                 .with(fix_table(&batch.fixes));
         }
         if !outcome.covered.is_empty() {
@@ -302,7 +304,7 @@ pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
                 })
                 .collect();
             doc = doc
-                .with(Block::Heading(format!(
+                .with(Heading::new(format!(
                     "removed with the code they sit in · {}",
                     counted(names.len(), "fix")
                 )))
@@ -314,7 +316,7 @@ pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
         if !ctx.gated_unsafe.is_empty() {
             let gated_unsafe: Vec<&FixEntry> = ctx.gated_unsafe.iter().collect();
             doc = doc
-                .with(Block::Heading(format!(
+                .with(Heading::new(format!(
                     "left out · {} {}: kndo writes them only with --unsafe",
                     ctx.gated_unsafe.len(),
                     plural(ctx.gated_unsafe.len(), "unsafe fix", "unsafe fixes")
@@ -322,7 +324,7 @@ pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
                 .with(fix_table(&gated_unsafe));
         }
         for (heading, names) in uncertain_groups(ctx.report, ctx.triage) {
-            doc = doc.with(Block::Heading(heading)).with(Prose(names));
+            doc = doc.with(Heading::new(heading)).with(Prose(names));
         }
     }
     if let Some(remaining) = ctx.remaining {
@@ -331,11 +333,11 @@ pub fn fix_doc(ctx: &FixViewCtx<'_>) -> Doc {
     }
     if full && !outcome.unified_diff.trim().is_empty() {
         doc = doc
-            .with(Block::Heading(format!(
+            .with(Heading::new(format!(
                 "diff · {}",
                 counted(outcome.unified_diff.lines().count(), "line")
             )))
-            .with(Block::Lines(
+            .with(Lines::new(
                 outcome.unified_diff.lines().map(styled_diff_line).collect(),
             ));
     }
@@ -524,7 +526,7 @@ fn append_skipped(mut doc: Doc, ctx: &FixViewCtx<'_>) -> Doc {
     let skipped = &ctx.outcome.skipped;
     if !skipped.is_empty() {
         doc = doc
-            .with(Block::Heading(format!(
+            .with(Heading::new(format!(
                 "skipped · {} kndo could not write",
                 counted(skipped.len(), "fix")
             )))
@@ -538,7 +540,7 @@ fn append_skipped(mut doc: Doc, ctx: &FixViewCtx<'_>) -> Doc {
     }
     if !ctx.user_skipped.is_empty() {
         doc = doc
-            .with(Block::Heading(format!(
+            .with(Heading::new(format!(
                 "skipped by you · {}",
                 counted(ctx.user_skipped.len(), "fix")
             )))
@@ -616,10 +618,10 @@ fn append_remaining(doc: Doc, report: &Report, findings: &[Finding], touched: bo
             "no entry point, so the next `kndo check` shows what only removed code used",
         ));
     }
-    let doc = doc.with(Block::Heading(heading));
+    let doc = doc.with(Heading::new(heading));
     match said.is_empty() {
         true => doc,
-        false => doc.with(Block::Lines(said)),
+        false => doc.with(Lines::new(said)),
     }
 }
 
@@ -693,7 +695,7 @@ fn next(ctx: &FixViewCtx<'_>) -> Next {
             format!("write the {}", counted(fixes, "fix")),
         );
         next.push(ctx.rerun.fix("-i"), "decide each one");
-        if !ctx.depth.reaches(Depth::Full) {
+        if ctx.depth < Depth::Full {
             next.push(
                 ctx.rerun.fix("--dry-run --full"),
                 format!(
@@ -877,79 +879,6 @@ impl Proposal {
         }
     }
 
-    /// The lines the fix changes in the file it edits first, cut to what a
-    /// card shows: up to two above the finding's line and three from it
-    /// on, each run closed by how many lines it leaves out.
-    fn change_lines(&self, room: usize, glyphs: Glyphs) -> Vec<Line> {
-        let rows: Vec<DiffLine<'_>> = parse_diff_lines(&self.preview.unified_diff)
-            .into_iter()
-            .filter(|row| row.path == self.preview.path.as_str())
-            .collect();
-        let from = self
-            .finding
-            .as_ref()
-            .and_then(|f| f.lines)
-            .map_or(0, |lines| lines.start as usize);
-        let width = rows
-            .iter()
-            .map(|row| row.line.to_string().len())
-            .max()
-            .unwrap_or(1);
-        let numbered = |at: String| {
-            Line::new()
-                .push(Tone::Muted, format!("{INDENT}{at:>width$} "))
-                .push(Tone::Faint, format!("{} ", glyphs.gutter()))
-        };
-        let (above, rest): (Vec<&DiffLine<'_>>, Vec<&DiffLine<'_>>) =
-            rows.iter().partition(|row| row.line < from);
-        let mut lines = Vec::new();
-        for (run, most) in [(above, 2), (rest, 3)] {
-            // A run one row longer than `most` shows that row instead of a
-            // line saying one more.
-            let (shown, hidden) = match run.split_at_checked(most) {
-                Some((shown, hidden)) if hidden.len() > 1 => (shown, hidden),
-                _ => (run.as_slice(), &[][..]),
-            };
-            for row in shown {
-                let (tone, sign) = match row.added {
-                    true => (Tone::Added, "+"),
-                    false => (Tone::Removed, "−"),
-                };
-                lines.push(
-                    numbered(row.line.to_string())
-                        .push(tone, format!("{sign}{}", row.text))
-                        .cut(room, glyphs),
-                );
-            }
-            if !hidden.is_empty() {
-                let done = match (
-                    hidden.iter().all(|row| !row.added),
-                    hidden.iter().all(|row| row.added),
-                ) {
-                    (true, _) => "removed",
-                    (_, true) => "added",
-                    _ => "changed",
-                };
-                lines.push(numbered(String::new()).push(
-                    Tone::Muted,
-                    format!(
-                        "{} {} {done}",
-                        glyphs.ellipsis(),
-                        counted(hidden.len(), "more line")
-                    ),
-                ));
-            }
-        }
-        let others = self.preview.files_touched.saturating_sub(1);
-        if others > 0 {
-            lines.push(numbered(String::new()).push(
-                Tone::Muted,
-                format!("{} and {} more", glyphs.ellipsis(), counted(others, "file")),
-            ));
-        }
-        lines
-    }
-
     /// What the syntax guard found when it parsed the file after the edit.
     fn verification_line(&self) -> Line {
         let (word, tone, said) = match &self.preview.verification {
@@ -993,6 +922,180 @@ impl Proposal {
     }
 }
 
+/// Action chosen by a reader on a fix review card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiffAction {
+    Apply,
+    Skip,
+    ApplyAllSafe,
+    Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnedDiffLine {
+    line: usize,
+    added: bool,
+    text: String,
+}
+
+/// Width- and glyph-responsive context embedded inside a [`Card`]: the lines
+/// the fix changes, what the syntax guard found, and any dependent fixes
+/// written alongside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FixCardContext {
+    diff_rows: Vec<OwnedDiffLine>,
+    from_line: usize,
+    files_touched: usize,
+    verification: Line,
+    with_titles: Vec<String>,
+}
+
+impl FixCardContext {
+    fn new(proposal: &Proposal, with: &[Fix]) -> Self {
+        let diff_rows = parse_diff_lines(&proposal.preview.unified_diff)
+            .into_iter()
+            .filter(|row| row.path == proposal.preview.path.as_str())
+            .map(|row| OwnedDiffLine {
+                line: row.line,
+                added: row.added,
+                text: row.text.to_string(),
+            })
+            .collect();
+        let from_line = proposal
+            .finding
+            .as_ref()
+            .and_then(|f| f.lines)
+            .map_or(0, |lines| lines.start as usize);
+        Self {
+            diff_rows,
+            from_line,
+            files_touched: proposal.preview.files_touched,
+            verification: proposal.verification_line(),
+            with_titles: with.iter().map(|fix| fix.title.clone()).collect(),
+        }
+    }
+
+    /// The lines the fix changes in the file it edits first, cut to what a
+    /// card shows: up to two above the finding's line and three from it
+    /// on, each run closed by how many lines it leaves out.
+    fn change_lines(&self, to: &Cells) -> Vec<Line> {
+        let glyphs = to.glyphs;
+        let width = self
+            .diff_rows
+            .iter()
+            .map(|row| row.line.to_string().len())
+            .max()
+            .unwrap_or(1);
+        let numbered = |at: String| {
+            Line::new()
+                .push(Tone::Muted, format!("{INDENT}{at:>width$} "))
+                .push(Tone::Faint, format!("{} ", glyphs.gutter()))
+        };
+        let [plus, minus] = glyphs.changed();
+        let (above, rest): (Vec<&OwnedDiffLine>, Vec<&OwnedDiffLine>) = self
+            .diff_rows
+            .iter()
+            .partition(|row| row.line < self.from_line);
+        let mut lines = Vec::new();
+        for (run, most) in [(above, 2), (rest, 3)] {
+            // A run one row longer than `most` shows that row instead of a
+            // line saying one more.
+            let (shown, hidden) = match run.split_at_checked(most) {
+                Some((shown, hidden)) if hidden.len() > 1 => (shown, hidden),
+                _ => (run.as_slice(), &[][..]),
+            };
+            for row in shown {
+                let (tone, sign) = match row.added {
+                    true => (Tone::Added, plus),
+                    false => (Tone::Removed, minus),
+                };
+                lines.push(to.cut(
+                    &numbered(row.line.to_string()).push(tone, format!("{sign}{}", row.text)),
+                ));
+            }
+            if !hidden.is_empty() {
+                let done = match (
+                    hidden.iter().all(|row| !row.added),
+                    hidden.iter().all(|row| row.added),
+                ) {
+                    (true, _) => "removed",
+                    (_, true) => "added",
+                    _ => "changed",
+                };
+                lines.push(to.cut(&numbered(String::new()).push(
+                    Tone::Muted,
+                    format!(
+                        "{} {} {done}",
+                        glyphs.ellipsis(),
+                        counted(hidden.len(), "more line")
+                    ),
+                )));
+            }
+        }
+        let others = self.files_touched.saturating_sub(1);
+        if others > 0 {
+            lines.push(to.cut(&numbered(String::new()).push(
+                Tone::Muted,
+                format!("{} and {} more", glyphs.ellipsis(), counted(others, "file")),
+            )));
+        }
+        lines
+    }
+}
+
+impl Piece for FixCardContext {
+    fn cells(&self, to: &Cells) -> Vec<Line> {
+        let mut out = self.change_lines(to);
+        if !out.is_empty() {
+            out.push(Line::new());
+        }
+        out.push(to.cut(&self.verification));
+        if !self.with_titles.is_empty() {
+            out.push(Line::new());
+            for title in &self.with_titles {
+                out.push(
+                    to.cut(
+                        &Line::new()
+                            .push(Tone::Muted, "with")
+                            .plain("  ")
+                            .plain(title.as_str()),
+                    ),
+                );
+            }
+        }
+        out
+    }
+
+    fn markup(&self, _to: &Markup) -> String {
+        let mut parts = Vec::new();
+        if !self.diff_rows.is_empty() {
+            let body: Vec<String> = self
+                .diff_rows
+                .iter()
+                .map(|row| {
+                    let sign = if row.added { '+' } else { '-' };
+                    format!("{sign}{}", row.text)
+                })
+                .collect();
+            parts.push(format!("```diff\n{}\n```", body.join("\n")));
+        }
+        parts.push(self.verification.text());
+        for title in &self.with_titles {
+            parts.push(format!("- with {title}"));
+        }
+        parts.join("\n\n")
+    }
+
+    fn boxes(&self, _to: &Boxes) -> Element {
+        let lines = self.cells(&Cells::unicode(100));
+        Element::Text {
+            lines,
+            role: TypeRole::Code,
+            wrap: false,
+        }
+    }
+}
+
 /// One `kndo fix -i` card: a headline saying which fix of how many, above a
 /// Surco card that asks about it. `kndo explore` asks about one fix with
 /// the same card.
@@ -1002,7 +1105,8 @@ pub(crate) struct FixCard {
     /// on.
     with: Vec<Fix>,
     headline: Headline,
-    prompt: CardPrompt<DiffAction>,
+    actions: Vec<(Option<char>, DiffAction)>,
+    prompt: CardPrompt,
     legend: Legend,
 }
 
@@ -1033,54 +1137,56 @@ impl FixCard {
             0 => format!("write the edit to {}", proposal.preview.path),
             n => format!("write it and the {} it needs", counted(n, "fix")),
         };
+        let mut rows = vec![
+            ChoiceRow::new("apply").said(apply),
+            ChoiceRow::new("skip").said(skip),
+        ];
         let mut actions = vec![
-            CardAction::new("apply", DiffAction::Apply)
-                .said(apply)
-                .shortcut('y'),
-            CardAction::new("skip", DiffAction::Skip)
-                .said(skip)
-                .shortcut('n'),
+            (Some('y'), DiffAction::Apply),
+            (Some('n'), DiffAction::Skip),
         ];
         let mut legend = Legend::new()
             .arrows("choose")
-            .key("enter", "confirm")
-            .key("y", "apply")
-            .key("n", "skip");
+            .key(Stroke::Enter, "confirm")
+            .key(Stroke::Char('y'), "apply")
+            .key(Stroke::Char('n'), "skip");
         if safe && then_safe > 0 {
             let those = match then_safe == total - at - 1 {
                 true => then_safe.to_string(),
                 false => counted(then_safe, "safe fix"),
             };
-            actions.push(
-                CardAction::new("apply all", DiffAction::ApplyAllSafe)
-                    .said(format!("write this one and the {those} that remain"))
-                    .shortcut('a'),
+            rows.push(
+                ChoiceRow::new("apply all")
+                    .said(format!("write this one and the {those} that remain")),
             );
-            legend = legend.key("a", "all");
+            actions.push((Some('a'), DiffAction::ApplyAllSafe));
+            legend = legend.key(Stroke::Char('a'), "all");
         }
-        actions.push(
-            CardAction::new("quit", DiffAction::Quit)
-                .said(quit)
-                .shortcut('q'),
-        );
+        rows.push(ChoiceRow::new("quit").said(quit));
+        actions.push((Some('q'), DiffAction::Quit));
+        legend = legend.key(Stroke::Char('q'), "quit");
+
         let question = match &proposal.finding {
             Some(finding) => finding.message.to_string(),
             None => proposal.fix.title.clone(),
         };
-        let prompt = CardPrompt::new(question, actions)
+        let mut card = Card::decide(question)
             .about_line(proposal.place())
-            .emit_noted(false);
+            .with(FixCardContext::new(&proposal, &with))
+            .legend(legend.clone());
+        for row in rows {
+            card = card.choice_row(row);
+        }
         Self {
             proposal,
             with,
             headline,
-            prompt,
-            legend: legend.key("q", "quit"),
+            actions,
+            prompt: CardPrompt::new(card),
+            legend,
         }
     }
-}
 
-impl FixCard {
     /// The fix the card asks about, then those written with it.
     pub(crate) fn fixes(&self) -> Vec<Fix> {
         let mut fixes = vec![self.proposal.fix.clone()];
@@ -1088,36 +1194,11 @@ impl FixCard {
         fixes
     }
 
-    /// The card itself, without the headline over it, at `look`'s width:
-    /// the question, where the fix edits, the lines it changes, what the
-    /// syntax guard found, and the choices.
-    pub(crate) fn card(&self, look: &Look) -> Block {
-        // The card's edge takes two cells of every row.
-        let room = look.width.cells().saturating_sub(2);
-        let mut card = match self.prompt.block(look) {
-            Block::Card(card) => card,
-            other => return other,
-        };
-        card.blocks = vec![
-            Block::Lines(self.proposal.change_lines(room, look.glyphs)),
-            Block::Lines(vec![self.proposal.verification_line()]),
-        ];
-        if !self.with.is_empty() {
-            card.blocks.push(Block::Lines(
-                self.with
-                    .iter()
-                    .map(|fix| {
-                        Line::new()
-                            .push(Tone::Muted, "with")
-                            .plain("  ")
-                            .plain(fix.title.as_str())
-                            .cut(room, look.glyphs)
-                    })
-                    .collect(),
-            ));
-        }
-        card.legend = self.legend.clone();
-        Block::Card(card)
+    /// The card itself, without the headline over it: the question, where the
+    /// fix edits, the lines it changes, what the syntax guard found, and the
+    /// choices.
+    pub(crate) fn card(&self) -> Card {
+        self.prompt.card.clone()
     }
 
     /// The keys the card takes, for a screen's legend.
@@ -1126,28 +1207,78 @@ impl FixCard {
     }
 }
 
-impl Answerable for FixCard {
-    type Answer = CardOutcome<DiffAction>;
+impl Asks for FixCard {
+    type Answer = DiffAction;
 
-    fn press(&mut self, stroke: Stroke) -> Press<Self::Answer> {
-        self.prompt.press(stroke)
+    fn take(&mut self, input: Asked) -> Press<Self::Answer> {
+        if let Asked::Key(Stroke::Char(ch)) = input
+            && let Some((_, action)) = self
+                .actions
+                .iter()
+                .find(|(shortcut, _)| shortcut.is_some_and(|s| s.eq_ignore_ascii_case(&ch)))
+        {
+            return Press::Answer(*action);
+        }
+        match self.prompt.take(input) {
+            Press::Stay => Press::Stay,
+            Press::Moved => Press::Moved,
+            Press::Answer(answer) => self
+                .actions
+                .get(answer.choice)
+                .map_or(Press::Stay, |(_, action)| Press::Answer(*action)),
+            Press::Decline => Press::Decline,
+            Press::Interrupt => Press::Interrupt,
+        }
     }
 
-    fn typing(&self) -> bool {
-        self.prompt.typing()
+    fn doc(&self) -> Doc {
+        Doc::new()
+            .with(self.headline.clone())
+            .with(self.prompt.card.clone())
     }
 
-    fn block(&self, look: &Look) -> Block {
-        let drawn = |block: Block| {
-            let block = match look.glyphs {
-                Glyphs::Ascii => block.in_ascii(),
-                Glyphs::Unicode => block,
-            };
-            Terminal::on(*look).block(&block)
-        };
-        let mut lines = drawn(Block::Headline(self.headline.clone()));
-        lines.extend(drawn(self.card(look)));
-        Block::Lines(lines)
+    fn focus(&self) -> Option<PartId> {
+        self.prompt.focus()
+    }
+}
+
+/// Interactive host contract for driving `kndo fix -i` cards and emitting
+/// per-decision notes.
+pub trait FixPromptHost {
+    fn is_attended(&self) -> bool;
+    fn hold(&mut self, card: &mut FixCard) -> Result<DiffAction, NoAnswer>;
+    fn emit_noted(&mut self, noted: &Noted);
+}
+
+/// Live terminal host for `kndo fix -i` backed by [`surco_cli::hold`].
+pub struct TerminalFixHost {
+    env: TerminalEnv,
+    color: ColorWhen,
+}
+
+impl TerminalFixHost {
+    pub fn detect(color: ColorWhen) -> Self {
+        Self {
+            env: TerminalEnv::detect(),
+            color,
+        }
+    }
+}
+
+impl FixPromptHost for TerminalFixHost {
+    fn is_attended(&self) -> bool {
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    }
+
+    fn hold(&mut self, card: &mut FixCard) -> Result<DiffAction, NoAnswer> {
+        surco_cli::hold(card, &self.env, self.color)
+    }
+
+    fn emit_noted(&mut self, noted: &Noted) {
+        let term = Terminal::new(self.env.cells(None), self.env.paint(true, self.color));
+        let doc = Doc::new().with(noted.clone());
+        let mut out = std::io::stdout().lock();
+        let _ = term.write_to(&doc, &mut out);
     }
 }
 
@@ -1166,7 +1297,7 @@ pub struct InteractiveReview {
 /// safe fix takes every safe fix after it without asking; unsafe ones still
 /// get a card. A fix that needs one the reader skipped gets no card, since
 /// kndo would not write it: `findings` are those the fixes answer.
-pub fn review_fixes_interactively<H: PromptHost + ?Sized>(
+pub fn review_fixes_interactively<H: FixPromptHost + ?Sized>(
     host: &mut H,
     ws: &Workspace,
     findings: &[Finding],
@@ -1216,8 +1347,8 @@ pub fn review_fixes_interactively<H: PromptHost + ?Sized>(
             review.chosen.len(),
             then_safe,
         );
-        let action = match hold(host, &mut card) {
-            Ok(outcome) => outcome.value,
+        let action = match host.hold(&mut card) {
+            Ok(action) => action,
             Err(NoAnswer::Declined) => {
                 review.chosen.clear();
                 review.user_skipped.clear();
@@ -1227,35 +1358,28 @@ pub fn review_fixes_interactively<H: PromptHost + ?Sized>(
             Err(NoAnswer::Interrupted) => {
                 return Err("interactive fix review interrupted".to_string());
             }
-            Err(NoAnswer::Unreadable(err)) => {
-                return Err(format!("interactive fix review failed: {err}"));
+            Err(NoAnswer::Closed) => {
+                return Err("interactive fix review failed: terminal closed".to_string());
             }
-            Err(NoAnswer::Failed(msg)) => {
-                return Err(format!("interactive fix review failed: {msg}"));
+            Err(NoAnswer::Io(err)) => {
+                return Err(format!("interactive fix review failed: {err}"));
             }
         };
 
-        if let Ok((columns, _)) = host.size() {
-            let look = host.look(columns);
-            let noted = match action {
-                DiffAction::Apply => Noted::new(Mark::Done, format!("apply · {}", fix.title)),
-                DiffAction::Skip => Noted::new(Mark::Skipped, format!("skip · {}", fix.title)),
-                DiffAction::ApplyAllSafe => Noted::new(
-                    Mark::Done,
-                    format!(
-                        "apply · {} and the {} after it",
-                        fix.title,
-                        counted(then_safe, "safe fix")
-                    ),
+        let noted = match action {
+            DiffAction::Apply => Noted::new(Mark::Done, format!("apply · {}", fix.title)),
+            DiffAction::Skip => Noted::new(Mark::Skipped, format!("skip · {}", fix.title)),
+            DiffAction::ApplyAllSafe => Noted::new(
+                Mark::Done,
+                format!(
+                    "apply · {} and the {} after it",
+                    fix.title,
+                    counted(then_safe, "safe fix")
                 ),
-                DiffAction::Quit => Noted::new(Mark::Caution, "stopped the review"),
-            };
-            let noted = match look.glyphs {
-                Glyphs::Ascii => noted.in_ascii(),
-                Glyphs::Unicode => noted,
-            };
-            let _ = emit_noted(host, &noted, &look);
-        }
+            ),
+            DiffAction::Quit => Noted::new(Mark::Caution, "stopped the review"),
+        };
+        host.emit_noted(&noted);
 
         match action {
             DiffAction::Apply => review.chosen.push(fix.clone()),
@@ -1290,9 +1414,11 @@ pub fn review_fixes_interactively<H: PromptHost + ?Sized>(
 pub(crate) mod tests {
     use super::*;
     use kndo::{Check, FileOp, FixOptions, FixVerification, Kndo, Span, Subject, TextEdit};
-    use surco_cli::interact::MockHost;
-    use surco_core::{Glyphs, Look, Stroke};
-    use surco_test::TestDriver;
+    use std::collections::VecDeque;
+    use surco_cli::{Paint, hold_scripted};
+    use surco_core::{Cells, Glyphs, Letters, Motion, Stroke, Width};
+    use surco_tokens::Theme;
+    use surco_tty::Event;
 
     fn sample_ts_workspace() -> kndo::Workspace {
         Kndo::from_memory([
@@ -1634,20 +1760,93 @@ export function helperUsed(): number {
         }
     }
 
-    fn unicode_host() -> MockHost {
-        MockHost::new(100, 30)
-            .with_look(Look {
+    struct ScriptedFixHost {
+        attended: bool,
+        glyphs: Glyphs,
+        columns: usize,
+        strokes: VecDeque<Stroke>,
+        scrollback: Vec<String>,
+    }
+
+    impl ScriptedFixHost {
+        fn new(columns: usize) -> Self {
+            Self {
+                attended: true,
                 glyphs: Glyphs::Unicode,
-                ..Look::default()
-            })
-            .with_attended(true)
+                columns,
+                strokes: VecDeque::new(),
+                scrollback: Vec::new(),
+            }
+        }
+
+        fn with_attended(mut self, attended: bool) -> Self {
+            self.attended = attended;
+            self
+        }
+
+        fn push_stroke(&mut self, stroke: Stroke) {
+            self.strokes.push_back(stroke);
+        }
+
+        fn push_strokes(&mut self, strokes: impl IntoIterator<Item = Stroke>) {
+            self.strokes.extend(strokes);
+        }
+    }
+
+    impl FixPromptHost for ScriptedFixHost {
+        fn is_attended(&self) -> bool {
+            self.attended
+        }
+
+        fn hold(&mut self, card: &mut FixCard) -> Result<DiffAction, NoAnswer> {
+            let mut prompt_events = Vec::new();
+            while let Some(stroke) = self.strokes.pop_front() {
+                prompt_events.push(Event::Stroke(stroke));
+                // Check whether this batch finishes the card via hold_scripted on a single stroke?
+                // Drive card directly so remaining strokes stay queued for subsequent cards.
+                match card.take(Asked::Key(stroke)) {
+                    Press::Answer(action) => return Ok(action),
+                    Press::Decline => return Err(NoAnswer::Declined),
+                    Press::Interrupt => return Err(NoAnswer::Interrupted),
+                    Press::Stay | Press::Moved => {}
+                }
+            }
+            let _ = prompt_events;
+            Err(NoAnswer::Closed)
+        }
+
+        fn emit_noted(&mut self, noted: &Noted) {
+            let cells = Cells {
+                glyphs: self.glyphs,
+                width: Width::of(Some(self.columns), None),
+                motion: Motion::Still,
+                letters: match self.glyphs {
+                    Glyphs::Ascii => Letters::Ascii,
+                    Glyphs::Unicode => Letters::AsWritten,
+                },
+            };
+            let drawn = Terminal::new(cells, Paint::Plain).draw(&Doc::new().with(noted.clone()));
+            self.scrollback.push(drawn);
+        }
+    }
+
+    fn render_card_frame(card: &mut FixCard, glyphs: Glyphs, columns: usize) -> String {
+        let (_res, frames) = hold_scripted(
+            card,
+            std::iter::empty::<Event>(),
+            glyphs,
+            columns,
+            Paint::Plain,
+            &Theme::dark(),
+        );
+        frames.into_iter().next().unwrap_or_default().join("\n")
     }
 
     #[test]
     fn fix_card_says_the_finding_where_it_is_and_what_the_edit_removes() {
         let proposal = long_removal();
-        let card = FixCard::new(proposal.clone(), Vec::new(), (0, 40), 0, 39);
-        let driver = TestDriver::interact_with_host(card, unicode_host()).expect("driver");
+        let mut card = FixCard::new(proposal.clone(), Vec::new(), (0, 40), 0, 39);
+        let screen = render_card_frame(&mut card, Glyphs::Unicode, 100);
         for said in [
             "kndo fix · needs you · fix 1 of 40 · safe",
             "method `push_commit` is never used",
@@ -1665,39 +1864,33 @@ export function helperUsed(): number {
             "quit       stop here: nothing has been written",
             "y apply · n skip · a all · q quit",
         ] {
-            driver.check_contains(said).expect(said);
+            assert!(screen.contains(said), "missing `{said}` in:\n{screen}");
         }
-        assert!(driver.check_contains("doc line 12").is_err());
-        assert!(driver.check_contains("body line 19").is_err());
+        assert!(!screen.contains("doc line 12"), "{screen}");
+        assert!(!screen.contains("body line 19"), "{screen}");
 
-        let ascii_host = MockHost::new(90, 30)
-            .with_look(Look {
-                glyphs: Glyphs::Ascii,
-                ..Look::default()
-            })
-            .with_attended(true);
-        let card = FixCard::new(proposal.clone(), Vec::new(), (0, 40), 0, 39);
-        let ascii_driver = TestDriver::interact_with_host(card, ascii_host).expect("ascii driver");
-        ascii_driver.check_ascii().expect("pure ASCII card");
+        let mut ascii_card = FixCard::new(proposal.clone(), Vec::new(), (0, 40), 0, 39);
+        let ascii_screen = render_card_frame(&mut ascii_card, Glyphs::Ascii, 90);
+        assert!(ascii_screen.is_ascii(), "pure ASCII card:\n{ascii_screen}");
     }
 
     #[test]
     fn fix_card_quit_says_what_it_writes_once_fixes_are_chosen() {
         let proposals = proposals();
         let last = proposals.last().expect("a proposal");
-        let card = FixCard::new(last.clone(), Vec::new(), (2, 3), 2, 0);
-        let driver = TestDriver::interact_with_host(card, unicode_host()).expect("driver");
-        driver
-            .check_contains("fix 3 of 3 · unsafe")
-            .expect("unsafe fix");
-        driver.check_contains("skip   leave it").expect("skip");
-        driver
-            .check_contains("stop here and write only the 2 fixes chosen")
-            .expect("quit");
-        driver
-            .check_contains("package.json is JSON valid after the edit")
-            .expect("manifest verification");
-        assert!(driver.check_contains("apply all").is_err());
+        let mut card = FixCard::new(last.clone(), Vec::new(), (2, 3), 2, 0);
+        let screen = render_card_frame(&mut card, Glyphs::Unicode, 100);
+        assert!(screen.contains("fix 3 of 3 · unsafe"), "{screen}");
+        assert!(screen.contains("skip   leave it"), "{screen}");
+        assert!(
+            screen.contains("stop here and write only the 2 fixes chosen"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("package.json is JSON valid after the edit"),
+            "{screen}"
+        );
+        assert!(!screen.contains("apply all"), "{screen}");
     }
 
     #[test]
@@ -1706,7 +1899,7 @@ export function helperUsed(): number {
         let items = proposals();
 
         // Unattended non-TTY returns error
-        let mut unattended = MockHost::new(90, 26).with_attended(false);
+        let mut unattended = ScriptedFixHost::new(90).with_attended(false);
         let err = review_fixes_interactively(&mut unattended, &ws, &[], &items).unwrap_err();
         assert!(err.contains("requires an interactive terminal"), "{err}");
 
@@ -1716,36 +1909,25 @@ export function helperUsed(): number {
         assert!(!empty.cancelled);
 
         // `y`, `n`, `y` across safe + unsafe
-        let mut host_yny = MockHost::new(96, 26);
-        host_yny.push_strokes([
-            Stroke::Insert('y'),
-            Stroke::Insert('n'),
-            Stroke::Insert('y'),
-        ]);
-        let run_yny = TestDriver::run_interact(host_yny, |h| {
-            Ok(review_fixes_interactively(h, &ws, &[], &items).expect("yny"))
-        })
-        .expect("run yny");
-        assert_eq!(run_yny.scrollback().len(), 3);
-        let res_yny = run_yny.into_result().expect("yny result");
+        let mut host_yny = ScriptedFixHost::new(96);
+        host_yny.push_strokes([Stroke::Char('y'), Stroke::Char('n'), Stroke::Char('y')]);
+        let res_yny = review_fixes_interactively(&mut host_yny, &ws, &[], &items).expect("yny");
+        assert_eq!(host_yny.scrollback.len(), 3);
         assert_eq!(res_yny.chosen.len(), 2);
         assert_eq!(res_yny.user_skipped.len(), 1);
 
         // `a` on Safe item 1 auto-accepts Safe item 2, then prompts on Unsafe item 3 (`n`)
-        let mut host_a_n = MockHost::new(96, 26);
-        host_a_n.push_strokes([Stroke::Insert('a'), Stroke::Insert('n')]);
-        let run_a_n = TestDriver::run_interact(host_a_n, |h| {
-            Ok(review_fixes_interactively(h, &ws, &[], &items).expect("a then n"))
-        })
-        .expect("run a_n");
-        let res_a_n = run_a_n.into_result().expect("a_n result");
+        let mut host_a_n = ScriptedFixHost::new(96);
+        host_a_n.push_strokes([Stroke::Char('a'), Stroke::Char('n')]);
+        let res_a_n =
+            review_fixes_interactively(&mut host_a_n, &ws, &[], &items).expect("a then n");
         assert_eq!(res_a_n.chosen.len(), 2);
         assert_eq!(res_a_n.user_skipped.len(), 1);
         assert_eq!(res_a_n.user_skipped[0].0.as_str(), "package.json");
 
         // `y` then `q` applies first and skips remaining 2
-        let mut host_yq = MockHost::new(96, 26);
-        host_yq.push_strokes([Stroke::Insert('y'), Stroke::Insert('q')]);
+        let mut host_yq = ScriptedFixHost::new(96);
+        host_yq.push_strokes([Stroke::Char('y'), Stroke::Char('q')]);
         let res_yq = review_fixes_interactively(&mut host_yq, &ws, &[], &items).expect("yq");
         let chosen: Vec<&str> = res_yq.chosen.iter().map(|f| f.title.as_str()).collect();
         assert_eq!(chosen, [items[0].fix.title.as_str()]);
@@ -1760,20 +1942,20 @@ export function helperUsed(): number {
         );
 
         // `Esc` (`Stroke::Decline`) cancels with zero chosen
-        let mut host_esc = MockHost::new(96, 26);
-        host_esc.push_strokes([Stroke::Insert('y'), Stroke::Decline]);
+        let mut host_esc = ScriptedFixHost::new(96);
+        host_esc.push_strokes([Stroke::Char('y'), Stroke::Decline]);
         let res_esc = review_fixes_interactively(&mut host_esc, &ws, &[], &items).expect("esc");
         assert!(res_esc.cancelled);
         assert!(res_esc.chosen.is_empty());
 
         // `Ctrl-C` (`Stroke::Interrupt`) aborts with error
-        let mut host_int = MockHost::new(96, 26);
+        let mut host_int = ScriptedFixHost::new(96);
         host_int.push_stroke(Stroke::Interrupt);
         let err_int = review_fixes_interactively(&mut host_int, &ws, &[], &items).unwrap_err();
         assert!(err_int.contains("interrupted"), "{err_int}");
 
-        // UnexpectedEof returns error
-        let mut host_eof = MockHost::new(96, 26).with_eof_on_empty(true);
+        // Closed/EOF returns error
+        let mut host_eof = ScriptedFixHost::new(96);
         let err_eof = review_fixes_interactively(&mut host_eof, &ws, &[], &items).unwrap_err();
         assert!(err_eof.contains("failed"), "{err_eof}");
     }
@@ -1818,14 +2000,11 @@ export function helperUsed(): number {
                 "remove unused function `legacy`"
             ]
         );
-        let mut host = MockHost::new(96, 26);
-        host.push_strokes([Stroke::Insert('n')]);
-        let run = TestDriver::run_interact(host, |h| {
-            Ok(review_fixes_interactively(h, &ws, &report.findings, &items).expect("n"))
-        })
-        .expect("run n");
-        assert_eq!(run.scrollback().len(), 1, "one card asked");
-        let review = run.into_result().expect("n result");
+        let mut host = ScriptedFixHost::new(96);
+        host.push_strokes([Stroke::Char('n')]);
+        let review =
+            review_fixes_interactively(&mut host, &ws, &report.findings, &items).expect("n");
+        assert_eq!(host.scrollback.len(), 1, "one card asked");
         assert!(review.chosen.is_empty());
         assert_eq!(review.user_skipped.len(), 1);
         let skipped: Vec<(&str, &str)> = review
@@ -1850,13 +2029,9 @@ export function helperUsed(): number {
         items.swap(1, 2);
 
         // `a` on Safe[0], then `q` on Unsafe[1] -> both Safe items chosen, Unsafe[1] skipped
-        let mut host_aq = MockHost::new(96, 26);
-        host_aq.push_strokes([Stroke::Insert('a'), Stroke::Insert('q')]);
-        let run_aq = TestDriver::run_interact(host_aq, |h| {
-            Ok(review_fixes_interactively(h, &ws, &[], &items).expect("a then q"))
-        })
-        .expect("run a_q");
-        let res_aq = run_aq.into_result().expect("a_q result");
+        let mut host_aq = ScriptedFixHost::new(96);
+        host_aq.push_strokes([Stroke::Char('a'), Stroke::Char('q')]);
+        let res_aq = review_fixes_interactively(&mut host_aq, &ws, &[], &items).expect("a then q");
         assert!(!res_aq.cancelled);
         assert_eq!(res_aq.chosen.len(), 2);
         assert_eq!(res_aq.chosen[0].title, items[0].fix.title);
@@ -1866,8 +2041,8 @@ export function helperUsed(): number {
         assert_eq!(res_aq.chosen.len() + res_aq.user_skipped.len(), items.len());
 
         // `y` on Safe[0], then `q` on Unsafe[1] -> only Safe[0] chosen; Unsafe[1] and Safe[2] skipped
-        let mut host_yq = MockHost::new(96, 26);
-        host_yq.push_strokes([Stroke::Insert('y'), Stroke::Insert('q')]);
+        let mut host_yq = ScriptedFixHost::new(96);
+        host_yq.push_strokes([Stroke::Char('y'), Stroke::Char('q')]);
         let res_yq = review_fixes_interactively(&mut host_yq, &ws, &[], &items).expect("y then q");
         let chosen: Vec<&str> = res_yq.chosen.iter().map(|f| f.title.as_str()).collect();
         assert_eq!(chosen, [items[0].fix.title.as_str()]);
@@ -1882,8 +2057,8 @@ export function helperUsed(): number {
         );
 
         // `a` on Safe[0], then `Esc` on Unsafe[1] -> cancelled, 0 chosen
-        let mut host_a_esc = MockHost::new(96, 26);
-        host_a_esc.push_strokes([Stroke::Insert('a'), Stroke::Decline]);
+        let mut host_a_esc = ScriptedFixHost::new(96);
+        host_a_esc.push_strokes([Stroke::Char('a'), Stroke::Decline]);
         let res_a_esc =
             review_fixes_interactively(&mut host_a_esc, &ws, &[], &items).expect("a then esc");
         assert!(res_a_esc.cancelled);
@@ -1891,8 +2066,8 @@ export function helperUsed(): number {
         assert!(res_a_esc.user_skipped.is_empty());
 
         // `a` on Safe[0], then `Ctrl-C` on Unsafe[1] -> interrupted error
-        let mut host_a_int = MockHost::new(96, 26);
-        host_a_int.push_strokes([Stroke::Insert('a'), Stroke::Interrupt]);
+        let mut host_a_int = ScriptedFixHost::new(96);
+        host_a_int.push_strokes([Stroke::Char('a'), Stroke::Interrupt]);
         let err_a_int = review_fixes_interactively(&mut host_a_int, &ws, &[], &items).unwrap_err();
         assert!(err_a_int.contains("interrupted"), "{err_a_int}");
     }

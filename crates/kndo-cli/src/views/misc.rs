@@ -6,10 +6,10 @@ use kndo::rule_packs::{self, LoadedLocalPack, PackInspect, PackSummary};
 use std::collections::HashSet;
 use std::path::Path;
 use surco_core::components::{
-    Cell, Check as SurcoCheck, Checklist, Column, Fields, Found, Headline, Holds, Next, Noted, Row,
-    Table,
+    Cell, Check as SurcoCheck, Checklist, Column, Fields, Found, Heading, Headline, Holds, Next,
+    Noted, Row, Table,
 };
-use surco_core::{Block, Depth, Doc, Mark};
+use surco_core::{Depth, Doc, Mark};
 use surco_tokens::Tone;
 
 /// Build the Surco `Doc` for `kndo init`, explaining each detected pack by its `[pack.detect]` spec.
@@ -41,11 +41,7 @@ pub fn init_doc(detected: &[&str], dry_run: bool, depth: Depth) -> Doc {
         checks.push(SurcoCheck::new(Found::Holds, *id, reason));
     }
 
-    let undetected_limit = if depth.reaches(Depth::Full) {
-        usize::MAX
-    } else {
-        3
-    };
+    let undetected_limit = if depth >= Depth::Full { usize::MAX } else { 3 };
     let undetected = catalog
         .iter()
         .filter(|p| !detected_set.contains(p.id.as_str()))
@@ -86,7 +82,7 @@ pub fn init_doc(detected: &[&str], dry_run: bool, depth: Depth) -> Doc {
 
     Doc::new()
         .with(headline)
-        .with(Block::Heading("detected rule packs".to_string()))
+        .with(Heading::new("detected rule packs"))
         .with(checklist)
         .with(next)
 }
@@ -201,15 +197,13 @@ pub fn packs_doc(ctx: PacksViewCtx<'_>) -> Doc {
     }
 
     let mut doc = doc.with(table);
-    if ctx.depth.reaches(Depth::Full) {
+    if ctx.depth >= Depth::Full {
         let mut inheritance = Fields::new();
         for r in rows.iter().filter(|r| !r.extends.is_empty()) {
             inheritance = inheritance.push_if(r.id, format!("(extends: {})", r.extends.join(", ")));
         }
         if !inheritance.is_empty() {
-            doc = doc
-                .with(Block::Heading("inheritance".to_string()))
-                .with(inheritance);
+            doc = doc.with(Heading::new("inheritance")).with(inheritance);
         }
     }
 
@@ -267,9 +261,9 @@ pub fn pack_inspect_doc(inspect: &PackInspect, depth: Depth) -> Doc {
 
     let mut doc = Doc::new().with(headline).with(facts);
     if !rules.is_empty() {
-        doc = doc.with(Block::Heading("rules".to_string())).with(rules);
+        doc = doc.with(Heading::new("rules")).with(rules);
     }
-    if depth.reaches(Depth::Full) && resolved.len() > 1 {
+    if depth >= Depth::Full && resolved.len() > 1 {
         let mut per_pack = Fields::new();
         for rp in resolved {
             let id = if rp.pack.id.is_empty() {
@@ -279,9 +273,7 @@ pub fn pack_inspect_doc(inspect: &PackInspect, depth: Depth) -> Doc {
             };
             per_pack = per_pack.push_if(id, counted(rule_packs::count_pack_rules(rp), "rule"));
         }
-        doc = doc
-            .with(Block::Heading("resolved packs".to_string()))
-            .with(per_pack);
+        doc = doc.with(Heading::new("resolved packs")).with(per_pack);
     }
     doc.with(Next::one(
         format!("kndo packs inspect {} --format json", inspect.id),

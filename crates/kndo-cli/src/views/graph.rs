@@ -11,11 +11,11 @@ use kndo::{
 };
 use std::collections::{HashSet, VecDeque};
 use surco_core::components::{
-    Cell, Column, Headline, Holds, Labelled, Marked, Next, Row, Table, Title,
+    Cell, Column, Heading, Headline, Holds, Labelled, Lines, Marked, Next, Row, Table, Title, Tree,
+    TreeNode,
 };
-use surco_core::diagram::{Diagram, Direction, Flowchart, Node as DiagramNode, Stroke};
-use surco_core::element::{TreeNode, tree};
-use surco_core::{Block, Depth, Doc, Line, Mark};
+use surco_core::diagram::{Diagram, Direction, EdgeKind, Flowchart, Node as DiagramNode};
+use surco_core::{Depth, Doc, Line, Mark};
 use surco_tokens::{Syntax, Tone};
 
 /// What `kndo find` was asked, what it found, and how the reader ran it.
@@ -155,7 +155,7 @@ pub fn describe_doc(desc: &NodeDescription) -> Doc {
     let mut doc = Doc::new().with(headline).with(details);
     if !desc.members.is_empty() {
         doc = doc
-            .with(Block::Heading(format!("members ({})", desc.members.len())))
+            .with(Heading::new(format!("members ({})", desc.members.len())))
             .with(Marked::new(Mark::Absent, desc.members.clone()));
     }
 
@@ -217,7 +217,7 @@ pub fn usages_doc(usages: &Usages, direction: EdgeDirection, depth: Depth) -> Do
     if direction == EdgeDirection::UsedBy || groups.iter().any(|group| group.in_test) {
         doc = doc.with(one_row(test_split(&groups, whole_files)));
     }
-    let full = depth.reaches(Depth::Full);
+    let full = depth >= Depth::Full;
     let (outside, inside): (Vec<&Group>, Vec<&Group>) =
         groups.iter().partition(|group| !group.in_test);
     let shown: Vec<&Group> = match (full, outside.is_empty()) {
@@ -285,7 +285,7 @@ pub fn usages_doc(usages: &Usages, direction: EdgeDirection, depth: Depth) -> Do
                 .push(Tone::Muted, format!(" {more}")),
         );
     }
-    doc.with(Block::Lines(said))
+    doc.with(Lines::new(said))
 }
 
 /// `path › Symbol · used by 74 references in 21 files`; for a file,
@@ -421,7 +421,7 @@ impl<'a> Group<'a> {
             (false, true) => format!("{} · {count}, its own file", self.file),
             (false, false) => format!("{} · {count}", self.file),
         };
-        let doc = doc.with(Block::Heading(heading));
+        let doc = doc.with(Heading::new(heading));
         if self.symbols.is_empty() || (self.own_file && !full) {
             return doc;
         }
@@ -474,17 +474,17 @@ pub fn trace_doc(ws: &Workspace, from: &str, to: &str, path: &[String], depth: D
 
     let mut chart = Flowchart::new(Direction::Right);
     for (idx, label) in path.iter().enumerate() {
-        let short = if depth.reaches(Depth::Dig) {
+        let short = if depth >= Depth::Dig {
             label.clone()
         } else {
             compact_node_label(label)
         };
         chart.add_node(DiagramNode::new(format!("n{idx}"), short));
         if idx > 0 {
-            chart.link_ids(
+            chart.connect_ids(
                 &format!("n{}", idx - 1),
                 &format!("n{idx}"),
-                Stroke::Arrow,
+                EdgeKind::Arrow,
                 None,
             );
         }
@@ -504,7 +504,7 @@ pub fn trace_doc(ws: &Workspace, from: &str, to: &str, path: &[String], depth: D
         .with(headline)
         .with(Diagram::from_flowchart(chart));
     if !steps.rows.is_empty() {
-        doc = doc.with(Block::Heading("path".to_string())).with(steps);
+        doc = doc.with(Heading::new("path")).with(steps);
     }
 
     doc.with(Next::one(
@@ -541,7 +541,7 @@ pub fn impact_doc(ws: &Workspace, selector: &str, res: &ImpactResult, depth: Dep
 
     Doc::new()
         .with(headline)
-        .with(Block::Element(tree(vec![root_node])))
+        .with(Tree::new([root_node]))
         .with(next)
 }
 
@@ -552,18 +552,14 @@ pub(crate) fn build_impact_tree(
     depth: Depth,
 ) -> TreeNode {
     let graph = ws.graph();
-    let max_nodes = if depth.reaches(Depth::Dig) {
-        usize::MAX
-    } else {
-        60
-    };
+    let max_nodes = if depth >= Depth::Dig { usize::MAX } else { 60 };
 
     match graph.resolve_selector(selector) {
         Some(NodeRef::Symbol(root_sid)) => {
             build_symbol_bfs_tree(ws, root_sid, root_label, max_nodes)
         }
         Some(NodeRef::File(root_fid)) => build_file_bfs_tree(ws, root_fid, root_label, max_nodes),
-        None => TreeNode::line(styled_selector_line(root_label, None, true)),
+        None => TreeNode::leaf(styled_selector_line(root_label, None, true)),
     }
 }
 
@@ -643,7 +639,7 @@ fn build_symbol_bfs_tree(
 
     match arena.first() {
         Some(root) => assemble_symbol_tree(&arena, root),
-        None => TreeNode::line(styled_selector_line(root_label, None, true)),
+        None => TreeNode::leaf(styled_selector_line(root_label, None, true)),
     }
 }
 
@@ -655,15 +651,18 @@ fn assemble_symbol_tree(arena: &[BfsSymbolNode], item: &BfsSymbolNode) -> TreeNo
         .map(|child| assemble_symbol_tree(arena, child))
         .collect();
     if item.hop == 0 {
-        return TreeNode::line(styled_selector_line(&item.label, None, true)).children(children);
+        return TreeNode::branch(styled_selector_line(&item.label, None, true), children);
     }
     let (line, ann) = match item.hop {
         1 => (Some(item.line), "(direct)".to_string()),
         hop => (None, format!("(hop {hop})")),
     };
-    TreeNode::line(styled_selector_line(&item.label, line, item.hop == 1))
-        .annotation(Line::new().push(Tone::Muted, ann))
-        .children(children)
+    TreeNode::branch(
+        styled_selector_line(&item.label, line, item.hop == 1)
+            .plain(" ")
+            .push(Tone::Muted, ann),
+        children,
+    )
 }
 
 struct BfsFileNode {
@@ -744,7 +743,7 @@ fn build_file_bfs_tree(
 
     match arena.first() {
         Some(root) => assemble_file_tree(&arena, root),
-        None => TreeNode::line(styled_selector_line(root_label, None, true)),
+        None => TreeNode::leaf(styled_selector_line(root_label, None, true)),
     }
 }
 
@@ -756,15 +755,18 @@ fn assemble_file_tree(arena: &[BfsFileNode], item: &BfsFileNode) -> TreeNode {
         .map(|child| assemble_file_tree(arena, child))
         .collect();
     if item.hop == 0 {
-        return TreeNode::line(styled_selector_line(&item.label, None, true)).children(children);
+        return TreeNode::branch(styled_selector_line(&item.label, None, true), children);
     }
     let (line, ann) = match item.hop {
         1 => (item.line, "(direct)".to_string()),
         hop => (None, format!("(hop {hop})")),
     };
-    TreeNode::line(styled_selector_line(&item.label, line, item.hop == 1))
-        .annotation(Line::new().push(Tone::Muted, ann))
-        .children(children)
+    TreeNode::branch(
+        styled_selector_line(&item.label, line, item.hop == 1)
+            .plain(" ")
+            .push(Tone::Muted, ann),
+        children,
+    )
 }
 
 /// `selector` as `path › name`, the path read as `path:line` when the

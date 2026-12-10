@@ -27,10 +27,10 @@ use crate::views::check::{
     EdgeListHint, FindingDetail, all_fixes_options, load_source_cached, node_of,
 };
 use crate::views::finding::{
-    RowLayout, cause_description, check_description, finding_row, kind_and_name, no_fix_reason,
-    plural, severity_mark,
+    RowLayout, cause_description, check_description, finding_list_lines, finding_row,
+    kind_and_name, no_fix_reason, plural, severity_mark,
 };
-use crate::views::fix::{FixCard, Proposal};
+use crate::views::fix::{DiffAction, FixCard, Proposal};
 use crate::views::graph::{EdgeDirection, impact_doc, usages_doc};
 use kndo::analyze::CheckOptions;
 use kndo::{
@@ -38,33 +38,33 @@ use kndo::{
     Severity, SymbolKind, Triage, Visibility, Workspace, dependency_fixes,
 };
 use std::collections::{HashMap, HashSet};
-use surco_cli::interact::DiffAction;
-use surco_cli::{ColorWhen, Terminal, TerminalEnv};
+use surco_cli::{ColorWhen, TerminalEnv};
 use surco_core::components::{
-    Code, Headline, KeyList, Labelled, Legend, Measure, Noted, Overlay, Prose, Region, Screen,
-    Side, Sight, StatusMark, TypedAnswer, TypedRow,
+    Code, Headline, KeyList, Labelled, Legend, Lines, Meter, Noted, Overlay, Prose, Region, Screen,
+    Side, SideWidth, StatusMark, TypedAnswer, TypedRow,
 };
-use surco_core::prompt::{Edit, TypedLine};
-use surco_core::width::{INDENT, cell_width};
+use surco_core::width::INDENT;
 use surco_core::{
-    Answerable, Block, Depth, Doc, Glyphs, Hidden, InAscii, Line, Look, Mark, Press, Stroke, Width,
+    App, Asked, Asks, Boxes, Cells, Depth, Doc, Edit, Element, Hidden, Input, LaysRegion, Leaving,
+    Line, Mark, Markup, NoopPerformer, Paned, Piece, Press, Sight, Step, Stroke, TextField, View,
+    Within, window_rows,
 };
-use surco_tokens::{Syntax, Tone};
-use surco_tui::layout::{SIDE_FROM, inner_columns};
-use surco_tui::{Action, App, RunConfig, TerminalFailure, TuiEvent};
+use surco_tokens::{Space, Syntax, Tone, TypeRole};
+use surco_tui::{Config, Failure};
 
 /// Launch the interactive `kndo explore` TUI for `ws`.
 pub fn run_explore(ws: Workspace, color: ColorWhen) -> Result<(), String> {
     let env = TerminalEnv::detect();
-    let config = RunConfig::from_env(&env, color);
-    let mut app = ExploreApp::new(ws);
-    map_explore_result(surco_tui::run(&mut app, config))
+    let config =
+        Config::new(env.glyphs(), env.paint(true, color), env.motion()).with_minimum(60, 14);
+    let app = ExploreApp::new(ws);
+    map_explore_result(surco_tui::run(app, NoopPerformer, config))
 }
 
-fn map_explore_result(result: Result<surco_tui::Exit<()>, TerminalFailure>) -> Result<(), String> {
+fn map_explore_result(result: Result<Leaving, Failure>) -> Result<(), String> {
     match result {
-        Ok(surco_tui::Exit::Left | surco_tui::Exit::AskedToEnd(())) => Ok(()),
-        Ok(surco_tui::Exit::Interrupted) => Err("interactive exploration interrupted".to_string()),
+        Ok(Leaving::Done) => Ok(()),
+        Ok(Leaving::Interrupted) => Err("interactive exploration interrupted".to_string()),
         Err(err) => Err(err.to_string()),
     }
 }
@@ -79,14 +79,18 @@ const SHOWN_ROWS: usize = 3;
 
 /// What the list holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum View {
+enum ExploreView {
     Triage,
     Files,
     Symbols,
 }
 
-impl View {
-    const ALL: [View; 3] = [View::Triage, View::Files, View::Symbols];
+impl ExploreView {
+    const ALL: [ExploreView; 3] = [
+        ExploreView::Triage,
+        ExploreView::Files,
+        ExploreView::Symbols,
+    ];
 
     const fn name(self) -> &'static str {
         match self {
@@ -137,7 +141,7 @@ enum ActiveOverlay {
     Keep {
         finding: usize,
         plan: KeepPlan,
-        reason: TypedLine,
+        reason: TextField,
     },
 }
 
@@ -265,22 +269,176 @@ impl Analysis {
     }
 }
 
-/// How wide the list is drawn and what goes under its selected row.
-struct ListLayout {
-    /// The cells a row of the list has.
-    cells: usize,
-    glyphs: Glyphs,
-    /// Whether the list is the only pane.
-    single_pane: bool,
-    /// The selected row's detail, when it is opened under the row.
-    detail_lines: Vec<Line>,
+#[derive(Debug, PartialEq)]
+struct ListSection {
+    heading: String,
+    items: Vec<ListRow>,
+}
+
+#[derive(Debug, PartialEq)]
+enum ListRow {
+    Item {
+        selected: bool,
+        indent: bool,
+        wide: Line,
+        narrow: Option<Line>,
+        detail: Option<Doc>,
+    },
+    HiddenAbove(usize),
+    More(usize),
+}
+
+/// Sectioned list piece that formats rows to the active pane width and keeps
+/// the selected item in sight inside a bounded region.
+#[derive(Debug, PartialEq)]
+struct ExploreList {
+    sections: Vec<ListSection>,
+}
+
+impl ExploreList {
+    fn render_lines(&self, to: &Cells) -> (Vec<Line>, Option<usize>) {
+        let mut out = Vec::new();
+        let mut pointer = None;
+        let under = INDENT.repeat(2);
+        let detail_ctx = to.inset(under.len());
+        for (idx, section) in self.sections.iter().enumerate() {
+            if idx > 0 {
+                out.push(Line::new());
+            }
+            out.push(
+                to.cut(&Line::new().push(Tone::Strong, to.text(&section.heading).into_owned())),
+            );
+            for item in &section.items {
+                match item {
+                    ListRow::HiddenAbove(skip) => {
+                        if let Some(hidden) = Line::hidden(*skip, Hidden::Above, to.glyphs) {
+                            out.push(to.cut(&Line::new().plain(INDENT).then(hidden)));
+                        }
+                    }
+                    ListRow::More(count) => {
+                        out.push(to.cut(&Line::new().plain(INDENT).push(
+                            Tone::Muted,
+                            format!("{} {count} more", to.glyphs.ellipsis()),
+                        )));
+                    }
+                    ListRow::Item {
+                        selected,
+                        indent,
+                        wide,
+                        narrow,
+                        detail,
+                    } => {
+                        let mut lead = Line::pointed(*selected, to.glyphs);
+                        if *indent {
+                            lead = lead.plain(INDENT);
+                        }
+                        let avail = to.width.cells().saturating_sub(to.measure(&lead.text()));
+                        let row = match narrow {
+                            Some(short) if to.measure(&wide.text()) > avail => short.clone(),
+                            _ => wide.clone(),
+                        };
+                        if *selected {
+                            pointer = Some(out.len());
+                        }
+                        out.push(to.cut(&lead.then(row).on_the_selection(*selected)));
+                        if let Some(doc) = detail {
+                            for line in doc.cells(&detail_ctx) {
+                                let indented = match line.text().is_empty() {
+                                    true => line,
+                                    false => line.under(&under),
+                                };
+                                out.push(to.cut(&indented));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (out, pointer)
+    }
+}
+
+impl Piece for ExploreList {
+    fn cells(&self, to: &Cells) -> Vec<Line> {
+        self.render_lines(to).0
+    }
+
+    fn markup(&self, to: &Markup) -> String {
+        let mut parts = Vec::new();
+        for section in &self.sections {
+            let mut lines = vec![format!("### {}", section.heading)];
+            for item in &section.items {
+                match item {
+                    ListRow::Item { wide, detail, .. } => {
+                        lines.push(format!("- {}", wide.text()));
+                        if let Some(doc) = detail {
+                            let body = doc.markup(&to.following());
+                            if !body.trim().is_empty() {
+                                lines.push(body);
+                            }
+                        }
+                    }
+                    ListRow::HiddenAbove(skip) if *skip > 0 => {
+                        lines.push(format!("- ... {skip} above"));
+                    }
+                    ListRow::More(count) => {
+                        lines.push(format!("- ... {count} more"));
+                    }
+                    ListRow::HiddenAbove(_) => {}
+                }
+            }
+            parts.push(lines.join("\n"));
+        }
+        parts.join("\n\n")
+    }
+
+    fn boxes(&self, to: &Boxes) -> Element {
+        let mut children = Vec::new();
+        for (s_idx, section) in self.sections.iter().enumerate() {
+            children.push(Element::Text {
+                lines: vec![Line::new().push(Tone::Strong, section.heading.as_str())],
+                role: TypeRole::Title3,
+                wrap: true,
+            });
+            for (r_idx, item) in section.items.iter().enumerate() {
+                if let ListRow::Item { wide, detail, .. } = item {
+                    children.push(Element::Text {
+                        lines: vec![wide.clone()],
+                        role: TypeRole::Body,
+                        wrap: false,
+                    });
+                    if let Some(doc) = detail {
+                        children.push(doc.boxes(&to.within(&format!("s{s_idx}r{r_idx}"))));
+                    }
+                }
+            }
+        }
+        Element::Stack {
+            axis: surco_core::Axis::Vertical,
+            gap: Space::Xs,
+            align: surco_core::Align::Stretch,
+            wrap: false,
+            children,
+        }
+    }
+
+    fn lays_region(&self) -> Option<&dyn LaysRegion> {
+        Some(self)
+    }
+}
+
+impl LaysRegion for ExploreList {
+    fn lay(&self, to: &Cells, within: &Within<'_>) -> Paned {
+        let (lines, pointer) = self.render_lines(to);
+        window_rows(to, &lines, within.rows, Sight::FollowingPointer, pointer)
+    }
 }
 
 /// Interactive TUI application state for `kndo explore`.
 pub struct ExploreApp {
     name: String,
     analysis: Analysis,
-    view: View,
+    view: ExploreView,
     /// The selected row of the triage list.
     selected: Option<Entry>,
     /// The selected row of the files and the symbols lists, among those the
@@ -291,10 +449,10 @@ pub struct ExploreApp {
     /// Whether the selected row's detail is opened under it, in one pane.
     detail_open: bool,
     detail: Detail,
-    viewport: Sight,
+    scroll_top: usize,
     max_scroll: usize,
     filter_query: String,
-    filter_input: TypedLine,
+    filter_input: TextField,
     overlay: ActiveOverlay,
     status: Option<Noted>,
     /// Set when a write failed, or went through and the analysis after it
@@ -310,23 +468,23 @@ impl ExploreApp {
         let mut app = Self {
             name,
             analysis: Analysis::new(ws),
-            view: View::Triage,
+            view: ExploreView::Triage,
             selected: None,
             cursor: [0; 2],
             expanded_groups: HashSet::new(),
             detail_open: false,
             detail: Detail::Overview,
-            viewport: Sight::default(),
+            scroll_top: 0,
             max_scroll: 0,
             filter_query: String::new(),
-            filter_input: TypedLine::holding(""),
+            filter_input: TextField::holding(""),
             overlay: ActiveOverlay::None,
             status: None,
             stale: false,
         };
         app.selected = app.sequence().first().copied();
         if app.selected.is_none() {
-            app.view = View::Files;
+            app.view = ExploreView::Files;
         }
         app
     }
@@ -410,7 +568,7 @@ impl ExploreApp {
     /// selected.
     fn selected_finding(&self) -> Option<(usize, &Finding)> {
         match (self.view, self.selected_entry()) {
-            (View::Triage, Some(Entry::Finding(at))) => {
+            (ExploreView::Triage, Some(Entry::Finding(at))) => {
                 Some((at, self.analysis.report.findings.get(at)?))
             }
             _ => None,
@@ -453,12 +611,12 @@ impl ExploreApp {
     /// and `i`.
     fn selected_node(&self) -> Option<String> {
         match self.view {
-            View::Triage => {
+            ExploreView::Triage => {
                 let (_, f) = self.selected_finding()?;
                 node_of(&self.analysis.ws, &f.subject).map(|node| node.selector)
             }
-            View::Files => self.selected_file().map(|file| file.path.to_string()),
-            View::Symbols => self.selected_symbol().map(|symbol| symbol.selector.clone()),
+            ExploreView::Files => self.selected_file().map(|file| file.path.to_string()),
+            ExploreView::Symbols => self.selected_symbol().map(|symbol| symbol.selector.clone()),
         }
     }
 
@@ -487,9 +645,9 @@ impl ExploreApp {
     // Moving.
 
     fn step(&mut self, by: isize) {
-        self.viewport.top = 0;
+        self.scroll_top = 0;
         match self.view {
-            View::Triage => {
+            ExploreView::Triage => {
                 let sequence = self.sequence();
                 let Some(last) = sequence.len().checked_sub(1) else {
                     self.selected = None;
@@ -502,15 +660,15 @@ impl ExploreApp {
                 let to = at.saturating_add_signed(by).min(last);
                 self.selected = sequence.get(to).copied();
             }
-            View::Files | View::Symbols => {
+            ExploreView::Files | ExploreView::Symbols => {
                 let len = match self.view {
-                    View::Files => self.files().len(),
+                    ExploreView::Files => self.files().len(),
                     _ => self.symbols().len(),
                 };
                 let last = len.saturating_sub(1);
                 let [files_cursor, symbols_cursor] = &mut self.cursor;
                 let cursor = match self.view {
-                    View::Files => files_cursor,
+                    ExploreView::Files => files_cursor,
                     _ => symbols_cursor,
                 };
                 *cursor = (*cursor).min(last).saturating_add_signed(by).min(last);
@@ -518,18 +676,18 @@ impl ExploreApp {
         }
     }
 
-    fn go_to(&mut self, view: View) {
+    fn go_to(&mut self, view: ExploreView) {
         self.view = view;
         self.detail = Detail::Overview;
         self.detail_open = false;
-        self.viewport.top = 0;
+        self.scroll_top = 0;
     }
 
     fn apply_filter(&mut self, query: String) {
         self.filter_query = query;
         self.selected = self.sequence().first().copied();
         self.cursor = [0; 2];
-        self.viewport.top = 0;
+        self.scroll_top = 0;
     }
 
     // Acting.
@@ -589,7 +747,7 @@ impl ExploreApp {
                 self.overlay = ActiveOverlay::Keep {
                     finding: at,
                     plan,
-                    reason: TypedLine::holding(""),
+                    reason: TextField::holding(""),
                 };
             }
             Err(refused) => {
@@ -707,42 +865,56 @@ impl ExploreApp {
             }
         }
         self.detail = Detail::Overview;
-        self.viewport.top = 0;
+        self.scroll_top = 0;
     }
 
     // Answering.
 
-    fn handle_stroke(&mut self, stroke: Stroke) -> Action {
+    fn handle_paste(&mut self, text: &str) -> Step<()> {
+        match &mut self.overlay {
+            ActiveOverlay::Filter => {
+                self.filter_input.paste(text);
+                Step::handled()
+            }
+            ActiveOverlay::Keep { reason, .. } => {
+                reason.paste(text);
+                Step::handled()
+            }
+            ActiveOverlay::None | ActiveOverlay::Help | ActiveOverlay::Fix(_) => Step::ignored(),
+        }
+    }
+
+    fn handle_stroke(&mut self, stroke: Stroke) -> Step<()> {
         match std::mem::replace(&mut self.overlay, ActiveOverlay::None) {
             ActiveOverlay::None => {
                 self.status = None;
                 self.handle_page_stroke(stroke)
             }
             ActiveOverlay::Help => {
-                if !matches!(stroke, Stroke::Decline | Stroke::Insert('?' | 'q')) {
+                if !matches!(stroke, Stroke::Decline | Stroke::Char('?' | 'q')) {
                     self.overlay = ActiveOverlay::Help;
                 }
-                Action::keep()
+                Step::handled()
             }
-            ActiveOverlay::Filter => match self.filter_input.apply(stroke) {
+            ActiveOverlay::Filter => match self.filter_input.press(stroke) {
                 Edit::Editing => {
                     self.overlay = ActiveOverlay::Filter;
-                    Action::keep()
+                    Step::handled()
                 }
                 Edit::Answered(typed) => {
                     self.apply_filter(typed.value);
-                    Action::keep()
+                    Step::handled()
                 }
-                Edit::Declined => Action::keep(),
-                Edit::Interrupted => Action::interrupt(),
+                Edit::Declined => Step::handled(),
+                Edit::Interrupted => Step::leave(Leaving::Interrupted),
             },
-            ActiveOverlay::Fix(mut card) => match card.press(stroke) {
+            ActiveOverlay::Fix(mut card) => match card.take(Asked::Key(stroke)) {
                 Press::Stay | Press::Moved => {
                     self.overlay = ActiveOverlay::Fix(card);
-                    Action::keep()
+                    Step::handled()
                 }
-                Press::Answer(outcome) => {
-                    match outcome.value {
+                Press::Answer(action) => {
+                    match action {
                         DiffAction::Apply | DiffAction::ApplyAllSafe => {
                             self.write_fixes(&card.fixes());
                         }
@@ -750,81 +922,81 @@ impl ExploreApp {
                             self.status = Some(Noted::new(Mark::Skipped, "nothing written"));
                         }
                     }
-                    Action::keep()
+                    Step::handled()
                 }
                 Press::Decline => {
                     self.status = Some(Noted::new(Mark::Skipped, "nothing written"));
-                    Action::keep()
+                    Step::handled()
                 }
-                Press::Interrupt => Action::interrupt(),
+                Press::Interrupt => Step::leave(Leaving::Interrupted),
             },
             ActiveOverlay::Keep {
                 finding,
                 plan,
                 mut reason,
-            } => match reason.apply(stroke) {
+            } => match reason.press(stroke) {
                 Edit::Editing => {
                     self.overlay = ActiveOverlay::Keep {
                         finding,
                         plan,
                         reason,
                     };
-                    Action::keep()
+                    Step::handled()
                 }
                 Edit::Answered(typed) if typed.value.trim().is_empty() => {
                     self.status = Some(Noted::new(
                         Mark::Skipped,
                         "nothing written · a keep needs a reason",
                     ));
-                    Action::keep()
+                    Step::handled()
                 }
                 Edit::Answered(typed) => {
                     self.write_keep(&plan, &typed.value);
-                    Action::keep()
+                    Step::handled()
                 }
                 Edit::Declined => {
                     self.status = Some(Noted::new(Mark::Skipped, "nothing written"));
-                    Action::keep()
+                    Step::handled()
                 }
-                Edit::Interrupted => Action::interrupt(),
+                Edit::Interrupted => Step::leave(Leaving::Interrupted),
             },
         }
     }
 
-    fn handle_page_stroke(&mut self, stroke: Stroke) -> Action {
+    fn handle_page_stroke(&mut self, stroke: Stroke) -> Step<()> {
         match stroke {
-            Stroke::Insert('q') => return Action::leave(),
+            Stroke::Char('q') => return Step::leave(Leaving::Done),
             Stroke::Decline => {
                 if self.detail != Detail::Overview {
                     self.detail = Detail::Overview;
-                    self.viewport.top = 0;
+                    self.scroll_top = 0;
                 } else if self.detail_open {
                     self.detail_open = false;
                 } else if !self.filter_query.is_empty() {
                     self.apply_filter(String::new());
-                    self.filter_input = TypedLine::holding("");
+                    self.filter_input = TextField::holding("");
                 } else {
-                    return Action::leave();
+                    return Step::leave(Leaving::Done);
                 }
             }
-            Stroke::Insert('?') => self.overlay = ActiveOverlay::Help,
-            Stroke::Insert('/') => {
-                self.filter_input = TypedLine::holding(&self.filter_query);
+            Stroke::Char('?') => self.overlay = ActiveOverlay::Help,
+            Stroke::Char('/') => {
+                self.filter_input = TextField::holding(&self.filter_query);
                 self.overlay = ActiveOverlay::Filter;
             }
-            Stroke::Insert(key @ '1'..='3') => {
-                if let Some(view) = View::ALL.into_iter().find(|view| view.key() == key) {
+            Stroke::Char(key @ '1'..='3') => {
+                if let Some(view) = ExploreView::ALL.into_iter().find(|view| view.key() == key) {
                     self.go_to(view);
                 }
             }
-            Stroke::Up | Stroke::Insert('k') => self.step(-1),
-            Stroke::Down | Stroke::Insert('j') => self.step(1),
+            Stroke::Up | Stroke::Char('k') => self.step(-1),
+            Stroke::Down | Stroke::Char('j') => self.step(1),
             Stroke::Home => self.step(isize::MIN / 2),
             Stroke::End => self.step(isize::MAX / 2),
-            Stroke::PageUp => self.viewport.top = self.viewport.top.saturating_sub(8),
-            Stroke::PageDown => self.viewport.top = (self.viewport.top + 8).min(self.max_scroll),
+            Stroke::PageUp => self.scroll_top = self.scroll_top.saturating_sub(8),
+            Stroke::PageDown => self.scroll_top = (self.scroll_top + 8).min(self.max_scroll),
             Stroke::Enter => match (self.view, self.selected_entry()) {
-                (View::Triage, Some(Entry::Group(pile, index))) => {
+                (ExploreView::Triage, Some(Entry::Group(pile, index))) => {
                     if !self.expanded_groups.remove(&(pile, index)) {
                         self.expanded_groups.insert((pile, index));
                     }
@@ -832,32 +1004,32 @@ impl ExploreApp {
                 _ => {
                     self.detail_open = !self.detail_open || self.detail != Detail::Overview;
                     self.detail = Detail::Overview;
-                    self.viewport.top = 0;
+                    self.scroll_top = 0;
                 }
             },
-            Stroke::Insert('f') => self.ask_fix(),
-            Stroke::Insert('s') => self.ask_keep(),
-            Stroke::Insert(key @ ('u' | 'b' | 'i')) if self.selected_node().is_some() => {
+            Stroke::Char('f') => self.ask_fix(),
+            Stroke::Char('s') => self.ask_keep(),
+            Stroke::Char(key @ ('u' | 'b' | 'i')) if self.selected_node().is_some() => {
                 self.detail = match key {
                     'u' => Detail::Uses,
                     'b' => Detail::UsedBy,
                     _ => Detail::Impact,
                 };
                 self.detail_open = true;
-                self.viewport.top = 0;
+                self.scroll_top = 0;
             }
-            _ => {}
+            _ => return Step::ignored(),
         }
-        Action::keep()
+        Step::handled()
     }
 
     // Drawing the list.
 
-    fn list(&self, layout: &ListLayout) -> Doc {
+    fn list(&self, single_pane: bool, inline_detail: Option<Doc>) -> Doc {
         match self.view {
-            View::Triage => self.triage_list(layout),
-            View::Files => self.files_list(layout),
-            View::Symbols => self.symbols_list(layout),
+            ExploreView::Triage => self.triage_list(single_pane, inline_detail),
+            ExploreView::Files => self.files_list(inline_detail),
+            ExploreView::Symbols => self.symbols_list(inline_detail),
         }
     }
 
@@ -869,10 +1041,10 @@ impl ExploreApp {
         Doc::new().with(Noted::new(Mark::Done, said))
     }
 
-    fn triage_list(&self, layout: &ListLayout) -> Doc {
+    fn triage_list(&self, single_pane: bool, mut inline_detail: Option<Doc>) -> Doc {
         let selected = self.selected_entry();
         let current = selected.map(|entry| self.pile_of(entry));
-        let mut doc = Doc::new();
+        let mut sections = Vec::new();
         for pile in PILE_ORDER {
             let entries = self.entries(pile);
             if entries.is_empty() {
@@ -884,18 +1056,19 @@ impl ExploreApp {
                 .pile(pile)
                 .map(|group| self.members(group).len())
                 .sum();
-            let rows = match (Some(pile) == current, layout.single_pane) {
-                (true, _) => self.current_rows(&entries, selected, layout),
+            let items = match (Some(pile) == current, single_pane) {
+                (true, _) => self.current_rows(&entries, selected, inline_detail.take()),
                 (false, true) => Vec::new(),
-                (false, false) => self.first_rows(pile, &entries, layout),
+                (false, false) => self.first_rows(pile, &entries),
             };
-            doc = doc
-                .with(Block::Heading(format!("{} · {count}", pile.as_str())))
-                .with(Block::Rows(rows));
+            sections.push(ListSection {
+                heading: format!("{} · {count}", pile.as_str()),
+                items,
+            });
         }
-        match doc.is_empty() {
+        match sections.is_empty() {
             true => self.empty_list("findings"),
-            false => doc,
+            false => Doc::new().with(ExploreList { sections }),
         }
     }
 
@@ -905,30 +1078,31 @@ impl ExploreApp {
         &self,
         entries: &[Entry],
         selected: Option<Entry>,
-        layout: &ListLayout,
-    ) -> Vec<Line> {
+        mut inline_detail: Option<Doc>,
+    ) -> Vec<ListRow> {
         let at = entries.iter().position(|entry| Some(*entry) == selected);
-        let skip = match (layout.detail_lines.is_empty(), at) {
-            (false, Some(at)) => at.saturating_sub(SHOWN_ROWS),
+        let skip = match (inline_detail.is_some(), at) {
+            (true, Some(at)) => at.saturating_sub(SHOWN_ROWS),
             _ => 0,
         };
-        let mut rows: Vec<Line> = Line::hidden(skip, Hidden::Above, layout.glyphs)
-            .map(|hidden| Line::new().plain(INDENT).then(hidden))
-            .into_iter()
-            .collect();
+        let mut rows = Vec::new();
+        if skip > 0 {
+            rows.push(ListRow::HiddenAbove(skip));
+        }
         for &entry in entries.iter().skip(skip) {
             let on = Some(entry) == selected;
-            rows.push(self.entry_row(entry, on, layout));
-            if on {
-                rows.extend(layout.detail_lines.iter().cloned());
-            }
+            let detail = match on {
+                true => inline_detail.take(),
+                false => None,
+            };
+            rows.push(self.entry_row(entry, on, detail));
         }
         rows
     }
 
     /// A pile the selection is not in, beside the detail: its first rows,
     /// groups closed, and how many more.
-    fn first_rows(&self, pile: Pile, entries: &[Entry], layout: &ListLayout) -> Vec<Line> {
+    fn first_rows(&self, pile: Pile, entries: &[Entry]) -> Vec<ListRow> {
         let closed: Vec<Entry> = entries
             .iter()
             .copied()
@@ -936,53 +1110,50 @@ impl ExploreApp {
                 matches!(pile, Pile::Review | Pile::FixNow) || matches!(entry, Entry::Group(..))
             })
             .collect();
-        let mut rows: Vec<Line> = closed
+        let mut rows: Vec<ListRow> = closed
             .iter()
             .take(SHOWN_ROWS)
-            .map(|&entry| self.entry_row(entry, false, layout))
+            .map(|&entry| self.entry_row(entry, false, None))
             .collect();
         if closed.len() > SHOWN_ROWS {
-            rows.push(Line::new().plain(INDENT).push(
-                Tone::Muted,
-                format!(
-                    "{} {} more",
-                    layout.glyphs.ellipsis(),
-                    closed.len() - SHOWN_ROWS
-                ),
-            ));
+            rows.push(ListRow::More(closed.len() - SHOWN_ROWS));
         }
         rows
     }
 
-    fn entry_row(&self, entry: Entry, on: bool, layout: &ListLayout) -> Line {
-        let mut lead = Line::pointed(on, layout.glyphs);
-        if let Entry::Finding(at) = entry
-            && matches!(
-                self.analysis.piles.get(at),
-                Some(Pile::OneCause | Pile::Noted)
-            )
-        {
-            lead = lead.plain(INDENT);
-        }
-        let cells = layout.cells.saturating_sub(cell_width(&lead.text()));
-        let row = match entry {
+    fn entry_row(&self, entry: Entry, on: bool, detail: Option<Doc>) -> ListRow {
+        let indent = matches!(
+            entry,
+            Entry::Finding(at)
+                if matches!(
+                    self.analysis.piles.get(at),
+                    Some(Pile::OneCause | Pile::Noted)
+                )
+        );
+        let (wide, narrow) = match entry {
             Entry::Finding(at) => match self.analysis.report.findings.get(at) {
                 Some(f) => {
-                    finding_row(f, self.analysis.triage.fix(at), RowLayout::Listed { cells })
-                        .remove(0)
+                    let (wide, narrow) = finding_list_lines(f);
+                    (wide, Some(narrow))
                 }
-                None => Line::new(),
+                None => (Line::new(), None),
             },
-            Entry::Group(pile, index) => self.group_row(pile, index, cells),
+            Entry::Group(pile, index) => self.group_row_lines(pile, index),
         };
-        lead.then(row).on_the_selection(on)
+        ListRow::Item {
+            selected: on,
+            indent,
+            wide,
+            narrow,
+            detail,
+        }
     }
 
     /// A group in one row: the cause and where it reaches for `one cause`,
     /// the check and how many for `noted`.
-    fn group_row(&self, pile: Pile, index: usize, cells: usize) -> Line {
+    fn group_row_lines(&self, pile: Pile, index: usize) -> (Line, Option<Line>) {
         let Some(group) = self.group(pile, index) else {
-            return Line::new();
+            return (Line::new(), None);
         };
         let members = self.members(group);
         let findings = &self.analysis.report.findings;
@@ -1019,13 +1190,10 @@ impl ExploreApp {
                     .push(Tone::Muted, format!("  {}", members.len())),
             ),
         };
-        match cell_width(&said.text()) <= cells {
-            true => said,
-            false => short,
-        }
+        (said, Some(short))
     }
 
-    fn files_list(&self, layout: &ListLayout) -> Doc {
+    fn files_list(&self, mut inline_detail: Option<Doc>) -> Doc {
         let files = self.files();
         if files.is_empty() {
             return self.empty_list("files");
@@ -1037,21 +1205,22 @@ impl ExploreApp {
                 *counts.entry(path).or_default() += 1;
             }
         }
-        let mut doc = Doc::new();
-        let mut rows: Vec<Line> = Vec::new();
+        let mut sections = Vec::new();
+        let mut items: Vec<ListRow> = Vec::new();
         let mut dir: Option<&str> = None;
         for (at, file) in files.iter().enumerate() {
             if dir != Some(file.path.dir()) {
                 if let Some(dir) = dir {
-                    doc = doc
-                        .with(Block::Heading(dir_label(dir)))
-                        .with(Block::Rows(rows));
-                    rows = Vec::new();
+                    sections.push(ListSection {
+                        heading: dir_label(dir),
+                        items,
+                    });
+                    items = Vec::new();
                 }
                 dir = Some(file.path.dir());
             }
             let on = at == selected;
-            let mut row = Line::pointed(on, layout.glyphs).plain(file.path.file_name());
+            let mut row = Line::new().plain(file.path.file_name());
             match counts.get(&file.path) {
                 Some(&count) => {
                     row = row.push(
@@ -1061,58 +1230,71 @@ impl ExploreApp {
                 }
                 None => row = row.push(Tone::Muted, format!("  {}", file.language)),
             }
-            rows.push(row.on_the_selection(on));
-            if on {
-                rows.extend(layout.detail_lines.iter().cloned());
-            }
+            items.push(ListRow::Item {
+                selected: on,
+                indent: false,
+                wide: row,
+                narrow: None,
+                detail: match on {
+                    true => inline_detail.take(),
+                    false => None,
+                },
+            });
         }
         if let Some(dir) = dir {
-            doc = doc
-                .with(Block::Heading(dir_label(dir)))
-                .with(Block::Rows(rows));
+            sections.push(ListSection {
+                heading: dir_label(dir),
+                items,
+            });
         }
-        doc
+        Doc::new().with(ExploreList { sections })
     }
 
-    fn symbols_list(&self, layout: &ListLayout) -> Doc {
+    fn symbols_list(&self, mut inline_detail: Option<Doc>) -> Doc {
         let symbols = self.symbols();
         if symbols.is_empty() {
             return self.empty_list("symbols");
         }
         let selected = self.cursor[1].min(symbols.len() - 1);
-        let mut doc = Doc::new();
-        let mut rows: Vec<Line> = Vec::new();
+        let mut sections = Vec::new();
+        let mut items: Vec<ListRow> = Vec::new();
         let mut file: Option<&ProjectPath> = None;
         for (at, symbol) in symbols.iter().enumerate() {
             if file != Some(&symbol.path) {
                 if let Some(file) = file {
-                    doc = doc
-                        .with(Block::Heading(file.to_string()))
-                        .with(Block::Rows(rows));
-                    rows = Vec::new();
+                    sections.push(ListSection {
+                        heading: file.to_string(),
+                        items,
+                    });
+                    items = Vec::new();
                 }
                 file = Some(&symbol.path);
             }
             let on = at == selected;
-            rows.push(
-                Line::pointed(on, layout.glyphs)
-                    .push(Tone::Code(Syntax::Function), symbol.name.as_str())
-                    .push(
-                        Tone::Muted,
-                        format!("  {} :{}", symbol.kind.as_str(), symbol.lines.start),
-                    )
-                    .on_the_selection(on),
-            );
-            if on {
-                rows.extend(layout.detail_lines.iter().cloned());
-            }
+            let row = Line::new()
+                .push(Tone::Code(Syntax::Function), symbol.name.as_str())
+                .push(
+                    Tone::Muted,
+                    format!("  {} :{}", symbol.kind.as_str(), symbol.lines.start),
+                );
+            items.push(ListRow::Item {
+                selected: on,
+                indent: false,
+                wide: row,
+                narrow: None,
+                detail: match on {
+                    true => inline_detail.take(),
+                    false => None,
+                },
+            });
         }
         if let Some(file) = file {
-            doc = doc
-                .with(Block::Heading(file.to_string()))
-                .with(Block::Rows(rows));
+            sections.push(ListSection {
+                heading: file.to_string(),
+                items,
+            });
         }
-        doc
+        Doc::new().with(ExploreList { sections })
     }
 
     // Drawing the detail.
@@ -1124,13 +1306,13 @@ impl ExploreApp {
             return self.graph(self.selected_node());
         }
         let detail = match self.view {
-            View::Triage => match self.selected_entry() {
+            ExploreView::Triage => match self.selected_entry() {
                 Some(Entry::Finding(at)) => Some(self.finding_detail(at)),
                 Some(Entry::Group(pile, index)) => Some(self.group_detail(pile, index)),
                 None => None,
             },
-            View::Files => self.selected_file().map(|file| self.file_detail(file)),
-            View::Symbols => self
+            ExploreView::Files => self.selected_file().map(|file| self.file_detail(file)),
+            ExploreView::Symbols => self
                 .selected_symbol()
                 .map(|symbol| self.symbol_detail(symbol)),
         };
@@ -1148,7 +1330,7 @@ impl ExploreApp {
         let problem = detail.problem(f, &mut sources);
         let facts = detail.facts(f, self.analysis.triage.planned(at), &problem);
         let doc = match f.severity {
-            Severity::Info => Doc::new().with(Block::Lines(finding_row(
+            Severity::Info => Doc::new().with(Lines::new(finding_row(
                 f,
                 self.analysis.triage.fix(at),
                 RowLayout::Page { with_id: false },
@@ -1166,7 +1348,7 @@ impl ExploreApp {
         match pile {
             Pile::OneCause => {
                 let mut sources = HashMap::new();
-                Doc::new().with(Block::Lines(detail.cause(group, &mut sources)))
+                Doc::new().with(Lines::new(detail.cause(group, &mut sources)))
             }
             _ => {
                 let members = self.members(group);
@@ -1174,7 +1356,7 @@ impl ExploreApp {
                     .first()
                     .and_then(|&at| self.analysis.report.findings.get(at))
                     .map_or(Severity::Info, |f| f.severity);
-                Doc::new().with(Block::Lines(vec![
+                Doc::new().with(Lines::new(vec![
                     views::finding::indented_mark(severity).plain(format!(
                         "{} {} · {}",
                         members.len(),
@@ -1234,7 +1416,7 @@ impl ExploreApp {
             })
             .collect();
         if !rows.is_empty() {
-            doc = doc.with(Block::Lines(rows));
+            doc = doc.with(Lines::new(rows));
         }
         let mut sources = HashMap::new();
         if let Some(text) = load_source_cached(&self.analysis.ws, &file.path, &mut sources) {
@@ -1272,23 +1454,6 @@ impl ExploreApp {
         doc
     }
 
-    /// The detail drawn as lines to go under the selected row, `cells` wide.
-    fn detail_lines(&self, look: &Look, cells: usize) -> Vec<Line> {
-        let under = INDENT.repeat(2);
-        let look = Look {
-            width: Width::exact(cells.saturating_sub(under.len())),
-            ..*look
-        };
-        Terminal::on(look)
-            .lines(&self.detail())
-            .into_iter()
-            .map(|line| match line.text().is_empty() {
-                true => line,
-                false => line.under(&under),
-            })
-            .collect()
-    }
-
     // Drawing the screen.
 
     fn legend(&self, single_pane: bool) -> Legend {
@@ -1296,91 +1461,101 @@ impl ExploreApp {
             ActiveOverlay::Fix(card) => return card.legend().clone(),
             ActiveOverlay::Keep { .. } => {
                 return Legend::new()
-                    .key("enter", "write it")
-                    .key("esc", "write nothing");
+                    .key(Stroke::Enter, "write it")
+                    .key(Stroke::Decline, "write nothing");
             }
             ActiveOverlay::Filter => {
-                return Legend::new().key("enter", "apply").key("esc", "cancel");
+                return Legend::new()
+                    .key(Stroke::Enter, "apply")
+                    .key(Stroke::Decline, "cancel");
             }
-            ActiveOverlay::Help => return Legend::new().key("esc", "close"),
+            ActiveOverlay::Help => return Legend::new().key(Stroke::Decline, "close"),
             ActiveOverlay::None => {}
         }
-        let mut legend = Legend::new();
-        if self.view == View::Triage
-            && let Some((pile, at, of)) = self.position()
-        {
-            legend = legend.key(pile.as_str(), format!("{at} of {of}"));
-        }
-        legend = legend.arrows("move");
+        let mut legend = Legend::new().arrows("move");
         match (self.view, self.selected_entry()) {
-            (View::Triage, Some(Entry::Group(pile, index))) => {
+            (ExploreView::Triage, Some(Entry::Group(pile, index))) => {
                 let open = self.expanded_groups.contains(&(pile, index));
-                legend = legend.key("enter", if open { "close" } else { "open" });
+                legend = legend.key(Stroke::Enter, if open { "close" } else { "open" });
             }
-            (View::Triage, Some(Entry::Finding(_))) => {
+            (ExploreView::Triage, Some(Entry::Finding(_))) => {
                 if single_pane {
-                    legend = legend.key("enter", if self.detail_open { "close" } else { "open" });
+                    legend = legend.key(
+                        Stroke::Enter,
+                        if self.detail_open { "close" } else { "open" },
+                    );
                 }
-                legend = legend.key("f", "fix").key("s", "keep");
+                legend = legend
+                    .key(Stroke::Char('f'), "fix")
+                    .key(Stroke::Char('s'), "keep");
             }
-            (View::Triage, None) => {}
-            (View::Files | View::Symbols, _) => {
+            (ExploreView::Triage, None) => {}
+            (ExploreView::Files | ExploreView::Symbols, _) => {
                 if single_pane {
-                    legend = legend.key("enter", if self.detail_open { "close" } else { "open" });
+                    legend = legend.key(
+                        Stroke::Enter,
+                        if self.detail_open { "close" } else { "open" },
+                    );
                 }
             }
         }
         if self.selected_node().is_some() {
             legend = legend
-                .key("u", "uses")
-                .key("b", "used by")
-                .key("i", "impact");
+                .key(Stroke::Char('u'), "uses")
+                .key(Stroke::Char('b'), "used by")
+                .key(Stroke::Char('i'), "impact");
         }
         if self.detail != Detail::Overview {
-            legend = legend.key("esc", "back");
+            legend = legend.key(Stroke::Decline, "back");
         }
-        legend = legend.key("/", "filter");
-        for view in View::ALL {
+        legend = legend.key(Stroke::Char('/'), "filter");
+        for view in ExploreView::ALL {
             if view != self.view {
-                legend = legend.key(view.key().to_string(), view.name());
+                legend = legend.key(Stroke::Char(view.key()), view.name());
             }
         }
-        legend.key("?", "keys").key("q", "quit")
+        legend
+            .key(Stroke::Char('?'), "keys")
+            .key(Stroke::Char('q'), "quit")
     }
 
     fn help(&self) -> Overlay {
-        let keys = KeyList {
-            said: Some(
-                "Work through the findings: f writes a fix, s keeps a finding with a reason. \
-                 Nothing else writes."
-                    .to_string(),
-            ),
-            keys: Legend::new()
-                .key("↑↓ / j k", "move")
+        let keys = KeyList::with_legend(
+            Legend::new()
+                .arrows("move")
+                .pair(Stroke::Char('j'), Stroke::Char('k'), "move")
                 .key(
-                    "enter",
+                    Stroke::Enter,
                     "open the row: a finding, a group, a file, a symbol",
                 )
-                .key("f", "the fix kndo planned, on the card kndo fix -i shows")
                 .key(
-                    "s",
+                    Stroke::Char('f'),
+                    "the fix kndo planned, on the card kndo fix -i shows",
+                )
+                .key(
+                    Stroke::Char('s'),
                     "keep the finding: a kndo-ignore comment with your reason",
                 )
-                .key(
-                    "u / b / i",
-                    "what the row uses, what uses it, what a change reaches",
-                )
-                .key("page up / down", "scroll the detail")
-                .key("/", "filter the list")
-                .key("1 / 2 / 3", "triage, files, symbols")
-                .key("esc", "back, clear the filter, or leave")
-                .key("q", "leave"),
-        };
+                .key(Stroke::Char('u'), "what the row uses")
+                .key(Stroke::Char('b'), "what uses it")
+                .key(Stroke::Char('i'), "what a change reaches")
+                .pair(Stroke::PageUp, Stroke::PageDown, "scroll the detail")
+                .key(Stroke::Char('/'), "filter the list")
+                .key(Stroke::Char('1'), "triage")
+                .key(Stroke::Char('2'), "files")
+                .key(Stroke::Char('3'), "symbols")
+                .key(Stroke::Decline, "back, clear the filter, or leave")
+                .key(Stroke::Char('q'), "leave"),
+        )
+        .said(
+            "Work through the findings: f writes a fix, s keeps a finding with a reason. \
+             Nothing else writes.",
+        );
         Overlay::new("kndo explore keys", Doc::new().with(keys))
-            .legend(Legend::new().key("esc", "close"))
+            .legend(Legend::new().key(Stroke::Decline, "close"))
     }
 
-    fn keep_overlay(&self, finding: usize, plan: &KeepPlan, reason: &TypedLine) -> Overlay {
+    fn keep_overlay(&self, finding: usize, plan: &KeepPlan, reason: &TextField) -> Overlay {
         let name = self
             .analysis
             .report
@@ -1394,13 +1569,13 @@ impl ExploreApp {
             plan.line(),
             plan.path()
         ));
-        let answer = TypedAnswer::new(asked, TypedRow::from_line("reason: ", reason))
+        let answer = TypedAnswer::new(asked, TypedRow::from_field("reason: ", reason))
             .placeholder("why it stays")
             .hint("enter writes it · an empty reason or esc writes nothing");
         Overlay::new(format!("keep {name}"), Doc::new().with(answer)).legend(
             Legend::new()
-                .key("enter", "write it")
-                .key("esc", "write nothing"),
+                .key(Stroke::Enter, "write it")
+                .key(Stroke::Decline, "write nothing"),
         )
     }
 
@@ -1443,62 +1618,37 @@ fn dir_label(dir: &str) -> String {
 }
 
 impl App for ExploreApp {
-    type Event = ();
+    type News = ();
+    type Effect = ();
 
-    fn typing(&self) -> bool {
-        match &self.overlay {
-            ActiveOverlay::Filter | ActiveOverlay::Keep { .. } => true,
-            ActiveOverlay::Fix(card) => card.typing(),
-            ActiveOverlay::None | ActiveOverlay::Help => false,
-        }
-    }
-
-    fn update(&mut self, event: TuiEvent<Self::Event>) -> Action {
-        match event {
-            TuiEvent::Laid(laid) => {
-                self.max_scroll = laid.main.most;
-                self.viewport.top = self.viewport.top.min(self.max_scroll);
-                Action::keep()
+    fn update(&mut self, input: Input<Self::News>) -> Step<Self::Effect> {
+        match input {
+            Input::Laid(laid) => {
+                self.max_scroll = laid.main.last_first;
+                self.scroll_top = self.scroll_top.min(self.max_scroll);
+                Step::handled()
             }
-            TuiEvent::Stroke(Stroke::Interrupt) => Action::interrupt(),
-            TuiEvent::Stroke(stroke) => self.handle_stroke(stroke),
-            _ => Action::keep(),
+            Input::Key(Stroke::Interrupt) => Step::leave(Leaving::Interrupted),
+            Input::Key(stroke) => self.handle_stroke(stroke),
+            Input::Paste(text) => self.handle_paste(&text),
+            Input::Closing(_) => Step::leave(Leaving::Interrupted),
+            _ => Step::ignored(),
         }
     }
 
-    fn view(&self, look: &Look) -> Screen {
-        let cells = look.width.cells();
-        let single_pane = cells < usize::from(inner_columns(SIDE_FROM));
-        let terminal = Terminal::on(*look);
-        let rail = cells / 3;
-        let main_cells = match single_pane {
-            true => cells,
-            false => cells.saturating_sub(rail + cell_width(&terminal.edge().text())),
-        };
-        // A listing region keeps a cell of air on each side of its rows.
-        let inside = |cells: usize| cells.saturating_sub(2);
-        let main_look = Look {
-            width: Width::exact(main_cells),
-            ..*look
-        };
-
+    fn view(&self, on: &View) -> Screen {
+        let single_pane = !on.beside;
         let main = match (&self.overlay, single_pane) {
             (ActiveOverlay::Fix(card), _) => {
-                Region::new(self.detail().with(card.card(&main_look))).in_sight(self.viewport)
+                Region::new(self.detail().with(card.card())).in_sight(Sight::From(self.scroll_top))
             }
-            (_, false) => Region::new(self.detail()).in_sight(self.viewport),
+            (_, false) => Region::new(self.detail()).in_sight(Sight::From(self.scroll_top)),
             (_, true) => {
-                let detail_lines = match self.detail_open || self.detail != Detail::Overview {
-                    true => self.detail_lines(look, inside(main_cells)),
-                    false => Vec::new(),
+                let inline_detail = match self.detail_open || self.detail != Detail::Overview {
+                    true => Some(self.detail()),
+                    false => None,
                 };
-                let layout = ListLayout {
-                    cells: inside(main_cells),
-                    glyphs: look.glyphs,
-                    single_pane,
-                    detail_lines,
-                };
-                Region::new(self.list(&layout)).listing_items()
+                Region::new(self.list(true, inline_detail))
             }
         };
         let mut trail = vec![
@@ -1514,16 +1664,14 @@ impl App for ExploreApp {
             .legend(self.legend(single_pane))
             .title(format!("kndo explore · {}", self.name));
         if !single_pane {
-            let layout = ListLayout {
-                cells: inside(rail),
-                glyphs: look.glyphs,
-                single_pane,
-                detail_lines: Vec::new(),
-            };
-            let list = Region::new(self.list(&layout))
-                .listing_items()
-                .measured(Measure::of(rail).from_the_left());
-            screen = screen.side(Side::left(list).focused(true));
+            let list = Region::new(self.list(false, None));
+            screen = screen.side(Side::left(list).width(SideWidth::Third).focused(true));
+        }
+        if matches!(self.overlay, ActiveOverlay::None)
+            && self.view == ExploreView::Triage
+            && let Some((pile, at, of)) = self.position()
+        {
+            screen = screen.meter(Meter::new(format!("{} {at} of {of}", pile.as_str())));
         }
         screen = self.append_tally(screen);
         if let Some(status) = &self.status {
@@ -1534,13 +1682,16 @@ impl App for ExploreApp {
             ActiveOverlay::Filter => {
                 let answer = TypedAnswer::new(
                     Line::new().plain("Keep the rows that match:"),
-                    TypedRow::from_line("/ ", &self.filter_input),
+                    TypedRow::from_field("/ ", &self.filter_input),
                 )
                 .placeholder("a path, a name, a check or words of a message")
                 .hint("enter filters · esc cancels");
-                screen = screen.typed(true).overlay(
-                    Overlay::new("filter", Doc::new().with(answer))
-                        .legend(Legend::new().key("enter", "apply").key("esc", "cancel")),
+                screen = screen.overlay(
+                    Overlay::new("filter", Doc::new().with(answer)).legend(
+                        Legend::new()
+                            .key(Stroke::Enter, "apply")
+                            .key(Stroke::Decline, "cancel"),
+                    ),
                 );
             }
             ActiveOverlay::Keep {
@@ -1548,17 +1699,11 @@ impl App for ExploreApp {
                 plan,
                 reason,
             } => {
-                screen = screen
-                    .typed(true)
-                    .overlay(self.keep_overlay(*finding, plan, reason));
+                screen = screen.overlay(self.keep_overlay(*finding, plan, reason));
             }
-            ActiveOverlay::Fix(card) if card.typing() => screen = screen.typed(true),
             ActiveOverlay::Fix(_) | ActiveOverlay::None => {}
         }
-        match look.glyphs {
-            Glyphs::Ascii => screen.in_ascii(),
-            Glyphs::Unicode => screen,
-        }
+        screen
     }
 
     fn room_needed(&self, least: (usize, usize), has: (usize, usize)) -> Doc {
@@ -1602,8 +1747,124 @@ fn window_source(
 mod tests {
     use super::*;
     use kndo::Kndo;
-    use surco_test::{TestDriver, TuiDriver};
-    use surco_tui::{Exit, Room};
+    use surco_cli::Paint;
+    use surco_core::{Glyphs, Letters, Motion, Posture, ScreenLaid, Width};
+    use surco_test::TerminalDriver;
+
+    struct Driven {
+        inner: TerminalDriver<ExploreApp, NoopPerformer>,
+        cols: u16,
+        rows: u16,
+        glyphs: Glyphs,
+    }
+
+    impl Driven {
+        fn start(app: ExploreApp, cols: u16, rows: u16, glyphs: Glyphs) -> Self {
+            Self {
+                inner: TerminalDriver::start(app, NoopPerformer, cols, rows, glyphs, Paint::Plain),
+                cols,
+                rows,
+                glyphs,
+            }
+        }
+
+        fn press(&mut self, stroke: Stroke) -> Option<Leaving> {
+            self.inner.key(stroke);
+            self.inner.leaving()
+        }
+
+        fn type_text(&mut self, text: &str) {
+            for ch in text.chars() {
+                let stroke = match ch {
+                    '\n' | '\r' => Stroke::Enter,
+                    other => Stroke::Char(other),
+                };
+                self.inner.key(stroke);
+            }
+        }
+
+        fn resize(&mut self, cols: u16, rows: u16) {
+            self.cols = cols;
+            self.rows = rows;
+            self.inner.resize(cols, rows);
+        }
+
+        fn text(&self) -> String {
+            self.inner.screen_text()
+        }
+
+        fn screen_cells(&self) -> surco_core::components::ScreenCells {
+            let view = View {
+                glyphs: self.glyphs,
+                motion: Motion::Still,
+                posture: Posture::Terminal,
+                beside: usize::from(self.cols) >= surco_tui::BESIDE_MIN_COLUMNS,
+            };
+            let screen = self.inner.app().view(&view);
+            let cells = Cells {
+                glyphs: self.glyphs,
+                width: Width::of(Some(usize::from(self.cols)), None),
+                motion: Motion::Still,
+                letters: match self.glyphs {
+                    Glyphs::Ascii => Letters::Ascii,
+                    Glyphs::Unicode => Letters::AsWritten,
+                },
+            };
+            screen.cells(&cells, usize::from(self.rows))
+        }
+
+        fn cursor(&self) -> Option<(usize, usize)> {
+            self.screen_cells().caret
+        }
+
+        fn laid(&self) -> ScreenLaid {
+            self.screen_cells().laid
+        }
+
+        fn assert_contains(&self, needle: &str) {
+            let screen = self.text();
+            assert!(screen.contains(needle), "no `{needle}` in:\n{screen}");
+        }
+
+        fn assert_not_contains(&self, needle: &str) {
+            let screen = self.text();
+            assert!(
+                !screen.contains(needle),
+                "unexpected `{needle}` in:\n{screen}"
+            );
+        }
+
+        fn assert_ascii(&self) {
+            let screen = self.text();
+            assert!(screen.is_ascii(), "non-ASCII in:\n{screen}");
+        }
+
+        fn assert_layout_invariants(&self) {
+            let sc = self.screen_cells();
+            assert!(sc.lines.len() <= usize::from(self.rows));
+            let cells = Cells {
+                glyphs: self.glyphs,
+                width: Width::of(Some(usize::from(self.cols)), None),
+                motion: Motion::Still,
+                letters: match self.glyphs {
+                    Glyphs::Ascii => Letters::Ascii,
+                    Glyphs::Unicode => Letters::AsWritten,
+                },
+            };
+            for line in &sc.lines {
+                let w = cells.measure(&line.text());
+                assert!(
+                    w <= usize::from(self.cols),
+                    "line width {w} exceeded {}: {:?}",
+                    self.cols,
+                    line.text()
+                );
+            }
+            if matches!(self.glyphs, Glyphs::Ascii) {
+                self.assert_ascii();
+            }
+        }
+    }
 
     fn sample_explore_workspace() -> Workspace {
         Kndo::from_memory([
@@ -1675,104 +1936,103 @@ export function b(): number {
         .expect("memory workspace")
     }
 
-    fn driven(columns: u16, rows: u16, look: Look) -> TuiDriver<ExploreApp> {
-        TestDriver::tui_with(
+    fn driven(columns: u16, rows: u16, glyphs: Glyphs) -> Driven {
+        Driven::start(
             ExploreApp::new(sample_explore_workspace()),
             columns,
             rows,
-            RunConfig::new(look),
+            glyphs,
         )
-        .expect("tui driver")
     }
 
-    fn unicode() -> Look {
-        Look {
-            glyphs: Glyphs::Unicode,
-            ..Look::default()
-        }
-    }
-
-    fn text(driver: &TuiDriver<ExploreApp>) -> String {
-        driver.screen().rows.join("\n")
+    fn text(driver: &Driven) -> String {
+        driver.text()
     }
 
     #[test]
     fn explore_app_renders_navigates_filters_and_preserves_invariants() {
-        let look = unicode();
-        let mut driver = driven(120, 36, look);
-        driver.assert_layout_invariants(&look);
+        let mut driver = driven(120, 36, Glyphs::Unicode);
+        driver.assert_layout_invariants();
         driver.assert_contains("kndo › explore-demo › triage");
         driver.assert_contains("fix now · ");
         driver.assert_contains("deadHelper");
 
-        driver.press(Stroke::Insert('j')).expect("down");
-        driver.assert_layout_invariants(&look);
+        driver.press(Stroke::Char('j'));
+        driver.assert_layout_invariants();
 
         // The files list heads each directory, the symbols list each file.
-        driver.press(Stroke::Insert('2')).expect("files view");
+        driver.press(Stroke::Char('2'));
         driver.assert_contains("kndo › explore-demo › files");
         driver.assert_contains("auth.ts");
         driver.assert_contains("cycle_a.ts");
-        driver.press(Stroke::Insert('3')).expect("symbols view");
+        driver.press(Stroke::Char('3'));
         driver.assert_contains("src/auth.ts");
         driver.assert_contains("verifyToken");
         driver.assert_contains("requireAuth");
 
         // What the selected symbol uses, what uses it, what a change reaches.
-        driver.press(Stroke::Insert('u')).expect("uses");
+        driver.press(Stroke::Char('u'));
         driver.assert_contains("esc back");
-        driver.press(Stroke::Insert('b')).expect("used by");
-        driver.press(Stroke::Insert('i')).expect("impact");
-        driver.press(Stroke::Decline).expect("back to the symbol");
+        driver.press(Stroke::Char('b'));
+        driver.press(Stroke::Char('i'));
+        driver.press(Stroke::Decline);
         driver.assert_not_contains("esc back");
 
         // Help opens over the page, and esc closes it without leaving.
-        driver.press(Stroke::Insert('?')).expect("help");
+        driver.press(Stroke::Char('?'));
         driver.assert_contains("kndo explore keys");
-        assert!(driver.press(Stroke::Decline).expect("close help").is_none());
+        assert!(driver.press(Stroke::Decline).is_none());
         driver.assert_not_contains("kndo explore keys");
 
         // The filter takes the cursor, narrows the list, and esc clears it.
-        driver.press(Stroke::Insert('1')).expect("back to triage");
-        driver.press(Stroke::Insert('/')).expect("open filter");
+        driver.press(Stroke::Char('1'));
+        driver.press(Stroke::Char('/'));
         assert!(driver.cursor().is_some(), "expected filter input cursor");
-        driver.type_text("deadHelper\n").expect("apply filter");
+        driver.type_text("deadHelper\n");
         driver.assert_contains("filter `deadHelper`");
         driver.assert_contains("deadHelper");
         driver.assert_not_contains("onlyInternal");
-        assert!(
-            driver
-                .press(Stroke::Decline)
-                .expect("clear filter")
-                .is_none()
-        );
+        assert!(driver.press(Stroke::Decline).is_none());
         driver.assert_not_contains("filter `deadHelper`");
 
         // Below the side width the list is the only pane.
-        driver.resize(100, 24).expect("narrow resize");
-        assert!(driver.laid().is_some_and(|l| l.side.is_none()));
-        driver.assert_layout_invariants(&look);
+        driver.resize(100, 24);
+        assert!(driver.laid().side.is_none());
+        driver.assert_layout_invariants();
         driver.assert_contains("enter open");
 
-        driver.resize(59, 14).expect("short cols");
-        assert_eq!(driver.room(), Room::Short);
-        driver.assert_contains("needs at least 60x14");
-        driver.resize(60, 13).expect("short rows");
-        assert_eq!(driver.room(), Room::Short);
-        driver.assert_contains("needs at least 60x14");
+        // `room_needed` explains the 60x14 minimum cleanly.
+        let short_cols = driver
+            .inner
+            .app()
+            .room_needed((60, 14), (59, 14))
+            .cells(&Cells::unicode(59))
+            .into_iter()
+            .map(|l| l.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(short_cols.contains("needs at least 60x14"), "{short_cols}");
+        let short_rows = driver
+            .inner
+            .app()
+            .room_needed((60, 14), (60, 13))
+            .cells(&Cells::unicode(60))
+            .into_iter()
+            .map(|l| l.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(short_rows.contains("needs at least 60x14"), "{short_rows}");
 
-        driver.resize(120, 36).expect("restore size");
-        assert_eq!(driver.room(), Room::Enough);
-        assert!(driver.laid().is_some_and(|l| l.side.is_some()));
+        driver.resize(120, 36);
+        assert!(driver.laid().side.is_some());
 
-        let exit = driver.press(Stroke::Insert('q')).expect("quit");
-        assert_eq!(exit, Some(Exit::Left));
+        let exit = driver.press(Stroke::Char('q'));
+        assert_eq!(exit, Some(Leaving::Done));
     }
 
     #[test]
     fn explore_lists_the_piles_review_first_with_rows_under_each() {
-        let look = unicode();
-        let driver = driven(120, 36, look);
+        let driver = driven(120, 36, Glyphs::Unicode);
         let screen = text(&driver);
         let at = |heading: &str| {
             screen
@@ -1798,10 +2058,9 @@ export function b(): number {
 
     #[test]
     fn explore_alone_opens_the_selected_finding_under_its_row_on_enter() {
-        let look = unicode();
-        let mut driver = driven(80, 30, look);
+        let mut driver = driven(80, 30, Glyphs::Unicode);
         driver.assert_not_contains("used by");
-        driver.press(Stroke::Enter).expect("open");
+        driver.press(Stroke::Enter);
         let screen = text(&driver);
         let row = screen
             .lines()
@@ -1813,7 +2072,7 @@ export function b(): number {
             .expect("the opened finding");
         assert!(detail > row, "the finding opens under its row:\n{screen}");
         driver.assert_contains("enter close");
-        driver.press(Stroke::Decline).expect("close");
+        driver.press(Stroke::Decline);
         driver.assert_not_contains("enter close");
     }
 
@@ -1832,15 +2091,13 @@ export function b(): number {
             .no_cache()
             .build()
             .expect("workspace");
-        let mut driver =
-            TestDriver::tui_with(ExploreApp::new(ws), 120, 36, RunConfig::new(unicode()))
-                .expect("tui driver");
-        driver.press(Stroke::Insert('/')).expect("filter");
-        driver.type_text("legacy\n").expect("only legacy");
-        driver.press(Stroke::Insert('f')).expect("fix");
+        let mut driver = Driven::start(ExploreApp::new(ws), 120, 36, Glyphs::Unicode);
+        driver.press(Stroke::Char('/'));
+        driver.type_text("legacy\n");
+        driver.press(Stroke::Char('f'));
         driver.assert_contains("with  delete unused file `src/stale.ts`");
         driver.assert_contains("write it and the 1 fix it needs");
-        driver.press(Stroke::Insert('y')).expect("apply");
+        driver.press(Stroke::Char('y'));
         driver.assert_contains("written to src/h.ts, src/stale.ts");
         assert!(!dir.path().join("src/stale.ts").exists());
         let h = std::fs::read_to_string(dir.path().join("src/h.ts")).expect("h.ts");
@@ -1878,15 +2135,13 @@ export function b(): number {
             .no_cache()
             .build()
             .expect("workspace");
-        let mut driver =
-            TestDriver::tui_with(ExploreApp::new(ws), 120, 36, RunConfig::new(unicode()))
-                .expect("tui driver");
-        driver.press(Stroke::Insert('/')).expect("filter");
-        driver.type_text("legacy\n").expect("only legacy");
-        driver.press(Stroke::Insert('f')).expect("fix");
-        driver.press(Stroke::Insert('y')).expect("apply");
+        let mut driver = Driven::start(ExploreApp::new(ws), 120, 36, Glyphs::Unicode);
+        driver.press(Stroke::Char('/'));
+        driver.type_text("legacy\n");
+        driver.press(Stroke::Char('f'));
+        driver.press(Stroke::Char('y'));
         let failed = text(&driver);
-        driver.press(Stroke::Insert('f')).expect("fix again");
+        driver.press(Stroke::Char('f'));
         let again = text(&driver);
         mode(0o755);
         assert!(
@@ -1901,56 +2156,49 @@ export function b(): number {
 
     #[test]
     fn explore_f_and_s_say_why_when_they_write_nothing() {
-        let look = unicode();
-        let mut driver = driven(120, 36, look);
+        let mut driver = driven(120, 36, Glyphs::Unicode);
         // The import cycle leads the queue, and kndo has no edit for it.
-        driver.press(Stroke::Insert('f')).expect("fix");
+        driver.press(Stroke::Char('f'));
         driver.assert_contains("no fix · kndo has no edit for this finding");
         // `src/internal.ts` is an unused file: no line takes a comment.
-        driver.press(Stroke::Insert('/')).expect("filter");
-        driver
-            .type_text("src/internal.ts\n")
-            .expect("only the file");
-        driver.press(Stroke::Insert('s')).expect("keep");
+        driver.press(Stroke::Char('/'));
+        driver.type_text("src/internal.ts\n");
+        driver.press(Stroke::Char('s'));
         driver.assert_contains("nothing written · this finding has no line a comment can go above");
         driver.assert_not_contains("reason:");
     }
 
     #[test]
     fn explore_app_ascii_mode_and_ctrl_c_and_info_fidelity() {
-        let ascii_look = Look {
-            glyphs: Glyphs::Ascii,
-            ..Look::default()
-        };
-        let mut driver = driven(120, 36, ascii_look);
+        let mut driver = driven(120, 36, Glyphs::Ascii);
         driver.assert_ascii();
-        driver.assert_layout_invariants(&ascii_look);
+        driver.assert_layout_invariants();
 
         // `onlyInternal` is `internal-only`, an info finding: no warning mark.
-        driver.press(Stroke::Insert('/')).expect("filter");
-        driver
-            .type_text("onlyInternal\n")
-            .expect("type onlyInternal");
+        driver.press(Stroke::Char('/'));
+        driver.type_text("onlyInternal\n");
         driver.assert_contains("onlyInternal");
         driver.assert_contains("info");
         driver.assert_ascii();
 
-        driver.press(Stroke::PageDown).expect("page down");
-        driver.press(Stroke::PageUp).expect("page up");
+        driver.press(Stroke::PageDown);
+        driver.press(Stroke::PageUp);
 
-        let exit = driver.press(Stroke::Interrupt).expect("ctrl-c");
-        assert_eq!(exit, Some(Exit::Interrupted));
+        let exit = driver.press(Stroke::Interrupt);
+        assert_eq!(exit, Some(Leaving::Interrupted));
     }
 
     #[test]
     fn map_explore_result_distinguishes_clean_exit_from_interrupt_and_terminal_failure() {
-        assert!(map_explore_result(Ok(Exit::Left)).is_ok());
-        assert!(map_explore_result(Ok(Exit::AskedToEnd(()))).is_ok());
+        assert!(map_explore_result(Ok(Leaving::Done)).is_ok());
 
-        let interrupted = map_explore_result(Ok(Exit::Interrupted)).unwrap_err();
+        let interrupted = map_explore_result(Ok(Leaving::Interrupted)).unwrap_err();
         assert!(interrupted.contains("interrupted"), "{interrupted}");
 
-        let unheld = map_explore_result(Err(TerminalFailure::Unheld(std::io::Error::new(
+        let not_tty = map_explore_result(Err(Failure::NotInteractive)).unwrap_err();
+        assert!(not_tty.contains("not interactive"), "{not_tty}");
+
+        let unheld = map_explore_result(Err(Failure::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "no tty",
         ))))
