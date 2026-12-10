@@ -1415,10 +1415,10 @@ pub(crate) mod tests {
     use super::*;
     use kndo::{Check, FileOp, FixOptions, FixVerification, Kndo, Span, Subject, TextEdit};
     use std::collections::VecDeque;
+    use surco_cli::Event;
     use surco_cli::{Paint, hold_scripted};
     use surco_core::{Cells, Glyphs, Letters, Motion, Stroke, Width};
     use surco_tokens::Theme;
-    use surco_cli::Event;
 
     fn sample_ts_workspace() -> kndo::Workspace {
         Kndo::from_memory([
