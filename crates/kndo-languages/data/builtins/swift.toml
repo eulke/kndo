@@ -4,7 +4,7 @@
 [meta]
 language = "swift"
 source = "Swift SDK (xcrun Frameworks + Swift.swiftinterface)"
-toolchain_version = "Swift version 6.4.3 (swift-6.4.3-RELEASE)"
+toolchain_version = "Swift version 6.4.4 (swift-6.4.4-RELEASE)"
 
 [stdlib_rules]
 head_separator = "."

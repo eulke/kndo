@@ -4,7 +4,7 @@
 [meta]
 language = "go"
 source = "go (go doc builtin + go list std)"
-toolchain_version = "go version go1.27.4 linux/arm64"
+toolchain_version = "go version go1.27.5 linux/amd64"
 
 [stdlib_rules]
 head_separator = "/"
