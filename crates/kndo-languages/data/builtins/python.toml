@@ -4,7 +4,7 @@
 [meta]
 language = "python"
 source = "python3 (sys.stdlib_module_names + builtins)"
-toolchain_version = "python 3.15.2"
+toolchain_version = "python 3.15.3"
 
 [stdlib_rules]
 head_separator = "."

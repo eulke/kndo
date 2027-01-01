@@ -4,7 +4,7 @@
 [meta]
 language = "kotlin"
 source = "Kotlin stdlib + JDK (kotlinc/jmod)"
-toolchain_version = "info: kotlinc-jvm 2.4.21 (JRE 25.0.5.1+2-LTS)"
+toolchain_version = "info: kotlinc-jvm 2.5.0 (JRE 25.0.5.1+2-LTS)"
 
 [stdlib_rules]
 head_separator = ""
@@ -80,6 +80,7 @@ types = [
   "EqualityBound",
   "Error",
   "Exception",
+  "ExperimentalCollectionLiteralsApi",
   "ExperimentalContextParameters",
   "ExperimentalContracts",
   "ExperimentalExtendedContracts",
@@ -87,6 +88,7 @@ types = [
   "ExperimentalStdlibApi",
   "ExperimentalSubclassOptIn",
   "ExperimentalUnsignedTypes",
+  "ExperimentalValueClassesApi",
   "ExperimentalVersionOverloading",
   "ExposedCopyVisibility",
   "ExposingBufferByteArrayOutputStream",
@@ -231,6 +233,7 @@ types = [
   "UnsafeLazyImpl",
   "UnsafeVariance",
   "WasExperimental",
+  "WillBecomeValue",
 ]
 
 values = [
@@ -264,6 +267,7 @@ values = [
   "require",
   "returns",
   "returnsNotNull",
+  "returnsParameter",
   "returnsResultOf",
   "run",
   "setOf",
@@ -312,6 +316,7 @@ stdlib = [
   "kotlin.system",
   "kotlin.text",
   "kotlin.text.jdk8",
+  "kotlin.text.unicode",
   "kotlin.time",
   "kotlin.time.jdk8",
   "kotlin.uuid",
